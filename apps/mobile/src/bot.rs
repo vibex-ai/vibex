@@ -237,6 +237,7 @@ pub(crate) struct BotController {
     local_unread_bots: Rc<RefCell<BTreeMap<String, usize>>>,
     local_unread_sessions: Rc<RefCell<BTreeMap<String, usize>>>,
     active_session: Rc<RefCell<Option<String>>>,
+    optimistic_running_session: Rc<RefCell<Option<String>>>,
     active_turn_activity_source: Rc<RefCell<Option<ActiveTurnActivitySource>>>,
     activity_bot_id: Rc<RefCell<Option<BotId>>>,
     bot_order: Rc<RefCell<Vec<String>>>,
@@ -386,6 +387,7 @@ impl BotController {
             local_unread_bots: Rc::new(RefCell::new(BTreeMap::new())),
             local_unread_sessions: Rc::new(RefCell::new(BTreeMap::new())),
             active_session: Rc::new(RefCell::new(None)),
+            optimistic_running_session: Rc::new(RefCell::new(None)),
             active_turn_activity_source: Rc::new(RefCell::new(None)),
             activity_bot_id: Rc::new(RefCell::new(None)),
             bot_order: Rc::new(RefCell::new(initial_bot_order)),
@@ -1157,6 +1159,7 @@ impl BotController {
         self.local_unread_bots.borrow_mut().clear();
         self.local_unread_sessions.borrow_mut().clear();
         *self.active_session.borrow_mut() = None;
+        *self.optimistic_running_session.borrow_mut() = None;
         *self.active_turn_activity_source.borrow_mut() = None;
         *self.activity_bot_id.borrow_mut() = None;
         self.room_messages_seq.borrow_mut().clear();
@@ -1390,6 +1393,23 @@ impl BotController {
             }
         }
         self.reproject_overview();
+    }
+
+    /// Tracks a locally submitted turn so Bot sidebar rows and direct-topic rows
+    /// immediately show their running state before `SessionUpdated(Running)` arrives.
+    pub(crate) fn set_optimistic_running_session(&self, session_id: Option<String>) {
+        let changed = {
+            let mut slot = self.optimistic_running_session.borrow_mut();
+            if *slot == session_id {
+                false
+            } else {
+                *slot = session_id;
+                true
+            }
+        };
+        if changed && self.feature_enabled.get_untracked() {
+            self.reproject_overview();
+        }
     }
 
     /// Reconciles freshly loaded sessions and Desktop unread session ids against
@@ -2098,7 +2118,19 @@ impl BotController {
             return;
         }
         let active_session = self.active_session.borrow().clone();
-        let sessions = self.session_records.get_untracked();
+        let optimistic_running_session = self.optimistic_running_session.borrow().clone();
+        let mut sessions = self.session_records.get_untracked();
+        if let Some(pending_sid) = optimistic_running_session.as_deref()
+            && let Some(session) = sessions
+                .iter_mut()
+                .find(|session| session.id.as_str() == pending_sid)
+            && !matches!(
+                session.state,
+                AgentSessionState::Running | AgentSessionState::Initializing
+            )
+        {
+            session.state = AgentSessionState::Running;
+        }
         let unread_sessions = self.unread_sessions.get_untracked();
         let local_unread = self.local_unread_bots.borrow().clone();
         let local_unread_sessions = self.local_unread_sessions.borrow().clone();
@@ -2111,7 +2143,7 @@ impl BotController {
             .cloned();
         let locale = copy::language().locale();
         let ordered_statuses = apply_bot_order(&cache.statuses, &order);
-        let sidebar_rows = project_sidebar_rows(
+        let mut sidebar_rows = project_sidebar_rows(
             &ordered_statuses,
             active_bot_id.as_ref(),
             active_session.as_deref(),
@@ -2125,7 +2157,7 @@ impl BotController {
             &bot_tags,
             locale,
         );
-        let banner = active_bot_id.as_ref().and_then(|bot_id| {
+        let mut banner = active_bot_id.as_ref().and_then(|bot_id| {
             cache
                 .statuses
                 .iter()
@@ -2153,6 +2185,34 @@ impl BotController {
                     )
                 })
         });
+        if let Some(pending_sid) = optimistic_running_session.as_deref() {
+            let pending_bot_id = cache.session_to_bot.get(pending_sid).map(|id| id.as_str());
+            for row in &mut sidebar_rows {
+                if row.is_paused {
+                    continue;
+                }
+                let mut matched = pending_bot_id == Some(row.bot_id.as_str());
+                for topic in &mut row.topics {
+                    if topic.session_id == pending_sid {
+                        topic.is_running = true;
+                        matched = true;
+                    }
+                }
+                if matched {
+                    row.is_running = true;
+                    row.is_quota_limited = false;
+                }
+            }
+            if let Some(banner) = banner.as_mut()
+                && !banner.is_paused
+            {
+                for topic in &mut banner.topics {
+                    if topic.session_id == pending_sid {
+                        topic.is_running = true;
+                    }
+                }
+            }
+        }
         let managed_badges = project_managed_session_badges(&ordered_statuses);
         let total_needs_you = cache.needs_you.len();
         let has_bots = !cache.statuses.is_empty();

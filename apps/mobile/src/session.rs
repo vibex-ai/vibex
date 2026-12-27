@@ -1069,6 +1069,13 @@ pub struct SessionService {
     /// is still in flight, so a background `reload_sessions` cannot drop it or
     /// switch the active page away before the desktop answers.
     pending_created_session: Rc<RefCell<Option<SessionSummary>>>,
+    /// Reactive `AgentSession` mirror of `pending_created_session` so the left
+    /// sidebar tree renders the newly created session and its running state
+    /// immediately before `create_session` returns.
+    pending_created_record: Signal<Option<AgentSession>>,
+    /// Session whose paused turn was just resumed via `continue_turn` before
+    /// the desktop broadcasts `SessionUpdated(Running)`.
+    optimistic_continuing_session: Signal<Option<String>>,
     /// Per-turn `virtual_list` render keys adopted from optimistic pending turns
     /// for the active session, cleared when switching sessions.
     adopted_turn_keys: Rc<RefCell<BTreeMap<String, AdoptedTurnKeys>>>,
@@ -1615,6 +1622,8 @@ impl SessionService {
             pending_turn: signal(None),
             pending_turn_seq: Rc::new(Cell::new(0)),
             pending_created_session: Rc::new(RefCell::new(None)),
+            pending_created_record: signal(None),
+            optimistic_continuing_session: signal(None),
             adopted_turn_keys: Rc::new(RefCell::new(BTreeMap::new())),
             new_workspaces: signal(Vec::new()),
             new_runtime_options: Rc::new(RefCell::new(Vec::new())),
@@ -3805,7 +3814,28 @@ impl SessionService {
                     }
                 };
                 self.reconcile_cached_sessions_from_listing(&sessions);
-                let pending = self.pending_turn.get_untracked();
+                if let Some(continuing_id) = self.optimistic_continuing_session.get_untracked()
+                    && sessions
+                        .iter()
+                        .find(|session| session.id.as_str() == continuing_id)
+                        .is_none_or(|session| session.state != AgentSessionState::Idle)
+                {
+                    self.optimistic_continuing_session.set(None);
+                    self.sync_bot_optimistic_running_session();
+                }
+                let mut pending = self.pending_turn.get_untracked();
+                if let Some(current_pending) = pending.as_ref()
+                    && self.active.get_untracked().as_deref()
+                        != Some(current_pending.session_id.as_str())
+                    && sessions.iter().any(|session| {
+                        session.id.as_str() == current_pending.session_id
+                            && session.state != AgentSessionState::Idle
+                    })
+                {
+                    self.pending_turn.set(None);
+                    self.sync_bot_optimistic_running_session();
+                    pending = None;
+                }
                 let pending_created = self.pending_created_session.borrow().clone();
                 let mut rows = sessions
                     .iter()
@@ -4566,6 +4596,16 @@ impl SessionService {
                     self.clear_paused_turn_auto_continue(session.id.as_str());
                 }
                 self.record_sidebar_session(&session);
+                if self
+                    .optimistic_continuing_session
+                    .get_untracked()
+                    .as_deref()
+                    == Some(session.id.as_str())
+                    && session.state != AgentSessionState::Idle
+                {
+                    self.optimistic_continuing_session.set(None);
+                    self.sync_bot_optimistic_running_session();
+                }
                 let mut row = self
                     .workspace_records
                     .with(|workspaces| summary(&session, workspaces));
@@ -4573,16 +4613,26 @@ impl SessionService {
                     session.state,
                     AgentSessionState::Running | AgentSessionState::Initializing
                 );
+                let is_active_session =
+                    self.active.get_untracked().as_deref() == Some(session.id.as_str());
                 if let Some(pending) = self.pending_turn.get_untracked()
                     && pending.session_id == session.id.as_str()
                 {
-                    if is_placeholder_session_title(&session) && !pending.title.trim().is_empty() {
-                        row.title = pending.title.clone();
-                    }
-                    if !live_state
-                        && !self.has_response_after(&pending.session_id, pending.baseline_sequence)
-                    {
-                        row.state = SessionState::Running;
+                    if !is_active_session && session.state != AgentSessionState::Idle {
+                        self.pending_turn.set(None);
+                        self.sync_bot_optimistic_running_session();
+                    } else {
+                        if is_placeholder_session_title(&session)
+                            && !pending.title.trim().is_empty()
+                        {
+                            row.title = pending.title.clone();
+                        }
+                        if !live_state
+                            && !self
+                                .has_response_after(&pending.session_id, pending.baseline_sequence)
+                        {
+                            row.state = SessionState::Running;
+                        }
                     }
                 }
                 self.sessions.update(|sessions| {
@@ -4594,7 +4644,10 @@ impl SessionService {
                         sessions.insert(0, row);
                     }
                 });
-                if self.active.get_untracked().as_deref() == Some(session.id.as_str())
+                if self.is_bot_session(session.id.as_str()) {
+                    self.bots.sync_sessions_and_unread();
+                }
+                if is_active_session
                     && let Ok(session_id) = VibexSessionId::parse(session.id.as_str())
                 {
                     if session.is_terminal() {
@@ -6758,6 +6811,9 @@ impl SessionService {
         self.session_states
             .borrow_mut()
             .insert(session_id.as_str().to_owned(), AgentSessionState::Running);
+        self.optimistic_continuing_session
+            .set(Some(session_id.as_str().to_owned()));
+        self.sync_bot_optimistic_running_session();
         self.sessions.update(|sessions| {
             if let Some(row) = sessions
                 .iter_mut()
@@ -6771,6 +6827,15 @@ impl SessionService {
         let service = self.clone();
         let backend = self.backend.clone();
         let rollback = move |service: &SessionService, id: &str| {
+            if service
+                .optimistic_continuing_session
+                .get_untracked()
+                .as_deref()
+                == Some(id)
+            {
+                service.optimistic_continuing_session.set(None);
+                service.sync_bot_optimistic_running_session();
+            }
             if let Some(prev) = previous_agent_state {
                 service
                     .session_states
@@ -12703,12 +12768,13 @@ impl SessionService {
         agent_id: &str,
         running: bool,
     ) {
+        let now_ms = unix_timestamp_ms();
         let id = session_id.as_str().to_owned();
         let row = SessionSummary {
             id: id.clone(),
             title: title.to_owned(),
             agent: agent_id.to_owned(),
-            meta: age(unix_timestamp_ms()),
+            meta: age(now_ms),
             state: if running {
                 SessionState::Running
             } else {
@@ -12724,7 +12790,33 @@ impl SessionService {
                 .filter(|branch| !branch.trim().is_empty())
                 .unwrap_or_default(),
         };
+        let record = AgentId::parse(agent_id)
+            .ok()
+            .map(|parsed_agent_id| AgentSession {
+                id: session_id.clone(),
+                project_id: workspace.project.id.clone(),
+                workspace_id: workspace.workspace.id.clone(),
+                agent_id: parsed_agent_id,
+                title: title.to_owned(),
+                state: if running {
+                    AgentSessionState::Running
+                } else {
+                    AgentSessionState::Idle
+                },
+                safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                workspace_root: workspace.workspace.root_path.clone(),
+                workspace_mode: workspace.workspace.mode,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                last_message_at_ms: now_ms,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: Default::default(),
+                transport: Default::default(),
+                terminal: None,
+            });
         *self.pending_created_session.borrow_mut() = Some(row.clone());
+        self.pending_created_record.set(record);
         self.sessions.update(|sessions| {
             if let Some(existing) = sessions.iter_mut().find(|existing| existing.id == id) {
                 *existing = row;
@@ -12743,6 +12835,13 @@ impl SessionService {
             pending.take();
         }
         drop(pending);
+        if self.pending_created_record.with_untracked(|created| {
+            created
+                .as_ref()
+                .is_some_and(|s| s.id.as_str() == session_id)
+        }) {
+            self.pending_created_record.set(None);
+        }
         self.sessions
             .update(|sessions| sessions.retain(|row| row.id != session_id));
         if self.active.get_untracked().as_deref() == Some(session_id) {
@@ -12924,6 +13023,12 @@ impl SessionService {
         let filters = self.sidebar_session_filters.get();
         let sort = sidebar::to_desktop_session_sort(self.sidebar_session_sort.get());
         let excluded = self.bots.excluded_ids().get();
+        let pending = self.pending_turn.get();
+        let pending_running = pending.as_ref().is_some_and(|pending| {
+            !self.has_response_after(&pending.session_id, pending.baseline_sequence)
+        });
+        let pending_created = self.pending_created_record.get();
+        let continuing_session = self.optimistic_continuing_session.get();
         self.workspace_records.with(|workspaces| {
             self.session_records.with(|sessions| {
                 let visible_workspaces: Vec<WorkspaceSummary> = workspaces
@@ -12931,7 +13036,7 @@ impl SessionService {
                     .filter(|space| !excluded.is_bot_workspace(space))
                     .cloned()
                     .collect();
-                let visible_sessions: Vec<AgentSession> = sessions
+                let mut visible_sessions: Vec<AgentSession> = sessions
                     .iter()
                     .filter(|session| {
                         !excluded.is_bot_session(session)
@@ -12939,6 +13044,43 @@ impl SessionService {
                     })
                     .cloned()
                     .collect();
+                if let Some(created) = pending_created
+                    && !excluded.is_bot_session(&created)
+                    && !view.side_chat_session_ids.contains(created.id.as_str())
+                    && !visible_sessions
+                        .iter()
+                        .any(|session| session.id == created.id)
+                {
+                    visible_sessions.push(created);
+                }
+                if let Some(pending) = pending.as_ref()
+                    && let Some(session) = visible_sessions
+                        .iter_mut()
+                        .find(|session| session.id.as_str() == pending.session_id)
+                {
+                    if is_placeholder_session_title(session) && !pending.title.trim().is_empty() {
+                        session.title = pending.title.clone();
+                    }
+                    if pending_running
+                        && !matches!(
+                            session.state,
+                            AgentSessionState::Running | AgentSessionState::Initializing
+                        )
+                    {
+                        session.state = AgentSessionState::Running;
+                    }
+                }
+                if let Some(continuing_id) = continuing_session.as_deref()
+                    && let Some(session) = visible_sessions
+                        .iter_mut()
+                        .find(|session| session.id.as_str() == continuing_id)
+                    && !matches!(
+                        session.state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    )
+                {
+                    session.state = AgentSessionState::Running;
+                }
                 sidebar::project_rows(
                     view,
                     &visible_workspaces,
@@ -13039,11 +13181,15 @@ impl SessionService {
                     entry.push(side_chat_id.clone());
                 }
             }
+            let pending_created = self.pending_created_record.get();
             self.session_records.with(|sessions| {
-                let by_id = sessions
+                let mut by_id = sessions
                     .iter()
                     .map(|session| (session.id.as_str(), session))
                     .collect::<BTreeMap<_, _>>();
+                if let Some(created) = pending_created.as_ref() {
+                    by_id.entry(created.id.as_str()).or_insert(created);
+                }
                 rows.iter()
                     .enumerate()
                     .map(|(index, row)| {
@@ -14992,6 +15138,18 @@ impl SessionService {
         hit_offline
     }
 
+    fn sync_bot_optimistic_running_session(&self) {
+        let session_id = self
+            .pending_turn
+            .get_untracked()
+            .filter(|pending| {
+                !self.has_response_after(&pending.session_id, pending.baseline_sequence)
+            })
+            .map(|pending| pending.session_id)
+            .or_else(|| self.optimistic_continuing_session.get_untracked());
+        self.bots.set_optimistic_running_session(session_id);
+    }
+
     /// Appends an optimistic pending turn to an existing session immediately on
     /// send so the bubble, working header, and generating row appear before the
     /// runtime answers.
@@ -15037,6 +15195,7 @@ impl SessionService {
             previous_state,
             started_at_ms: unix_timestamp_ms(),
         }));
+        self.sync_bot_optimistic_running_session();
         self.publish();
         (token, baseline_sequence)
     }
@@ -15063,6 +15222,7 @@ impl SessionService {
             return;
         }
         self.pending_turn.set(None);
+        self.sync_bot_optimistic_running_session();
         let authoritative = self
             .session_states
             .borrow()
@@ -15129,6 +15289,7 @@ impl SessionService {
                 previous_state: None,
                 started_at_ms: unix_timestamp_ms(),
             }));
+            self.sync_bot_optimistic_running_session();
             token
         });
         // Open locally without firing premature backend reads: the session does
@@ -15175,6 +15336,12 @@ impl SessionService {
             {
                 pending.take();
             }
+        }
+        if self
+            .pending_created_record
+            .with_untracked(|created| created.as_ref().is_some_and(|s| s.id == session.id))
+        {
+            self.pending_created_record.set(None);
         }
         self.new_session_open.set(false);
         self.record_sidebar_session(&session);
@@ -15257,6 +15424,7 @@ impl SessionService {
                     pending.agent_id = session.agent_id.as_str().to_owned();
                 }
             });
+            self.sync_bot_optimistic_running_session();
         } else if has_prompt {
             let token = self.next_pending_turn_token();
             self.pending_turn.set(Some(PendingTurn {
@@ -15270,6 +15438,7 @@ impl SessionService {
                 previous_state: None,
                 started_at_ms: unix_timestamp_ms(),
             }));
+            self.sync_bot_optimistic_running_session();
         }
 
         // Update the drawer/header summary in place, keeping the reader's prompt
@@ -15370,6 +15539,7 @@ impl SessionService {
         let has_response = self.has_response_after(&pending.session_id, pending.baseline_sequence);
         if settled_state || has_response {
             self.pending_turn.set(None);
+            self.sync_bot_optimistic_running_session();
         }
     }
 
@@ -23168,6 +23338,15 @@ mod optimistic_send_tests {
             service.sessions.with_untracked(|rows| rows[0].state),
             SessionState::Running
         );
+        assert_eq!(
+            service
+                .sidebar_rows("")
+                .into_iter()
+                .find(|row| row.kind == SidebarRowKind::Session && row.id == session_id.as_str())
+                .and_then(|row| row.state),
+            Some(SessionState::Running),
+            "left sidebar row must immediately show Running right after sending a message"
+        );
         let entries = service.timeline.get_untracked();
         assert!(
             entries
@@ -23242,6 +23421,15 @@ mod optimistic_send_tests {
                 .iter()
                 .any(|entry| entry.kind == EntryKind::Generating && entry.streaming)
         );
+        assert_eq!(
+            service
+                .sidebar_rows("")
+                .into_iter()
+                .find(|row| row.kind == SidebarRowKind::Session && row.id == session_id.as_str())
+                .and_then(|row| row.state),
+            Some(SessionState::Running),
+            "left sidebar row must stay Running after UserMessage arrives before SessionUpdated(Running)"
+        );
 
         // 3. SessionUpdated(Running) settles pending_turn and releases sending.
         service.sending.set(true);
@@ -23249,15 +23437,39 @@ mod optimistic_send_tests {
         service.apply_event(BackendEvent::SessionUpdated(session.clone()));
         assert!(!service.sending.get_untracked());
         assert!(service.pending_turn.get_untracked().is_none());
+        assert_eq!(
+            service
+                .sidebar_rows("")
+                .into_iter()
+                .find(|row| row.kind == SidebarRowKind::Session && row.id == session_id.as_str())
+                .and_then(|row| row.state),
+            Some(SessionState::Running)
+        );
 
         // 4. Failed send on next turn rolls back pending turn, restores state,
         //    and restores draft only if the user has not typed a new draft.
         session.state = AgentSessionState::Idle;
         service.apply_event(BackendEvent::SessionUpdated(session));
+        assert_eq!(
+            service
+                .sidebar_rows("")
+                .into_iter()
+                .find(|row| row.kind == SidebarRowKind::Session && row.id == session_id.as_str())
+                .and_then(|row| row.state),
+            Some(SessionState::Idle)
+        );
         service.draft.set("Retry me ".to_owned());
         let (failed_draft, failed_attachments) = service.clear_composer_for_send();
         let (failed_token, _) = service.begin_existing_pending_turn(&session_id, "Retry me", &[]);
         assert_ne!(failed_token, token);
+        assert_eq!(
+            service
+                .sidebar_rows("")
+                .into_iter()
+                .find(|row| row.kind == SidebarRowKind::Session && row.id == session_id.as_str())
+                .and_then(|row| row.state),
+            Some(SessionState::Running)
+        );
         assert!(
             service
                 .timeline
@@ -23276,6 +23488,14 @@ mod optimistic_send_tests {
         assert_eq!(
             service.sessions.with_untracked(|rows| rows[0].state),
             SessionState::Idle
+        );
+        assert_eq!(
+            service
+                .sidebar_rows("")
+                .into_iter()
+                .find(|row| row.kind == SidebarRowKind::Session && row.id == session_id.as_str())
+                .and_then(|row| row.state),
+            Some(SessionState::Idle)
         );
         assert!(
             service
@@ -23565,6 +23785,19 @@ mod optimistic_send_tests {
 
         let token = service.begin_pending_turn(&session_id, &workspace, &draft, &selection);
         assert!(token.is_some());
+        assert_eq!(
+            service
+                .sidebar_rows("")
+                .into_iter()
+                .find(|row| row.kind == SidebarRowKind::Session && row.id == session_id.as_str())
+                .map(|row| (row.title, row.detail, row.state)),
+            Some((
+                "Inspect build".to_owned(),
+                "codex".to_owned(),
+                Some(SessionState::Running),
+            )),
+            "newly created session with prompt must immediately appear Running in the left sidebar"
+        );
         assert_eq!(
             service.active.get_untracked().as_deref(),
             Some(session_id.as_str())

@@ -277,7 +277,6 @@ pub fn settings(host: SettingsHost) -> impl IntoElement {
         if layout::is_wide() {
             tablet_modal_shell(host.clone(), page).into_element()
         } else {
-            let page = page.get();
             page_shell(host.clone(), page).into_element()
         }
     })
@@ -603,41 +602,57 @@ fn tablet_nav_row(
         )
 }
 
-fn page_shell(host: SettingsHost, page: SettingsPage) -> impl IntoElement {
+fn page_shell(host: SettingsHost, page: Signal<SettingsPage>) -> impl IntoElement {
     let confirm_clear = signal(false);
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     let confirm_reset_policies = signal(false);
-    let shell = crate::motion::bind_subpage_enter(view())
+    // Keep the full-screen opaque backdrop mounted across in-settings page
+    // switches so the underlying session screen never flashes through while a
+    // detail page animates in.
+    let shell = view()
+        .test_id("settings-compact-shell")
         .absolute()
         .inset(px(0.0))
         .z_index(30)
         .bg(theme::block_page_adaptive())
+        .overflow_hidden()
         .flex_col()
         .child(header(host.clone(), page))
-        .child(
-            view().flex_1().flex_col().child(
-                scroll().flex_1().child(
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .pl_safe_area_plus(px(PAGE_GUTTER))
-                        .pr_safe_area_plus(px(PAGE_GUTTER))
-                        .pt(px(theme::SPACING_SM))
-                        .pb_safe_area_plus(px(theme::SPACING_XL))
-                        .child(
-                            layout::centered_column(layout::FORM_MAX_WIDTH)
-                                .gap(px(CARD_GAP))
-                                .child(body(
-                                    host.clone(),
-                                    page,
-                                    confirm_clear,
-                                    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
-                                    confirm_reset_policies,
-                                )),
+        .child(view().flex_1().min_h(px(0.0)).flex_col().child(dynamic({
+            let host = host.clone();
+            move || {
+                let active = page.get();
+                crate::motion::bind_subpage_enter(view())
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex_col()
+                    .child(
+                        scroll().flex_1().min_h(px(0.0)).child(
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .pl_safe_area_plus(px(PAGE_GUTTER))
+                                .pr_safe_area_plus(px(PAGE_GUTTER))
+                                .pt(px(theme::SPACING_SM))
+                                .pb_safe_area_plus(px(theme::SPACING_XL))
+                                .child(
+                                    layout::centered_column(layout::FORM_MAX_WIDTH)
+                                        .gap(px(CARD_GAP))
+                                        .child(body(
+                                            host.clone(),
+                                            active,
+                                            confirm_clear,
+                                            #[cfg(all(
+                                                feature = "phone-control",
+                                                not(target_os = "ios")
+                                            ))]
+                                            confirm_reset_policies,
+                                        )),
+                                ),
                         ),
-                ),
-            ),
-        )
+                    )
+            }
+        })))
         .child(clear_dialog(host.clone(), confirm_clear));
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     let shell = shell.child(reset_policy_dialog(host, confirm_reset_policies));
@@ -670,14 +685,8 @@ fn body(
     }
 }
 
-fn header(host: SettingsHost, page: SettingsPage) -> impl IntoElement {
-    let on_back: Rc<dyn Fn()> = match page.parent() {
-        None => host.on_close.clone(),
-        Some(parent) => {
-            let page = host.page;
-            Rc::new(move || page.set(parent))
-        }
-    };
+fn header(host: SettingsHost, page: Signal<SettingsPage>) -> impl IntoElement {
+    let on_close = host.on_close.clone();
     view().pt_safe_area().px_safe_area().child(
         view()
             .h(px(HEADER_HEIGHT))
@@ -695,7 +704,10 @@ fn header(host: SettingsHost, page: SettingsPage) -> impl IntoElement {
                     .rounded(px(20.0))
                     .active(|style| style.opacity(0.6))
                     .accessibility_label(copy::text("Back", "返回", "返回"))
-                    .on_press(move || on_back())
+                    .on_press(move || match page.get_untracked().parent() {
+                        None => on_close(),
+                        Some(parent) => page.set(parent),
+                    })
                     .child(
                         svg(icon(include_str!("../../assets/icons/chevron-left.svg")))
                             .w(px(22.0))
@@ -705,7 +717,7 @@ fn header(host: SettingsHost, page: SettingsPage) -> impl IntoElement {
             )
             .child(
                 view().flex_1().items_center().child(
-                    text(page.title())
+                    text(move || page.get().title())
                         .truncate()
                         .text_size(px(theme::font_body()))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -4820,6 +4832,7 @@ mod tablet_tests {
         phone.viewport = Size::new(px(390.0), px(844.0));
         let mut phone_app = Headless::start(phone).unwrap();
         phone_app.wait_for("text:Settings").unwrap();
+        phone_app.wait_for("id:settings-compact-shell").unwrap();
         assert!(
             phone_app
                 .screen()
@@ -4828,6 +4841,26 @@ mod tablet_tests {
                 .is_none(),
             "phone viewport must keep full-screen stack navigation"
         );
+        // Drilling into a setting detail page and backing out must keep the
+        // opaque full-viewport shell mounted without exposing what sits behind.
+        phone_app.press("text:Appearance").unwrap();
+        phone_app.wait_for("text:Text size").unwrap();
+        let shell = phone_app
+            .screen()
+            .layout("id:settings-compact-shell")
+            .unwrap()
+            .expect("compact settings shell stays mounted on detail pages")
+            .bounds;
+        assert!(
+            shell.origin.x.0.abs() <= 1.0
+                && shell.origin.y.0.abs() <= 1.0
+                && (shell.size.width.0 - 390.0).abs() <= 1.0
+                && (shell.size.height.0 - 844.0).abs() <= 1.0,
+            "expected persistent full-viewport settings shell, got {shell:?}"
+        );
+        phone_app.press("role:button[Back]").unwrap();
+        phone_app.wait_for("text:Settings").unwrap();
+        phone_app.wait_for("id:settings-compact-shell").unwrap();
     }
 
     fn assert_dialog_centered(
