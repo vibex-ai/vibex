@@ -390,14 +390,41 @@ pub(crate) enum ManagementEvent {
         light_id: Option<String>,
         dark_id: Option<String>,
     },
-    /// User scaffolded a new plugin with "Create with AI" and the workbench
-    /// should open a new Agent session pre-populated with the starter prompt.
-    StartPluginAuthoringSession {
-        plugin_id: String,
-        directory: String,
-        prompt: String,
-        is_local: bool,
-    },
+    /// User configured a plugin draft in "Create with AI" and wants to enter
+    /// Plugin Creation Mode on the New Session home page (deferred scaffolding).
+    StartPluginAuthoringMode(PluginAuthoringDraft),
+}
+
+/// Deferred plugin authoring draft carried from Config Center into the New
+/// Session home page's Plugin Creation Mode.
+///
+/// No files are written to disk until the user sends their first prompt;
+/// exiting Plugin Creation Mode leaves zero disk artifacts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PluginAuthoringDraft {
+    pub template: vibex_core::PluginStarterTemplate,
+    pub slug: String,
+    pub name: String,
+    pub publisher: Option<String>,
+    /// Custom local parent directory (`None` uses the runtime default `plugins/dev`).
+    pub target_parent_dir: Option<String>,
+    /// Human-readable effective target directory (`<parent>/<slug>` locally,
+    /// `plugins/dev/<slug>` remotely).
+    pub target_dir_display: String,
+    /// When `true`, the target directory already exists and the user chose to
+    /// continue developing inside it instead of scaffolding a brand-new folder.
+    pub reuse_existing_dir: bool,
+    pub is_local: bool,
+}
+
+impl PluginAuthoringDraft {
+    pub(crate) fn display_title(&self) -> String {
+        if !self.name.trim().is_empty() {
+            self.name.trim().to_owned()
+        } else {
+            self.slug.clone()
+        }
+    }
 }
 
 /// Why the MCP market is asking the runtime for a window of the registry.

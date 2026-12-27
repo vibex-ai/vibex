@@ -1750,6 +1750,7 @@ impl Dispatch {
                                     message: request.payload,
                                     mentions,
                                     side_chat_parent_session_id: None,
+                                    plugin_authoring_id: None,
                                 });
                             self.facade.agent().send_message_with_mentions(human).await
                         }
@@ -1850,6 +1851,7 @@ impl Dispatch {
                         message: request.payload,
                         mentions,
                         side_chat_parent_session_id: None,
+                        plugin_authoring_id: None,
                     });
                     self.facade.agent().send_message_with_mentions(human).await
                 };

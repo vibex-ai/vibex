@@ -45,6 +45,15 @@ pub struct HumanAgentMessageRequest {
     /// into `prompt_context` without altering the visible user message text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_chat_parent_session_id: Option<VibexSessionId>,
+    /// Plugin being authored when this message starts or continues a Plugin
+    /// Creation Mode session.
+    ///
+    /// The authority validates that the plugin is installed in local dev /
+    /// AI-authored mode and injects a bounded `vibex-plugin-dev` authoring
+    /// context block into `prompt_context` without altering the visible user
+    /// message text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_authoring_id: Option<crate::PluginId>,
 }
 
 impl std::fmt::Debug for HumanAgentMessageRequest {
@@ -56,6 +65,7 @@ impl std::fmt::Debug for HumanAgentMessageRequest {
                 "side_chat_parent_session_id",
                 &self.side_chat_parent_session_id,
             )
+            .field("plugin_authoring_id", &self.plugin_authoring_id)
             .finish()
     }
 }

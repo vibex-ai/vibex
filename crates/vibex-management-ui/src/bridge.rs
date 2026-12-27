@@ -285,6 +285,16 @@ pub enum PluginPermissionRiskTier {
     Operate,
 }
 
+/// Conflict reported when the target directory or slug already exists on disk
+/// while starting "Create plugin with AI".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginCreateConflictView {
+    pub slug: String,
+    pub target_dir: String,
+    pub suggested_slug: String,
+    pub can_continue_existing: bool,
+}
+
 /// Active transient theme live try-on state docked as a floating strip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginThemePreviewBannerView {
@@ -443,6 +453,15 @@ pub struct PluginsSlice {
     pub theme_preview: Option<PluginThemePreviewBannerView>,
     pub runtime_diagnostics: Option<PluginRuntimeDiagnosticsView>,
     pub create_ai_modal_open: bool,
+    pub create_ai_default_parent_dir: String,
+    pub create_ai_draft_nonce: u64,
+    pub create_ai_template_seed: PluginCreateStarterTemplate,
+    pub create_ai_slug_seed: String,
+    pub create_ai_name_seed: String,
+    pub create_ai_parent_dir_nonce: u64,
+    pub create_ai_parent_dir_seed: String,
+    pub create_ai_validation_error: Option<String>,
+    pub create_ai_conflict: Option<PluginCreateConflictView>,
     pub device_auth: Option<PluginDeviceAuthView>,
     pub publish_modal: Option<PluginPublishModalState>,
 }
@@ -493,6 +512,15 @@ impl Default for PluginsSlice {
             theme_preview: None,
             runtime_diagnostics: None,
             create_ai_modal_open: false,
+            create_ai_default_parent_dir: String::new(),
+            create_ai_draft_nonce: 0,
+            create_ai_template_seed: PluginCreateStarterTemplate::NativeUi,
+            create_ai_slug_seed: String::new(),
+            create_ai_name_seed: String::new(),
+            create_ai_parent_dir_nonce: 0,
+            create_ai_parent_dir_seed: String::new(),
+            create_ai_validation_error: None,
+            create_ai_conflict: None,
             device_auth: None,
             publish_modal: None,
         }
@@ -2599,11 +2627,14 @@ pub enum ManagementCommand {
     },
     StartCreatePluginWithAi,
     CloseCreatePluginWithAi,
-    ScaffoldPluginWithAi {
+    PickCreatePluginParentFolder,
+    ClearCreatePluginStatus,
+    EnterPluginAuthoringMode {
         template: PluginCreateStarterTemplate,
         slug: String,
         name: String,
-        description: String,
+        parent_dir: Option<String>,
+        reuse_existing_dir: bool,
     },
     StartPublisherDeviceAuth,
     PollPublisherDeviceAuth {

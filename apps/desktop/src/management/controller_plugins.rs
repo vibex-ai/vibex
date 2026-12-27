@@ -34,7 +34,10 @@ use vibex_management_ui::{
     ManagementCommand, PluginMarketSort, PluginThemePreviewBannerView, PluginsSlice, PluginsSubView,
 };
 
-use super::{ManagementCenter, ManagementEvent, management_locale_text, management_off_thread};
+use super::{
+    ManagementCenter, ManagementEvent, PluginAuthoringDraft, management_locale_text,
+    management_off_thread,
+};
 use crate::plugin_host::PluginDiagnosticsRegistry;
 
 #[derive(Default)]
@@ -86,6 +89,14 @@ pub(super) struct PluginCenterHostState {
     pub published: Option<PublishedPluginsResponse>,
     pub theme_preview: Option<PluginThemePreviewBannerView>,
     pub create_ai_modal_open: bool,
+    pub create_ai_draft_nonce: u64,
+    pub create_ai_template_seed: PluginCreateStarterTemplate,
+    pub create_ai_slug_seed: String,
+    pub create_ai_name_seed: String,
+    pub create_ai_parent_dir_nonce: u64,
+    pub create_ai_parent_dir_seed: String,
+    pub create_ai_validation_error: Option<String>,
+    pub create_ai_conflict: Option<vibex_management_ui::bridge::PluginCreateConflictView>,
     pub device_auth: Option<PluginDeviceAuthView>,
     pub device_auth_poll_task: Option<Task<()>>,
     pub publish_modal: Option<PluginPublishModalState>,
@@ -116,6 +127,8 @@ impl PluginCenterHostState {
         let next_review_nonce = self.install_review_nonce.wrapping_add(1);
         let next_import_nonce = self.import_path_nonce.wrapping_add(1);
         let next_publish_nonce = self.publish_modal_nonce.wrapping_add(1);
+        let next_create_draft_nonce = self.create_ai_draft_nonce.wrapping_add(1);
+        let next_create_parent_nonce = self.create_ai_parent_dir_nonce.wrapping_add(1);
         *self = Self {
             authority_generation: next_authority_gen,
             diagnostics,
@@ -127,6 +140,8 @@ impl PluginCenterHostState {
             install_review_nonce: next_review_nonce,
             import_path_nonce: next_import_nonce,
             publish_modal_nonce: next_publish_nonce,
+            create_ai_draft_nonce: next_create_draft_nonce,
+            create_ai_parent_dir_nonce: next_create_parent_nonce,
             ..Self::default()
         };
     }
@@ -141,6 +156,37 @@ impl ManagementCenter {
         self.select_section(vibex_desktop_model::ManagementSection::Plugins, false, cx);
         self.plugins.sub_view = PluginsSubView::Installed;
         self.open_plugin_detail(plugin_id.as_str().to_owned(), false, cx);
+    }
+
+    pub(crate) fn reopen_create_plugin_with_ai(
+        &mut self,
+        draft: &PluginAuthoringDraft,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_section(vibex_desktop_model::ManagementSection::Plugins, false, cx);
+        self.plugins.create_ai_draft_nonce = self.plugins.create_ai_draft_nonce.wrapping_add(1);
+        self.plugins.create_ai_parent_dir_nonce =
+            self.plugins.create_ai_parent_dir_nonce.wrapping_add(1);
+        self.plugins.create_ai_template_seed = match draft.template {
+            vibex_core::PluginStarterTemplate::NativeUi => PluginCreateStarterTemplate::NativeUi,
+            vibex_core::PluginStarterTemplate::Theme => PluginCreateStarterTemplate::Theme,
+            vibex_core::PluginStarterTemplate::Connector => PluginCreateStarterTemplate::Connector,
+            vibex_core::PluginStarterTemplate::McpBundle => PluginCreateStarterTemplate::McpBundle,
+        };
+        self.plugins.create_ai_slug_seed = draft.slug.clone();
+        self.plugins.create_ai_name_seed = draft.name.clone();
+        self.plugins.create_ai_parent_dir_seed =
+            draft.target_parent_dir.clone().unwrap_or_default();
+        self.plugins.create_ai_validation_error = None;
+        self.plugins.create_ai_conflict = None;
+        self.plugins.create_ai_modal_open = true;
+        self.plugins.error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn notify_plugin_authored(&mut self, cx: &mut Context<Self>) {
+        self.reload_desktop_plugin_themes(None, cx);
+        self.refresh_plugins_installed(cx);
     }
 
     fn plugin_favorites_dir(&self) -> Option<PathBuf> {
@@ -343,6 +389,15 @@ impl ManagementCenter {
                     })
                 }),
             create_ai_modal_open: p.create_ai_modal_open,
+            create_ai_default_parent_dir: self.default_plugin_dev_dir_display(),
+            create_ai_draft_nonce: p.create_ai_draft_nonce,
+            create_ai_template_seed: p.create_ai_template_seed,
+            create_ai_slug_seed: p.create_ai_slug_seed.clone(),
+            create_ai_name_seed: p.create_ai_name_seed.clone(),
+            create_ai_parent_dir_nonce: p.create_ai_parent_dir_nonce,
+            create_ai_parent_dir_seed: p.create_ai_parent_dir_seed.clone(),
+            create_ai_validation_error: p.create_ai_validation_error.clone(),
+            create_ai_conflict: p.create_ai_conflict.clone(),
             device_auth: p.device_auth.clone(),
             publish_modal: p.publish_modal.clone(),
         }
@@ -623,6 +678,16 @@ impl ManagementCenter {
                 None
             }
             ManagementCommand::StartCreatePluginWithAi => {
+                self.plugins.create_ai_draft_nonce =
+                    self.plugins.create_ai_draft_nonce.wrapping_add(1);
+                self.plugins.create_ai_parent_dir_nonce =
+                    self.plugins.create_ai_parent_dir_nonce.wrapping_add(1);
+                self.plugins.create_ai_template_seed = PluginCreateStarterTemplate::NativeUi;
+                self.plugins.create_ai_slug_seed.clear();
+                self.plugins.create_ai_name_seed.clear();
+                self.plugins.create_ai_parent_dir_seed.clear();
+                self.plugins.create_ai_validation_error = None;
+                self.plugins.create_ai_conflict = None;
                 self.plugins.create_ai_modal_open = true;
                 self.plugins.error = None;
                 cx.notify();
@@ -630,16 +695,40 @@ impl ManagementCenter {
             }
             ManagementCommand::CloseCreatePluginWithAi => {
                 self.plugins.create_ai_modal_open = false;
+                self.plugins.create_ai_validation_error = None;
+                self.plugins.create_ai_conflict = None;
                 cx.notify();
                 None
             }
-            ManagementCommand::ScaffoldPluginWithAi {
+            ManagementCommand::PickCreatePluginParentFolder => {
+                self.pick_create_plugin_parent_folder(cx);
+                None
+            }
+            ManagementCommand::ClearCreatePluginStatus => {
+                if self.plugins.create_ai_validation_error.is_some()
+                    || self.plugins.create_ai_conflict.is_some()
+                {
+                    self.plugins.create_ai_validation_error = None;
+                    self.plugins.create_ai_conflict = None;
+                    cx.notify();
+                }
+                None
+            }
+            ManagementCommand::EnterPluginAuthoringMode {
                 template,
                 slug,
                 name,
-                description,
+                parent_dir,
+                reuse_existing_dir,
             } => {
-                self.run_scaffold_plugin_with_ai(template, slug, name, description, cx);
+                self.enter_plugin_authoring_mode(
+                    template,
+                    slug,
+                    name,
+                    parent_dir,
+                    reuse_existing_dir,
+                    cx,
+                );
                 None
             }
             ManagementCommand::StartPublisherDeviceAuth => {
@@ -2917,124 +3006,195 @@ impl ManagementCenter {
     }
 
     // -----------------------------------------------------------------------
-    // Phase 3: Create with AI Scaffold, GitHub Device Flow & Publishing
+    // Phase 3: Create with AI (Deferred Draft), GitHub Device Flow & Publishing
     // -----------------------------------------------------------------------
 
-    fn run_scaffold_plugin_with_ai(
+    fn default_plugin_dev_dir(&self) -> Option<PathBuf> {
+        self.runtime
+            .as_ref()
+            .map(|r| r.config().home_dir.join("plugins").join("dev"))
+    }
+
+    fn default_plugin_dev_dir_display(&self) -> String {
+        if let Some(dir) = self.default_plugin_dev_dir() {
+            dir.to_string_lossy().into_owned()
+        } else {
+            "plugins/dev".to_owned()
+        }
+    }
+
+    fn pick_create_plugin_parent_folder(&mut self, cx: &mut Context<Self>) {
+        if self.runtime.is_none() {
+            return;
+        }
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                management_locale_text(
+                    "Select parent directory for new plugin",
+                    "选择新插件的工程保存目录",
+                    "選擇新外掛的專案儲存目錄",
+                )
+                .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = prompt.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let chosen = first.to_string_lossy().into_owned();
+                let _ = this.update(cx, |this, cx| {
+                    this.plugins.create_ai_parent_dir_nonce =
+                        this.plugins.create_ai_parent_dir_nonce.wrapping_add(1);
+                    this.plugins.create_ai_parent_dir_seed = chosen;
+                    this.plugins.create_ai_validation_error = None;
+                    this.plugins.create_ai_conflict = None;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn enter_plugin_authoring_mode(
         &mut self,
         template: PluginCreateStarterTemplate,
         slug: String,
         name: String,
-        description: String,
+        parent_dir: Option<String>,
+        reuse_existing_dir: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(backend) = self.backend.clone() else {
-            self.plugins.error = Some(
+        if self.backend.is_none() {
+            self.plugins.create_ai_validation_error = Some(
                 management_locale_text(
-                    "Active runtime required to scaffold a plugin",
-                    "创建插件脚手架需要已连接的运行时",
-                    "建立外掛鷹架需要已連線的執行階段",
+                    "Active runtime required to create a plugin",
+                    "创建插件需要已连接的运行时",
+                    "建立外掛需要已連線的執行階段",
                 )
                 .to_owned(),
             );
             cx.notify();
             return;
-        };
-        let is_remote = self.runtime.is_none();
+        }
+        let slug = slug.trim().to_ascii_lowercase();
+        if !vibex_core::is_plugin_segment(&slug, 48) {
+            self.plugins.create_ai_validation_error = Some(
+                management_locale_text(
+                    "Plugin slug must use lowercase letters, digits, and hyphens (max 48 chars), starting and ending with a letter or digit.",
+                    "插件标识 slug 只能包含小写字母、数字和连字符（最多 48 个字符），且必须以字母或数字开头和结尾。",
+                    "外掛識別碼 slug 只能包含小寫字母、數字與連字號（最多 48 個字元），且必須以字母或數字開頭和結尾。",
+                )
+                .to_owned(),
+            );
+            self.plugins.create_ai_conflict = None;
+            cx.notify();
+            return;
+        }
         let starter_tpl = match template {
             PluginCreateStarterTemplate::NativeUi => vibex_core::PluginStarterTemplate::NativeUi,
             PluginCreateStarterTemplate::Theme => vibex_core::PluginStarterTemplate::Theme,
             PluginCreateStarterTemplate::Connector => vibex_core::PluginStarterTemplate::Connector,
             PluginCreateStarterTemplate::McpBundle => vibex_core::PluginStarterTemplate::McpBundle,
         };
+        let is_local = self.runtime.is_some();
         let publisher = self
             .plugins
             .published
             .as_ref()
             .and_then(|p| p.account.as_ref())
             .map(|a| a.handle.to_ascii_lowercase().replace('_', "-"));
-        self.plugins.busy_action = Some("scaffold".to_owned());
-        self.plugins.error = None;
-        cx.notify();
 
-        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
-            let res = management_off_thread(cx, async move {
-                backend
-                    .plugin()
-                    .scaffold_plugin(MutationRequest::new(vibex_core::PluginScaffoldRequest {
-                        template: starter_tpl,
+        let custom_parent = if is_local {
+            parent_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        if let Some(ref custom) = custom_parent
+            && !std::path::Path::new(custom).is_absolute()
+        {
+            self.plugins.create_ai_validation_error = Some(
+                management_locale_text(
+                    "Project location must be an absolute directory path.",
+                    "工程保存位置必须是绝对路径。",
+                    "專案儲存位置必須是絕對路徑。",
+                )
+                .to_owned(),
+            );
+            self.plugins.create_ai_conflict = None;
+            cx.notify();
+            return;
+        }
+
+        let target_dir_display = if is_local {
+            let effective_parent = custom_parent
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| self.default_plugin_dev_dir())
+                .unwrap_or_else(|| PathBuf::from("plugins/dev"));
+            let target_dir = effective_parent.join(&slug);
+            if !reuse_existing_dir
+                && let Some(can_continue_existing) = inspect_local_create_conflict(&target_dir)
+            {
+                let suggested_slug = next_available_plugin_slug(&slug, |cand| {
+                    inspect_local_create_conflict(&effective_parent.join(cand)).is_some()
+                        || self.plugins.installed.iter().any(|p| p.slug == cand)
+                });
+                self.plugins.create_ai_validation_error = None;
+                self.plugins.create_ai_conflict =
+                    Some(vibex_management_ui::bridge::PluginCreateConflictView {
                         slug,
-                        name,
-                        publisher,
-                        description: Some(description),
-                        target_parent_dir: None,
-                    }))
-                    .await
-            })
-            .await;
-
-            let _ = this.update(cx, |this, cx| {
-                this.plugins.busy_action = None;
-                match res {
-                    Ok(scaffolded) => {
-                        this.plugins.create_ai_modal_open = false;
-                        this.plugins.sub_view = PluginsSubView::Installed;
-                        this.plugins.notice = Some(
-                            management_locale_text(
-                                "Created `{name}` in {dir} and attached in dev mode with live hot reload.",
-                                "已在 {dir} 创建“{name}”并以开发热重载模式挂载。",
-                                "已在 {dir} 建立「{name}」並以開發熱重載模式掛載。",
-                            )
-                            .replace("{name}", &scaffolded.manifest.name)
-                            .replace("{dir}", &scaffolded.directory),
-                        );
-                        this.reload_desktop_plugin_themes(None, cx);
-                        this.refresh_plugins_installed(cx);
-                        this.open_plugin_detail(
-                            scaffolded.plugin_id.as_str().to_owned(),
-                            false,
-                            cx,
-                        );
-                        if !scaffolded.starter_prompt.trim().is_empty() {
-                            let prompt = crate::locale::text_filled(
-                                "Build and refine the Vibex plugin `{name}` (`{id}`) in `{dir}` using the `vibex-plugin-dev` guidelines. Run `plugin_check` after edits and preview live changes in Vibex.",
-                                "请参考 `vibex-plugin-dev` 规范，在 `{dir}` 中构建并完善 Vibex 插件 `{name}`（`{id}`）。每次修改后运行 `plugin_check` 校验，并在 Vibex 中实时预览效果。",
-                                "請參考 `vibex-plugin-dev` 規範，在 `{dir}` 中建構並完善 Vibex 外掛 `{name}`（`{id}`）。每次修改後執行 `plugin_check` 驗證，並在 Vibex 中即時預覽效果。",
-                                &[
-                                    ("name", scaffolded.manifest.name.clone()),
-                                    ("id", scaffolded.plugin_id.as_str().to_owned()),
-                                    ("dir", scaffolded.directory.clone()),
-                                ],
-                            );
-                            cx.emit(ManagementEvent::StartPluginAuthoringSession {
-                                plugin_id: scaffolded.plugin_id.as_str().to_owned(),
-                                directory: scaffolded.directory.clone(),
-                                prompt,
-                                is_local: this.runtime.is_some(),
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        this.plugins.error = Some(
-                            if is_remote
-                                && starter_tpl == vibex_core::PluginStarterTemplate::Connector
-                                && is_remote_payload_invalid_error(&err)
-                            {
-                                management_locale_text(
-                                    "The remote runtime is on an older version that does not support the Connector plugin starter template yet. Please upgrade the remote instance.",
-                                    "该远程实例版本较旧，尚未支持连接器插件模板，请先升级远程实例。",
-                                    "該遠端執行階段版本較舊，尚未支援連接器外掛範本，請先升級遠端執行階段。",
-                                )
-                                .to_owned()
-                            } else {
-                                err.message
-                            },
-                        );
-                    }
-                }
+                        target_dir: target_dir.to_string_lossy().into_owned(),
+                        suggested_slug,
+                        can_continue_existing,
+                    });
                 cx.notify();
-            });
-        }));
+                return;
+            }
+            target_dir.to_string_lossy().into_owned()
+        } else {
+            let remote_dir = format!("plugins/dev/{slug}");
+            if !reuse_existing_dir && self.plugins.installed.iter().any(|p| p.slug == slug) {
+                let suggested_slug = next_available_plugin_slug(&slug, |cand| {
+                    self.plugins.installed.iter().any(|p| p.slug == cand)
+                });
+                self.plugins.create_ai_validation_error = None;
+                self.plugins.create_ai_conflict =
+                    Some(vibex_management_ui::bridge::PluginCreateConflictView {
+                        slug,
+                        target_dir: remote_dir,
+                        suggested_slug,
+                        can_continue_existing: true,
+                    });
+                cx.notify();
+                return;
+            }
+            remote_dir
+        };
+
+        self.plugins.create_ai_modal_open = false;
+        self.plugins.create_ai_validation_error = None;
+        self.plugins.create_ai_conflict = None;
+        self.plugins.error = None;
+        cx.emit(ManagementEvent::StartPluginAuthoringMode(
+            PluginAuthoringDraft {
+                template: starter_tpl,
+                slug,
+                name: name.trim().to_owned(),
+                publisher,
+                target_parent_dir: custom_parent,
+                target_dir_display,
+                reuse_existing_dir,
+                is_local,
+            },
+        ));
+        cx.notify();
     }
 
     fn run_start_publisher_device_auth(&mut self, cx: &mut Context<Self>) {
@@ -3908,6 +4068,56 @@ fn filter_market_search_response_for_category(
     resp.has_more = false;
     resp.next_cursor = None;
     resp
+}
+
+/// Checks whether `target_dir` conflicts with scaffolding a brand-new plugin.
+///
+/// Returns `None` when the directory does not exist yet or is an empty real
+/// directory (matching `inspect_scaffold_target`), `Some(true)` when it is a
+/// non-empty real directory that the user can continue developing inside, and
+/// `Some(false)` when a file/symlink/unreadable entry occupies the path.
+fn inspect_local_create_conflict(target_dir: &std::path::Path) -> Option<bool> {
+    let meta = match std::fs::symlink_metadata(target_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(false),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Some(false);
+    }
+    match std::fs::read_dir(target_dir) {
+        Ok(mut entries) => entries.next().is_some().then_some(true),
+        Err(_) => Some(false),
+    }
+}
+
+fn next_available_plugin_slug(slug: &str, mut is_taken: impl FnMut(&str) -> bool) -> String {
+    let (base, start_num) = match slug.rsplit_once('-') {
+        Some((prefix, suffix))
+            if !prefix.is_empty()
+                && !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let next = suffix.parse::<u32>().unwrap_or(1).saturating_add(1);
+            (prefix, next.max(2))
+        }
+        _ => (slug, 2),
+    };
+    for n in start_num..start_num.saturating_add(100) {
+        let suffix = format!("-{n}");
+        let max_base = 48usize.saturating_sub(suffix.len());
+        let trimmed_base = base[..base.len().min(max_base)].trim_end_matches('-');
+        let prefix = if trimmed_base.is_empty() {
+            "plugin"
+        } else {
+            trimmed_base
+        };
+        let candidate = format!("{prefix}{suffix}");
+        if vibex_core::is_plugin_segment(&candidate, 48) && !is_taken(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-next")
 }
 
 #[cfg(test)]

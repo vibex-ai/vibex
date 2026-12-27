@@ -790,6 +790,7 @@ fn dispatch_headless_queue_entry(
         let request = HumanAgentMessageRequest {
             mentions: entry.mentions,
             side_chat_parent_session_id: None,
+            plugin_authoring_id: None,
             message: SendAgentMessageRequest {
                 session_id: session_id.clone(),
                 message_idempotency_key: idempotency_key,

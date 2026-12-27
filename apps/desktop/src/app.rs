@@ -334,7 +334,7 @@ use crate::local_home_attach::{
     probe_local_home_owner, take_over_local_home,
 };
 use crate::locale::{self, Strings};
-use crate::management::{ManagementCenter, ManagementEvent};
+use crate::management::{ManagementCenter, ManagementEvent, PluginAuthoringDraft};
 use crate::motion::{self, hover_blend, hover_listener};
 use crate::onboarding;
 use crate::performance_log;
@@ -15719,6 +15719,7 @@ struct SubmittedNewSessionDraft {
     attachments: Vec<InlineComposerAttachment>,
     command_entry: Option<AgentCommandEntry>,
     schedule: Option<MessageSchedule>,
+    plugin_authoring: Option<PluginAuthoringDraft>,
 }
 
 struct NewSessionFailure {
@@ -16875,6 +16876,9 @@ pub struct VibexWorkbench {
     /// Keeps each per-session composer subscription alive.
     image_editor_text_input: Entity<TextareaState>,
     new_session_input: Entity<TextareaState>,
+    /// Active deferred plugin authoring draft when the New Session home page is
+    /// in Plugin Creation Mode (`None` for ordinary sessions).
+    new_session_plugin_authoring: Option<PluginAuthoringDraft>,
     home_arena: Entity<crate::arena::HomeArena>,
     /// The reward effect of a won encounter, riding the composer of a session
     /// whose Agent has one unlocked.
@@ -19224,7 +19228,7 @@ impl VibexWorkbench {
                 }
                 ManagementEvent::ThemeAppearanceChanged
                 | ManagementEvent::ApplyPluginTheme { .. }
-                | ManagementEvent::StartPluginAuthoringSession { .. } => {}
+                | ManagementEvent::StartPluginAuthoringMode(_) => {}
                 ManagementEvent::RouteGroupOrderChanged {
                     agent_id,
                     ordered_route_ids,
@@ -19315,40 +19319,8 @@ impl VibexWorkbench {
                         settings.notify_settings_changed(cx);
                     });
                 }
-                ManagementEvent::StartPluginAuthoringSession {
-                    directory,
-                    prompt,
-                    is_local,
-                    ..
-                } => {
-                    let target_path = std::path::Path::new(directory);
-                    let target_canon = if *is_local {
-                        std::fs::canonicalize(target_path).ok()
-                    } else {
-                        None
-                    };
-                    let matched_workspace_id = this.workspaces.iter().find_map(|(_, workspace)| {
-                        let ws_path = std::path::Path::new(&workspace.root_path);
-                        let matched = if *is_local {
-                            ws_path == target_path
-                                || target_canon.as_ref().is_some_and(|canon| {
-                                    std::fs::canonicalize(ws_path).ok().as_ref() == Some(canon)
-                                })
-                        } else {
-                            workspace.root_path == *directory
-                                || workspace
-                                    .root_path
-                                    .replace('\\', "/")
-                                    .ends_with(&format!("/{directory}"))
-                        };
-                        matched.then(|| workspace.id.clone())
-                    });
-                    this.open_new_session_with_prompt(
-                        matched_workspace_id,
-                        prompt.clone(),
-                        window,
-                        cx,
-                    );
+                ManagementEvent::StartPluginAuthoringMode(draft) => {
+                    this.open_new_session_for_plugin_authoring(draft.clone(), window, cx);
                 }
                 _ => {}
             },
@@ -19868,6 +19840,7 @@ impl VibexWorkbench {
             composer_goal_edit_input,
             image_editor_text_input,
             new_session_input,
+            new_session_plugin_authoring: None,
             home_arena,
             session_companion,
             session_companion_battle_active,
@@ -38359,11 +38332,7 @@ impl VibexWorkbench {
     /// Cleanly disconnects a displaced or offline pooled `DesktopRemoteClient`
     /// unless it is still backing the active focal workbench, preventing leaked
     /// `AutoRemoteTransport` tasks from exhausting the server's connection cap.
-    fn disconnect_retired_pooled_client(
-        &self,
-        retired: Option<DesktopRemoteClient>,
-        cx: &App,
-    ) {
+    fn disconnect_retired_pooled_client(&self, retired: Option<DesktopRemoteClient>, cx: &App) {
         let Some(client) = retired else {
             return;
         };
@@ -39859,6 +39828,7 @@ impl VibexWorkbench {
         self.pending_scoped_new_session_folder = None;
         self.pending_scoped_new_session_group = None;
         self.pending_scoped_new_project_menu = false;
+        self.exit_new_session_plugin_authoring(window, cx);
         self.switch_to_runtime(runtime_id, cx);
     }
 
@@ -39941,6 +39911,7 @@ impl VibexWorkbench {
         self.pending_scoped_new_session_folder = None;
         self.pending_scoped_new_session_group = None;
         self.pending_scoped_new_project_menu = false;
+        self.exit_new_session_plugin_authoring(window, cx);
         self.switch_to_runtime(runtime_id, cx);
     }
 
@@ -63178,6 +63149,7 @@ impl VibexWorkbench {
                     vibex_core::HumanAgentMessageRequest {
                         mentions,
                         side_chat_parent_session_id,
+                        plugin_authoring_id: None,
                         message: SendAgentMessageRequest {
                             session_id: session_id.clone(),
                             message_idempotency_key: idempotency_key,
@@ -63612,6 +63584,7 @@ impl VibexWorkbench {
                             vibex_core::HumanAgentMessageRequest {
                                 mentions,
                                 side_chat_parent_session_id,
+                                plugin_authoring_id: None,
                                 message: SendAgentMessageRequest {
                                     session_id: session_id.clone(),
                                     message_idempotency_key: idempotency_key,
@@ -70815,6 +70788,10 @@ impl VibexWorkbench {
         if (initialize_draft || explicit_target)
             && let Some(target) = target
         {
+            if explicit_target && self.new_session_plugin_authoring.is_some() {
+                self.new_session_plugin_authoring = None;
+                self.sync_new_session_input_placeholder(window, cx);
+            }
             self.select_new_session_target(target, window, cx);
         }
         self.sync_code_workbench_for_new_session(cx);
@@ -70863,6 +70840,53 @@ impl VibexWorkbench {
             .update(cx, |input, cx| input.set_value(text, window, cx));
         self.new_session_attachments = attachments;
         self.new_session_command_entry = command_entry;
+    }
+
+    fn sync_new_session_input_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = if let Some(draft) = self.new_session_plugin_authoring.as_ref() {
+            plugin_authoring_input_placeholder(draft.template)
+        } else {
+            locale::strings(self.resolved_locale()).new_session_prompt_placeholder
+        };
+        self.new_session_input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx)
+        });
+    }
+
+    fn open_new_session_for_plugin_authoring(
+        &mut self,
+        draft: PluginAuthoringDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_new_session(None, window, cx);
+        self.new_session_plugin_authoring = Some(draft);
+        self.new_session_command_entry = None;
+        self.new_session_schedule = None;
+        self.reset_new_session_rephrase();
+        self.sync_new_session_input_placeholder(window, cx);
+        self.new_session_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        self.sync_composer_command_entry(ComposerTarget::NewSession, cx);
+        self.refresh_active_suggestions(ComposerTarget::NewSession, cx);
+        cx.notify();
+    }
+
+    fn exit_new_session_plugin_authoring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_session_plugin_authoring.take().is_some() {
+            self.sync_new_session_input_placeholder(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn reopen_plugin_authoring_config(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.new_session_plugin_authoring.clone() else {
+            return;
+        };
+        self.open_management(cx);
+        self.management_view.update(cx, |management, cx| {
+            management.reopen_create_plugin_with_ai(&draft, cx);
+        });
     }
 
     fn open_new_session_with_prompt(
@@ -71063,6 +71087,8 @@ impl VibexWorkbench {
 
         if active && !self.new_session_open {
             self.new_session_schedule = draft.schedule;
+            self.new_session_plugin_authoring = draft.plugin_authoring;
+            self.sync_new_session_input_placeholder(window, cx);
             self.restore_new_session_message_draft(
                 draft.content.text().to_string(),
                 draft.attachments,
@@ -72601,6 +72627,7 @@ impl VibexWorkbench {
             cx.notify();
             return;
         }
+        let plugin_authoring = self.new_session_plugin_authoring.clone();
         // Creation is an authority operation: the local runtime is not required
         // because the backend facade also serves a paired remote runtime.
         //
@@ -72624,7 +72651,8 @@ impl VibexWorkbench {
                         .remembered_new_session_transport(Some(&agent.id)),
                     Some(&agent.id),
                 );
-                if effective_transport.is_terminal()
+                if plugin_authoring.is_none()
+                    && effective_transport.is_terminal()
                     && is_new_session_agent_available(&agent)
                     && vibex_core::terminal_session_support(&agent.id).is_supported()
                 {
@@ -72673,48 +72701,57 @@ impl VibexWorkbench {
         // page-level choice and the Agent is chosen beside it, so a state left
         // over from a previous Agent must not route this submission into a
         // launch the runtime will refuse.
-        let effective_transport = effective_new_session_transport(
-            self.ui_state
-                .session
-                .remembered_new_session_transport(Some(&selection.agent_id)),
-            Some(&selection.agent_id),
-        );
-        if self.ui_state.session.new_session_transport != effective_transport {
-            self.ui_state.session.new_session_transport = effective_transport;
-            self.queue_ui_state();
-        }
-        if self.ui_state.session.new_session_transport.is_terminal() {
-            if vibex_core::terminal_session_support(&selection.agent_id).is_supported() {
+        if plugin_authoring.is_none() {
+            let effective_transport = effective_new_session_transport(
+                self.ui_state
+                    .session
+                    .remembered_new_session_transport(Some(&selection.agent_id)),
+                Some(&selection.agent_id),
+            );
+            if self.ui_state.session.new_session_transport != effective_transport {
+                self.ui_state.session.new_session_transport = effective_transport;
+                self.queue_ui_state();
+            }
+            if self.ui_state.session.new_session_transport.is_terminal() {
+                if vibex_core::terminal_session_support(&selection.agent_id).is_supported() {
+                    self.ui_state.session.remember_new_session_transport(
+                        Some(&selection.agent_id),
+                        NewSessionTransport::Terminal,
+                    );
+                    self.queue_ui_state();
+                    self.submit_new_terminal_session(&selection.agent_id, window, cx);
+                    return;
+                }
+                self.ui_state.session.new_session_transport = NewSessionTransport::Acp;
+                self.queue_ui_state();
+            } else if vibex_core::terminal_session_support(&selection.agent_id).is_supported() {
                 self.ui_state.session.remember_new_session_transport(
                     Some(&selection.agent_id),
-                    NewSessionTransport::Terminal,
+                    NewSessionTransport::Acp,
                 );
                 self.queue_ui_state();
-                self.submit_new_terminal_session(&selection.agent_id, window, cx);
-                return;
             }
-            self.ui_state.session.new_session_transport = NewSessionTransport::Acp;
-            self.queue_ui_state();
-        } else if vibex_core::terminal_session_support(&selection.agent_id).is_supported() {
-            self.ui_state.session.remember_new_session_transport(
-                Some(&selection.agent_id),
-                NewSessionTransport::Acp,
-            );
-            self.queue_ui_state();
         }
-        let selected_workspace = self.new_session_workspace.selected_workspace().cloned();
-        let origin_workspace = self
-            .new_session_workspace
-            .origin_workspace_id
-            .as_ref()
-            .and_then(|workspace_id| {
-                self.workspaces
-                    .iter()
-                    .find(|(_, workspace)| workspace.id == *workspace_id)
-                    .map(|(_, workspace)| workspace.clone())
-            });
-        let create_worktree = self.new_session_workspace.location
-            == NewSessionLocation::NewWorktree
+        let selected_workspace = if plugin_authoring.is_some() {
+            None
+        } else {
+            self.new_session_workspace.selected_workspace().cloned()
+        };
+        let origin_workspace = if plugin_authoring.is_some() {
+            None
+        } else {
+            self.new_session_workspace
+                .origin_workspace_id
+                .as_ref()
+                .and_then(|workspace_id| {
+                    self.workspaces
+                        .iter()
+                        .find(|(_, workspace)| workspace.id == *workspace_id)
+                        .map(|(_, workspace)| workspace.clone())
+                })
+        };
+        let create_worktree = plugin_authoring.is_none()
+            && self.new_session_workspace.location == NewSessionLocation::NewWorktree
             && selected_workspace.is_none();
         let worktree_mutation = if create_worktree {
             let Some(backend) = self.backend.as_ref() else {
@@ -72769,6 +72806,7 @@ impl VibexWorkbench {
             attachments: self.new_session_attachments.clone(),
             command_entry: self.new_session_command_entry.clone(),
             schedule: self.new_session_schedule,
+            plugin_authoring: plugin_authoring.clone(),
         };
         let mentions = composer_mentions(self.new_session_input.read(cx).tokens());
         let (text, attachments) = self.new_session_draft_payload(cx);
@@ -72808,9 +72846,14 @@ impl VibexWorkbench {
                 .map(|workspace| workspace.id.clone())
                 .or_else(|| self.new_session_workspace.origin_workspace_id.clone())
                 .unwrap_or_default(),
-            workspace_root: optimistic_workspace
+            workspace_root: plugin_authoring
                 .as_ref()
-                .map(|workspace| workspace.root_path.clone())
+                .map(|draft| draft.target_dir_display.clone())
+                .or_else(|| {
+                    optimistic_workspace
+                        .as_ref()
+                        .map(|workspace| workspace.root_path.clone())
+                })
                 .unwrap_or_else(|| self.new_session_workspace.project_root.clone()),
             workspace_mode: optimistic_workspace
                 .as_ref()
@@ -72866,6 +72909,10 @@ impl VibexWorkbench {
         self.new_session_workspace.begin_submission();
         self.new_session_error = None;
         self.clear_new_session_message_draft(window, cx);
+        if plugin_authoring.is_some() {
+            self.new_session_plugin_authoring = None;
+            self.sync_new_session_input_placeholder(window, cx);
+        }
         self.clear_suggestions();
         let generation = self.open_pending_new_session(
             optimistic_session,
@@ -72928,6 +72975,7 @@ impl VibexWorkbench {
             .map(|client| client.backend.acquire_disconnect_guard());
         let initial_optimistic_submit_key = initial_message_idempotency_key.clone();
         let submission_message_idempotency_key = initial_message_idempotency_key;
+        let plugin_authoring_submitted = plugin_authoring.is_some();
         let (created_tx, mut created_rx) = mpsc::unbounded_channel();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let _remote_disconnect_guard = remote_disconnect_guard;
@@ -72939,6 +72987,65 @@ impl VibexWorkbench {
                     "the authoritative runtime is unavailable for session creation",
                 )
             })?;
+            let (plugin_authoring_id, plugin_authoring_dir) = if let Some(authoring) =
+                plugin_authoring
+            {
+                let (resolved_plugin_id, actual_dir) = if authoring.reuse_existing_dir {
+                    let mut found_id = None;
+                    if authoring.is_local
+                        && let Ok(report) = backend
+                            .plugin()
+                            .check_local_plugin(vibex_core::PluginLocalCheckRequest {
+                                directory: authoring.target_dir_display.clone(),
+                            })
+                            .await
+                        && report.valid
+                        && let Some(manifest) = report.manifest.as_ref()
+                    {
+                        let approved_permissions: Vec<String> =
+                            manifest.capabilities.canonical_keys().into_iter().collect();
+                        if let Ok(installed) = backend
+                            .plugin()
+                            .attach_local_plugin(MutationRequest::new(
+                                vibex_core::PluginLocalAttachRequest {
+                                    directory: authoring.target_dir_display.clone(),
+                                    created_by_session_id: None,
+                                    approved_permissions,
+                                },
+                            ))
+                            .await
+                        {
+                            found_id = Some(installed.plugin_id);
+                        }
+                    }
+                    if found_id.is_none()
+                        && let Ok(installed_resp) = backend.plugin().list_installed_plugins().await
+                    {
+                        found_id = installed_resp
+                            .plugins
+                            .into_iter()
+                            .find(|plugin| plugin.slug == authoring.slug)
+                            .map(|plugin| plugin.plugin_id);
+                    }
+                    (found_id, authoring.target_dir_display.clone())
+                } else {
+                    let scaffolded = backend
+                        .plugin()
+                        .scaffold_plugin(MutationRequest::new(vibex_core::PluginScaffoldRequest {
+                            template: authoring.template,
+                            slug: authoring.slug.clone(),
+                            name: authoring.name.clone(),
+                            publisher: authoring.publisher.clone(),
+                            description: derive_plugin_short_description(&text),
+                            target_parent_dir: authoring.target_parent_dir.clone(),
+                        }))
+                        .await?;
+                    (Some(scaffolded.plugin_id), scaffolded.directory)
+                };
+                (resolved_plugin_id, Some(actual_dir))
+            } else {
+                (None, None)
+            };
             let workspace = if let Some(workspace) = selected_workspace {
                 Some(workspace)
             } else if let Some(request) = worktree_mutation {
@@ -72946,6 +73053,31 @@ impl VibexWorkbench {
                 let workspace = result.workspace;
                 let _ = created_tx.send(NewSessionCreateSignal::WorkspaceReady(workspace.clone()));
                 Some(workspace)
+            } else if let Some(actual_dir) = plugin_authoring_dir
+                && std::path::Path::new(&actual_dir).is_absolute()
+            {
+                match backend
+                    .workspace()
+                    .open_workspace(
+                        MutationRequest::new(OpenWorkspaceRequest {
+                            root_path: actual_dir,
+                            mode: Some(WorkspaceMode::CurrentCheckout),
+                        })
+                        .with_idempotency_key(format!(
+                            "plugin-authoring-open-workspace:{}",
+                            optimistic_session_id.as_str()
+                        )),
+                    )
+                    .await
+                {
+                    Ok(summary) => {
+                        let _ = created_tx.send(NewSessionCreateSignal::WorkspaceReady(
+                            summary.workspace.clone(),
+                        ));
+                        Some(summary.workspace)
+                    }
+                    Err(_) => origin_workspace,
+                }
             } else {
                 origin_workspace
             };
@@ -73138,6 +73270,7 @@ impl VibexWorkbench {
                             MutationRequest::new(vibex_core::HumanAgentMessageRequest {
                                 mentions,
                                 side_chat_parent_session_id: None,
+                                plugin_authoring_id: plugin_authoring_id.clone(),
                                 message: SendAgentMessageRequest {
                                     session_id: session_id.clone(),
                                     // The key the projection that opened this
@@ -73332,6 +73465,11 @@ impl VibexWorkbench {
                             }
                             if let Some(workspaces) = workspaces {
                                 this.workspaces = workspaces;
+                            }
+                            if plugin_authoring_submitted {
+                                this.management_view.update(cx, |management, cx| {
+                                    management.notify_plugin_authored(cx);
+                                });
                             }
                             let session_id = session.id.clone();
                             if this
@@ -83466,9 +83604,7 @@ impl VibexWorkbench {
             });
             self.composer_applied_placeholder = SharedString::from(strings.message_agent);
         }
-        self.new_session_input.update(cx, |input, cx| {
-            input.set_placeholder(strings.new_session_prompt_placeholder, window, cx)
-        });
+        self.sync_new_session_input_placeholder(window, cx);
         self.new_session_worktree_name_input
             .update(cx, |input, cx| {
                 input.set_placeholder(
@@ -102192,6 +102328,104 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
+    /// Prominent badge shown in the bottom-right transport slot when the New
+    /// Session home page is in Plugin Creation Mode (replaces the Vibex
+    /// interface / Native terminal switch and lets the user edit or exit).
+    fn render_new_session_plugin_authoring_badge(
+        &self,
+        draft: &PluginAuthoringDraft,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let primary = cx.theme().primary;
+        let template_label = plugin_authoring_template_label(draft.template);
+        let title = draft.display_title();
+        let mode_label = locale::text_filled(
+            "Plugin creation · {slug}",
+            "插件创作模式 · {slug}",
+            "外掛創作模式 · {slug}",
+            &[("slug", draft.slug.clone())],
+        );
+        let edit_tooltip = locale::text_filled(
+            "{title} ({template}) · {path}\nClick to edit plugin settings. Files are created only when you send your first prompt.",
+            "{title}（{template}）· {path}\n点击调整模板、标识或保存目录；发送第一条需求时才会创建工程文件。",
+            "{title}（{template}）· {path}\n點擊調整範本、識別碼或儲存目錄；送出第一則需求時才會建立專案檔案。",
+            &[
+                ("title", title),
+                ("template", template_label.to_owned()),
+                ("path", draft.target_dir_display.clone()),
+            ],
+        );
+        let exit_tooltip = locale::text(
+            "Exit plugin creation mode",
+            "退出插件创作模式",
+            "退出外掛創作模式",
+        );
+        h_flex()
+            .id("new-session-plugin-authoring-mode")
+            .h(px(28.0))
+            .pl(px(8.0))
+            .pr(px(3.0))
+            .gap(px(4.0))
+            .items_center()
+            .rounded(px(8.0))
+            .bg(primary.opacity(if is_dark { 0.16 } else { 0.10 }))
+            .border_1()
+            .border_color(primary.opacity(if is_dark { 0.50 } else { 0.36 }))
+            .child(
+                Button::new("new-session-plugin-authoring-edit")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .h(px(22.0))
+                    .px(px(2.0))
+                    .tooltip(edit_tooltip)
+                    .disabled(self.agent_action_pending)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                Icon::default()
+                                    .path("icons/vibex/sparkles.svg")
+                                    .size(px(12.5))
+                                    .text_color(primary),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(200.0))
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_medium()
+                                    .text_color(primary)
+                                    .child(mode_label),
+                            ),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reopen_plugin_authoring_config(cx);
+                    })),
+            )
+            .child(div().h(px(12.0)).w(px(1.0)).bg(primary.opacity(0.28)))
+            .child(
+                Button::new("new-session-plugin-authoring-exit")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .size(px(22.0))
+                    .icon(
+                        Icon::new(IconName::Close)
+                            .size(px(11.0))
+                            .text_color(primary),
+                    )
+                    .tooltip(exit_tooltip)
+                    .disabled(self.agent_action_pending)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.exit_new_session_plugin_authoring(window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     /// The new-session transport switch.
     ///
     /// The choice is made once, here, because it is not a preference a session
@@ -102737,6 +102971,8 @@ impl VibexWorkbench {
             .as_ref()
             .map(|projection| projection.features.clone())
             .unwrap_or_default();
+        let plugin_authoring = self.new_session_plugin_authoring.clone();
+        let plugin_authoring_active = plugin_authoring.is_some();
         // The switch and the prompt mark agree on the Agent: the resolved
         // runtime is the page's selection, and the draft's Agent is the same
         // one while the catalog is still arriving.
@@ -102744,7 +102980,10 @@ impl VibexWorkbench {
             .as_ref()
             .map(|selection| &selection.agent_id)
             .or(self.new_session_agent_id.as_ref());
-        let transport_switch = self.render_new_session_transport_switch(transport_agent_id, cx);
+        let transport_switch = plugin_authoring
+            .as_ref()
+            .map(|draft| self.render_new_session_plugin_authoring_badge(draft, is_dark, cx))
+            .or_else(|| self.render_new_session_transport_switch(transport_agent_id, cx));
         // The mode is announced by the prompt mark, not by repainting the box:
         // changing the surface and padding moved the input line and the send
         // button every time the reader switched. A remembered terminal choice
@@ -102757,6 +102996,7 @@ impl VibexWorkbench {
             transport_agent_id,
         )
         .is_terminal();
+        let terminal_transport = terminal_transport && !plugin_authoring_active;
         // The reader's configured code face, which is the one a terminal would
         // use: the prompt should not invent a second monospace.
         let prompt_font = self
@@ -104319,6 +104559,58 @@ impl VibexWorkbench {
                 .child(instance_panel)
                 .into_any_element()
         });
+        let plugin_target_dir_control = plugin_authoring.as_ref().map(|draft| {
+            let short_label = short_plugin_target_dir_label(&draft.target_dir_display);
+            let tooltip = if draft.reuse_existing_dir {
+                locale::text_filled(
+                    "Continue developing in {path} (click to edit plugin settings)",
+                    "继续在 {path} 中开发插件（点击调整插件配置）",
+                    "繼續在 {path} 中開發外掛（點擊調整外掛設定）",
+                    &[("path", draft.target_dir_display.clone())],
+                )
+            } else {
+                locale::text_filled(
+                    "Plugin will be created in {path} when sent (click to edit plugin settings)",
+                    "发送后将在 {path} 创建插件工程（点击调整插件配置）",
+                    "送出後將在 {path} 建立外掛專案（點擊調整外掛設定）",
+                    &[("path", draft.target_dir_display.clone())],
+                )
+            };
+            Button::new("new-session-plugin-target-dir")
+                .small()
+                .ghost()
+                .h(px(32.0))
+                .px(px(6.0))
+                .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                .tooltip(tooltip)
+                .text_color(cx.theme().foreground)
+                .child(
+                    h_flex()
+                        .h_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .font_medium()
+                        .child(
+                            Icon::new(IconName::Folder)
+                                .size(px(15.0))
+                                .text_color(cx.theme().primary),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(220.0))
+                                .min_w_0()
+                                .truncate()
+                                .child(short_label),
+                        ),
+                )
+                .disabled(self.agent_action_pending)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.reopen_plugin_authoring_config(cx);
+                }))
+                .into_any_element()
+        });
         let workspace_controls = v_flex().w_full().min_w_0().mt_2().gap(px(6.0)).child(
             h_flex()
                 .w_full()
@@ -104331,21 +104623,26 @@ impl VibexWorkbench {
                 .when_some(instance_control, |this, instance_control| {
                     this.child(div().flex_none().child(instance_control))
                 })
-                .child(div().flex_none().child(workspace_button))
-                .when(show_location_control, |this| {
-                    this.child(div().flex_none().child(location_control))
+                .when_some(plugin_target_dir_control, |this, dir_control| {
+                    this.child(div().flex_none().child(dir_control))
                 })
-                // The filing target sits beside the project and location
-                // triggers, not at the far end of the row: all three answer
-                // "where does this session go", and the row reads left to right
-                // from the project down to the folder inside it. A project with
-                // no folders offers nothing, so the row simply moves on to the
-                // next control.
-                .when_some(folder_control, |this, folder_control| {
-                    this.child(div().flex_none().child(folder_control))
-                })
-                .when(worktree_selected, |this| {
-                    this.child(div().flex_none().child(base_ref_button))
+                .when(!plugin_authoring_active, |this| {
+                    this.child(div().flex_none().child(workspace_button))
+                        .when(show_location_control, |this| {
+                            this.child(div().flex_none().child(location_control))
+                        })
+                        // The filing target sits beside the project and location
+                        // triggers, not at the far end of the row: all three answer
+                        // "where does this session go", and the row reads left to right
+                        // from the project down to the folder inside it. A project with
+                        // no folders offers nothing, so the row simply moves on to the
+                        // next control.
+                        .when_some(folder_control, |this, folder_control| {
+                            this.child(div().flex_none().child(folder_control))
+                        })
+                        .when(worktree_selected, |this| {
+                            this.child(div().flex_none().child(base_ref_button))
+                        })
                 })
                 .when(has_agent_choices, |this| {
                     // The two built-in panels sit with the workspace and
@@ -104377,7 +104674,8 @@ impl VibexWorkbench {
                 }),
         );
 
-        let worktree_form_valid = !worktree_selected
+        let worktree_form_valid = plugin_authoring_active
+            || !worktree_selected
             || (worktree_ready
                 && self.new_session_workspace.base_ref.is_some()
                 && !worktree_name_invalid
@@ -104537,17 +104835,42 @@ impl VibexWorkbench {
                                             // box, not by repainting it: a box that
                                             // changes surface, border and padding moved
                                             // the input line whenever the reader switched.
-                                            .border_color(
+                                            .border_color(if plugin_authoring_active {
+                                                cx.theme()
+                                                    .primary
+                                                    .opacity(if is_dark { 0.72 } else { 0.62 })
+                                            } else {
                                                 crate::plugin_theme_visuals::composer_border_override(
                                                     cx.theme().is_dark(),
                                                     false,
                                                     cx.theme().border.opacity(0.72),
-                                                ),
-                                            )
+                                                )
+                                            })
                                             .bg(card_color)
                                             .border_1()
                                             .map(|this| {
-                                                if let Some(glow) =
+                                                if plugin_authoring_active {
+                                                    this.shadow(vec![
+                                                        gpui::BoxShadow::new(
+                                                            px(0.0),
+                                                            px(0.0),
+                                                            cx.theme().primary.opacity(if is_dark {
+                                                                0.18
+                                                            } else {
+                                                                0.12
+                                                            }),
+                                                        )
+                                                        .blur_radius(px(16.0))
+                                                        .spread_radius(px(1.0)),
+                                                        gpui::BoxShadow::new(
+                                                            px(0.0),
+                                                            px(8.0),
+                                                            gpui::hsla(0.0, 0.0, 0.0, 0.16),
+                                                        )
+                                                        .blur_radius(px(20.0))
+                                                        .spread_radius(px(-4.0)),
+                                                    ])
+                                                } else if let Some(glow) =
                                                     crate::plugin_theme_visuals::composer_glow_shadows(
                                                         cx.theme().is_dark(),
                                                         false,
@@ -135679,6 +136002,71 @@ fn clamp_attachment_preview_pan(
     let max_x = ((image_width - viewport_width) / 2.0).max(0.0);
     let max_y = ((image_height - viewport_height) / 2.0).max(0.0);
     (pan_x.clamp(-max_x, max_x), pan_y.clamp(-max_y, max_y))
+}
+
+fn plugin_authoring_template_label(template: vibex_core::PluginStarterTemplate) -> &'static str {
+    match template {
+        vibex_core::PluginStarterTemplate::NativeUi => {
+            locale::text("Native panel", "原生面板", "原生面板")
+        }
+        vibex_core::PluginStarterTemplate::Theme => {
+            locale::text("Theme skin", "主题皮肤", "主題外觀")
+        }
+        vibex_core::PluginStarterTemplate::Connector => {
+            locale::text("Connector", "连接器", "連接器")
+        }
+        vibex_core::PluginStarterTemplate::McpBundle => {
+            locale::text("AI workflow", "AI 工作流", "AI 工作流")
+        }
+    }
+}
+
+fn plugin_authoring_input_placeholder(template: vibex_core::PluginStarterTemplate) -> &'static str {
+    match template {
+        vibex_core::PluginStarterTemplate::NativeUi => locale::text(
+            "Describe the plugin panel, interactions, and data you want to build",
+            "描述你想做的插件面板功能、交互方式与展示内容",
+            "描述你想做的外掛面板功能、互動方式與顯示內容",
+        ),
+        vibex_core::PluginStarterTemplate::Theme => locale::text(
+            "Describe the theme mood, color palette, and light/dark style you want",
+            "描述你想要的主题风格、色彩氛围与浅色/深色配对效果",
+            "描述你想要的主題風格、色彩氛圍與淺色/深色配對效果",
+        ),
+        vibex_core::PluginStarterTemplate::Connector => locale::text(
+            "Describe the external service, APIs, webhooks, or sync workflow to connect",
+            "描述要对接的外部服务、API 能力、Webhook 或定时同步流程",
+            "描述要對接的外部服務、API 能力、Webhook 或排程同步流程",
+        ),
+        vibex_core::PluginStarterTemplate::McpBundle => locale::text(
+            "Describe the skills, prompts, and tools you want to bundle for Agents",
+            "描述你想打包给 Agent 的技能、提示词与工具能力",
+            "描述你想打包給 Agent 的技能、提示詞與工具能力",
+        ),
+    }
+}
+
+fn derive_plugin_short_description(prompt: &str) -> Option<String> {
+    let first_line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let collapsed: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let truncated: String = collapsed.chars().take(140).collect();
+    Some(truncated)
+}
+
+fn short_plugin_target_dir_label(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    match parts.as_slice() {
+        [.., parent, leaf] => format!("{parent}/{leaf}"),
+        [only] => (*only).to_owned(),
+        [] => path.to_owned(),
+    }
 }
 
 /// The name a first message gives its session, pictures included.

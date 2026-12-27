@@ -407,6 +407,7 @@ impl RuntimeOperatorPort {
                     message: send_req,
                     mentions: effective_mentions,
                     side_chat_parent_session_id: None,
+                    plugin_authoring_id: None,
                 },
                 Self::operator_identity(ctx),
             )?

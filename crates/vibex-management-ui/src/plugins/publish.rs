@@ -14,13 +14,13 @@ use vibex_nsh_ui::{
     NshLocale, NshTheme, accent_cta_btn, callout_banner, empty_state, format_bytes,
     format_compact_number, ghost_btn, icon_btn, icons, markdown_view, modal_dialog_custom,
     muted_pill, secondary_btn, section_card, setting_row, status_pill, text_field, toggle_switch,
-    tonal_tile, tonal_tooltip,
+    tonal_tile, tonal_tooltip, with_alpha,
 };
 
 use crate::{
     bridge::{
         ManagementBridge, ManagementCommand, ManagementSnapshot, PluginCreateStarterTemplate,
-        PluginDeviceAuthView, PluginPublishModalState,
+        PluginDeviceAuthView, PluginPublishModalState, PluginsSlice,
     },
     i18n,
     plugins::PluginsLocalState,
@@ -468,6 +468,7 @@ fn render_published_row(
 
 /// 4-card `Create with AI` Starter Modal (`Native Panel`, `Theme`, `Connector`, `AI Workflow Bundle`).
 pub fn render_create_with_ai_modal(
+    plugins: &PluginsSlice,
     local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,
@@ -573,7 +574,32 @@ pub fn render_create_with_ai_modal(
         PluginCreateStarterTemplate::McpBundle => ("my-workflow-kit", "My Workflow Kit"),
     };
 
-    let body = view()
+    let has_status =
+        plugins.create_ai_validation_error.is_some() || plugins.create_ai_conflict.is_some();
+    let slug_now = local.create_slug.get();
+    let slug_trimmed = slug_now.trim().to_ascii_lowercase();
+    let parent_now = local.create_parent_dir.get();
+    let effective_parent = if parent_now.trim().is_empty() {
+        plugins.create_ai_default_parent_dir.as_str()
+    } else {
+        parent_now.trim()
+    };
+    let preview_slug = if slug_trimmed.is_empty() {
+        slug_placeholder
+    } else {
+        slug_trimmed.as_str()
+    };
+    let target_dir_preview = if effective_parent.is_empty() {
+        format!("plugins/dev/{preview_slug}")
+    } else {
+        format!("{}/{preview_slug}", effective_parent.trim_end_matches('/'))
+    };
+
+    let b_clear_slug = bridge.clone();
+    let b_clear_dir = bridge.clone();
+    let b_pick_dir = bridge.clone();
+
+    let mut body = view()
         .w_full()
         .flex_col()
         .gap(px(12.0))
@@ -601,7 +627,12 @@ pub fn render_create_with_ai_modal(
                     true,
                     None,
                     theme,
-                    move |v| local.create_slug.set(v),
+                    move |v| {
+                        local.create_slug.set(v);
+                        if has_status {
+                            b_clear_slug.send(ManagementCommand::ClearCreatePluginStatus);
+                        }
+                    },
                 )),
         )
         .child(
@@ -610,50 +641,187 @@ pub fn render_create_with_ai_modal(
                 .flex_col()
                 .gap(px(4.0))
                 .child(
-                    text(locale.tr("Display name", "显示名称", "顯示名稱"))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg),
+                    text(locale.tr(
+                        "Display name (optional)",
+                        "显示名称（可选）",
+                        "顯示名稱（選填）",
+                    ))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg),
                 )
                 .child(text_field(
                     local.create_name,
                     name_placeholder,
                     false,
                     false,
-                    false,
+                    true,
                     None,
                     theme,
                     move |v| local.create_name.set(v),
                 )),
-        )
-        .child(
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    text(locale.tr("Short description", "一句话简介", "一句話簡介"))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg),
-                )
-                .child(text_field(
-                    local.create_description,
-                    locale.tr(
-                        "What this plugin helps you do in Vibex",
-                        "描述这个插件帮你解决什么问题",
-                        "描述這個外掛幫你解決什麼問題",
-                    ),
-                    false,
-                    false,
-                    false,
-                    None,
-                    theme,
-                    move |v| local.create_description.set(v),
-                )),
         );
 
-    let can_submit = !local.create_slug.get().trim().is_empty();
+    let location_block = if plugins.is_local_authority {
+        let dir_placeholder = if plugins.create_ai_default_parent_dir.is_empty() {
+            "plugins/dev".to_owned()
+        } else {
+            plugins.create_ai_default_parent_dir.clone()
+        };
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                text(locale.tr("Project location", "工程保存位置", "專案儲存位置"))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(view().flex_1().min_w(px(0.0)).child(text_field(
+                        local.create_parent_dir,
+                        dir_placeholder,
+                        true,
+                        false,
+                        true,
+                        None,
+                        theme,
+                        move |v| {
+                            local.create_parent_dir.set(v);
+                            if has_status {
+                                b_clear_dir.send(ManagementCommand::ClearCreatePluginStatus);
+                            }
+                        },
+                    )))
+                    .child(secondary_btn(
+                        locale.tr("Browse", "选择目录", "選擇資料夾"),
+                        Some(icons::folder()),
+                        false,
+                        true,
+                        30.0,
+                        theme,
+                        move || b_pick_dir.send(ManagementCommand::PickCreatePluginParentFolder),
+                    )),
+            )
+            .child(
+                text(locale.tr_fmt(
+                    "Will be created at {path} when you send your first prompt.",
+                    "发送第一条需求时将在 {path} 创建插件工程；中途退出不会生成文件。",
+                    "送出第一則需求時將在 {path} 建立外掛專案；中途退出不會產生檔案。",
+                    &[("path", target_dir_preview)],
+                ))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted),
+            )
+    } else {
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                text(locale.tr("Project location", "工程保存位置", "專案儲存位置"))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg),
+            )
+            .child(
+                text(locale.tr_fmt(
+                    "Remote runtime managed directory: {path} (created when you send your first prompt).",
+                    "远程运行时托管目录：{path}（发送第一条需求时创建，中途退出不会生成文件）。",
+                    "遠端執行階段受管目錄：{path}（送出第一則需求時建立，中途退出不會產生檔案）。",
+                    &[("path", target_dir_preview)],
+                ))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+            )
+    };
+    body = body.child(location_block);
+
+    if let Some(err) = plugins.create_ai_validation_error.as_deref() {
+        body = body.child(callout_banner(
+            icons::alert_triangle(),
+            err,
+            theme.danger,
+            None,
+            theme,
+        ));
+    }
+
+    if let Some(conflict) = plugins.create_ai_conflict.as_ref() {
+        let suggested_slug = conflict.suggested_slug.clone();
+        let b_use_suggested = bridge.clone();
+        let b_continue_existing = bridge.clone();
+        let mut actions = view().flex_row().items_center().flex_wrap().gap(px(8.0));
+        if conflict.can_continue_existing {
+            actions = actions.child(secondary_btn(
+                locale.tr(
+                    "Continue in existing folder",
+                    "继续开发已有目录",
+                    "繼續開發已有資料夾",
+                ),
+                Some(icons::folder()),
+                false,
+                true,
+                28.0,
+                theme,
+                move || {
+                    let parent_raw = local.create_parent_dir.get_untracked();
+                    let parent_dir =
+                        (!parent_raw.trim().is_empty()).then(|| parent_raw.trim().to_owned());
+                    b_continue_existing.send(ManagementCommand::EnterPluginAuthoringMode {
+                        template: local.create_template.get_untracked(),
+                        slug: local.create_slug.get_untracked().trim().to_owned(),
+                        name: local.create_name.get_untracked().trim().to_owned(),
+                        parent_dir,
+                        reuse_existing_dir: true,
+                    });
+                },
+            ));
+        }
+        actions = actions.child(secondary_btn(
+            locale.tr_fmt(
+                "Use {slug}",
+                "改用 {slug}",
+                "改用 {slug}",
+                &[("slug", suggested_slug.clone())],
+            ),
+            Some(icons::sparkles()),
+            false,
+            true,
+            28.0,
+            theme,
+            move || {
+                local.create_slug.set(suggested_slug.clone());
+                b_use_suggested.send(ManagementCommand::ClearCreatePluginStatus);
+            },
+        ));
+        body = body.child(
+            tonal_tile(theme)
+                .p(px(12.0))
+                .border_color(with_alpha(theme.warning, 0.45))
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    text(locale.tr_fmt(
+                        "Folder `{path}` already exists and is not empty. Continue working inside it or switch to a new slug.",
+                        "目录 `{path}` 已存在且非空。你可以直接继续开发该目录，或改用新的插件标识。",
+                        "資料夾 `{path}` 已存在且非空。你可以直接繼續開發該資料夾，或改用新的外掛識別碼。",
+                        &[("path", conflict.target_dir.clone())],
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(theme.fg),
+                )
+                .child(actions),
+        );
+    }
+
+    let can_submit = !slug_trimmed.is_empty();
     let b_close = bridge.clone();
     let b_cancel = bridge.clone();
     let b_create = bridge;
@@ -680,20 +848,24 @@ pub fn render_create_with_ai_modal(
         ))
         .child(accent_cta_btn(
             locale.tr(
-                "Create & attach plugin",
-                "创建并挂载本地预览",
-                "建立並掛載本機預覽",
+                "Start plugin creation",
+                "进入插件创作模式",
+                "進入外掛創作模式",
             ),
             Some(icons::sparkles()),
             !can_submit,
             30.0,
             theme,
             move || {
-                b_create.send(ManagementCommand::ScaffoldPluginWithAi {
+                let parent_raw = local.create_parent_dir.get_untracked();
+                let parent_dir =
+                    (!parent_raw.trim().is_empty()).then(|| parent_raw.trim().to_owned());
+                b_create.send(ManagementCommand::EnterPluginAuthoringMode {
                     template: local.create_template.get_untracked(),
                     slug: local.create_slug.get_untracked().trim().to_owned(),
                     name: local.create_name.get_untracked().trim().to_owned(),
-                    description: local.create_description.get_untracked().trim().to_owned(),
+                    parent_dir,
+                    reuse_existing_dir: false,
                 })
             },
         ))

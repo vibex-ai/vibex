@@ -119,6 +119,54 @@ fn combine_prompt_contexts(primary: Option<String>, secondary: Option<String>) -
     }
 }
 
+fn resolve_plugin_authoring_prompt_context(
+    conn: &Connection,
+    plugin_id: Option<&vibex_core::PluginId>,
+) -> VibexResult<Option<String>> {
+    let Some(plugin_id) = plugin_id else {
+        return Ok(None);
+    };
+    let Some(plugin) = vibex_db::PluginRepository::get_plugin(conn, plugin_id)? else {
+        return Ok(None);
+    };
+    if !matches!(
+        plugin.source_kind,
+        vibex_core::PluginSourceKind::LocalDirectory | vibex_core::PluginSourceKind::AiAuthored
+    ) {
+        return Ok(None);
+    }
+    let category = match plugin.category {
+        vibex_core::PluginCategory::NativeUi => "native_ui",
+        vibex_core::PluginCategory::Theme => "theme",
+        vibex_core::PluginCategory::McpBundle => "mcp_bundle",
+        vibex_core::PluginCategory::BotExtension => "bot_extension",
+        vibex_core::PluginCategory::Connector => "connector",
+        vibex_core::PluginCategory::Development => "development",
+        vibex_core::PluginCategory::Data => "data",
+        vibex_core::PluginCategory::Productivity => "productivity",
+        vibex_core::PluginCategory::All | vibex_core::PluginCategory::Other => "other",
+    };
+    let mut lines = vec![
+        "Vibex Plugin Creation Mode (authoritative runtime context):".to_owned(),
+        format!("- Plugin name: `{}`", plugin.display_name),
+        format!("- Plugin ID: `{}`", plugin.plugin_id),
+        format!("- Category: `{category}`"),
+    ];
+    if let Some(dir) = plugin
+        .source_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("- Plugin directory: `{dir}`"));
+    }
+    lines.push(
+        "Follow the built-in `vibex-plugin-dev` guidelines and `types/vibex-api.d.ts` inside the plugin directory. Implement and refine the plugin according to the user's message, keep `vibex-plugin.json` metadata (`name`, `description`, `capabilities`) aligned, run `plugin_check` after edits, and use `plugin_preview_load` when needed so the user can preview live changes in Vibex. Reply in the user's language."
+            .to_owned(),
+    );
+    Ok(Some(lines.join("\n")))
+}
+
 fn resolve_side_chat_prompt_context(
     conn: &Connection,
     side_chat_session_id: &VibexSessionId,
@@ -657,9 +705,13 @@ impl VibexUseService {
             request.side_chat_parent_session_id.as_ref(),
             &granted_by,
         )?;
+        let plugin_authoring_context =
+            resolve_plugin_authoring_prompt_context(&conn, request.plugin_authoring_id.as_ref())?;
         let mention_context = mention_prompt_context(&conn, &request.mentions);
-        request.message.prompt_context =
-            combine_prompt_contexts(side_chat_context, mention_context);
+        request.message.prompt_context = combine_prompt_contexts(
+            combine_prompt_contexts(side_chat_context, plugin_authoring_context),
+            mention_context,
+        );
         drop(conn);
         let coordinator = self.require_coordinator()?;
         let submission_id = coordinator.prepare_submission_with_mentions(
@@ -697,9 +749,13 @@ impl VibexUseService {
             request.side_chat_parent_session_id.as_ref(),
             &granted_by,
         )?;
+        let plugin_authoring_context =
+            resolve_plugin_authoring_prompt_context(&conn, request.plugin_authoring_id.as_ref())?;
         let mention_context = mention_prompt_context(&conn, &request.mentions);
-        request.message.prompt_context =
-            combine_prompt_contexts(side_chat_context, mention_context);
+        request.message.prompt_context = combine_prompt_contexts(
+            combine_prompt_contexts(side_chat_context, plugin_authoring_context),
+            mention_context,
+        );
         drop(conn);
         let coordinator = self.require_coordinator()?;
         coordinator.submit_in_background_with_mentions(

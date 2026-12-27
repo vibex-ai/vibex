@@ -15470,6 +15470,7 @@ mod tests {
                         ),
                         mentions: vec![vibex_core::VibexUseMention::session(&target, None)],
                         side_chat_parent_session_id: None,
+                        plugin_authoring_id: None,
                     },
                 }),
                 RemoteAgentRequest::SetSessionAccess(RemoteTeamMutationRequest {
