@@ -1916,6 +1916,16 @@ fn the_composer_opens_the_runtime_choices() {
             "a queued prompt offers {step}"
         );
     }
+    // Tapping the queue header collapses the list while keeping the count and
+    // top-level actions visible; tapping again expands it back.
+    app.press("id:queued-toggle-collapse").unwrap();
+    app.wait_for_gone("role:button[Send now]", std::time::Duration::from_secs(2))
+        .unwrap();
+    assert!(app.screen().shows("Queued · 1"));
+    assert!(!app.screen().matches("role:button[Remove]").unwrap());
+    app.press("id:queued-toggle-collapse").unwrap();
+    app.wait_for("role:button[Send now]").unwrap();
+    assert!(app.screen().matches("role:button[Remove]").unwrap());
     // The standalone Agent options button is gone: reasoning depth is shown on
     // the right side of the single runtime trigger pill instead.
     assert!(

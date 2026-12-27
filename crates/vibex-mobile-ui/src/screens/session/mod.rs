@@ -8959,8 +8959,12 @@ fn composer(
     let editing_queued_in_composer = signal(None::<QueuedMessageView>);
     let scheduling_queued = signal(None::<QueuedMessageView>);
     let scheduling_custom_minutes = signal(String::new());
+    let queue_expanded = signal(true);
     effect(move || {
         let current_ids = queued.with(|list| list.iter().map(|item| item.id).collect::<Vec<_>>());
+        if current_ids.is_empty() {
+            queue_expanded.set(true);
+        }
         if let Some(target) = editing_queued.get_untracked()
             && !current_ids.contains(&target.id)
         {
@@ -9091,6 +9095,7 @@ fn composer(
     effect(move || {
         active.get();
         plan_open.set(false);
+        queue_expanded.set(true);
         add_open.set(false);
         editing_queued_in_composer.set(None);
     });
@@ -9220,6 +9225,7 @@ fn composer(
             move || {
                 queue_card(
                     queued,
+                    queue_expanded,
                     queue_paused,
                     queue_manual,
                     on_toggle_queue_manual.clone(),
@@ -9910,6 +9916,7 @@ fn parse_custom_schedule_minutes(raw: &str) -> Option<u64> {
 #[allow(clippy::too_many_arguments)]
 fn queue_card(
     queued: Signal<Vec<QueuedMessageView>>,
+    expanded: Signal<bool>,
     paused: Signal<bool>,
     manual: Signal<bool>,
     on_toggle_manual: Action,
@@ -9922,6 +9929,7 @@ fn queue_card(
     on_toggle_paused: Action,
 ) -> impl IntoElement {
     let clock = signal(queued_now_ms());
+    let expanded_memo = computed(move || expanded.get());
     spawn(async move {
         loop {
             nsh_core::element::timer(std::time::Duration::from_secs(1)).await;
@@ -9936,24 +9944,72 @@ fn queue_card(
             view()
                 .w_full()
                 .min_h(px(theme::TOUCH_TARGET))
-                .pl(px(surface::ROW_INSET))
+                .pl(px(theme::SPACING_MD))
                 .pr(px(theme::SPACING_XS))
                 .flex_row()
                 .items_center()
                 .child(
-                    text(move || {
-                        format!(
-                            "{} · {}",
-                            copy::text("Queued", "队列", "佇列"),
-                            queued.with(|queued| queued.len())
+                    button()
+                        .test_id("queued-toggle-collapse")
+                        .accessibility_label(move || {
+                            SharedString::from(if expanded.get() {
+                                copy::text("Collapse queue", "折叠队列", "摺疊佇列")
+                            } else {
+                                copy::text("Expand queue", "展开队列", "展開佇列")
+                            })
+                        })
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(theme::TOUCH_TARGET))
+                        .pr(px(theme::SPACING_SM))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::SPACING_XS))
+                        .active(|style| style.opacity(0.65))
+                        .on_press(move || {
+                            crate::motion::tick();
+                            expanded.update(|open| *open = !*open);
+                        })
+                        .child(disclosure_chevron(expanded_memo))
+                        .child(
+                            text(move || {
+                                format!(
+                                    "{} · {}",
+                                    copy::text("Queued", "队列", "佇列"),
+                                    queued.with(|queued| queued.len())
+                                )
+                            })
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_caption()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_secondary),
                         )
-                    })
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_size(px(theme::font_caption()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_secondary),
+                        .child(when(
+                            move || !expanded.get(),
+                            move || {
+                                text(move || {
+                                    queued.with(|list| {
+                                        list.first()
+                                            .map(|message| {
+                                                if message.attachment_count > 0 {
+                                                    format!(
+                                                        "{} (+{})",
+                                                        message.text, message.attachment_count
+                                                    )
+                                                } else {
+                                                    message.text.clone()
+                                                }
+                                            })
+                                            .unwrap_or_default()
+                                    })
+                                })
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(theme::font_micro()))
+                                .text_color(theme::text_muted)
+                            },
+                        )),
                 )
                 .child(action::link(
                     move || {
@@ -9980,282 +10036,305 @@ fn queue_card(
                     move || on_clear(),
                 )),
         )
-        .child(each(
-            move || queued.get(),
-            |message| message.id,
-            move |message, _| {
-                let id = message.with(|message| message.id);
-                let send = on_send.clone();
-                let remove = on_remove.clone();
-                let edit_text = on_edit.clone();
-                let edit_button = on_edit.clone();
-                let schedule_badge = on_schedule.clone();
-                let schedule_button = on_schedule.clone();
-                let dragging = signal(false);
-                view()
-                    .w_full()
-                    .pl(px(surface::ROW_INSET))
-                    .pr(px(theme::SPACING_XS))
-                    .pt(px(theme::SPACING_SM))
-                    .pb(px(theme::SPACING_XS))
-                    .flex_col()
-                    .gap(px(2.0))
-                    .border_t_1()
-                    .border_color(theme::hairline)
-                    .style_when(move || dragging.get(), |style| style.bg(theme::fill()))
-                    .on_long_press(move || {
-                        if !message.with_untracked(|item| item.pending) {
-                            dragging.set(true);
-                        }
-                    })
-                    .on_pan_end({
-                        let on_move = on_move.clone();
-                        move |event: &PanEvent| {
-                            if !dragging.get_untracked()
-                                || message.with_untracked(|item| item.pending)
-                            {
-                                dragging.set(false);
-                                return;
-                            }
-                            dragging.set(false);
-                            if event.translation.y.0 < -28.0 {
-                                on_move(id, -1);
-                            } else if event.translation.y.0 > 28.0 {
-                                on_move(id, 1);
-                            }
-                        }
-                    })
-                    .child(
-                        button()
-                            .disabled(move || message.with(|item| item.pending))
-                            .on_press(move || {
-                                let current = message.get_untracked();
-                                if !current.pending {
-                                    edit_text(current);
-                                }
-                            })
-                            .w_full()
-                            .min_w(px(0.0))
-                            .pr(px(theme::SPACING_SM))
-                            .flex_row()
-                            .items_center()
-                            .active(|style| style.opacity(0.6))
-                            .child(
-                                text(move || {
-                                    message.with(|message| {
-                                        if message.attachment_count > 0 {
-                                            format!(
-                                                "{} (+{})",
-                                                message.text, message.attachment_count
-                                            )
-                                        } else {
-                                            message.text.clone()
-                                        }
-                                    })
-                                })
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(theme::font_caption()))
-                                .text_color(theme::foreground),
-                            ),
-                    )
-                    .child(
+        .child(when(
+            move || expanded.get(),
+            move || {
+                let on_send = on_send.clone();
+                let on_remove = on_remove.clone();
+                let on_move = on_move.clone();
+                let on_edit = on_edit.clone();
+                let on_schedule = on_schedule.clone();
+                view().w_full().flex_col().child(each(
+                    move || queued.get(),
+                    |message| message.id,
+                    move |message, _| {
+                        let id = message.with(|message| message.id);
+                        let send = on_send.clone();
+                        let remove = on_remove.clone();
+                        let edit_text = on_edit.clone();
+                        let edit_button = on_edit.clone();
+                        let schedule_badge = on_schedule.clone();
+                        let schedule_button = on_schedule.clone();
+                        let dragging = signal(false);
                         view()
                             .w_full()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(when(
-                                move || message.with(|message| message.pending),
-                                move || {
-                                    view()
-                                        .test_id(&format!("queued-syncing-badge-{id}"))
-                                        .h(px(22.0))
-                                        .px(px(theme::SPACING_SM))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .rounded_full()
-                                        .bg(theme::fill)
-                                        .child(crate::ui::activity::spinner(
-                                            10.0,
-                                            theme::text_muted,
-                                        ))
-                                        .child(
-                                            text(copy::text("Syncing…", "同步中…", "同步中…"))
-                                                .text_size(px(theme::font_micro()))
-                                                .text_color(theme::text_muted),
-                                        )
-                                },
-                            ))
-                            .child(when(
-                                move || message.with(|message| message.scheduled_at_ms.is_some()),
-                                move || {
-                                    let schedule_badge = schedule_badge.clone();
-                                    button()
-                                        .test_id(&format!("queued-schedule-badge-{id}"))
-                                        .accessibility_label(copy::text(
-                                            "Change schedule",
-                                            "修改定时",
-                                            "修改定時",
-                                        ))
-                                        .disabled(move || message.with(|item| item.pending))
-                                        .on_press(move || {
-                                            let current = message.get_untracked();
-                                            if !current.pending {
-                                                schedule_badge(current);
-                                            }
-                                        })
-                                        .h(px(22.0))
-                                        .px(px(theme::SPACING_SM))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .rounded_full()
-                                        .bg(theme::fill)
-                                        .active(|style| style.opacity(0.6))
-                                        .child(
-                                            svg(icon!("clock"))
-                                                .size(px(12.0))
-                                                .flex_shrink_0()
-                                                .text_color(theme::primary),
-                                        )
-                                        .child(
-                                            text(move || {
-                                                let now = clock.get();
-                                                message.with(|message| {
-                                                    message
-                                                        .scheduled_at_ms
-                                                        .map(|at_ms| {
-                                                            format_queued_countdown(at_ms - now)
-                                                        })
-                                                        .unwrap_or_default()
-                                                })
-                                            })
-                                            .text_size(px(theme::font_micro()))
-                                            .text_color(theme::primary),
-                                        )
-                                },
-                            ))
-                            .child(view().flex_1())
-                            .child(
-                                row_action(
-                                    icon!("pencil"),
-                                    copy::text("Edit", "编辑", "編輯"),
-                                    move || {
-                                        let current = message.get_untracked();
-                                        if !current.pending {
-                                            edit_button(current);
-                                        }
-                                    },
-                                )
-                                .disabled(move || message.with(|item| item.pending))
-                                .style_when(
-                                    move || message.with(|item| item.pending),
-                                    |style| style.opacity(0.35),
-                                )
-                                .test_id(&format!("queued-edit-{id}")),
-                            )
+                            .pl(px(surface::ROW_INSET))
+                            .pr(px(theme::SPACING_XS))
+                            .pt(px(theme::SPACING_SM))
+                            .pb(px(theme::SPACING_XS))
+                            .flex_col()
+                            .gap(px(2.0))
+                            .border_t_1()
+                            .border_color(theme::hairline)
+                            .style_when(move || dragging.get(), |style| style.bg(theme::fill()))
+                            .on_long_press(move || {
+                                if !message.with_untracked(|item| item.pending) {
+                                    dragging.set(true);
+                                }
+                            })
+                            .on_pan_end({
+                                let on_move = on_move.clone();
+                                move |event: &PanEvent| {
+                                    if !dragging.get_untracked()
+                                        || message.with_untracked(|item| item.pending)
+                                    {
+                                        dragging.set(false);
+                                        return;
+                                    }
+                                    dragging.set(false);
+                                    if event.translation.y.0 < -28.0 {
+                                        on_move(id, -1);
+                                    } else if event.translation.y.0 > 28.0 {
+                                        on_move(id, 1);
+                                    }
+                                }
+                            })
                             .child(
                                 button()
-                                    .test_id(&format!("queued-schedule-{id}"))
-                                    .accessibility_label(copy::text("Schedule", "定时", "定時"))
                                     .disabled(move || message.with(|item| item.pending))
-                                    .style_when(
-                                        move || message.with(|item| item.pending),
-                                        |style| style.opacity(0.35),
-                                    )
                                     .on_press(move || {
                                         let current = message.get_untracked();
                                         if !current.pending {
-                                            schedule_button(current);
+                                            edit_text(current);
                                         }
                                     })
-                                    .size(px(theme::CHIP_HEIGHT))
-                                    .flex_shrink_0()
-                                    .rounded_full()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .pr(px(theme::SPACING_SM))
+                                    .flex_row()
                                     .items_center()
-                                    .justify_center()
-                                    .hit_slop(px(6.0))
-                                    .active(|style| style.bg(theme::row_pressed_bg()))
-                                    .child(svg(icon!("clock")).size(px(15.0)).text_color(
+                                    .active(|style| style.opacity(0.6))
+                                    .child(
+                                        text(move || {
+                                            message.with(|message| {
+                                                if message.attachment_count > 0 {
+                                                    format!(
+                                                        "{} (+{})",
+                                                        message.text, message.attachment_count
+                                                    )
+                                                } else {
+                                                    message.text.clone()
+                                                }
+                                            })
+                                        })
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(theme::font_caption()))
+                                        .text_color(theme::foreground),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(when(
+                                        move || message.with(|message| message.pending),
                                         move || {
-                                            if message.with(|item| item.scheduled_at_ms.is_some()) {
-                                                theme::primary()
-                                            } else {
-                                                theme::text_muted()
-                                            }
+                                            view()
+                                                .test_id(&format!("queued-syncing-badge-{id}"))
+                                                .h(px(22.0))
+                                                .px(px(theme::SPACING_SM))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .rounded_full()
+                                                .bg(theme::fill)
+                                                .child(crate::ui::activity::spinner(
+                                                    10.0,
+                                                    theme::text_muted,
+                                                ))
+                                                .child(
+                                                    text(copy::text(
+                                                        "Syncing…",
+                                                        "同步中…",
+                                                        "同步中…",
+                                                    ))
+                                                    .text_size(px(theme::font_micro()))
+                                                    .text_color(theme::text_muted),
+                                                )
                                         },
-                                    )),
+                                    ))
+                                    .child(when(
+                                        move || {
+                                            message
+                                                .with(|message| message.scheduled_at_ms.is_some())
+                                        },
+                                        move || {
+                                            let schedule_badge = schedule_badge.clone();
+                                            button()
+                                                .test_id(&format!("queued-schedule-badge-{id}"))
+                                                .accessibility_label(copy::text(
+                                                    "Change schedule",
+                                                    "修改定时",
+                                                    "修改定時",
+                                                ))
+                                                .disabled(move || message.with(|item| item.pending))
+                                                .on_press(move || {
+                                                    let current = message.get_untracked();
+                                                    if !current.pending {
+                                                        schedule_badge(current);
+                                                    }
+                                                })
+                                                .h(px(22.0))
+                                                .px(px(theme::SPACING_SM))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .rounded_full()
+                                                .bg(theme::fill)
+                                                .active(|style| style.opacity(0.6))
+                                                .child(
+                                                    svg(icon!("clock"))
+                                                        .size(px(12.0))
+                                                        .flex_shrink_0()
+                                                        .text_color(theme::primary),
+                                                )
+                                                .child(
+                                                    text(move || {
+                                                        let now = clock.get();
+                                                        message.with(|message| {
+                                                            message
+                                                                .scheduled_at_ms
+                                                                .map(|at_ms| {
+                                                                    format_queued_countdown(
+                                                                        at_ms - now,
+                                                                    )
+                                                                })
+                                                                .unwrap_or_default()
+                                                        })
+                                                    })
+                                                    .text_size(px(theme::font_micro()))
+                                                    .text_color(theme::primary),
+                                                )
+                                        },
+                                    ))
+                                    .child(view().flex_1())
+                                    .child(
+                                        row_action(
+                                            icon!("pencil"),
+                                            copy::text("Edit", "编辑", "編輯"),
+                                            move || {
+                                                let current = message.get_untracked();
+                                                if !current.pending {
+                                                    edit_button(current);
+                                                }
+                                            },
+                                        )
+                                        .disabled(move || message.with(|item| item.pending))
+                                        .style_when(
+                                            move || message.with(|item| item.pending),
+                                            |style| style.opacity(0.35),
+                                        )
+                                        .test_id(&format!("queued-edit-{id}")),
+                                    )
+                                    .child(
+                                        button()
+                                            .test_id(&format!("queued-schedule-{id}"))
+                                            .accessibility_label(copy::text(
+                                                "Schedule", "定时", "定時",
+                                            ))
+                                            .disabled(move || message.with(|item| item.pending))
+                                            .style_when(
+                                                move || message.with(|item| item.pending),
+                                                |style| style.opacity(0.35),
+                                            )
+                                            .on_press(move || {
+                                                let current = message.get_untracked();
+                                                if !current.pending {
+                                                    schedule_button(current);
+                                                }
+                                            })
+                                            .size(px(theme::CHIP_HEIGHT))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .items_center()
+                                            .justify_center()
+                                            .hit_slop(px(6.0))
+                                            .active(|style| style.bg(theme::row_pressed_bg()))
+                                            .child(svg(icon!("clock")).size(px(15.0)).text_color(
+                                                move || {
+                                                    if message
+                                                        .with(|item| item.scheduled_at_ms.is_some())
+                                                    {
+                                                        theme::primary()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child({
+                                        let on_move = on_move.clone();
+                                        row_action(
+                                            icon!("chevron-up"),
+                                            copy::text("Move up", "上移", "上移"),
+                                            move || {
+                                                if !message.with_untracked(|item| item.pending) {
+                                                    on_move(id, -1);
+                                                }
+                                            },
+                                        )
+                                        .disabled(move || message.with(|item| item.pending))
+                                        .style_when(
+                                            move || message.with(|item| item.pending),
+                                            |style| style.opacity(0.35),
+                                        )
+                                    })
+                                    .child({
+                                        let on_move = on_move.clone();
+                                        row_action(
+                                            icon!("chevron-down"),
+                                            copy::text("Move down", "下移", "下移"),
+                                            move || {
+                                                if !message.with_untracked(|item| item.pending) {
+                                                    on_move(id, 1);
+                                                }
+                                            },
+                                        )
+                                        .disabled(move || message.with(|item| item.pending))
+                                        .style_when(
+                                            move || message.with(|item| item.pending),
+                                            |style| style.opacity(0.35),
+                                        )
+                                    })
+                                    .child(
+                                        row_action(
+                                            icon!("send"),
+                                            copy::text("Send now", "立即发送", "立即傳送"),
+                                            move || {
+                                                if !message.with_untracked(|item| item.pending) {
+                                                    send(id);
+                                                }
+                                            },
+                                        )
+                                        .disabled(move || message.with(|item| item.pending))
+                                        .style_when(
+                                            move || message.with(|item| item.pending),
+                                            |style| style.opacity(0.35),
+                                        ),
+                                    )
+                                    .child(
+                                        row_action(
+                                            icon!("x"),
+                                            copy::text("Remove", "移除", "移除"),
+                                            move || {
+                                                if !message.with_untracked(|item| item.pending) {
+                                                    remove(id);
+                                                }
+                                            },
+                                        )
+                                        .disabled(move || message.with(|item| item.pending))
+                                        .style_when(
+                                            move || message.with(|item| item.pending),
+                                            |style| style.opacity(0.35),
+                                        ),
+                                    ),
                             )
-                            .child({
-                                let on_move = on_move.clone();
-                                row_action(
-                                    icon!("chevron-up"),
-                                    copy::text("Move up", "上移", "上移"),
-                                    move || {
-                                        if !message.with_untracked(|item| item.pending) {
-                                            on_move(id, -1);
-                                        }
-                                    },
-                                )
-                                .disabled(move || message.with(|item| item.pending))
-                                .style_when(
-                                    move || message.with(|item| item.pending),
-                                    |style| style.opacity(0.35),
-                                )
-                            })
-                            .child({
-                                let on_move = on_move.clone();
-                                row_action(
-                                    icon!("chevron-down"),
-                                    copy::text("Move down", "下移", "下移"),
-                                    move || {
-                                        if !message.with_untracked(|item| item.pending) {
-                                            on_move(id, 1);
-                                        }
-                                    },
-                                )
-                                .disabled(move || message.with(|item| item.pending))
-                                .style_when(
-                                    move || message.with(|item| item.pending),
-                                    |style| style.opacity(0.35),
-                                )
-                            })
-                            .child(
-                                row_action(
-                                    icon!("send"),
-                                    copy::text("Send now", "立即发送", "立即傳送"),
-                                    move || {
-                                        if !message.with_untracked(|item| item.pending) {
-                                            send(id);
-                                        }
-                                    },
-                                )
-                                .disabled(move || message.with(|item| item.pending))
-                                .style_when(
-                                    move || message.with(|item| item.pending),
-                                    |style| style.opacity(0.35),
-                                ),
-                            )
-                            .child(
-                                row_action(
-                                    icon!("x"),
-                                    copy::text("Remove", "移除", "移除"),
-                                    move || {
-                                        if !message.with_untracked(|item| item.pending) {
-                                            remove(id);
-                                        }
-                                    },
-                                )
-                                .disabled(move || message.with(|item| item.pending))
-                                .style_when(
-                                    move || message.with(|item| item.pending),
-                                    |style| style.opacity(0.35),
-                                ),
-                            ),
-                    )
+                    },
+                ))
             },
         ))
 }
