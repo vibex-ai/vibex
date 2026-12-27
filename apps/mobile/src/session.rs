@@ -41,7 +41,7 @@ use vibex_core::{
     FetchTimelineItemRequest, FetchTimelineRequest, FilePreviewKind, FileReadRequest,
     FileSearchRequest, FileTreeRequest, ForkAgentSessionRequest, GitBranchCheckoutRequest,
     GitChangeKind, GitCommitDetailRequest, GitCommitRequest, GitDiffRequest, GitHistoryRequest,
-    GitManagedWorktreeRecord, GitManagedWorktreeStatus, GitRemoteActionKind,
+    GitManagedWorktreeRecord, GitManagedWorktreeStatus, GitPullStrategy, GitRemoteActionKind,
     GitRemoteActionRequest, GitStageRequest, GitStatusSummary, GitWorktreeArchiveRequest,
     GitWorktreeConflictResolveRequest, GitWorktreeConflictVersion, GitWorktreeCreateRequest,
     GitWorktreeDiscardRequest, GitWorktreeMergeRequest, GitWorktreeOperationRequest,
@@ -80,7 +80,8 @@ use vibex_mobile_ui::{
         FileEntry, FileGlyph, FilePreview, FilePreviewKindView, FileSearchRow, SearchOptions,
     },
     screens::git::{
-        BranchRow, CommitDetailPreview, CommitRow, GitChangeRow, GitDiffPreview, GitRemoteActivity,
+        BranchRow, CommitDetailPreview, CommitRow, GitChangeRow, GitDiffPreview,
+        GitPullStrategyKind, GitRemoteActivity, GitRemoteSyncPrompt, GitRemoteSyncPromptKind,
         WorktreeConflictRow, WorktreeOperationRow, WorktreeRow,
     },
     screens::new_session::{
@@ -1029,6 +1030,7 @@ pub struct SessionService {
     git_amend: Signal<bool>,
     git_push_after: Signal<bool>,
     git_remote_busy: Signal<Option<GitRemoteActivity>>,
+    git_remote_sync_prompt: Signal<Option<GitRemoteSyncPrompt>>,
     git_branches: Signal<Vec<BranchRow>>,
     git_branch_menu: Signal<bool>,
     git_history_ref: Rc<RefCell<Option<String>>>,
@@ -1595,6 +1597,7 @@ impl SessionService {
             git_amend: signal(false),
             git_push_after: signal(false),
             git_remote_busy: signal(None),
+            git_remote_sync_prompt: signal(None),
             git_branches: signal(Vec::new()),
             git_branch_menu: signal(false),
             git_history_ref: Rc::new(RefCell::new(None)),
@@ -2185,6 +2188,7 @@ impl SessionService {
             git_amend: self.git_amend,
             git_push_after: self.git_push_after,
             git_remote_busy: self.git_remote_busy,
+            git_remote_sync_prompt: self.git_remote_sync_prompt,
             git_branches: self.git_branches,
             git_branch_menu: self.git_branch_menu,
             on_prime_git: {
@@ -2261,6 +2265,18 @@ impl SessionService {
             on_git_pull: {
                 let service = self.clone();
                 Rc::new(move || service.git_remote(GitRemoteActionKind::Pull))
+            },
+            on_git_pull_with_strategy: {
+                let service = self.clone();
+                Rc::new(move |strategy| service.git_pull_with_strategy(strategy))
+            },
+            on_git_pull_and_push: {
+                let service = self.clone();
+                Rc::new(move |strategy| service.git_pull_and_push(strategy))
+            },
+            on_dismiss_git_remote_sync_prompt: {
+                let service = self.clone();
+                Rc::new(move || service.git_remote_sync_prompt.set(None))
             },
             on_git_fetch: {
                 let service = self.clone();
@@ -5187,6 +5203,7 @@ impl SessionService {
         self.git_diff.set(None);
         self.git_error.set(None);
         self.git_remote_busy.set(None);
+        self.git_remote_sync_prompt.set(None);
         self.git_branch_menu.set(false);
         self.git_message.set(String::new());
         self.git_committing.set(false);
@@ -18225,8 +18242,32 @@ impl SessionService {
         });
     }
 
+    fn git_remote_sync_prompt_for(
+        &self,
+        kind: GitRemoteSyncPromptKind,
+        error: &BackendError,
+    ) -> GitRemoteSyncPrompt {
+        self.git_branches
+            .with_untracked(|branches| git_remote_sync_prompt_from_error(kind, error, branches))
+    }
+
     /// Fetches, pulls or pushes the open workspace's branch.
     fn git_remote(&self, kind: GitRemoteActionKind) {
+        self.git_remote_with_strategy(kind, None);
+    }
+
+    fn git_pull_with_strategy(&self, strategy: GitPullStrategyKind) {
+        self.git_remote_with_strategy(
+            GitRemoteActionKind::Pull,
+            Some(to_git_pull_strategy(strategy)),
+        );
+    }
+
+    fn git_remote_with_strategy(
+        &self,
+        kind: GitRemoteActionKind,
+        pull_strategy: Option<GitPullStrategy>,
+    ) {
         if self.git_remote_busy.get_untracked().is_some() {
             return;
         }
@@ -18236,6 +18277,7 @@ impl SessionService {
             GitRemoteActionKind::Push => GitRemoteActivity::Push,
         };
         self.git_remote_busy.set(Some(activity));
+        self.git_remote_sync_prompt.set(None);
         self.git_error.set(None);
         let generation = self.workbench_generation.get();
         let service = self.clone();
@@ -18259,7 +18301,11 @@ impl SessionService {
                         kind,
                         remote: None,
                         branch: None,
-                        pull_strategy: None,
+                        pull_strategy: if kind == GitRemoteActionKind::Pull {
+                            pull_strategy
+                        } else {
+                            None
+                        },
                     }))
                     .await
                 })
@@ -18287,10 +18333,135 @@ impl SessionService {
                     // counts, which the Changes tab draws.
                     service.load_git_branches();
                 }
-                Ok(Err(error)) => service.git_error.set(Some(error_text(&error))),
+                Ok(Err(error)) => {
+                    if matches!(kind, GitRemoteActionKind::Pull | GitRemoteActionKind::Push) {
+                        if kind == GitRemoteActionKind::Pull {
+                            let ws = service.files_workspace.borrow().clone();
+                            service.invalidate_file_caches(ws.as_ref());
+                        }
+                        service.refresh_git();
+                        service.load_git_branches();
+                    }
+                    if kind == GitRemoteActionKind::Pull && error.code == "git_pull_diverged" {
+                        let prompt = service.git_remote_sync_prompt_for(
+                            GitRemoteSyncPromptKind::DivergedPull,
+                            &error,
+                        );
+                        service.git_remote_sync_prompt.set(Some(prompt));
+                    } else if kind == GitRemoteActionKind::Push
+                        && error.code == "git_push_rejected_non_fast_forward"
+                    {
+                        let prompt = service.git_remote_sync_prompt_for(
+                            GitRemoteSyncPromptKind::PushRejected,
+                            &error,
+                        );
+                        if prompt.upstream.is_some() {
+                            service.git_remote_sync_prompt.set(Some(prompt));
+                        } else {
+                            service.git_error.set(Some(error_text(&error)));
+                        }
+                    } else {
+                        service.git_error.set(Some(error_text(&error)));
+                    }
+                }
                 Err(error) => service.git_error.set(Some(
                     format!("the remote action did not finish: {error}").into(),
                 )),
+            }
+        });
+    }
+
+    /// Pulls with `strategy` (Rebase or Merge) and, when clean, immediately pushes.
+    fn git_pull_and_push(&self, strategy: GitPullStrategyKind) {
+        if self.git_remote_busy.get_untracked().is_some() {
+            return;
+        }
+        let pull_strategy = to_git_pull_strategy(strategy);
+        self.git_remote_busy.set(Some(GitRemoteActivity::Push));
+        self.git_remote_sync_prompt.set(None);
+        self.git_error.set(None);
+        let generation = self.workbench_generation.get();
+        let service = self.clone();
+        let git = self.git_backend.clone();
+        let agent = self.backend.clone();
+        detach(async move {
+            let Some(workspace) = service.workspace(&agent).await else {
+                if service.workbench_is_current(generation) {
+                    service.git_remote_busy.set(None);
+                }
+                return;
+            };
+            if !service.workbench_is_current(generation) {
+                service.git_remote_busy.set(None);
+                return;
+            }
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    if let Err(error) = git
+                        .git_remote_action(MutationRequest::new(GitRemoteActionRequest {
+                            workspace_id: workspace.clone(),
+                            kind: GitRemoteActionKind::Pull,
+                            remote: None,
+                            branch: None,
+                            pull_strategy: Some(pull_strategy),
+                        }))
+                        .await
+                    {
+                        return (false, Err(error));
+                    }
+                    let push = git
+                        .git_remote_action(MutationRequest::new(GitRemoteActionRequest {
+                            workspace_id: workspace,
+                            kind: GitRemoteActionKind::Push,
+                            remote: None,
+                            branch: None,
+                            pull_strategy: None,
+                        }))
+                        .await;
+                    (true, push)
+                })
+                .await;
+            if !service.workbench_is_current(generation) {
+                service.git_remote_busy.set(None);
+                return;
+            }
+            service.git_remote_busy.set(None);
+            let ws = service.files_workspace.borrow().clone();
+            service.invalidate_file_caches(ws.as_ref());
+            service.git_history_stale.set(true);
+            match result {
+                Ok((_, Ok(result))) => {
+                    if let Some(status) = result.status_after {
+                        service.apply_git_status(status);
+                    } else {
+                        service.refresh_git();
+                    }
+                    service.load_git_branches();
+                }
+                Ok((pull_succeeded, Err(error))) => {
+                    service.refresh_git();
+                    service.load_git_branches();
+                    if pull_succeeded && error.code == "git_push_rejected_non_fast_forward" {
+                        let prompt = service.git_remote_sync_prompt_for(
+                            GitRemoteSyncPromptKind::PushRejected,
+                            &error,
+                        );
+                        if prompt.upstream.is_some() {
+                            service.git_remote_sync_prompt.set(Some(prompt));
+                        } else {
+                            service.git_error.set(Some(error_text(&error)));
+                        }
+                    } else {
+                        service.git_error.set(Some(error_text(&error)));
+                    }
+                }
+                Err(error) => {
+                    service.refresh_git();
+                    service.load_git_branches();
+                    service.git_error.set(Some(
+                        format!("pulling and pushing did not finish: {error}").into(),
+                    ));
+                }
             }
         });
     }
@@ -18305,6 +18476,7 @@ impl SessionService {
             return;
         }
         self.git_committing.set(true);
+        self.git_remote_sync_prompt.set(None);
         self.git_error.set(None);
         let amend = self.git_amend.get_untracked();
         let push_after = self.git_push_after.get_untracked();
@@ -18347,7 +18519,28 @@ impl SessionService {
                     service.git_branches_stale.set(true);
                     service.refresh_git();
                 }
-                Ok(Err(error)) => service.git_error.set(Some(error_text(&error))),
+                Ok(Err(error)) => {
+                    if push_after && error.code == "git_push_rejected_non_fast_forward" {
+                        service.git_message.set(String::new());
+                        service.git_amend.set(false);
+                        service.git_push_after.set(false);
+                        service.git_history_stale.set(true);
+                        service.git_branches_stale.set(true);
+                        service.refresh_git();
+                        service.load_git_branches();
+                        let prompt = service.git_remote_sync_prompt_for(
+                            GitRemoteSyncPromptKind::PushRejected,
+                            &error,
+                        );
+                        if prompt.upstream.is_some() {
+                            service.git_remote_sync_prompt.set(Some(prompt));
+                        } else {
+                            service.git_error.set(Some(error_text(&error)));
+                        }
+                    } else {
+                        service.git_error.set(Some(error_text(&error)));
+                    }
+                }
                 Err(error) => service
                     .git_error
                     .set(Some(format!("committing did not finish: {error}").into())),
@@ -19707,6 +19900,45 @@ fn worktree_operation_status_label(status: GitWorktreeOperationStatus) -> &'stat
         }
         GitWorktreeOperationStatus::Aborted => copy::text("Aborted", "已中止", "已中止"),
         GitWorktreeOperationStatus::Unknown => copy::text("Unknown", "未知", "未知"),
+    }
+}
+
+fn to_git_pull_strategy(strategy: GitPullStrategyKind) -> GitPullStrategy {
+    match strategy {
+        GitPullStrategyKind::FastForwardOnly => GitPullStrategy::FastForwardOnly,
+        GitPullStrategyKind::Rebase => GitPullStrategy::Rebase,
+        GitPullStrategyKind::Merge => GitPullStrategy::Merge,
+    }
+}
+
+fn git_remote_sync_prompt_from_error(
+    kind: GitRemoteSyncPromptKind,
+    error: &BackendError,
+    branches: &[BranchRow],
+) -> GitRemoteSyncPrompt {
+    let diag = |key: &str| {
+        error
+            .diagnostics
+            .iter()
+            .find(|entry| entry.key == key && !entry.value.trim().is_empty())
+            .map(|entry| entry.value.trim().to_owned())
+    };
+    let current = branches.iter().find(|branch| branch.current);
+    GitRemoteSyncPrompt {
+        kind,
+        branch: diag("branch").or_else(|| current.map(|branch| branch.name.clone())),
+        upstream: diag("upstream").or_else(|| {
+            current
+                .map(|branch| branch.detail.trim())
+                .filter(|detail| !detail.is_empty())
+                .map(str::to_owned)
+        }),
+        ahead: diag("ahead")
+            .and_then(|value| value.parse::<u32>().ok())
+            .or_else(|| current.map(|branch| branch.ahead)),
+        behind: diag("behind")
+            .and_then(|value| value.parse::<u32>().ok())
+            .or_else(|| current.map(|branch| branch.behind)),
     }
 }
 

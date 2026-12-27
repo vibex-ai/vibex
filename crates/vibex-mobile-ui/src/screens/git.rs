@@ -132,6 +132,34 @@ pub enum GitRemoteActivity {
     Revert,
 }
 
+/// Strategy used when pulling upstream changes into the current branch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GitPullStrategyKind {
+    #[default]
+    FastForwardOnly,
+    Rebase,
+    Merge,
+}
+
+/// Reason why the user is prompted to choose between Rebase and Merge pull.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitRemoteSyncPromptKind {
+    /// Fast-forward pull failed because local and upstream branches diverged.
+    DivergedPull,
+    /// Push (or commit-and-push) was rejected because remote has newer commits.
+    PushRejected,
+}
+
+/// Prompt asking whether to integrate upstream changes via Rebase or Merge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitRemoteSyncPrompt {
+    pub kind: GitRemoteSyncPromptKind,
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: Option<u32>,
+    pub behind: Option<u32>,
+}
+
 impl GitRemoteActivity {
     fn spinner_test_id(self) -> &'static str {
         match self {
@@ -165,6 +193,8 @@ pub struct GitHost {
     pub push_after: Signal<bool>,
     /// Which remote/revert action is currently running, if any.
     pub remote_busy: Signal<Option<GitRemoteActivity>>,
+    /// Active prompt when a pull diverged or a push was rejected non-fast-forward.
+    pub remote_sync_prompt: Signal<Option<GitRemoteSyncPrompt>>,
     pub branches: Signal<Vec<BranchRow>>,
     pub branch_menu: Signal<bool>,
     pub on_open_branches: Rc<dyn Fn()>,
@@ -188,6 +218,9 @@ pub struct GitHost {
     pub on_toggle_push_after: Rc<dyn Fn()>,
     pub on_push: Rc<dyn Fn()>,
     pub on_pull: Rc<dyn Fn()>,
+    pub on_pull_with_strategy: Rc<dyn Fn(GitPullStrategyKind)>,
+    pub on_pull_and_push: Rc<dyn Fn(GitPullStrategyKind)>,
+    pub on_dismiss_remote_sync_prompt: Rc<dyn Fn()>,
     pub on_fetch: Rc<dyn Fn()>,
     /// The commit history, on its own view.
     pub history: Signal<Vec<CommitRow>>,
@@ -216,18 +249,27 @@ pub struct GitHost {
     pub on_unstage: Rc<dyn Fn(&str)>,
     pub on_back: Rc<dyn Fn()>,
     pub on_refresh: Rc<dyn Fn()>,
-    /// Compact 5-state PR/CI summary card rendered above the changes list.
-    pub branch_forge_card: Signal<Option<crate::screens::forge::ForgeBranchCardView>>,
-    pub on_branch_forge_action: Rc<dyn Fn(&str)>,
 }
 
 /// The Git surface.
 pub fn git(host: GitHost) -> impl IntoElement {
     let diff = host.diff;
     let commit = host.commit_detail;
+    let pull_strategy_menu = signal(false);
+    let active_session = host.active_session;
+    let remote_busy = host.remote_busy;
+    effect(move || {
+        let _ = active_session.get();
+        pull_strategy_menu.set(false);
+    });
+    effect(move || {
+        if remote_busy.with(Option::is_some) {
+            pull_strategy_menu.set(false);
+        }
+    });
     let details = move || diff.with(Option::is_some) || commit.with(Option::is_some);
     let detail_host = host.clone();
-    let overview = git_overview(host.clone());
+    let overview = git_overview(host.clone(), pull_strategy_menu);
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -297,6 +339,18 @@ pub fn git(host: GitHost) -> impl IntoElement {
             host.on_close_branches,
             host.on_select_branch,
         ))
+        .child(pull_strategy_sheet(
+            pull_strategy_menu,
+            host.remote_busy,
+            host.on_pull_with_strategy.clone(),
+        ))
+        .child(remote_sync_prompt_sheet(
+            host.remote_sync_prompt,
+            host.remote_busy,
+            host.on_pull_with_strategy,
+            host.on_pull_and_push,
+            host.on_dismiss_remote_sync_prompt,
+        ))
         .child(worktree_sheet(
             host.worktree_menu,
             host.worktrees,
@@ -314,7 +368,7 @@ pub fn git(host: GitHost) -> impl IntoElement {
         ))
 }
 
-fn git_overview(host: GitHost) -> impl IntoElement {
+fn git_overview(host: GitHost, pull_strategy_menu: Signal<bool>) -> impl IntoElement {
     let history = host.show_history;
     let query = signal(String::new());
     let branch = host.branch;
@@ -457,13 +511,9 @@ fn git_overview(host: GitHost) -> impl IntoElement {
                     busy,
                     host.on_fetch.clone(),
                 ))
-                .child(remote_button(
-                    GitRemoteActivity::Pull,
-                    icon!("download"),
-                    copy::text("Pull", "拉取", "拉取"),
-                    busy,
-                    host.on_pull.clone(),
-                ))
+                .child(pull_control(busy, host.on_pull.clone(), move || {
+                    pull_strategy_menu.set(true);
+                }))
                 .child(remote_button(
                     GitRemoteActivity::Push,
                     icon!("upload"),
@@ -626,10 +676,6 @@ fn git_overview(host: GitHost) -> impl IntoElement {
                 view()
                     .flex_1()
                     .min_h(px(0.0))
-                    .child(crate::screens::forge::branch_forge_card(
-                        change_host.branch_forge_card,
-                        change_host.on_branch_forge_action.clone(),
-                    ))
                     .child(change_list(change_host.clone()))
                     .child(commit_bar(change_host.clone()))
             }),
@@ -672,6 +718,74 @@ fn remote_button(
                     .size(px(theme::ICON_MD))
                     .text_color(theme::text_secondary)
             }),
+        )
+}
+
+/// Split Pull button matching Desktop: tapping the primary icon runs a
+/// fast-forward pull, while tapping the adjacent chevron opens the Rebase /
+/// Merge / Fast-forward strategy sheet.
+fn pull_control(
+    busy: Signal<Option<GitRemoteActivity>>,
+    on_pull: Rc<dyn Fn()>,
+    on_open_strategies: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let active = move || busy.get() == Some(GitRemoteActivity::Pull);
+    let any_busy = move || busy.with(Option::is_some);
+    let spinner_id = GitRemoteActivity::Pull.spinner_test_id();
+    view()
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .child(
+            button()
+                .accessibility_label(copy::text("Pull", "拉取", "拉取"))
+                .on_press(move || on_pull())
+                .busy(active)
+                .disabled(any_busy)
+                .w(px(theme::COMPACT_CONTROL - 2.0))
+                .h(px(theme::COMPACT_CONTROL))
+                .flex_shrink_0()
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .hit_slop(px(4.0))
+                .active(|style| style.bg(theme::row_pressed_bg()))
+                .style_when(move || any_busy() && !active(), |style| style.opacity(0.4))
+                .child(
+                    when(active, move || {
+                        crate::ui::activity::spinner(theme::ICON_MD, theme::text_secondary)
+                            .test_id(spinner_id)
+                    })
+                    .otherwise(move || {
+                        svg(icon!("download"))
+                            .size(px(theme::ICON_MD))
+                            .text_color(theme::text_secondary)
+                    }),
+                ),
+        )
+        .child(
+            button()
+                .test_id("git-pull-strategy-trigger")
+                .accessibility_label(copy::text("Pull strategy", "拉取策略", "拉取策略"))
+                .on_press(move || {
+                    crate::motion::tick();
+                    on_open_strategies();
+                })
+                .disabled(any_busy)
+                .w(px(18.0))
+                .h(px(theme::COMPACT_CONTROL))
+                .flex_shrink_0()
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .hit_slop(px(4.0))
+                .active(|style| style.bg(theme::row_pressed_bg()))
+                .style_when(any_busy, |style| style.opacity(0.4))
+                .child(
+                    svg(icon!("chevron-down"))
+                        .size(px(12.0))
+                        .text_color(theme::text_muted),
+                ),
         )
 }
 
@@ -1482,6 +1596,443 @@ fn branch_sheet(
     )
 }
 
+fn pull_strategy_sheet(
+    open: Signal<bool>,
+    busy: Signal<Option<GitRemoteActivity>>,
+    on_pull_with_strategy: Rc<dyn Fn(GitPullStrategyKind)>,
+) -> impl IntoElement {
+    use crate::ui::sheet::{bottom_sheet, sheet_body, sheet_card, sheet_header};
+    let row = |test_id: &'static str,
+               glyph: ImageSrc,
+               title: &'static str,
+               detail: &'static str,
+               strategy: GitPullStrategyKind,
+               divider: bool,
+               on_pull: Rc<dyn Fn(GitPullStrategyKind)>| {
+        let btn = button()
+            .test_id(test_id)
+            .w_full()
+            .min_h(px(theme::ROW_HEIGHT))
+            .px(px(surface::ROW_INSET))
+            .py(px(theme::SPACING_SM))
+            .flex_row()
+            .items_center()
+            .gap(px(theme::SPACING_MD))
+            .disabled(move || busy.with(Option::is_some))
+            .active(|style| style.bg(theme::row_pressed_bg()))
+            .on_press(move || {
+                open.set(false);
+                on_pull(strategy);
+            })
+            .child(surface::tile(glyph))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        text(title)
+                            .truncate()
+                            .text_size(px(theme::font_detail()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::foreground),
+                    )
+                    .child(
+                        text(detail)
+                            .text_size(px(theme::font_micro()))
+                            .line_height(theme::line_height_for(theme::font_micro()))
+                            .text_color(theme::text_muted),
+                    ),
+            );
+        if divider {
+            btn.border_b_1().border_b_color(theme::hairline)
+        } else {
+            btn
+        }
+    };
+    bottom_sheet(
+        move || open.get(),
+        move || open.set(false),
+        view()
+            .w_full()
+            .max_h(move || px(window().height.0 * 0.75))
+            .min_h(px(0.0))
+            .child(sheet_header(
+                copy::text("Pull strategy", "拉取策略", "拉取策略"),
+                move || open.set(false),
+            ))
+            .child(
+                scroll().flex_shrink(1.0).min_h(px(0.0)).child(
+                    sheet_body().child(
+                        sheet_card()
+                            .child(row(
+                                "git-pull-strategy-ff",
+                                icon!("download"),
+                                copy::text(
+                                    "Pull (Fast-forward only)",
+                                    "拉取（仅快进）",
+                                    "拉取（僅快進）",
+                                ),
+                                copy::text(
+                                    "Update only when the branch can fast-forward cleanly; prompt if diverged.",
+                                    "仅在可快进时更新，分支分叉时会提示选择整合方式。",
+                                    "僅在可快進時更新，分支分岔時會提示選擇整合方式。",
+                                ),
+                                GitPullStrategyKind::FastForwardOnly,
+                                true,
+                                on_pull_with_strategy.clone(),
+                            ))
+                            .child(row(
+                                "git-pull-strategy-rebase",
+                                icon!("workflow"),
+                                copy::text(
+                                    "Pull with Rebase",
+                                    "变基拉取 (Rebase)",
+                                    "變基拉取 (Rebase)",
+                                ),
+                                copy::text(
+                                    "Replays local commits on top of upstream for linear history (autostashes uncommitted changes).",
+                                    "将本地提交重放到远端最新提交之上，保持历史线性（未提交改动会自动暂存并在完成后恢复）。",
+                                    "將本地提交重放到遠端最新提交之上，保持歷史線性（未提交改動會自動暫存並在完成後恢復）。",
+                                ),
+                                GitPullStrategyKind::Rebase,
+                                true,
+                                on_pull_with_strategy.clone(),
+                            ))
+                            .child(row(
+                                "git-pull-strategy-merge",
+                                icon!("git-branch"),
+                                copy::text(
+                                    "Pull with Merge",
+                                    "合并拉取 (Merge)",
+                                    "合併拉取 (Merge)",
+                                ),
+                                copy::text(
+                                    "Keeps both branch histories intact and creates a merge commit.",
+                                    "保留双方分支历史，自动创建一个合并提交。",
+                                    "保留雙方分支歷史，自動建立一個合併提交。",
+                                ),
+                                GitPullStrategyKind::Merge,
+                                false,
+                                on_pull_with_strategy,
+                            )),
+                    ),
+                ),
+            ),
+    )
+}
+
+fn format_remote_sync_prompt_summary(prompt: &GitRemoteSyncPrompt) -> String {
+    let branch_pair = match (&prompt.branch, &prompt.upstream) {
+        (Some(branch), Some(upstream)) => Some((branch.as_str(), upstream.as_str())),
+        _ => None,
+    };
+    match prompt.kind {
+        GitRemoteSyncPromptKind::DivergedPull => {
+            let counts = match (prompt.ahead, prompt.behind) {
+                (Some(ahead), Some(behind)) if ahead > 0 || behind > 0 => Some((ahead, behind)),
+                _ => None,
+            };
+            match (branch_pair, counts) {
+                (Some((branch, upstream)), Some((ahead, behind))) => copy::fill(
+                    "Local branch {branch} and {upstream} have diverged ({ahead} ahead, {behind} behind) and cannot fast-forward. Choose how to integrate:",
+                    "本地分支 {branch} 与远端 {upstream} 已分叉（本地领先 {ahead} 个提交，落后 {behind} 个提交），无法直接快进拉取。请选择整合方式：",
+                    "本地分支 {branch} 與遠端 {upstream} 已分岔（本地領先 {ahead} 個提交，落後 {behind} 個提交），無法直接快進拉取。請選擇整合方式：",
+                    &[
+                        ("branch", branch.to_owned()),
+                        ("upstream", upstream.to_owned()),
+                        ("ahead", ahead.to_string()),
+                        ("behind", behind.to_string()),
+                    ],
+                ),
+                (Some((branch, upstream)), None) => copy::fill(
+                    "Local branch {branch} and {upstream} have diverged and cannot fast-forward. Choose how to integrate:",
+                    "本地分支 {branch} 与远端 {upstream} 已分叉，无法直接快进拉取。请选择整合方式：",
+                    "本地分支 {branch} 與遠端 {upstream} 已分岔，無法直接快進拉取。請選擇整合方式：",
+                    &[
+                        ("branch", branch.to_owned()),
+                        ("upstream", upstream.to_owned()),
+                    ],
+                ),
+                (None, Some((ahead, behind))) => copy::fill(
+                    "Your branch and its upstream have diverged ({ahead} ahead, {behind} behind) and cannot fast-forward. Choose how to integrate:",
+                    "当前分支与远端上游分支已分叉（本地领先 {ahead} 个提交，落后 {behind} 个提交），无法直接快进拉取。请选择整合方式：",
+                    "目前分支與遠端上游分支已分岔（本地領先 {ahead} 個提交，落後 {behind} 個提交），無法直接快進拉取。請選擇整合方式：",
+                    &[("ahead", ahead.to_string()), ("behind", behind.to_string())],
+                ),
+                (None, None) => copy::text(
+                    "Your branch and its upstream have diverged and cannot fast-forward. Choose how to integrate:",
+                    "本地分支与远端上游分支已分叉，无法直接快进拉取。请选择整合方式：",
+                    "本地分支與遠端上游分支已分岔，無法直接快進拉取。請選擇整合方式：",
+                )
+                .to_owned(),
+            }
+        }
+        GitRemoteSyncPromptKind::PushRejected => {
+            let counts = match (prompt.ahead, prompt.behind) {
+                (Some(ahead), Some(behind)) if behind > 0 => Some((ahead, behind)),
+                _ => None,
+            };
+            match (branch_pair, counts) {
+                (Some((branch, upstream)), Some((ahead, behind))) => copy::fill(
+                    "Remote {upstream} has newer commits for {branch} ({ahead} ahead, {behind} behind), so push was rejected. Choose how to pull and push:",
+                    "远端 {upstream} 包含本地分支 {branch} 尚未拉取的新提交（本地领先 {ahead} 个提交，落后 {behind} 个提交），无法直接推送。请选择整合方式后继续推送：",
+                    "遠端 {upstream} 包含本地分支 {branch} 尚未拉取的新提交（本地領先 {ahead} 個提交，落後 {behind} 個提交），無法直接推送。請選擇整合方式後繼續推送：",
+                    &[
+                        ("branch", branch.to_owned()),
+                        ("upstream", upstream.to_owned()),
+                        ("ahead", ahead.to_string()),
+                        ("behind", behind.to_string()),
+                    ],
+                ),
+                (Some((branch, upstream)), None) => copy::fill(
+                    "Remote {upstream} has newer commits not yet fetched for {branch}, so push was rejected. Choose how to pull and push:",
+                    "远端 {upstream} 已有本地尚未拉取的新提交，分支 {branch} 无法直接推送。请选择整合方式后继续推送：",
+                    "遠端 {upstream} 已有本地尚未拉取的新提交，分支 {branch} 無法直接推送。請選擇整合方式後繼續推送：",
+                    &[
+                        ("branch", branch.to_owned()),
+                        ("upstream", upstream.to_owned()),
+                    ],
+                ),
+                (None, Some((ahead, behind))) => copy::fill(
+                    "Your upstream branch has newer commits ({ahead} ahead, {behind} behind), so push was rejected. Choose how to pull and push:",
+                    "远端上游分支包含尚未拉取的新提交（本地领先 {ahead} 个提交，落后 {behind} 个提交），无法直接推送。请选择整合方式后继续推送：",
+                    "遠端上游分支包含尚未拉取的新提交（本地領先 {ahead} 個提交，落後 {behind} 個提交），無法直接推送。請選擇整合方式後繼續推送：",
+                    &[("ahead", ahead.to_string()), ("behind", behind.to_string())],
+                ),
+                (None, None) => copy::text(
+                    "The remote repository has newer commits that are not present locally, so push was rejected. Choose how to pull and push:",
+                    "远端仓库包含本地尚未拉取的新提交，无法直接推送。请选择整合方式后继续推送：",
+                    "遠端儲存庫包含本地尚未拉取的新提交，無法直接推送。請選擇整合方式後繼續推送：",
+                )
+                .to_owned(),
+            }
+        }
+    }
+}
+
+fn remote_sync_prompt_sheet(
+    prompt: Signal<Option<GitRemoteSyncPrompt>>,
+    busy: Signal<Option<GitRemoteActivity>>,
+    on_pull_with_strategy: Rc<dyn Fn(GitPullStrategyKind)>,
+    on_pull_and_push: Rc<dyn Fn(GitPullStrategyKind)>,
+    on_dismiss: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    use crate::ui::sheet::{bottom_sheet, sheet_body, sheet_card, sheet_header};
+    let on_close_sheet = on_dismiss.clone();
+    let on_close_header = on_dismiss.clone();
+    bottom_sheet(
+        move || prompt.with(Option::is_some),
+        move || on_close_sheet(),
+        view()
+            .w_full()
+            .max_h(move || px(window().height.0 * 0.8))
+            .min_h(px(0.0))
+            .child(sheet_header(
+                move || {
+                    match prompt.with(|p| p.as_ref().map(|p| p.kind)) {
+                        Some(GitRemoteSyncPromptKind::PushRejected) => copy::text(
+                            "Remote has newer commits",
+                            "远端已有新提交",
+                            "遠端已有新提交",
+                        ),
+                        _ => copy::text(
+                            "Branch has diverged",
+                            "本地与远端分支已分叉",
+                            "本地與遠端分支已分岔",
+                        ),
+                    }
+                },
+                move || on_close_header(),
+            ))
+            .child(scroll().flex_shrink(1.0).min_h(px(0.0)).child(dynamic({
+                let on_pull_with_strategy = on_pull_with_strategy.clone();
+                let on_pull_and_push = on_pull_and_push.clone();
+                let on_dismiss = on_dismiss.clone();
+                move || {
+                    let Some(snapshot) = prompt.get() else {
+                        return view().into_element();
+                    };
+                    let summary = format_remote_sync_prompt_summary(&snapshot);
+                    let is_push = snapshot.kind == GitRemoteSyncPromptKind::PushRejected;
+                    let (rebase_title, rebase_desc, merge_title, merge_desc, rebase_btn, merge_btn) =
+                        if is_push {
+                            (
+                                copy::text(
+                                    "Rebase and push (Recommended)",
+                                    "变基拉取并推送 (Rebase，推荐)",
+                                    "變基拉取並推送 (Rebase，推薦)",
+                                ),
+                                copy::text(
+                                    "Fetches upstream, replays local commits on top (autostashing uncommitted changes), then pushes if there are no conflicts.",
+                                    "先拉取远端更新并将本地提交重放到最新提交之上（未提交改动会自动暂存并在完成后恢复），无冲突后自动推送。",
+                                    "先拉取遠端更新並將本地提交重放到最新提交之上（未提交改動會自動暫存並在完成後恢復），無衝突後自動推送。",
+                                ),
+                                copy::text(
+                                    "Merge and push",
+                                    "合并拉取并推送 (Merge)",
+                                    "合併拉取並推送 (Merge)",
+                                ),
+                                copy::text(
+                                    "Fetches upstream, creates a merge commit to combine histories, then pushes if there are no conflicts.",
+                                    "先拉取远端更新并创建合并提交以整合双方历史，无冲突后自动推送。",
+                                    "先拉取遠端更新並建立合併提交以整合雙方歷史，無衝突後自動推送。",
+                                ),
+                                copy::text("Rebase and push", "变基拉取并推送", "變基拉取並推送"),
+                                copy::text("Merge and push", "合并拉取并推送", "合併拉取並推送"),
+                            )
+                        } else {
+                            (
+                                copy::text(
+                                    "Pull with Rebase (Recommended)",
+                                    "变基拉取 (Rebase，推荐)",
+                                    "變基拉取 (Rebase，推薦)",
+                                ),
+                                copy::text(
+                                    "Replays local commits on top of upstream for linear history (autostashes uncommitted changes).",
+                                    "将本地提交重放到远端最新提交之上，保持历史线性（未提交改动会自动暂存并在完成后恢复）。",
+                                    "將本地提交重放到遠端最新提交之上，保持歷史線性（未提交改動會自動暫存並在完成後恢復）。",
+                                ),
+                                copy::text(
+                                    "Pull with Merge",
+                                    "合并拉取 (Merge)",
+                                    "合併拉取 (Merge)",
+                                ),
+                                copy::text(
+                                    "Keeps both branch histories intact and creates a merge commit.",
+                                    "保留双方分支历史，自动创建一个合并提交。",
+                                    "保留雙方分支歷史，自動建立一個合併提交。",
+                                ),
+                                copy::text(
+                                    "Pull with Rebase",
+                                    "变基拉取 (Rebase)",
+                                    "變基拉取 (Rebase)",
+                                ),
+                                copy::text(
+                                    "Pull with Merge",
+                                    "合并拉取 (Merge)",
+                                    "合併拉取 (Merge)",
+                                ),
+                            )
+                        };
+                    let on_rebase = {
+                        let on_dismiss = on_dismiss.clone();
+                        let on_pull = on_pull_with_strategy.clone();
+                        let on_push = on_pull_and_push.clone();
+                        move || {
+                            on_dismiss();
+                            if is_push {
+                                on_push(GitPullStrategyKind::Rebase);
+                            } else {
+                                on_pull(GitPullStrategyKind::Rebase);
+                            }
+                        }
+                    };
+                    let on_merge = {
+                        let on_dismiss = on_dismiss.clone();
+                        let on_pull = on_pull_with_strategy.clone();
+                        let on_push = on_pull_and_push.clone();
+                        move || {
+                            on_dismiss();
+                            if is_push {
+                                on_push(GitPullStrategyKind::Merge);
+                            } else {
+                                on_pull(GitPullStrategyKind::Merge);
+                            }
+                        }
+                    };
+                    let on_cancel = on_dismiss.clone();
+                    sheet_body()
+                        .test_id("git-remote-sync-prompt-sheet")
+                        .gap(px(theme::SPACING_MD))
+                        .child(
+                            text(summary)
+                                .text_size(px(theme::font_detail()))
+                                .line_height(theme::line_height_for(theme::font_detail()))
+                                .text_color(theme::foreground),
+                        )
+                        .child(
+                            sheet_card()
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .px(px(surface::ROW_INSET))
+                                        .py(px(theme::SPACING_MD))
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .border_b_1()
+                                        .border_b_color(theme::hairline)
+                                        .child(
+                                            text(rebase_title)
+                                                .text_size(px(theme::font_caption()))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::foreground),
+                                        )
+                                        .child(
+                                            text(rebase_desc)
+                                                .text_size(px(theme::font_micro()))
+                                                .line_height(theme::line_height_for(
+                                                    theme::font_micro(),
+                                                ))
+                                                .text_color(theme::text_muted),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .px(px(surface::ROW_INSET))
+                                        .py(px(theme::SPACING_MD))
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            text(merge_title)
+                                                .text_size(px(theme::font_caption()))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::foreground),
+                                        )
+                                        .child(
+                                            text(merge_desc)
+                                                .text_size(px(theme::font_micro()))
+                                                .line_height(theme::line_height_for(
+                                                    theme::font_micro(),
+                                                ))
+                                                .text_color(theme::text_muted),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .gap(px(theme::SPACING_SM))
+                                .child(
+                                    action::solid(rebase_btn, on_rebase)
+                                        .test_id("git-sync-prompt-rebase")
+                                        .w_full()
+                                        .disabled(move || busy.with(Option::is_some)),
+                                )
+                                .child(
+                                    action::tonal(merge_btn, on_merge)
+                                        .test_id("git-sync-prompt-merge")
+                                        .w_full()
+                                        .disabled(move || busy.with(Option::is_some)),
+                                )
+                                .child(
+                                    action::link(
+                                        copy::text("Cancel", "取消", "取消"),
+                                        move || on_cancel(),
+                                    )
+                                    .test_id("git-sync-prompt-cancel")
+                                    .w_full(),
+                                ),
+                        )
+                        .into_element()
+                }
+            }))),
+    )
+}
+
 /// The history list.
 fn history_list(
     history: Signal<Vec<CommitRow>>,
@@ -1779,6 +2330,8 @@ fn status_color(status: &str) -> Hsla {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn rollback_undo_icon_inherits_current_color() {
         let svg = include_str!("../../assets/icons/undo.svg");
@@ -1790,5 +2343,36 @@ mod tests {
             !svg.contains("stroke=\"#"),
             "undo.svg must not hardcode a hex stroke color: {svg}"
         );
+    }
+
+    #[test]
+    fn remote_sync_prompt_summary_formats_diverged_pull_and_push_rejected() {
+        let prev = copy::preference();
+        copy::set_preference(copy::LanguagePreference::SimplifiedChinese);
+
+        let diverged = format_remote_sync_prompt_summary(&GitRemoteSyncPrompt {
+            kind: GitRemoteSyncPromptKind::DivergedPull,
+            branch: Some("main".to_owned()),
+            upstream: Some("origin/main".to_owned()),
+            ahead: Some(2),
+            behind: Some(3),
+        });
+        assert!(diverged.contains("main"));
+        assert!(diverged.contains("origin/main"));
+        assert!(diverged.contains("2"));
+        assert!(diverged.contains("3"));
+
+        let push_rejected = format_remote_sync_prompt_summary(&GitRemoteSyncPrompt {
+            kind: GitRemoteSyncPromptKind::PushRejected,
+            branch: Some("main".to_owned()),
+            upstream: Some("origin/main".to_owned()),
+            ahead: Some(1),
+            behind: Some(0),
+        });
+        assert!(push_rejected.contains("origin/main"));
+        assert!(push_rejected.contains("main"));
+        assert!(push_rejected.contains("无法直接推送"));
+
+        copy::set_preference(prev);
     }
 }

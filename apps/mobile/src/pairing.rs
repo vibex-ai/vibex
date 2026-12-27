@@ -2085,6 +2085,26 @@ pub(crate) fn error_text(error: &BackendError) -> SharedString {
             "中继因触及其限制而拒绝了连接，请稍后再试。",
             "中繼因觸及其限制而拒絕了連線，請稍後再試。",
         ),
+        "git_pull_rebase_conflicts" => copy::text(
+            "Pull with rebase stopped with conflicts. Resolve conflicts, then continue or abort the rebase.",
+            "变基拉取遇到冲突，请解决冲突后继续或中止变基。",
+            "變基拉取遇到衝突，請解決衝突後繼續或中止變基。",
+        ),
+        "git_pull_merge_conflicts" => copy::text(
+            "Pull with merge stopped with conflicts. Resolve conflicts, then commit or abort the merge.",
+            "合并拉取遇到冲突，请解决冲突后提交或中止合并。",
+            "合併拉取遇到衝突，請解決衝突後提交或中止合併。",
+        ),
+        "git_pull_diverged" => copy::text(
+            "Local and remote branches have diverged and cannot fast-forward.",
+            "本地与远端分支已分叉，无法直接快进拉取。",
+            "本地與遠端分支已分岔，無法直接快進拉取。",
+        ),
+        "git_push_rejected_non_fast_forward" => copy::text(
+            "Remote has newer commits. Pull with rebase or merge before pushing.",
+            "远端已有新提交，请先变基拉取或合并拉取后再推送。",
+            "遠端已有新提交，請先變基拉取或合併拉取後再推送。",
+        ),
         _ if error.kind == vibex_backend::BackendErrorKind::Offline => copy::text(
             "The runtime could not be reached.",
             "无法连接到运行时。",

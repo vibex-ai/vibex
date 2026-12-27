@@ -1713,6 +1713,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         git_amend,
         git_push_after,
         git_remote_busy,
+        git_remote_sync_prompt: signal(None),
         git_branches,
         git_branch_menu,
         on_open_git_branches: Rc::new(move || git_branch_menu.set(true)),
@@ -1737,6 +1738,13 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         on_prime_git: Rc::new(|| {}),
         on_git_push: Rc::new(move || git_remote_busy.set(Some(GitRemoteActivity::Push))),
         on_git_pull: Rc::new(move || git_remote_busy.set(Some(GitRemoteActivity::Pull))),
+        on_git_pull_with_strategy: Rc::new(move |_| {
+            git_remote_busy.set(Some(GitRemoteActivity::Pull));
+        }),
+        on_git_pull_and_push: Rc::new(move |_| {
+            git_remote_busy.set(Some(GitRemoteActivity::Push));
+        }),
+        on_dismiss_git_remote_sync_prompt: Rc::new(|| {}),
         on_git_fetch: Rc::new(move || git_remote_busy.set(Some(GitRemoteActivity::Fetch))),
         git_history,
         git_show_history,
