@@ -937,7 +937,7 @@ function validateCurrentReleaseDocs() {
 
 function validateDependencyAndSupplyChain() {
   const metadata = JSON.parse(
-    execFileSync("cargo", ["metadata", "--locked", "--format-version", "1"], {
+    execFileSync("cargo", ["metadata", "--locked", "--no-deps", "--format-version", "1"], {
       cwd: ROOT,
       encoding: "utf8",
       maxBuffer: 128 * 1024 * 1024,

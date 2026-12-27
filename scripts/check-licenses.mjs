@@ -52,7 +52,7 @@ function sha256(content) {
   return createHash("sha256").update(content).digest("hex");
 }
 
-const CARGO_METADATA_TIMEOUT_MS = 60_000;
+const CARGO_METADATA_TIMEOUT_MS = 300_000;
 let atomicWriteSeq = 0;
 
 export function writeFileAtomic(targetPath, content) {
