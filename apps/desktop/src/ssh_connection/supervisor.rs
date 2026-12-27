@@ -392,10 +392,14 @@ pub fn ensure_started(
         if !homes_equal(&current.home, &config.runtime_home)
             && current.running
             && current.pid.is_some()
+            && current.port == config.remote_port
         {
             // The host is still running a managed runtime for the previous data
-            // directory. Stop it while `runtime.env` still names that directory
-            // so it releases the port and `runtime.pid` cleanly.
+            // directory on our target port. Stop it while `runtime.env` still
+            // names that directory so it releases `config.remote_port` and
+            // `runtime.pid` cleanly. Unrelated standalone servers on other
+            // ports (e.g. a server this profile previously attached to) are
+            // left untouched.
             ensure_stopped(command, config)?;
         }
     }
@@ -1048,6 +1052,64 @@ mod tests {
                 "start:/home/dev/.vibex/desktop-stable",
             ],
             "the previous home must be stopped before env rewrite and new start: {log}"
+        );
+    }
+
+    /// Switching away from a previously attached standalone server on another
+    /// home and port must not stop that unrelated server: `runtime.env` still
+    /// names the attached directory until `start` rewrites it, so only a
+    /// process occupying `config.remote_port` should be stopped.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_started_does_not_stop_unrelated_server_on_another_home_and_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let active_home = dir.path().join("active-home");
+        let events = dir.path().join("events");
+        std::fs::write(&active_home, "/home/dev/.vibex/desktop-preview").unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            &format!(
+                "script=$(cat)\n\
+                 case \"$script\" in\n\
+                   *'\"$binary\" stop'*)\n\
+                     echo 'stop' >> {events}\n\
+                     echo 'stopped=true' ;;\n\
+                   *env=ok*)\n\
+                     echo 'env' >> {events}\n\
+                     echo 'env=ok' ;;\n\
+                   *launch=already_running*)\n\
+                     echo '/home/dev/.local/share/vibex/server/home' > {active_home}\n\
+                     echo 'start' >> {events}\n\
+                     echo 'launch=started pid=88' ;;\n\
+                   *'status --json'*)\n\
+                     cur=$(cat {active_home})\n\
+                     if [ \"$cur\" = '/home/dev/.vibex/desktop-preview' ]; then\n\
+                       echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":55,\"port\":9001,\"version\":\"0.2.0\",\"home\":\"/home/dev/.vibex/desktop-preview\",\"health\":\"ok\"}}'\n\
+                     else\n\
+                       echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":88,\"port\":8765,\"version\":\"0.2.0\",\"home\":\"/home/dev/.local/share/vibex/server/home\",\"health\":\"ok\"}}'\n\
+                     fi ;;\n\
+                   *) echo 'ok' ;;\n\
+                 esac",
+                active_home = active_home.display(),
+                events = events.display(),
+            ),
+        );
+        let command = SshCommand::new(&ssh);
+        let launch = LaunchConfig::new(
+            "/home/dev",
+            "/home/dev/.local/share/vibex/server",
+            &["/home/dev".to_string()],
+            8765,
+        )
+        .unwrap();
+        let status = ensure_started(&command, &launch).unwrap();
+        assert!(status.is_healthy_for(8765, "/home/dev/.local/share/vibex/server/home"));
+        let log = std::fs::read_to_string(&events).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["env", "start"],
+            "unrelated standalone server on another home/port must not be stopped: {log}"
         );
     }
 

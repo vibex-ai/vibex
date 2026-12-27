@@ -220,6 +220,10 @@ pub struct RuntimeDetailSnapshot {
     pub auto_connect: bool,
     pub can_reconnect: bool,
     pub can_disconnect: bool,
+    pub is_connecting: bool,
+    pub reconnect_progress: Option<String>,
+    pub data_dir_summary: Option<String>,
+    pub home_conflict_notice: Option<String>,
     pub state_label: String,
     pub state_tone: RuntimeTone,
     pub type_label: String,
@@ -1282,6 +1286,22 @@ fn render_detail_stage(
         .pb(px(12.0))
         .gap(px(10.0));
 
+    // In-flight reconnect / provisioning step banner
+    if let Some(progress) = detail
+        .reconnect_progress
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        body = body.child(tonal_banner(
+            icons::refresh(),
+            theme.primary,
+            progress.to_string(),
+            None,
+            theme,
+            None,
+        ));
+    }
+
     // Summary tonal card
     let mut summary = tonal_card(theme).p(px(12.0)).gap(px(8.0));
     summary = summary.child(detail_kv_row(
@@ -1292,6 +1312,18 @@ fn render_detail_stage(
     ));
     if let Some((k, v)) = detail.endpoint_label.as_ref() {
         summary = summary.child(detail_kv_row(k, v.clone(), theme.fg, theme));
+    }
+    if let Some(data_dir) = detail
+        .data_dir_summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        summary = summary.child(detail_kv_row(
+            locale.tr("Data dir", "数据目录", "資料目錄"),
+            data_dir.to_string(),
+            theme.fg_secondary,
+            theme,
+        ));
     }
     if let Some(sessions) = detail
         .session_summary
@@ -1353,8 +1385,21 @@ fn render_detail_stage(
     }
     body = body.child(summary);
 
-    // Last connection error banner
-    if let Some(err) = detail
+    // Remote home-in-use guidance banner (warning) or last connection error banner (danger)
+    if let Some(conflict_notice) = detail
+        .home_conflict_notice
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        body = body.child(tonal_banner(
+            icons::alert_triangle(),
+            theme.warning,
+            conflict_notice.to_string(),
+            None,
+            theme,
+            None,
+        ));
+    } else if let Some(err) = detail
         .last_error
         .as_deref()
         .filter(|s| !s.trim().is_empty())
@@ -1469,8 +1514,15 @@ fn render_detail_stage(
                 if detail.can_reconnect {
                     let rid_re = detail.runtime_id.clone();
                     let b_re = bridge.clone();
+                    let choose_mode = detail.home_conflict_notice.is_some()
+                        && detail.home_conflict_policy == Some(RuntimeHomeConflictPolicyKind::Ask);
+                    let label = if choose_mode {
+                        locale.tr("Choose connection mode", "选择连接方式", "選擇連線方式")
+                    } else {
+                        locale.tr("Reconnect", "重新连接", "重新連線")
+                    };
                     row = row.child(secondary_btn(
-                        locale.tr("Reconnect", "重新连接", "重新連線"),
+                        label,
                         Some(icons::refresh()),
                         false,
                         true,
@@ -1484,9 +1536,20 @@ fn render_detail_stage(
                 if detail.can_disconnect {
                     let rid_disc = detail.runtime_id.clone();
                     let b_disc = bridge.clone();
+                    let (label, icon) = if detail.is_connecting {
+                        (
+                            locale.tr("Cancel connection", "取消连接", "取消連線"),
+                            icons::x_mark(),
+                        )
+                    } else {
+                        (
+                            locale.tr("Disconnect", "断开连接", "中斷連線"),
+                            icons::power(),
+                        )
+                    };
                     row = row.child(secondary_btn(
-                        locale.tr("Disconnect", "断开连接", "中斷連線"),
-                        Some(icons::power()),
+                        label,
+                        Some(icon),
                         false,
                         true,
                         28.0,
@@ -2368,6 +2431,9 @@ mod tests {
                 ),
                 ("Reconnect", "重新连接", "重新連線"),
                 ("Disconnect", "断开连接", "中斷連線"),
+                ("Cancel connection", "取消连接", "取消連線"),
+                ("Choose connection mode", "选择连接方式", "選擇連線方式"),
+                ("Data dir", "数据目录", "資料目錄"),
                 (
                     "Remote home in use · click to choose",
                     "远端目录使用中 · 点击选择",

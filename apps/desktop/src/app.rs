@@ -541,6 +541,7 @@ struct SshDataDirReconnectState {
     restore_single_scope: bool,
     restore_selected_tab: bool,
     last_error: Option<String>,
+    pending_home_conflict: Option<(Option<RemoteHomeInspection>, bool)>,
 }
 
 /// Why a remote runtime is being connected: the first frame of a session, or
@@ -29858,6 +29859,7 @@ impl VibexWorkbench {
                     restore_single_scope,
                     restore_selected_tab,
                     last_error: None,
+                    pending_home_conflict: None,
                 },
             ));
         }
@@ -29916,6 +29918,7 @@ impl VibexWorkbench {
                     .cloned()
                     .map(|mut existing| {
                         existing.last_error = None;
+                        existing.pending_home_conflict = None;
                         existing
                     })
                     .unwrap_or(SshDataDirReconnectState {
@@ -29924,6 +29927,7 @@ impl VibexWorkbench {
                         restore_single_scope: false,
                         restore_selected_tab: false,
                         last_error: None,
+                        pending_home_conflict: None,
                     })
             });
             self.ssh_data_dir_reconnects
@@ -30060,14 +30064,101 @@ impl VibexWorkbench {
     }
 
     fn pending_ssh_profile_home_locked(&self, profile_id: &str) -> bool {
-        self.ssh_provisioning_snapshot.as_ref().is_some_and(|snap| {
-            snap.profile_id == profile_id
-                && snap.status == ProvisioningStatus::Failed
-                && snap
-                    .failure
-                    .as_ref()
-                    .is_some_and(|failure| failure.code == "ssh_runtime_home_locked")
-        })
+        self.ssh_data_dir_reconnects
+            .get(profile_id)
+            .is_some_and(|state| state.pending_home_conflict.is_some())
+            || self.ssh_provisioning_snapshot.as_ref().is_some_and(|snap| {
+                snap.profile_id == profile_id
+                    && snap.status == ProvisioningStatus::Failed
+                    && snap
+                        .failure
+                        .as_ref()
+                        .is_some_and(|failure| failure.code == "ssh_runtime_home_locked")
+            })
+    }
+
+    fn pending_ssh_profile_progress_label(&self, profile_id: &str) -> Option<String> {
+        if !self.is_ssh_profile_provisioning(profile_id) {
+            return None;
+        }
+        if let Some(snap) = self
+            .ssh_provisioning_snapshot
+            .as_ref()
+            .filter(|snap| snap.profile_id == profile_id && !snap.status.is_terminal())
+        {
+            let step_index = snap.step.index() + 1;
+            let total_steps = ProvisioningStep::ALL.len();
+            let step_label = FoundationSettings::connection_step_label(snap.step);
+            if let Some(detail) = snap
+                .detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|detail| !detail.is_empty())
+            {
+                return Some(format!(
+                    "{step_label} ({step_index}/{total_steps}) · {detail}"
+                ));
+            }
+            return Some(format!("{step_label} ({step_index}/{total_steps})"));
+        }
+        Some(
+            locale::text(
+                "Waiting to reconnect…",
+                "正在等待重新连接…",
+                "正在等待重新連線…",
+            )
+            .to_string(),
+        )
+    }
+
+    fn pending_ssh_profile_home_conflict_notice(&self, profile: &SshConnectionProfile) -> String {
+        if profile.home_conflict_policy == RemoteHomeConflictPolicy::Ask {
+            locale::text(
+                "This data directory is in use by another Vibex instance on the remote host. Choose a connection mode below, or edit SSH settings to pick another directory.",
+                "所选数据目录正被远端主机上的另一个 Vibex 实例占用。点击下方“选择连接方式”可附着或接管，也可编辑 SSH 连接改选其他目录。",
+                "所選資料目錄正被遠端主機上的另一個 Vibex 執行個體佔用。點擊下方「選擇連線方式」可附著或接管，也可編輯 SSH 連線改選其他目錄。",
+            )
+            .to_string()
+        } else {
+            locale::text(
+                "This data directory is in use on the remote host. Click Reconnect to apply the selected connection mode.",
+                "所选数据目录正被远端主机上的另一个 Vibex 实例占用，点击“重新连接”即可按当前策略连接。",
+                "所選資料目錄正被遠端主機上的另一個 Vibex 執行個體佔用，點擊「重新連線」即可依目前原則連線。",
+            )
+            .to_string()
+        }
+    }
+
+    /// Reopens the cached SSH home-in-use choice dialog immediately when the
+    /// operator clicks a conflicted pending SSH instance without re-running
+    /// the full SSH provisioning probe.
+    fn try_open_pending_ssh_home_conflict(
+        &mut self,
+        profile_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(profile) = self.ssh_profile_by_id(profile_id) else {
+            return false;
+        };
+        if profile.home_conflict_policy != RemoteHomeConflictPolicy::Ask {
+            return false;
+        }
+        let Some((inspection, upgrade_required)) = self
+            .ssh_data_dir_reconnects
+            .get(profile_id)
+            .and_then(|state| state.pending_home_conflict.clone())
+        else {
+            return false;
+        };
+        self.close_runtime_manager(cx);
+        self.open_ssh_home_conflict_dialog(
+            SshHomeConflictTarget::Provisioning {
+                profile_id: profile.id,
+            },
+            inspection,
+            upgrade_required,
+            cx,
+        )
     }
 
     fn pending_ssh_profile_error(&self, profile_id: &str) -> Option<String> {
@@ -31426,6 +31517,7 @@ impl VibexWorkbench {
     fn start_ssh_profile_provisioning(&mut self, profile_id: String, cx: &mut Context<Self>) {
         if let Some(state) = self.ssh_data_dir_reconnects.get_mut(&profile_id) {
             state.last_error = None;
+            state.pending_home_conflict = None;
         }
         if !self.ssh_provisioning_pending.contains(&profile_id) {
             self.ssh_provisioning_pending.push_back(profile_id);
@@ -32334,7 +32426,14 @@ impl VibexWorkbench {
                 self.ssh_provisioning_error = error.clone();
                 self.runtime_note = None;
                 if let Some(state) = self.ssh_data_dir_reconnects.get_mut(&snapshot.profile_id) {
-                    state.last_error = error.clone();
+                    if home_locked {
+                        state.last_error = None;
+                        state.pending_home_conflict =
+                            Some((home_conflict.clone(), home_conflict_upgrade_required));
+                    } else {
+                        state.pending_home_conflict = None;
+                        state.last_error = error.clone();
+                    }
                 }
                 self.sync_ssh_provisioning_settings(cx);
                 if home_locked
@@ -36881,12 +36980,16 @@ impl VibexWorkbench {
                     .as_deref()
                     .unwrap_or(LOCAL_RUNTIME_ID);
                 let is_local = target_id == LOCAL_RUNTIME_ID;
-                let has_error = parse_pending_ssh_runtime_id(target_id)
-                    .is_some_and(|profile_id| self.pending_ssh_profile_error(profile_id).is_some())
-                    || self.runtime_connect_errors.contains_key(target_id);
+                let has_banner =
+                    parse_pending_ssh_runtime_id(target_id).is_some_and(|profile_id| {
+                        self.is_ssh_profile_provisioning(profile_id)
+                            || self.pending_ssh_profile_home_locked(profile_id)
+                            || self.pending_ssh_profile_error(profile_id).is_some()
+                    }) || self.runtime_connect_errors.contains_key(target_id)
+                        || self.runtime_pool.pending_home_conflict(target_id).is_some();
                 if is_local {
                     let mut h = 258.0_f32;
-                    if has_error {
+                    if has_banner {
                         h += 48.0;
                     }
                     h.clamp(240.0, RUNTIME_MANAGER_PANEL_MAX_HEIGHT)
@@ -36908,8 +37011,8 @@ impl VibexWorkbench {
                     if is_macos {
                         h += 68.0;
                     }
-                    if has_error {
-                        h += 48.0;
+                    if has_banner {
+                        h += 56.0;
                     }
                     h.clamp(320.0, RUNTIME_MANAGER_PANEL_MAX_HEIGHT)
                 }
@@ -37324,6 +37427,15 @@ impl VibexWorkbench {
                 .get(profile_id)
                 .and_then(|state| state.previous_auto_connect)
                 .unwrap_or(true);
+            let reconnect_progress = self.pending_ssh_profile_progress_label(profile_id);
+            let data_dir_summary = Some(profile.runtime_home_path());
+            let home_conflict_notice = (!is_provisioning && home_locked)
+                .then(|| self.pending_ssh_profile_home_conflict_notice(&profile));
+            let last_error = if is_provisioning || home_locked {
+                None
+            } else {
+                last_error
+            };
             return Some(RuntimeDetailSnapshot {
                 runtime_id: id,
                 name: name.clone(),
@@ -37334,6 +37446,10 @@ impl VibexWorkbench {
                 auto_connect,
                 can_reconnect: !is_provisioning,
                 can_disconnect: is_provisioning,
+                is_connecting: is_provisioning,
+                reconnect_progress,
+                data_dir_summary,
+                home_conflict_notice,
                 state_label: runtime_state_label(state).to_string(),
                 state_tone,
                 type_label,
@@ -37615,6 +37731,37 @@ impl VibexWorkbench {
             }
         });
 
+        let is_connecting = !is_local
+            && matches!(
+                state,
+                RuntimeStatePresentation::Connecting | RuntimeStatePresentation::Reconnecting
+            );
+        let has_pending_home_conflict =
+            !is_local && self.runtime_pool.pending_home_conflict(&id).is_some();
+        let reconnect_progress = is_connecting.then(|| {
+            self.runtime_note
+                .clone()
+                .unwrap_or_else(|| runtime_state_label(state).to_string())
+        });
+        let home_conflict_notice = has_pending_home_conflict.then(|| {
+            upgrade_profile
+                .as_ref()
+                .map(|profile| self.pending_ssh_profile_home_conflict_notice(profile))
+                .unwrap_or_else(|| {
+                    locale::text(
+                        "This data directory is in use on the remote host.",
+                        "所选数据目录正被远端主机上的另一个 Vibex 实例占用。",
+                        "所選資料目錄正被遠端主機上的另一個 Vibex 執行個體佔用。",
+                    )
+                    .to_string()
+                })
+        });
+        let last_error = if has_pending_home_conflict {
+            None
+        } else {
+            last_error
+        };
+
         Some(RuntimeDetailSnapshot {
             runtime_id: id,
             name: name.clone(),
@@ -37625,6 +37772,10 @@ impl VibexWorkbench {
             auto_connect,
             can_reconnect,
             can_disconnect,
+            is_connecting,
+            reconnect_progress,
+            data_dir_summary: None,
+            home_conflict_notice,
             state_label: runtime_state_label(state).to_string(),
             state_tone,
             type_label,
@@ -37723,8 +37874,11 @@ impl VibexWorkbench {
             }
             RuntimeManagerCommand::SwitchRuntime(id) => {
                 if let Some(profile_id) = parse_pending_ssh_runtime_id(&id).map(str::to_string) {
-                    self.close_runtime_manager(cx);
                     if !self.is_ssh_profile_provisioning(&profile_id) {
+                        if self.try_open_pending_ssh_home_conflict(&profile_id, cx) {
+                            return;
+                        }
+                        self.close_runtime_manager(cx);
                         if let Some(state) = self.ssh_data_dir_reconnects.get_mut(&profile_id) {
                             state.last_error = None;
                         }
@@ -37738,6 +37892,8 @@ impl VibexWorkbench {
                             }
                         });
                         self.reconnect_ssh_connection(profile_id, cx);
+                    } else {
+                        self.close_runtime_manager(cx);
                     }
                 } else {
                     self.select_single_runtime_scope(id, cx);
@@ -37848,6 +38004,9 @@ impl VibexWorkbench {
                 if let Some(profile_id) =
                     parse_pending_ssh_runtime_id(&runtime_id).map(str::to_string)
                 {
+                    if self.try_open_pending_ssh_home_conflict(&profile_id, cx) {
+                        return;
+                    }
                     if let Some(state) = self.ssh_data_dir_reconnects.get_mut(&profile_id) {
                         state.last_error = None;
                     }
@@ -187097,6 +187256,24 @@ Intro paragraph.
         assert!(
             detail_fn.contains("parse_pending_ssh_runtime_id("),
             "instance detail view must remain accessible for reconnecting/failed SSH profiles"
+        );
+        assert!(
+            detail_fn.contains("pending_ssh_profile_progress_label("),
+            "instance detail view must show live reconnect/provisioning progress"
+        );
+        assert!(
+            detail_fn.contains("pending_ssh_profile_home_conflict_notice("),
+            "instance detail view must show localized guidance instead of raw error codes on home conflicts"
+        );
+
+        let handler_fn = source
+            .split_once("    fn handle_runtime_manager_command(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn set_ssh_upgrade_policy("))
+            .map(|(body, _)| body)
+            .expect("handle_runtime_manager_command should remain inspectable");
+        assert!(
+            handler_fn.contains("try_open_pending_ssh_home_conflict("),
+            "clicking or reconnecting a conflicted pending SSH profile must reopen the cached conflict dialog immediately"
         );
     }
 

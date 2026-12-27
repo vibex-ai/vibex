@@ -110,11 +110,17 @@ pub fn ensure_started(
                 supervisor::home_locked_message(&config.runtime_home),
             ));
         }
-        if current.running && current.pid.is_some() {
+        if current.running
+            && current.pid.is_some()
+            && (supervisor::homes_equal(&current.home, &config.runtime_home)
+                || current.port == config.remote_port)
+        {
             // `KeepAlive` is false, so the reload below would boot the old agent
             // out without its process necessarily exiting; stop the runtime
             // through the existing env before overwriting it so the replacement
-            // starts on `config.runtime_home` and `config.remote_port`.
+            // starts on `config.runtime_home` and `config.remote_port`, while
+            // leaving unrelated standalone servers on other homes and ports
+            // untouched.
             supervisor::ensure_stopped(command, config)?;
         }
     }

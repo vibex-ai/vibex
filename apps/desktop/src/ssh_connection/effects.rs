@@ -247,6 +247,8 @@ impl ProvisioningEffects for SshProvisioningEffects {
             Ok(current) => {
                 current.running
                     && current.pid.is_some()
+                    && supervisor::homes_equal(&current.home, &self.launch.runtime_home)
+                    && current.port == self.launch.remote_port
                     && (installed_fresh_binary || current.version != expected_version)
             }
             Err(_) => false,
@@ -641,5 +643,68 @@ mod tests {
         let recorded = fs::read_to_string(&log).unwrap();
         let calls: Vec<&str> = recorded.lines().collect();
         assert_eq!(calls, vec!["stop", "start"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_does_not_stop_unrelated_server_on_another_home_and_port_after_fresh_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("running.state");
+        let log = dir.path().join("calls.log");
+        fs::write(&state, "attached").unwrap();
+        let command = command(
+            dir.path(),
+            &format!(
+                "script=$(cat)\n\
+                 case \"$script\" in\n\
+                   *'\"$binary\" stop'*)\n\
+                     echo stop >> {log}\n\
+                     echo 'stopped=true'\n\
+                     ;;\n\
+                   *launch=started*)\n\
+                     echo start >> {log}\n\
+                     echo new > {state}\n\
+                     echo 'launch=started pid=99'\n\
+                     ;;\n\
+                   *'status --json'*)\n\
+                     cur=$(cat {state})\n\
+                     if [ \"$cur\" = \"attached\" ]; then\n\
+                       echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":42,\"port\":9001,\"version\":\"0.1.0-rc.7\",\"home\":\"/home/dev/.vibex/desktop-preview\",\"health\":\"ok\"}}'\n\
+                     else\n\
+                       echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":99,\"port\":8765,\"version\":\"0.1.0-rc.8\",\"home\":\"/home/dev/.local/share/vibex/server/home\",\"health\":\"ok\"}}'\n\
+                     fi\n\
+                     ;;\n\
+                   *) echo 'env=ok' ;;\n\
+                 esac",
+                log = log.display(),
+                state = state.display(),
+            ),
+        );
+        let mut effects = SshProvisioningEffects::new(
+            command,
+            destination(),
+            None,
+            launch(),
+            artifact(dir.path()),
+            dir.path().to_path_buf(),
+            18765,
+            0,
+        )
+        .unwrap();
+        effects.installed = Some(InstallOutcome {
+            binary_path: "/home/dev/.local/share/vibex/server/0.1.0-rc.8/vibex-server".to_string(),
+            version: "0.1.0-rc.8".to_string(),
+            uploaded_bytes: 8,
+        });
+
+        effects.start().await.unwrap();
+        assert_eq!(effects.runtime_status().unwrap().pid, Some(99));
+        let recorded = fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            calls,
+            vec!["start"],
+            "fresh install on a new home must not stop an unrelated server on another home/port"
+        );
     }
 }
