@@ -853,6 +853,12 @@ pub struct DesktopRuntimeRegistry {
     pub active_runtime_id: String,
     #[serde(default)]
     pub runtimes: Vec<RegisteredRuntime>,
+    /// Restricted Bot Peer Link pairings kept strictly isolated from personal
+    /// `SameOwner` remote development runtimes (`runtimes`), so pairing a host
+    /// that is also registered via SSH/Tailnet never downgrades or overwrites
+    /// its personal workspace credentials.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colleague_links: Vec<RegisteredRuntime>,
 }
 
 impl Default for DesktopRuntimeRegistry {
@@ -861,6 +867,7 @@ impl Default for DesktopRuntimeRegistry {
             schema_version: DESKTOP_RUNTIMES_SCHEMA_VERSION.to_string(),
             active_runtime_id: LOCAL_RUNTIME_ID.to_string(),
             runtimes: Vec::new(),
+            colleague_links: Vec::new(),
         }
     }
 }
@@ -879,6 +886,17 @@ impl DesktopRuntimeRegistry {
                 return Err(BackendError::failed(
                     "desktop_runtimes_invalid",
                     "a stored runtime id does not match its pinned server identity",
+                ));
+            }
+        }
+        for colleague in &self.colleague_links {
+            colleague.credential.validate()?;
+            let expected = colleague.credential.expected_server_id.as_str();
+            let valid_id = colleague.id == expected || colleague.id == format!("peer-{expected}");
+            if colleague.id.trim().is_empty() || !valid_id {
+                return Err(BackendError::failed(
+                    "desktop_runtimes_invalid",
+                    "a stored Bot Link peer id does not match its pinned server identity",
                 ));
             }
         }
@@ -911,6 +929,46 @@ impl DesktopRuntimeRegistry {
         self.runtimes.iter_mut().find(|runtime| runtime.id == id)
     }
 
+    pub fn colleague(&self, id: &str) -> Option<&RegisteredRuntime> {
+        self.colleague_links.iter().find(|runtime| runtime.id == id)
+    }
+
+    pub fn colleague_mut(&mut self, id: &str) -> Option<&mut RegisteredRuntime> {
+        self.colleague_links
+            .iter_mut()
+            .find(|runtime| runtime.id == id)
+    }
+
+    pub fn remote_or_colleague(&self, id: &str) -> Option<&RegisteredRuntime> {
+        self.colleague(id).or_else(|| self.remote(id))
+    }
+
+    pub fn remote_or_colleague_mut(&mut self, id: &str) -> Option<&mut RegisteredRuntime> {
+        if self.colleague_links.iter().any(|r| r.id == id) {
+            self.colleague_mut(id)
+        } else {
+            self.remote_mut(id)
+        }
+    }
+
+    /// Computes a collision-free slot id for a Bot Link colleague pairing.
+    /// Uses `peer-<server_id>` when a personal `SameOwner` runtime already
+    /// occupies `<server_id>` in `runtimes`.
+    pub fn colleague_slot_id(&self, server_id: &str) -> String {
+        if let Some(existing) = self
+            .colleague_links
+            .iter()
+            .find(|r| r.credential.expected_server_id == server_id)
+        {
+            return existing.id.clone();
+        }
+        if self.runtimes.iter().any(|r| r.id == server_id) {
+            format!("peer-{server_id}")
+        } else {
+            server_id.to_string()
+        }
+    }
+
     pub fn set_active(&mut self, id: &str) {
         self.active_runtime_id = id.to_string();
     }
@@ -940,22 +998,25 @@ impl DesktopRuntimeRegistry {
     }
 
     /// Registers or refreshes a colleague Bot Peer Link runtime pinned strictly
-    /// to [`vibex_core::PeerTrustTier::RestrictedPeer`].
+    /// to [`vibex_core::PeerTrustTier::RestrictedPeer`] inside the dedicated
+    /// `colleague_links` collection, never touching personal `SameOwner`
+    /// runtimes in `runtimes`.
     pub fn upsert_colleague(
         &mut self,
         credential: DesktopRemoteCredential,
         default_preset: vibex_core::BotPeerLinkPreset,
         now_ms: i64,
     ) -> String {
-        let id = credential.expected_server_id.clone();
-        match self.remote_mut(&id) {
+        let server_id = credential.expected_server_id.clone();
+        let id = self.colleague_slot_id(&server_id);
+        match self.colleague_mut(&id) {
             Some(existing) => {
                 existing.credential = credential;
                 existing.trust_tier = vibex_core::PeerTrustTier::RestrictedPeer;
                 existing.default_peer_link_preset = default_preset;
                 existing.auto_connect = true;
             }
-            None => self.runtimes.push(RegisteredRuntime {
+            None => self.colleague_links.push(RegisteredRuntime {
                 id: id.clone(),
                 display_name: None,
                 credential,
@@ -967,6 +1028,12 @@ impl DesktopRuntimeRegistry {
             }),
         }
         id
+    }
+
+    pub fn remove_colleague(&mut self, id: &str) -> bool {
+        let before = self.colleague_links.len();
+        self.colleague_links.retain(|runtime| runtime.id != id);
+        self.colleague_links.len() != before
     }
 
     /// Removes a runtime. The embedded runtime is not removable, and removing

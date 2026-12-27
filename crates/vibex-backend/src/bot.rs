@@ -489,6 +489,50 @@ pub trait BotBackend: BackendBound {
         instance_id: String,
     ) -> BackendFuture<'_, Vec<vibex_core::PeerWorkspaceSummary>>;
 
+    fn list_peer_direct_messages(
+        &self,
+        _instance_id: String,
+        _remote_bot_id: BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::PeerDirectChatMessage>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn send_peer_direct_message(
+        &self,
+        _request: vibex_core::SendPeerDirectChatRequest,
+    ) -> BackendFuture<'_, vibex_core::PeerDirectChatMessage> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "peer_direct_chat_unavailable",
+                "direct peer Bot chat is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn clear_peer_direct_messages(
+        &self,
+        _instance_id: String,
+        _remote_bot_id: BotId,
+    ) -> BackendFuture<'_, usize> {
+        Box::pin(async { Ok(0) })
+    }
+
+    fn list_inbound_peer_links(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::InboundPeerLinkSummary>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn push_reciprocal_peer_link(
+        &self,
+        _instance_id: String,
+        _pairing_link: String,
+        _sender_display_name: Option<String>,
+        _default_preset: vibex_core::BotPeerLinkPreset,
+    ) -> BackendFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     // -------------------------------------------------------------------------
     // Bot Live Co-Pilot (full-duplex voice, vision & collaborative control)
     // -------------------------------------------------------------------------

@@ -14077,6 +14077,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_bot_peer_link_collaboration(conn, &mut applied)?;
     plugin::apply_plugin_system(conn, &mut applied)?;
     apply_forge_github_app_identity(conn, &mut applied)?;
+    apply_bot_peer_direct_messages(conn, &mut applied)?;
     Ok(applied)
 }
 

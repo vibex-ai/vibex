@@ -309,6 +309,15 @@ struct DesktopPeerSlot {
 }
 
 type PeerOnlineCallback = Arc<dyn Fn(&str) + Send + Sync>;
+type ReciprocalPeerClaimCallback = Arc<
+    dyn Fn(
+            String,
+            Option<String>,
+            BotPeerLinkPreset,
+        ) -> PeerFuture<'static, vibex_core::PeerInstanceRecord>
+        + Send
+        + Sync,
+>;
 
 /// Thread-safe projection of desktop's [`crate::runtime_pool::RuntimeConnectionPool`]
 /// implementing [`PeerRuntimePool`] for the local [`vibex_desktop_runtime::DesktopRuntime`].
@@ -316,6 +325,7 @@ type PeerOnlineCallback = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct DesktopPeerPool {
     slots: RwLock<BTreeMap<String, DesktopPeerSlot>>,
     on_peer_online: RwLock<Option<PeerOnlineCallback>>,
+    on_reciprocal_peer_claim: RwLock<Option<ReciprocalPeerClaimCallback>>,
 }
 
 impl DesktopPeerPool {
@@ -326,6 +336,14 @@ impl DesktopPeerPool {
     pub fn set_on_peer_online(&self, callback: PeerOnlineCallback) {
         let mut guard = self
             .on_peer_online
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(callback);
+    }
+
+    pub fn set_on_reciprocal_peer_claim(&self, callback: ReciprocalPeerClaimCallback) {
+        let mut guard = self
+            .on_reciprocal_peer_claim
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = Some(callback);
@@ -388,10 +406,18 @@ impl DesktopPeerPool {
     ) {
         let instance_id = Self::normalize_slot_id(runtime_id);
         let display_name = client
-            .credential
-            .display_name
-            .clone()
+            .backend
+            .transport()
+            .server_info()
+            .map(|info| info.server_display_name)
             .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                client
+                    .credential
+                    .display_name
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+            })
             .unwrap_or_else(|| runtime_id.to_string());
         let server_id = client.credential.expected_server_id.clone();
         let peer_client: Arc<dyn PeerRuntimeClient> = Arc::new(WebRemotePeerClient::new(
@@ -521,6 +547,28 @@ impl PeerRuntimePool for DesktopPeerPool {
             } else {
                 None
             }
+        })
+    }
+
+    fn claim_reciprocal_peer_link(
+        &self,
+        pairing_link: String,
+        sender_display_name: Option<String>,
+        default_preset: BotPeerLinkPreset,
+    ) -> PeerFuture<'_, vibex_core::PeerInstanceRecord> {
+        let cb = self
+            .on_reciprocal_peer_claim
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Box::pin(async move {
+            let Some(cb) = cb else {
+                return Err(VibexError::capability(
+                    "reciprocal_peer_link_unsupported",
+                    "desktop peer pool reciprocal handler is not attached",
+                ));
+            };
+            cb(pairing_link, sender_display_name, default_preset).await
         })
     }
 }

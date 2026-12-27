@@ -18,14 +18,14 @@ use vibex_core::{
     BotPeerMessageKind, BotRemoteDelegationRecord, BotRemoteGrant, BotRemoteGrantKind,
     BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotRoomSharedItemRecord,
     BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
-    BotTodayDigest, BotUpNextSuggestion, BotWaitId, DiscoverablePeerBotSummary,
-    DismissUiSurfaceRequest, MessageAttachment, PeerInstanceSummary, PeerWorkspaceSummary,
-    PermissionResponseKind, ProjectId, QualifiedBotRef, ResolveElicitationRequest,
-    ResolvePeerInboundAction, RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule,
-    ScheduledTaskId, ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule,
-    ScheduledTaskSchedule, SessionRuntimeOptionCatalog, SessionRuntimeSelection,
-    SubmitUiSurfaceRequest, TimelineItem, UiSurfacePayload, UpsertBotRoomSharedItemRequest,
-    VibexSessionId, WorkspaceId,
+    BotTodayDigest, BotUpNextSuggestion, BotWaitId, DeviceId, DiscoverablePeerBotSummary,
+    DismissUiSurfaceRequest, InboundPeerLinkSummary, MessageAttachment, PeerDirectChatMessage,
+    PeerInstanceSummary, PeerWorkspaceSummary, PermissionResponseKind, ProjectId, QualifiedBotRef,
+    ResolveElicitationRequest, ResolvePeerInboundAction, RuntimeAuthSource, ScheduledTask,
+    ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
+    ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, SessionRuntimeOptionCatalog,
+    SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem, UiSurfacePayload,
+    UpsertBotRoomSharedItemRequest, VibexSessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -121,6 +121,10 @@ pub enum BotSpaceViewTarget {
     None,
     Bot(BotId),
     Room(String),
+    PeerBot {
+        instance_id: String,
+        bot_id: BotId,
+    },
     NewGroup,
     CreateBot,
     MemoryDoc,
@@ -780,6 +784,15 @@ pub struct BotSpaceSnapshot {
     /// Compact 1-step `Bot 互联` (`Bot Link`) dialog state hosted inside
     /// `BotMainRoot` and driven by the desktop runtime.
     pub colleague_link_dialog: BotColleagueLinkDialogState,
+    /// Direct human-to-peer-Bot chat turns for the currently open
+    /// `BotSpaceViewTarget::PeerBot` session.
+    pub peer_direct_messages: Vec<PeerDirectChatMessage>,
+    /// Whether a direct human-to-peer-Bot send is currently in flight.
+    pub peer_direct_sending: bool,
+    /// Active inbound `PeerBotOnly` devices connected to this runtime
+    /// (passive fallback visibility when reciprocal outbound linking was
+    /// unavailable).
+    pub inbound_peer_links: Vec<InboundPeerLinkSummary>,
     /// Currently active host-wide Bot Live Co-Pilot session snapshot (if any).
     pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
     /// Bot whose SayGo Companion Pill is still waiting for its first configured
@@ -1237,6 +1250,9 @@ impl BotSpaceSnapshot {
             bot_peer_link_overrides: self.bot_peer_link_overrides.clone(),
             room_shared_items: self.room_shared_items.clone(),
             colleague_link_dialog: self.colleague_link_dialog.clone(),
+            peer_direct_messages: self.peer_direct_messages.clone(),
+            peer_direct_sending: self.peer_direct_sending,
+            inbound_peer_links: self.inbound_peer_links.clone(),
             active_live_copilot: self.active_live_copilot.clone(),
             takeoff_pending_live_bot_id: self.takeoff_pending_live_bot_id.clone(),
             returning_live_bot_id: self.returning_live_bot_id.clone(),
@@ -1804,6 +1820,27 @@ pub enum BotSpaceCommand {
     /// Disconnects and revokes a linked colleague instance.
     DisconnectColleague {
         instance_id: String,
+    },
+    /// Opens a dedicated human-to-peer-Bot direct chat session.
+    OpenPeerBotChat {
+        instance_id: String,
+        bot_id: BotId,
+    },
+    /// Sends a direct human question to a linked remote Bot.
+    SendPeerDirectMessage {
+        instance_id: String,
+        bot_id: BotId,
+        remote_bot_name: String,
+        text: String,
+    },
+    /// Clears local direct human-to-peer-Bot chat history for one remote Bot.
+    ClearPeerDirectChat {
+        instance_id: String,
+        bot_id: BotId,
+    },
+    /// Revokes an inbound one-way `PeerBotOnly` device grant.
+    RevokeInboundPeerLink {
+        device_id: DeviceId,
     },
     /// Updates one Bot's default 4-tier colleague link preset.
     SetBotPeerLinkPreset {

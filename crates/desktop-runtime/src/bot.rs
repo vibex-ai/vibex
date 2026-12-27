@@ -455,6 +455,103 @@ impl BotHandle {
         self.service.upsert_peer_instance(request)
     }
 
+    pub fn sync_peer_instance_display_name(
+        &self,
+        instance_id: &str,
+        display_name: &str,
+    ) -> VibexResult<bool> {
+        let conn = self.service.open()?;
+        vibex_db::PeerInstanceRepository::update_display_name_if_placeholder(
+            &conn,
+            instance_id,
+            display_name,
+            unix_timestamp_ms(),
+        )
+    }
+
+    pub fn list_peer_direct_messages(
+        &self,
+        instance_id: &str,
+        remote_bot_id: &BotId,
+    ) -> VibexResult<Vec<vibex_core::PeerDirectChatMessage>> {
+        let conn = self.service.open()?;
+        vibex_db::BotPeerDirectMessageRepository::list_thread(&conn, instance_id, remote_bot_id)
+    }
+
+    pub fn clear_peer_direct_messages(
+        &self,
+        instance_id: &str,
+        remote_bot_id: &BotId,
+    ) -> VibexResult<usize> {
+        let conn = self.service.open()?;
+        vibex_db::BotPeerDirectMessageRepository::clear_thread(&conn, instance_id, remote_bot_id)
+    }
+
+    pub fn list_inbound_peer_links(&self) -> VibexResult<Vec<vibex_core::InboundPeerLinkSummary>> {
+        let conn = self.service.open()?;
+        let devices = vibex_db::RemoteDeviceRepository::list(&conn)?;
+        let out = devices
+            .into_iter()
+            .filter(|rec| {
+                rec.detail.status == vibex_core::RemoteDeviceStatus::Active
+                    && rec.detail.permission_level
+                        == vibex_core::RemoteDevicePermissionLevel::PeerBotOnly
+            })
+            .map(|rec| vibex_core::InboundPeerLinkSummary {
+                device_id: rec.detail.device_id,
+                display_name: rec.detail.display_name,
+                online: rec
+                    .detail
+                    .last_seen_at_ms
+                    .is_some_and(|seen| unix_timestamp_ms().saturating_sub(seen) <= 120_000),
+                created_at_ms: rec.detail.created_at_ms,
+                last_seen_at_ms: rec.detail.last_seen_at_ms,
+            })
+            .collect();
+        Ok(out)
+    }
+
+    pub async fn send_peer_direct_message(
+        &self,
+        request: vibex_core::SendPeerDirectChatRequest,
+    ) -> VibexResult<vibex_core::PeerDirectChatMessage> {
+        self.service.send_peer_direct_message(request).await
+    }
+
+    pub async fn push_reciprocal_peer_link(
+        &self,
+        instance_id: &str,
+        pairing_link: String,
+        sender_display_name: Option<String>,
+        default_preset: BotPeerLinkPreset,
+    ) -> VibexResult<bool> {
+        self.service
+            .push_reciprocal_peer_link(
+                instance_id,
+                pairing_link,
+                sender_display_name,
+                default_preset,
+            )
+            .await
+    }
+
+    pub async fn register_reciprocal_peer_link(
+        &self,
+        pairing_link: String,
+        sender_display_name: Option<String>,
+        default_preset: BotPeerLinkPreset,
+        sender_label: String,
+    ) -> VibexResult<vibex_core::PeerInstanceRecord> {
+        self.service
+            .register_reciprocal_peer_link(
+                pairing_link,
+                sender_display_name,
+                default_preset,
+                sender_label,
+            )
+            .await
+    }
+
     pub fn remove_peer_instance(&self, instance_id: &str) -> VibexResult<bool> {
         self.service.remove_peer_instance(instance_id)
     }
@@ -2107,7 +2204,13 @@ impl BotHandle {
             | RemoteBotAction::ReadBotWorkspaceFile { .. }
             | RemoteBotAction::ReadBotDoc { .. }
             | RemoteBotAction::WriteBotDoc { .. }
-            | RemoteBotAction::RunBotRoutineNow { .. }) => {
+            | RemoteBotAction::RunBotRoutineNow { .. }
+            | RemoteBotAction::ListPeerDirectMessages { .. }
+            | RemoteBotAction::SendPeerDirectMessage(..)
+            | RemoteBotAction::ClearPeerDirectMessages { .. }
+            | RemoteBotAction::ListInboundPeerLinks
+            | RemoteBotAction::PushReciprocalPeerLink { .. }
+            | RemoteBotAction::RegisterReciprocalPeerLink { .. }) => {
                 Box::pin(self.execute_remote_action_part_4(action, sender_label)).await
             }
             RemoteBotAction::LiveCoPilotProbeCapabilities
@@ -2732,6 +2835,51 @@ impl BotHandle {
                 self.run_bot_routine_now(&bot_id, &task_id).await?;
                 encode(serde_json::to_value(true))
             }
+            RemoteBotAction::ListPeerDirectMessages {
+                instance_id,
+                remote_bot_id,
+            } => encode(serde_json::to_value(
+                self.list_peer_direct_messages(&instance_id, &remote_bot_id)?,
+            )),
+            RemoteBotAction::SendPeerDirectMessage(req) => encode(serde_json::to_value(
+                self.send_peer_direct_message(req).await?,
+            )),
+            RemoteBotAction::ClearPeerDirectMessages {
+                instance_id,
+                remote_bot_id,
+            } => encode(serde_json::to_value(
+                self.clear_peer_direct_messages(&instance_id, &remote_bot_id)?,
+            )),
+            RemoteBotAction::ListInboundPeerLinks => {
+                encode(serde_json::to_value(self.list_inbound_peer_links()?))
+            }
+            RemoteBotAction::PushReciprocalPeerLink {
+                instance_id,
+                pairing_link,
+                sender_display_name,
+                default_preset,
+            } => encode(serde_json::to_value(
+                self.push_reciprocal_peer_link(
+                    &instance_id,
+                    pairing_link,
+                    sender_display_name,
+                    default_preset,
+                )
+                .await?,
+            )),
+            RemoteBotAction::RegisterReciprocalPeerLink {
+                pairing_link,
+                sender_display_name,
+                default_preset,
+            } => encode(serde_json::to_value(
+                self.register_reciprocal_peer_link(
+                    pairing_link,
+                    sender_display_name,
+                    default_preset,
+                    sender_label,
+                )
+                .await?,
+            )),
             _ => unreachable!("execute_remote_action routed an unexpected variant"),
         }
     }
@@ -7683,10 +7831,16 @@ impl BotService {
             today_iso: None,
         };
         let assembled = BotPromptBuilder::assemble(&prompt_ctx);
+        let linked_peers_section = self.build_linked_peer_bots_prompt_section().await;
+        let assembled_full = if linked_peers_section.is_empty() {
+            assembled.full
+        } else {
+            format!("{}\n\n{linked_peers_section}", assembled.full)
+        };
         let assembled_with_seed = match first_turn_seed {
             Some(FirstTurnTopicSeed::BtwFork(seed)) => format!(
                 "{}\n\n<vibex_forked_btw_context>\nThis direct topic was forked from a prior /btw side-question. Treat the following forked context and /btw exchange as established conversation background for the user's follow-up:\n\n{}\n</vibex_forked_btw_context>",
-                assembled.full, seed
+                assembled_full, seed
             ),
             Some(FirstTurnTopicSeed::DirectTopic(seed)) => {
                 let safe_seed = seed.replace(
@@ -7695,10 +7849,10 @@ impl BotService {
                 );
                 format!(
                     "{}\n\n<vibex_direct_topic_seed_context>\nThis parallel direct topic was initialized with the following background context from the Bot's main session. Treat it as established context for this topic's opening turn:\n\n{}\n</vibex_direct_topic_seed_context>",
-                    assembled.full, safe_seed
+                    assembled_full, safe_seed
                 )
             }
-            None => assembled.full,
+            None => assembled_full,
         };
 
         let envelope = match authority {
@@ -13757,19 +13911,62 @@ impl BotService {
                     continue;
                 }
             }
+            let avatar_id = match &bot.avatar.kind {
+                vibex_core::BotAvatarKind::Silhouette { spec } => Some(spec.id.clone()),
+                _ => None,
+            };
             out.push(DiscoverablePeerBotSummary {
                 bot_id: bot.id,
                 slug: bot.slug,
                 name: bot.name,
                 description: bot.description,
-                avatar_id: None,
                 avatar_color: Some(bot.avatar.tile_color.to_hex()),
+                avatar: Some(bot.avatar),
+                avatar_id,
                 paused: bot.paused,
                 autonomy_preset: bot.autonomy_preset,
                 execution_policy: bot.execution_policy,
             });
         }
         Ok(out)
+    }
+
+    async fn build_linked_peer_bots_prompt_section(&self) -> String {
+        let peers = match self.list_peer_instances() {
+            Ok(list) => list,
+            Err(_) => return String::new(),
+        };
+        let online_peers: Vec<_> = peers.into_iter().filter(|p| p.online).take(8).collect();
+        if online_peers.is_empty() {
+            return String::new();
+        }
+        let mut lines = Vec::new();
+        for peer in online_peers {
+            let fetch = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.list_remote_discoverable_peer_bots(&peer.instance_id),
+            )
+            .await;
+            let Ok(Ok(bots)) = fetch else {
+                continue;
+            };
+            for rb in bots.into_iter().take(12) {
+                let bot_ref = format!("vibex://@{}/bot/{}", peer.instance_id, rb.bot_id.as_str());
+                lines.push(format!(
+                    "- {} (peer: {}, ref: {})",
+                    rb.name.trim(),
+                    peer.display_name.trim(),
+                    bot_ref
+                ));
+            }
+        }
+        if lines.is_empty() {
+            return String::new();
+        }
+        format!(
+            "<vibex_linked_peer_bots>\nOnline linked peer Bots reachable via `vibex_bot_message_peer` (pass `targetBot` as the `vibex://@...` ref or exact name, or call `vibex_bot_peer_list` to refresh):\n{}\n</vibex_linked_peer_bots>",
+            lines.join("\n")
+        )
     }
 
     async fn list_remote_discoverable_peer_bots(
@@ -16408,6 +16605,242 @@ impl BotService {
         Ok((inbound_count, outbound_count))
     }
 
+    async fn send_peer_direct_message(
+        self: &Arc<Self>,
+        req: vibex_core::SendPeerDirectChatRequest,
+    ) -> VibexResult<vibex_core::PeerDirectChatMessage> {
+        let prompt = req.text.trim();
+        if prompt.is_empty() {
+            return Err(VibexError::validation(
+                "peer_direct_message_empty",
+                "message text must not be empty",
+            ));
+        }
+        let Some(target_instance_id) = normalize_peer_instance_id(&req.instance_id)
+            .map_err(|msg| VibexError::validation("peer_instance_invalid", msg))?
+        else {
+            return Err(VibexError::validation(
+                "peer_instance_invalid",
+                "peer instance id must reference a remote runtime",
+            ));
+        };
+        let pool = self.peer_pool().ok_or_else(|| {
+            VibexError::new(
+                vibex_core::ErrorCategory::Remote,
+                "peer_pool_unavailable",
+                "remote peer pool is not attached to this runtime",
+            )
+        })?;
+        let local_id = self.local_instance_id();
+        let owner_bot_id = BotId::parse("bot_owner_direct").expect("static owner direct bot id");
+        let sender_name = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Owner".to_string());
+
+        let msg_id = format!("pdc_{}", BotWaitId::new().as_str());
+        let trace_id = format!("direct-{}", BotWaitId::new().as_str());
+        let idempotency_key = format!("direct-idemp-{}", BotWaitId::new().as_str());
+        let remote_bot_name = if req.remote_bot_name.trim().is_empty() {
+            req.remote_bot_id.as_str().to_string()
+        } else {
+            req.remote_bot_name.trim().to_string()
+        };
+
+        let created = {
+            let conn = self.open()?;
+            vibex_db::BotPeerDirectMessageRepository::create(
+                &conn,
+                &msg_id,
+                &target_instance_id,
+                &req.remote_bot_id,
+                &remote_bot_name,
+                &trace_id,
+                &idempotency_key,
+                prompt,
+                PeerCollaborationPhase::Dispatching,
+            )?
+        };
+
+        pool.ensure_pump(&target_instance_id);
+
+        let envelope = PeerCollaborationEnvelope::new_root(
+            trace_id.clone(),
+            idempotency_key.clone(),
+            local_id.clone(),
+            owner_bot_id.clone(),
+            sender_name,
+            BotInputAuthority::InfoOnly,
+            None,
+        )
+        .with_mode(PeerCollaborationMode::Consult, Some(1));
+
+        let collab_request = BotPeerCollaborationRequest {
+            from_bot_id: owner_bot_id,
+            from_session_id: None,
+            to_bot_id: req.remote_bot_id.clone(),
+            kind: BotPeerMessageKind::Consult,
+            title: prompt.chars().take(80).collect(),
+            message: prompt.to_string(),
+            item_id: None,
+            prefer_steer: true,
+            from_instance_id: Some(local_id),
+            to_instance_id: Some(target_instance_id.clone()),
+            envelope: Some(envelope.clone()),
+        };
+
+        let rpc_result: VibexResult<BotPeerCollaborationOutcome> = pool
+            .execute_bot_action(
+                &target_instance_id,
+                vibex_core::RemoteBotAction::ReceivePeerCollaboration {
+                    request: Box::new(collab_request),
+                    envelope,
+                },
+            )
+            .await;
+
+        let updated = match rpc_result {
+            Ok(outcome) => {
+                let next_phase = outcome.phase.unwrap_or(if outcome.woke_target {
+                    PeerCollaborationPhase::Running
+                } else {
+                    PeerCollaborationPhase::Completed
+                });
+                let note = outcome.note.trim();
+                let reply_text =
+                    if next_phase == PeerCollaborationPhase::Completed && !note.is_empty() {
+                        Some(note)
+                    } else {
+                        None
+                    };
+                let error_text = if matches!(
+                    next_phase,
+                    PeerCollaborationPhase::Failed
+                        | PeerCollaborationPhase::Declined
+                        | PeerCollaborationPhase::Canceled
+                        | PeerCollaborationPhase::Expired
+                ) && !note.is_empty()
+                {
+                    Some(note)
+                } else {
+                    None
+                };
+                let conn = self.open()?;
+                let next = vibex_db::BotPeerDirectMessageRepository::update_status(
+                    &conn,
+                    &created.id,
+                    next_phase,
+                    reply_text,
+                    error_text,
+                )?
+                .unwrap_or(created);
+                self.emit(BotEvent::PeerCollaborationUpdated {
+                    event: Box::new(PeerCollaborationUpdatedEvent {
+                        target_origin_instance_id: target_instance_id.clone(),
+                        trace_id,
+                        idempotency_key,
+                        from_bot_id: req.remote_bot_id.clone(),
+                        phase: next_phase,
+                        round_index: 1,
+                        latest_turn: None,
+                        consensus: None,
+                        summary: reply_text.or(error_text).map(ToString::to_string),
+                        linked_pr_url: None,
+                        owner_confirmed: false,
+                        updated_at_ms: unix_timestamp_ms(),
+                    }),
+                });
+                next
+            }
+            Err(err) => {
+                let err_msg = err.message.clone();
+                let conn = self.open()?;
+                vibex_db::BotPeerDirectMessageRepository::update_status(
+                    &conn,
+                    &created.id,
+                    PeerCollaborationPhase::Failed,
+                    None,
+                    Some(&err_msg),
+                )?
+                .unwrap_or(created)
+            }
+        };
+
+        Ok(updated)
+    }
+
+    async fn push_reciprocal_peer_link(
+        self: &Arc<Self>,
+        instance_id: &str,
+        pairing_link: String,
+        sender_display_name: Option<String>,
+        default_preset: BotPeerLinkPreset,
+    ) -> VibexResult<bool> {
+        let Some(pool) = self.peer_pool() else {
+            return Ok(false);
+        };
+        // Wait briefly for the freshly registered peer connection to come online.
+        for _ in 0..20 {
+            if pool.is_peer_online(instance_id) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        if !pool.is_peer_online(instance_id) {
+            return Ok(false);
+        }
+        let result: VibexResult<vibex_core::PeerInstanceRecord> = pool
+            .execute_bot_action(
+                instance_id,
+                vibex_core::RemoteBotAction::RegisterReciprocalPeerLink {
+                    pairing_link,
+                    sender_display_name,
+                    default_preset,
+                },
+            )
+            .await;
+        Ok(result.is_ok())
+    }
+
+    async fn register_reciprocal_peer_link(
+        self: &Arc<Self>,
+        pairing_link: String,
+        sender_display_name: Option<String>,
+        default_preset: BotPeerLinkPreset,
+        sender_label: String,
+    ) -> VibexResult<vibex_core::PeerInstanceRecord> {
+        let trimmed = pairing_link.trim();
+        if !trimmed.starts_with("vibex://open/") {
+            return Err(VibexError::validation(
+                "reciprocal_peer_link_invalid",
+                "reciprocal Bot Link requires a valid vibex://open/ pairing link",
+            ));
+        }
+        let pool = self.peer_pool().ok_or_else(|| {
+            VibexError::new(
+                vibex_core::ErrorCategory::Remote,
+                "peer_pool_unavailable",
+                "remote peer pool is not attached to this runtime",
+            )
+        })?;
+        let record = pool
+            .claim_reciprocal_peer_link(trimmed.to_string(), sender_display_name, default_preset)
+            .await?;
+        self.record_peer_link_audit(
+            vibex_core::RemoteAuditAction::PairingOfferClaimed,
+            vibex_core::RemoteAuditTargetKind::System,
+            Some(&record.instance_id),
+            None,
+            vibex_core::RemoteAuditOutcome::Allowed,
+            &format!(
+                "peer_link.reciprocal_registered peer={} sender={sender_label}",
+                record.instance_id
+            ),
+        );
+        Ok(record)
+    }
+
     async fn send_peer_collaboration_to_remote(
         self: &Arc<Self>,
         mut request: BotPeerCollaborationRequest,
@@ -18044,8 +18477,110 @@ impl BotService {
             } else {
                 None
             }
-        })
-        .ok_or_else(|| {
+        });
+        let Some(row) = row else {
+            // Fallback: redeem direct human-to-peer-Bot chat turns persisted in
+            // `bot_peer_direct_messages`.
+            let direct_row = if !idempotency_key.trim().is_empty() {
+                vibex_db::BotPeerDirectMessageRepository::get_by_idempotency_key(
+                    &conn,
+                    idempotency_key.trim(),
+                )?
+            } else {
+                None
+            }
+            .or_else(|| {
+                if !trace_id.trim().is_empty() {
+                    vibex_db::BotPeerDirectMessageRepository::get_by_trace_id(
+                        &conn,
+                        trace_id.trim(),
+                    )
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                }
+            });
+            if let Some(direct_row) = direct_row {
+                if direct_row.phase.is_terminal() {
+                    return Err(VibexError::permission(
+                        "peer_collaboration_ticket_invalid",
+                        "direct peer chat ticket is already terminal",
+                    ));
+                }
+                let expected_instance = normalize_peer_instance_id(&direct_row.instance_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| direct_row.instance_id.clone());
+                let expected_server_id =
+                    PeerInstanceRepository::get(&conn, &direct_row.instance_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|rec| {
+                            normalize_peer_instance_id(&rec.server_id)
+                                .ok()
+                                .flatten()
+                                .or_else(|| {
+                                    (!rec.server_id.trim().is_empty()).then_some(rec.server_id)
+                                })
+                        });
+                let actual_origin = normalize_peer_instance_id(&origin)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| origin.clone());
+                let origin_matches = expected_instance == actual_origin
+                    || expected_server_id
+                        .as_deref()
+                        .is_some_and(|sid| sid == actual_origin);
+                if !origin_matches || direct_row.remote_bot_id != from_bot_id {
+                    return Err(VibexError::permission(
+                        "peer_collaboration_ticket_invalid",
+                        "direct peer chat callback origin or bot mismatch",
+                    ));
+                }
+                let next_phase = if status.eq_ignore_ascii_case("completed") {
+                    PeerCollaborationPhase::Completed
+                } else if status.eq_ignore_ascii_case("declined") {
+                    PeerCollaborationPhase::Declined
+                } else if status.eq_ignore_ascii_case("canceled")
+                    || status.eq_ignore_ascii_case("cancelled")
+                {
+                    PeerCollaborationPhase::Canceled
+                } else {
+                    PeerCollaborationPhase::Failed
+                };
+                let summary_trimmed = summary.trim();
+                let reply_text = (next_phase == PeerCollaborationPhase::Completed
+                    && !summary_trimmed.is_empty())
+                .then_some(summary_trimmed);
+                let error_text = (next_phase != PeerCollaborationPhase::Completed
+                    && !summary_trimmed.is_empty())
+                .then_some(summary_trimmed);
+                let _ = vibex_db::BotPeerDirectMessageRepository::update_status(
+                    &conn,
+                    &direct_row.id,
+                    next_phase,
+                    reply_text,
+                    error_text,
+                )?;
+                self.emit(BotEvent::PeerCollaborationUpdated {
+                    event: Box::new(PeerCollaborationUpdatedEvent {
+                        target_origin_instance_id: direct_row.instance_id,
+                        trace_id,
+                        idempotency_key,
+                        from_bot_id,
+                        phase: next_phase,
+                        round_index: 1,
+                        latest_turn: None,
+                        consensus: None,
+                        summary: (!summary_trimmed.is_empty()).then(|| summary_trimmed.to_string()),
+                        linked_pr_url: None,
+                        owner_confirmed: false,
+                        updated_at_ms: unix_timestamp_ms(),
+                    }),
+                });
+                return Ok(true);
+            }
             self.record_peer_link_audit(
                 vibex_core::RemoteAuditAction::PermissionDenied,
                 vibex_core::RemoteAuditTargetKind::System,
@@ -18054,11 +18589,11 @@ impl BotService {
                 vibex_core::RemoteAuditOutcome::Denied,
                 &format!("peer_link.callback_ticket_rejected origin={origin} reason=missing"),
             );
-            VibexError::permission(
+            return Err(VibexError::permission(
                 "peer_collaboration_ticket_invalid",
                 "no matching outbound peer collaboration ticket found for callback",
-            )
-        })?;
+            ));
+        };
 
         if row.status.is_terminal() {
             return Err(VibexError::permission(
@@ -18071,11 +18606,24 @@ impl BotService {
             .ok()
             .flatten()
             .unwrap_or_else(|| row.instance_id.clone());
+        let expected_server_id = PeerInstanceRepository::get(&conn, &row.instance_id)
+            .ok()
+            .flatten()
+            .and_then(|rec| {
+                normalize_peer_instance_id(&rec.server_id)
+                    .ok()
+                    .flatten()
+                    .or_else(|| (!rec.server_id.trim().is_empty()).then_some(rec.server_id))
+            });
         let actual_origin = normalize_peer_instance_id(&origin)
             .ok()
             .flatten()
             .unwrap_or_else(|| origin.clone());
-        if expected_instance != actual_origin {
+        let origin_matches = expected_instance == actual_origin
+            || expected_server_id
+                .as_deref()
+                .is_some_and(|sid| sid == actual_origin);
+        if !origin_matches {
             return Err(VibexError::permission(
                 "peer_collaboration_ticket_invalid",
                 format!(

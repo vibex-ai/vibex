@@ -375,6 +375,66 @@ pub(crate) fn apply_bot_peer_link_collaboration(
     Ok(())
 }
 
+const PEER_DIRECT_CHAT_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS bot_peer_direct_messages (
+    id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    remote_bot_id TEXT NOT NULL,
+    remote_bot_name TEXT NOT NULL DEFAULT '',
+    trace_id TEXT NOT NULL UNIQUE,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    prompt_text TEXT NOT NULL,
+    phase TEXT NOT NULL DEFAULT 'dispatching',
+    reply_text TEXT,
+    error_text TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_peer_direct_messages_thread
+    ON bot_peer_direct_messages(instance_id, remote_bot_id, created_at_ms ASC);
+"#;
+
+pub(crate) fn apply_bot_peer_direct_messages(
+    conn: &mut Connection,
+    applied: &mut Vec<String>,
+) -> VibexResult<()> {
+    const VERSION: i64 = 114;
+    const NAME: &str = "bot_peer_direct_messages";
+    if migration_applied(conn, VERSION)? {
+        conn.execute_batch(PEER_DIRECT_CHAT_SCHEMA_SQL)
+            .map_err(storage_err(
+                "migration_apply_failed",
+                "failed to ensure bot peer direct messages table",
+            ))?;
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start bot peer direct messages migration transaction",
+    ))?;
+    tx.execute_batch(PEER_DIRECT_CHAT_SCHEMA_SQL)
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to create bot peer direct messages table",
+        ))?;
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record bot peer direct messages migration",
+    ))?;
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit bot peer direct messages migration",
+    ))?;
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // PeerInstanceRepository
 // ---------------------------------------------------------------------------
@@ -525,6 +585,42 @@ impl PeerInstanceRepository {
             ))?);
         }
         Ok(out)
+    }
+
+    /// Updates a persisted peer's `display_name` when it is still blank or a
+    /// raw `instance_id` / `server_id` placeholder, preserving any explicit
+    /// operator rename.
+    pub fn update_display_name_if_placeholder(
+        conn: &Connection,
+        instance_id: &str,
+        display_name: &str,
+        now_ms: i64,
+    ) -> VibexResult<bool> {
+        let trimmed = display_name.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let Some(existing) = Self::get(conn, instance_id)? else {
+            return Ok(false);
+        };
+        let cur = existing.display_name.trim();
+        let is_placeholder = cur.is_empty()
+            || cur.eq_ignore_ascii_case(&existing.instance_id)
+            || (!existing.server_id.trim().is_empty()
+                && cur.eq_ignore_ascii_case(&existing.server_id));
+        if !is_placeholder || cur == trimmed {
+            return Ok(false);
+        }
+        let changed = conn
+            .execute(
+                "UPDATE peer_instances SET display_name = ?2, updated_at_ms = ?3 WHERE instance_id = ?1",
+                params![existing.instance_id, trimmed, now_ms],
+            )
+            .map_err(storage_err(
+                "peer_instance_rename_failed",
+                "failed to update peer instance display name",
+            ))?;
+        Ok(changed > 0)
     }
 
     pub fn remove(conn: &Connection, instance_id: &str) -> VibexResult<bool> {
@@ -2604,6 +2700,224 @@ fn bot_room_shared_item_from_row(row: &Row<'_>) -> rusqlite::Result<BotRoomShare
         linked_pr_url: row.get(7)?,
         created_at_ms: row.get(8)?,
         updated_at_ms: row.get(9)?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// BotPeerDirectMessageRepository (Migration 114)
+// ---------------------------------------------------------------------------
+
+pub struct BotPeerDirectMessageRepository;
+
+impl BotPeerDirectMessageRepository {
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        conn: &Connection,
+        id: &str,
+        instance_id: &str,
+        remote_bot_id: &BotId,
+        remote_bot_name: &str,
+        trace_id: &str,
+        idempotency_key: &str,
+        prompt_text: &str,
+        phase: PeerCollaborationPhase,
+    ) -> VibexResult<vibex_core::PeerDirectChatMessage> {
+        let now_ms = unix_timestamp_ms();
+        conn.execute(
+            "INSERT INTO bot_peer_direct_messages (
+                id, instance_id, remote_bot_id, remote_bot_name,
+                trace_id, idempotency_key, prompt_text, phase,
+                reply_text, error_text, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, ?9, ?10)",
+            params![
+                id,
+                instance_id,
+                remote_bot_id.as_str(),
+                remote_bot_name.trim(),
+                trace_id,
+                idempotency_key,
+                prompt_text,
+                phase.as_str(),
+                now_ms,
+                now_ms,
+            ],
+        )
+        .map_err(storage_err(
+            "peer_direct_message_insert_failed",
+            "failed to store direct peer Bot message",
+        ))?;
+        Self::get_by_id(conn, id)?.ok_or_else(|| {
+            VibexError::storage(
+                "peer_direct_message_missing",
+                "direct peer Bot message disappeared after insert",
+            )
+        })
+    }
+
+    pub fn get_by_id(
+        conn: &Connection,
+        id: &str,
+    ) -> VibexResult<Option<vibex_core::PeerDirectChatMessage>> {
+        conn.query_row(
+            "SELECT id, instance_id, remote_bot_id, remote_bot_name,
+                    trace_id, idempotency_key, prompt_text, phase,
+                    reply_text, error_text, created_at_ms, updated_at_ms
+             FROM bot_peer_direct_messages WHERE id = ?1",
+            params![id],
+            peer_direct_message_from_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "peer_direct_message_get_failed",
+            "failed to load direct peer Bot message",
+        ))
+    }
+
+    pub fn get_by_idempotency_key(
+        conn: &Connection,
+        key: &str,
+    ) -> VibexResult<Option<vibex_core::PeerDirectChatMessage>> {
+        conn.query_row(
+            "SELECT id, instance_id, remote_bot_id, remote_bot_name,
+                    trace_id, idempotency_key, prompt_text, phase,
+                    reply_text, error_text, created_at_ms, updated_at_ms
+             FROM bot_peer_direct_messages WHERE idempotency_key = ?1",
+            params![key],
+            peer_direct_message_from_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "peer_direct_message_get_failed",
+            "failed to load direct peer Bot message by idempotency key",
+        ))
+    }
+
+    pub fn get_by_trace_id(
+        conn: &Connection,
+        trace_id: &str,
+    ) -> VibexResult<Option<vibex_core::PeerDirectChatMessage>> {
+        conn.query_row(
+            "SELECT id, instance_id, remote_bot_id, remote_bot_name,
+                    trace_id, idempotency_key, prompt_text, phase,
+                    reply_text, error_text, created_at_ms, updated_at_ms
+             FROM bot_peer_direct_messages WHERE trace_id = ?1",
+            params![trace_id],
+            peer_direct_message_from_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "peer_direct_message_get_failed",
+            "failed to load direct peer Bot message by trace id",
+        ))
+    }
+
+    pub fn list_thread(
+        conn: &Connection,
+        instance_id: &str,
+        remote_bot_id: &BotId,
+    ) -> VibexResult<Vec<vibex_core::PeerDirectChatMessage>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, instance_id, remote_bot_id, remote_bot_name,
+                        trace_id, idempotency_key, prompt_text, phase,
+                        reply_text, error_text, created_at_ms, updated_at_ms
+                 FROM bot_peer_direct_messages
+                 WHERE instance_id = ?1 AND remote_bot_id = ?2
+                 ORDER BY created_at_ms ASC, id ASC",
+            )
+            .map_err(storage_err(
+                "peer_direct_message_list_failed",
+                "failed to prepare direct peer Bot messages query",
+            ))?;
+        let rows = stmt
+            .query_map(
+                params![instance_id, remote_bot_id.as_str()],
+                peer_direct_message_from_row,
+            )
+            .map_err(storage_err(
+                "peer_direct_message_list_failed",
+                "failed to query direct peer Bot messages",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "peer_direct_message_decode_failed",
+                "failed to decode direct peer Bot message row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_status(
+        conn: &Connection,
+        id: &str,
+        phase: PeerCollaborationPhase,
+        reply_text: Option<&str>,
+        error_text: Option<&str>,
+    ) -> VibexResult<Option<vibex_core::PeerDirectChatMessage>> {
+        let now_ms = unix_timestamp_ms();
+        let changed = conn
+            .execute(
+                "UPDATE bot_peer_direct_messages
+                 SET phase = ?2,
+                     reply_text = COALESCE(?3, reply_text),
+                     error_text = COALESCE(?4, error_text),
+                     updated_at_ms = ?5
+                 WHERE id = ?1",
+                params![id, phase.as_str(), reply_text, error_text, now_ms],
+            )
+            .map_err(storage_err(
+                "peer_direct_message_update_failed",
+                "failed to update direct peer Bot message status",
+            ))?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Self::get_by_id(conn, id)
+    }
+
+    pub fn clear_thread(
+        conn: &Connection,
+        instance_id: &str,
+        remote_bot_id: &BotId,
+    ) -> VibexResult<usize> {
+        conn.execute(
+            "DELETE FROM bot_peer_direct_messages WHERE instance_id = ?1 AND remote_bot_id = ?2",
+            params![instance_id, remote_bot_id.as_str()],
+        )
+        .map_err(storage_err(
+            "peer_direct_message_clear_failed",
+            "failed to clear direct peer Bot messages",
+        ))
+    }
+}
+
+fn peer_direct_message_from_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<vibex_core::PeerDirectChatMessage> {
+    let remote_bot_raw: String = row.get(2)?;
+    let phase_raw: String = row.get(7)?;
+    let remote_bot_id = BotId::parse(&remote_bot_raw).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Text,
+            format!("invalid remote_bot_id '{remote_bot_raw}'").into(),
+        )
+    })?;
+    let phase = PeerCollaborationPhase::parse(&phase_raw).unwrap_or(PeerCollaborationPhase::Failed);
+    Ok(vibex_core::PeerDirectChatMessage {
+        id: row.get(0)?,
+        instance_id: row.get(1)?,
+        remote_bot_id,
+        remote_bot_name: row.get(3)?,
+        trace_id: row.get(4)?,
+        idempotency_key: row.get(5)?,
+        prompt_text: row.get(6)?,
+        phase,
+        reply_text: row.get(8)?,
+        error_text: row.get(9)?,
+        created_at_ms: row.get(10)?,
+        updated_at_ms: row.get(11)?,
     })
 }
 

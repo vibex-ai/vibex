@@ -555,15 +555,47 @@ impl PeerRuntimePool for ServerPeerPool {
         for (instance_id, backend) in to_connect {
             let slots = Arc::clone(&self.slots);
             let handle = self.peer_pool_handle.clone();
+            let db_path = self.db_path.clone();
             self.tokio_handle.spawn(async move {
                 if backend.connect().await.is_ok() {
                     let now = unix_timestamp_ms();
+                    let observed_name = backend
+                        .transport()
+                        .server_info()
+                        .map(|info| info.server_display_name)
+                        .filter(|name| !name.trim().is_empty());
+                    if let Some(ref name) = observed_name
+                        && let Ok(conn) = open_database(&db_path)
+                    {
+                        let _ = PeerInstanceRepository::update_display_name_if_placeholder(
+                            &conn,
+                            &instance_id,
+                            name,
+                            now,
+                        );
+                    }
                     {
                         let mut guard = slots
                             .write()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         if let Some(slot) = guard.get_mut(&instance_id) {
                             slot.last_seen_at_ms = Some(now);
+                            if let Some(name) = observed_name {
+                                let cur = slot.record.display_name.trim();
+                                if cur.is_empty()
+                                    || cur.eq_ignore_ascii_case(&slot.record.instance_id)
+                                    || (!slot.record.server_id.trim().is_empty()
+                                        && cur.eq_ignore_ascii_case(&slot.record.server_id))
+                                {
+                                    slot.record.display_name = name.clone();
+                                    slot.client = Some(Arc::new(ServerPeerClient {
+                                        instance_id: instance_id.clone(),
+                                        display_name: name,
+                                        backend: Arc::clone(&backend),
+                                    })
+                                        as Arc<dyn PeerRuntimeClient>);
+                                }
+                            }
                         }
                     }
                     handle.ensure_pump(&instance_id);
@@ -571,6 +603,258 @@ impl PeerRuntimePool for ServerPeerPool {
                 }
             });
         }
+    }
+
+    fn claim_reciprocal_peer_link(
+        &self,
+        pairing_link: String,
+        sender_display_name: Option<String>,
+        default_preset: vibex_core::BotPeerLinkPreset,
+    ) -> PeerFuture<'_, PeerInstanceRecord> {
+        let db_path = self.db_path.clone();
+        let home_dir = self.home_dir.clone();
+        let slots = Arc::clone(&self.slots);
+        let peer_pool_handle = self.peer_pool_handle.clone();
+        let tokio_handle = self.tokio_handle.clone();
+        Box::pin(async move {
+            use vibex_core::{
+                DeviceId, PeerTransportKind, PeerTrustTier, RemotePairingTransport, RequestId,
+                UpsertPeerInstanceRequest,
+            };
+            use vibex_remote_client::{
+                PAIRING_ENTRY_HINT_SCHEMA_VERSION, PairingClaimRoute, PairingEntryHint,
+                PairingEntryHintKind, claim_pairing_offer, claim_pairing_offer_via_relay,
+                pairing_claim_request, pairing_offer_link_transport, parse_pairing_offer_fragment,
+                select_pairing_claim_route,
+            };
+
+            let allow_insecure = cfg!(debug_assertions);
+            let offer = parse_pairing_offer_fragment(&pairing_link, unix_timestamp_ms())
+                .map_err(backend_error_to_vibex)?;
+            let transport = match pairing_offer_link_transport(&pairing_link)
+                .map_err(backend_error_to_vibex)?
+            {
+                Some(t) => t,
+                None => offer
+                    .summary
+                    .relay_candidate
+                    .as_ref()
+                    .map(|_| RemotePairingTransport::SelfHostedRelay)
+                    .or_else(|| offer.summary.direct_candidates.first().map(|c| c.transport))
+                    .ok_or_else(|| {
+                        VibexError::validation(
+                            "remote_pairing_offer_no_route",
+                            "reciprocal pairing offer carries no usable route",
+                        )
+                    })?,
+            };
+            let hint = PairingEntryHint {
+                schema_version: PAIRING_ENTRY_HINT_SCHEMA_VERSION.to_string(),
+                kind: PairingEntryHintKind::MobileApp,
+                origin: None,
+                transport: Some(transport),
+            };
+            let route =
+                select_pairing_claim_route(&offer, &hint).map_err(backend_error_to_vibex)?;
+            let relay_cfg = offer.summary.relay_candidate.as_ref().and_then(|rc| {
+                Some(HeadlessPeerRelayConfig {
+                    url: rc.url.clone(),
+                    room_id: rc.relay_room_id.clone()?,
+                    local_peer_id: RelayPeerId::new(),
+                    pc_peer_id: rc.relay_pc_peer_id.clone()?,
+                    pc_public_key: rc.relay_pc_public_key.clone()?,
+                })
+            });
+            let identity =
+                ClientDeviceIdentity::generate(DeviceId::new()).map_err(backend_error_to_vibex)?;
+            let local_label = std::env::var("HOSTNAME")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Vibex Server".to_string());
+            let request = pairing_claim_request(
+                &offer,
+                &local_label,
+                identity.public_key_base64(),
+                RequestId::new().into_string(),
+            )
+            .map_err(backend_error_to_vibex)?;
+
+            let (server_url, response) = match route {
+                PairingClaimRoute::Direct { claim_base_url, .. } => {
+                    match claim_pairing_offer(
+                        claim_base_url.clone(),
+                        request.clone(),
+                        allow_insecure,
+                    )
+                    .await
+                    {
+                        Ok(resp) => (claim_base_url, resp),
+                        Err(direct_err)
+                            if direct_err.kind == BackendErrorKind::Offline
+                                && relay_cfg.is_some() =>
+                        {
+                            let r = relay_cfg.as_ref().expect("checked above");
+                            let resp = claim_pairing_offer_via_relay(
+                                r.url.clone(),
+                                r.room_id.clone(),
+                                RelayPeerId::new(),
+                                r.pc_peer_id.clone(),
+                                r.pc_public_key.clone(),
+                                request.clone(),
+                                identity.clone(),
+                                allow_insecure,
+                            )
+                            .await
+                            .map_err(|_| backend_error_to_vibex(direct_err))?;
+                            (r.url.clone(), resp)
+                        }
+                        Err(direct_err) => return Err(backend_error_to_vibex(direct_err)),
+                    }
+                }
+                PairingClaimRoute::Relay(_) => {
+                    let r = relay_cfg.as_ref().ok_or_else(|| {
+                        VibexError::validation(
+                            "remote_pairing_relay_routing_invalid",
+                            "reciprocal pairing offer relay route is incomplete",
+                        )
+                    })?;
+                    let resp = claim_pairing_offer_via_relay(
+                        r.url.clone(),
+                        r.room_id.clone(),
+                        RelayPeerId::new(),
+                        r.pc_peer_id.clone(),
+                        r.pc_public_key.clone(),
+                        request.clone(),
+                        identity.clone(),
+                        allow_insecure,
+                    )
+                    .await
+                    .map_err(backend_error_to_vibex)?;
+                    (r.url.clone(), resp)
+                }
+            };
+
+            let server_id = offer.summary.server_id.clone();
+            let instance_id = normalize_peer_instance_id(&server_id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| server_id.clone());
+            let display_name = sender_display_name
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| server_id.clone());
+            let transport_kind = if relay_cfg.is_some() {
+                PeerTransportKind::Relay
+            } else {
+                PeerTransportKind::Direct
+            };
+            let endpoint_cfg = HeadlessPeerEndpointConfig {
+                url: server_url,
+                auth: RemoteAuthProof {
+                    device_id: response.device.device_id.clone(),
+                    auth_token: response.device_grant_token.clone(),
+                },
+                client_type: Some(RemoteClientType::PeerRuntime),
+                identity_private_key: Some(identity.private_key_base64()),
+                expected_server_id: Some(server_id.clone()),
+                expected_server_identity_public_key: Some(
+                    offer.summary.server_identity_public_key.clone(),
+                ),
+                pinned_tls_certificate_der: None,
+                allow_insecure_local_dev: allow_insecure,
+                relay: relay_cfg,
+            };
+            let endpoint_json = serde_json::to_value(&endpoint_cfg).map_err(|err| {
+                VibexError::process(
+                    "peer_endpoint_encode_failed",
+                    format!("failed to encode reciprocal peer endpoint: {err}"),
+                )
+            })?;
+            let conn = open_database(&db_path)?;
+            let record = PeerInstanceRepository::upsert(
+                &conn,
+                &UpsertPeerInstanceRequest {
+                    instance_id: instance_id.clone(),
+                    server_id,
+                    display_name,
+                    transport_kind,
+                    endpoint_json,
+                    credential_ref: response.device.device_id.as_str().to_string(),
+                    trust_tier: PeerTrustTier::RestrictedPeer,
+                    default_peer_link_preset: default_preset,
+                    confirm_before_autonomous_ask: true,
+                    enabled: true,
+                },
+            )?;
+            drop(conn);
+
+            // Immediately establish the live outbound peer connection.
+            if let Some(backend) = HeadlessPeerEndpointConfig::from_record(&home_dir, &record)
+                .and_then(|cfg| cfg.build_backend(&record))
+            {
+                let key = Self::normalize_key(&record.instance_id);
+                let client: Arc<dyn PeerRuntimeClient> = Arc::new(ServerPeerClient {
+                    instance_id: key.clone(),
+                    display_name: record.display_name.clone(),
+                    backend: Arc::clone(&backend),
+                });
+                {
+                    let mut guard = slots
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.insert(
+                        key.clone(),
+                        ServerPeerSlot {
+                            last_seen_at_ms: None,
+                            record: record.clone(),
+                            _backend: Some(Arc::clone(&backend)),
+                            client: Some(client),
+                        },
+                    );
+                }
+                let slots_bg = Arc::clone(&slots);
+                let handle_bg = peer_pool_handle.clone();
+                let db_bg = db_path.clone();
+                tokio_handle.spawn(async move {
+                    if backend.connect().await.is_ok() {
+                        let now = unix_timestamp_ms();
+                        let observed_name = backend
+                            .transport()
+                            .server_info()
+                            .map(|info| info.server_display_name)
+                            .filter(|name| !name.trim().is_empty());
+                        if let Some(ref name) = observed_name
+                            && let Ok(conn) = open_database(&db_bg)
+                        {
+                            let _ = PeerInstanceRepository::update_display_name_if_placeholder(
+                                &conn, &key, name, now,
+                            );
+                        }
+                        {
+                            let mut guard = slots_bg
+                                .write()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if let Some(slot) = guard.get_mut(&key) {
+                                slot.last_seen_at_ms = Some(now);
+                                if let Some(name) = observed_name {
+                                    slot.record.display_name = name.clone();
+                                    slot.client = Some(Arc::new(ServerPeerClient {
+                                        instance_id: key.clone(),
+                                        display_name: name,
+                                        backend: Arc::clone(&backend),
+                                    })
+                                        as Arc<dyn PeerRuntimeClient>);
+                                }
+                            }
+                        }
+                        handle_bg.ensure_pump(&key);
+                        handle_bg.notify_progress();
+                    }
+                });
+            }
+
+            Ok(record)
+        })
     }
 }
 

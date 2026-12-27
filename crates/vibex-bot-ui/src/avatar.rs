@@ -1436,6 +1436,9 @@ pub fn resolve_peer_bot_avatar(
     seed_key: &str,
     summary: Option<&DiscoverablePeerBotSummary>,
 ) -> BotAvatar {
+    if let Some(avatar) = summary.and_then(|s| s.avatar.clone()) {
+        return avatar;
+    }
     let presets = gallery_presets();
     let seed = hash_seed(seed_key);
     let preset = summary
@@ -2531,6 +2534,7 @@ mod tests {
             slug: "clover".into(),
             name: "四叶".into(),
             description: String::new(),
+            avatar: None,
             avatar_id: Some("preset-orb".into()),
             avatar_color: Some("#10B981".into()),
             paused: false,

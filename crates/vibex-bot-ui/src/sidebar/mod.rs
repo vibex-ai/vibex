@@ -2047,9 +2047,12 @@ fn render_linked_colleagues_section(
     let online_count = colleagues.iter().filter(|p| p.online).count();
     let collapsed = signals.colleagues_collapsed.get();
     let armed_disconnect = signals.colleague_disconnect_armed.get();
-    let active_bot_id = match &snap.target {
-        crate::bridge::BotSpaceViewTarget::Bot(id) => Some(id.clone()),
-        _ => snap.statuses.first().map(|s| s.bot.id.clone()),
+    let active_peer_bot = match &snap.target {
+        crate::bridge::BotSpaceViewTarget::PeerBot {
+            instance_id,
+            bot_id,
+        } => Some((instance_id.as_str(), bot_id)),
+        _ => None,
     };
 
     let header_title = locale.tr_fmt(
@@ -2128,19 +2131,7 @@ fn render_linked_colleagues_section(
             } else {
                 locale.tr("Offline", "离线", "離線")
             };
-            let meta_line = if !bots.is_empty() {
-                format!(
-                    "{status_text} · {}",
-                    locale.tr_fmt(
-                        "{count} bots",
-                        "{count} 个 Bot",
-                        "{count} 個 Bot",
-                        &[("count", bots.len().to_string())],
-                    )
-                )
-            } else {
-                status_text.to_string()
-            };
+            let meta_line = status_text.to_string();
             let is_armed = armed_disconnect.as_deref() == Some(peer.instance_id.as_str());
             let initial_char = peer
                 .display_name
@@ -2308,26 +2299,81 @@ fn render_linked_colleagues_section(
                         ),
                 );
             } else if !bots.is_empty() {
-                for remote_bot in bots.iter().take(4) {
+                for remote_bot in bots.iter() {
+                    let b_row = bridge.clone();
                     let b_ask = bridge.clone();
                     let b_room = bridge.clone();
-                    let bid_opt = active_bot_id.clone();
-                    let prefill_draft = format!("@{} ", remote_bot.name);
+                    let peer_iid_row = peer.instance_id.clone();
+                    let rbot_id_row = remote_bot.bot_id.clone();
+                    let peer_iid_ask = peer.instance_id.clone();
+                    let rbot_id_ask = remote_bot.bot_id.clone();
+                    let is_active_peer_bot = active_peer_bot.is_some_and(|(inst, bid)| {
+                        inst == peer.instance_id.as_str() && bid == &remote_bot.bot_id
+                    });
+                    let remote_avatar = crate::avatar::resolve_peer_bot_avatar(
+                        &format!("peer:{}:{}", peer.instance_id, remote_bot.bot_id.as_str()),
+                        Some(remote_bot),
+                    );
                     peer_card = peer_card.child(
                         view()
                             .w_full()
-                            .pl(px(4.0))
+                            .px(px(4.0))
+                            .py(px(3.0))
+                            .rounded(px(7.0))
+                            .bg(if is_active_peer_bot {
+                                theme.sidebar_selected_card()
+                            } else {
+                                Hsla::transparent_black()
+                            })
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .gap(px(4.0))
+                            .gap(px(6.0))
                             .child(
-                                text(remote_bot.name.clone())
+                                button()
+                                    .on_press(move || {
+                                        b_row.send(BotSpaceCommand::OpenPeerBotChat {
+                                            instance_id: peer_iid_row.clone(),
+                                            bot_id: rbot_id_row.clone(),
+                                        });
+                                    })
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .text_size(px(11.0))
-                                    .text_color(theme.fg_secondary)
-                                    .truncate(),
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .rounded(px(6.0))
+                                    .hover(move |s| {
+                                        s.bg(if is_active_peer_bot {
+                                            theme.sidebar_selected_card()
+                                        } else {
+                                            theme.sidebar_hover_surface()
+                                        })
+                                    })
+                                    .child(crate::avatar::bot_avatar_circle(
+                                        &remote_avatar,
+                                        vibex_core::BotExpressionState::Idle,
+                                        20.0,
+                                        theme.dark,
+                                        false,
+                                    ))
+                                    .child(
+                                        text(remote_bot.name.clone())
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .text_size(px(11.5))
+                                            .font_weight(if is_active_peer_bot {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_active_peer_bot {
+                                                theme.fg
+                                            } else {
+                                                theme.fg_secondary
+                                            })
+                                            .truncate(),
+                                    ),
                             )
                             .child(
                                 view()
@@ -2343,15 +2389,10 @@ fn render_linked_colleagues_section(
                                         theme.fg,
                                         None,
                                         move || {
-                                            if let Some(bid) = bid_opt.clone() {
-                                                b_ask.send(BotSpaceCommand::SelectBot(bid.clone()));
-                                                b_ask.prefill_composer(
-                                                    crate::bridge::PrefillComposerRequest {
-                                                        bot_id: bid,
-                                                        draft: prefill_draft.clone(),
-                                                    },
-                                                );
-                                            }
+                                            b_ask.send(BotSpaceCommand::OpenPeerBotChat {
+                                                instance_id: peer_iid_ask.clone(),
+                                                bot_id: rbot_id_ask.clone(),
+                                            });
                                         },
                                     ))
                                     .child(pill_button(

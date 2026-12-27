@@ -17737,6 +17737,16 @@ pub fn render_new_group_composer(
             let toggle_bot = pb_bot_id.clone();
             let toggle_name = pb_name.clone();
             let accent = theme.primary;
+            let remote_avatar = crate::avatar::resolve_peer_bot_avatar(
+                &format!("peer:{inst_id}:{}", pb_bot_id.as_str()),
+                Some(pb),
+            );
+            let remote_desc = crate::controls::resolved_peer_bot_description(
+                &pb.description,
+                &pb.name,
+                &remote_avatar,
+                locale,
+            );
 
             picker_rows = picker_rows.child(
                 button()
@@ -17779,28 +17789,13 @@ pub fn render_new_group_composer(
                     .duration(130.0)
                     .ease_out()
                     .hover(move |s| s.bg(theme.surface_hover))
-                    .child(
-                        view()
-                            .size(px(36.0))
-                            .rounded_full()
-                            .bg(with_alpha(accent, 0.14))
-                            .border_1()
-                            .border_color(with_alpha(accent, 0.30))
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                text(
-                                    pb_name
-                                        .chars()
-                                        .next()
-                                        .map(|c| c.to_uppercase().to_string())
-                                        .unwrap_or_else(|| "B".to_string()),
-                                )
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(accent),
-                            ),
-                    )
+                    .child(bot_avatar_circle(
+                        &remote_avatar,
+                        BotExpressionState::Idle,
+                        36.0,
+                        theme.dark,
+                        false,
+                    ))
                     .child(
                         view()
                             .flex_1()
@@ -17826,17 +17821,10 @@ pub fn render_new_group_composer(
                                     ),
                             )
                             .child(
-                                text(
-                                    if pb.description.trim().is_empty() {
-                                        locale.tr("Remote Bot", "远程 Bot", "遠端 Bot")
-                                    } else {
-                                        pb.description.as_str()
-                                    }
-                                    .to_string(),
-                                )
-                                .text_size(px(11.5))
-                                .text_color(theme.fg_muted)
-                                .truncate(),
+                                text(remote_desc)
+                                    .text_size(px(11.5))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
                             ),
                     )
                     .child(

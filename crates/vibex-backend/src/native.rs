@@ -9496,6 +9496,84 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn list_peer_direct_messages(
+        &self,
+        instance_id: String,
+        remote_bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::PeerDirectChatMessage>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .list_peer_direct_messages(&instance_id, &remote_bot_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn send_peer_direct_message(
+        &self,
+        request: vibex_core::SendPeerDirectChatRequest,
+    ) -> BackendFuture<'_, vibex_core::PeerDirectChatMessage> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .send_peer_direct_message(request)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn clear_peer_direct_messages(
+        &self,
+        instance_id: String,
+        remote_bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, usize> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .clear_peer_direct_messages(&instance_id, &remote_bot_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_inbound_peer_links(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::InboundPeerLinkSummary>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().list_inbound_peer_links().map_err(Into::into)
+        })
+    }
+
+    fn push_reciprocal_peer_link(
+        &self,
+        instance_id: String,
+        pairing_link: String,
+        sender_display_name: Option<String>,
+        default_preset: vibex_core::BotPeerLinkPreset,
+    ) -> BackendFuture<'_, bool> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .push_reciprocal_peer_link(
+                    &instance_id,
+                    pairing_link,
+                    sender_display_name,
+                    default_preset,
+                )
+                .await
+                .map_err(Into::into)
+        })
+    }
+
     fn subscribe_bot_live_events(&self) -> BackendResult<Box<dyn crate::BotLiveEventSubscription>> {
         self.runtime.ensure_accepting_actions()?;
         Ok(Box::new(NativeBotLiveEventSubscription {

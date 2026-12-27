@@ -3353,6 +3353,7 @@ mod tests {
                 slug: "backend-helper".to_string(),
                 name: "后端助手".to_string(),
                 description: "Backend API owner".to_string(),
+                avatar: None,
                 avatar_id: None,
                 avatar_color: None,
                 paused: false,

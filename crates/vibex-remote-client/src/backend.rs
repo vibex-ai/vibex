@@ -14318,6 +14318,56 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
             Ok(())
         })
     }
+
+    fn list_peer_direct_messages(
+        &self,
+        instance_id: String,
+        remote_bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::PeerDirectChatMessage>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListPeerDirectMessages {
+            instance_id,
+            remote_bot_id,
+        })
+    }
+
+    fn send_peer_direct_message(
+        &self,
+        request: vibex_core::SendPeerDirectChatRequest,
+    ) -> BackendFuture<'_, vibex_core::PeerDirectChatMessage> {
+        self.bot_rpc(vibex_core::RemoteBotAction::SendPeerDirectMessage(request))
+    }
+
+    fn clear_peer_direct_messages(
+        &self,
+        instance_id: String,
+        remote_bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, usize> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ClearPeerDirectMessages {
+            instance_id,
+            remote_bot_id,
+        })
+    }
+
+    fn list_inbound_peer_links(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::InboundPeerLinkSummary>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListInboundPeerLinks)
+    }
+
+    fn push_reciprocal_peer_link(
+        &self,
+        instance_id: String,
+        pairing_link: String,
+        sender_display_name: Option<String>,
+        default_preset: vibex_core::BotPeerLinkPreset,
+    ) -> BackendFuture<'_, bool> {
+        self.bot_rpc(vibex_core::RemoteBotAction::PushReciprocalPeerLink {
+            instance_id,
+            pairing_link,
+            sender_display_name,
+            default_preset,
+        })
+    }
 }
 
 impl WebRemoteBackend {

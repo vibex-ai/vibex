@@ -1038,6 +1038,7 @@ pub enum VibexUseTool {
     BotOffer,
     BotCreate,
     BotMessagePeer,
+    BotPeerList,
     BotPeerEscalateOwner,
     BotPeerProposeConsensus,
     BotRoutineList,
@@ -1082,7 +1083,7 @@ pub enum VibexUseTool {
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 83] = [
+    pub const ALL: [Self; 84] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -1125,6 +1126,7 @@ impl VibexUseTool {
         Self::BotOffer,
         Self::BotCreate,
         Self::BotMessagePeer,
+        Self::BotPeerList,
         Self::BotPeerEscalateOwner,
         Self::BotPeerProposeConsensus,
         Self::BotRoutineList,
@@ -1212,6 +1214,7 @@ impl VibexUseTool {
             Self::BotOffer => "vibex_bot_offer",
             Self::BotCreate => "vibex_bot_create",
             Self::BotMessagePeer => "vibex_bot_message_peer",
+            Self::BotPeerList => "vibex_bot_peer_list",
             Self::BotPeerEscalateOwner => "vibex_bot_peer_escalate_owner",
             Self::BotPeerProposeConsensus => "vibex_bot_peer_propose_consensus",
             Self::BotRoutineList => "vibex_bot_routine_list",
@@ -1275,6 +1278,7 @@ impl VibexUseTool {
                 | Self::BotOffer
                 | Self::BotCreate
                 | Self::BotMessagePeer
+                | Self::BotPeerList
                 | Self::BotPeerEscalateOwner
                 | Self::BotPeerProposeConsensus
                 | Self::BotRoutineList
@@ -1731,9 +1735,13 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              the conversation."
         }
         VibexUseTool::BotMessagePeer => {
-            "Send a direct message, handoff, or consultation to another existing Bot by ID, \
-             slug, or display name, recording a visible inline peer-message notice in both \
-             conversations."
+            "Send a direct message, handoff, or consultation to another existing local or linked \
+             remote Bot by ID, slug, display name, @peer/bot, or vibex://@<peer>/bot/<bot>, \
+             recording a visible inline peer-message notice."
+        }
+        VibexUseTool::BotPeerList => {
+            "List currently paired peer Vibex instances and their online discoverable remote Bots \
+             (with exact instanceId and vibex://@<peer>/bot/<bot> references for vibex_bot_message_peer)."
         }
         VibexUseTool::BotPeerEscalateOwner => {
             "Escalate the current isolated colleague peer consultation to your human owner via \
@@ -1964,6 +1972,7 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
         | VibexUseTool::BotOffer
         | VibexUseTool::BotCreate
         | VibexUseTool::BotMessagePeer
+        | VibexUseTool::BotPeerList
         | VibexUseTool::BotPeerEscalateOwner
         | VibexUseTool::BotPeerProposeConsensus => tool_input_schema_part_3(tool),
         VibexUseTool::BotRoutineList
@@ -2753,6 +2762,15 @@ fn tool_input_schema_part_3(tool: VibexUseTool) -> Value {
                 }
             },
             "required": ["targetBot", "message"]
+        }),
+        VibexUseTool::BotPeerList => json!({
+            "type": "object",
+            "properties": {
+                "includeOffline": {
+                    "type": "boolean",
+                    "description": "When true, include currently offline peer instances without remote Bot catalogs. Defaults to false."
+                }
+            }
         }),
         VibexUseTool::BotPeerEscalateOwner => json!({
             "type": "object",
@@ -4298,7 +4316,7 @@ pub struct WaitResponse {
 // ---------------------------------------------------------------------------
 
 /// The complete `vibex_discover` payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoverResponse {
     pub capability: VibexUseCapabilitySnapshot,

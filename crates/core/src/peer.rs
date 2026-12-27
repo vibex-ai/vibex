@@ -553,7 +553,7 @@ pub struct BotRemoteApprovalRecord {
 
 /// Remote peer instance summary returned inside `vibex_discover` when the
 /// caller Bot holds explicit cross-instance grants.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VibexUseRemoteInstanceSummary {
     pub instance_id: PeerInstanceId,
@@ -676,7 +676,7 @@ impl PeerCollaborationEnvelope {
 ///
 /// Intentionally excludes full SOUL content, private memory, and local grant
 /// tables so peer discovery never leaks sensitive Bot internals.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoverablePeerBotSummary {
     pub bot_id: BotId,
@@ -684,6 +684,8 @@ pub struct DiscoverablePeerBotSummary {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<crate::BotAvatar>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1130,6 +1132,54 @@ pub struct PeerCollaborationUpdatedEvent {
 
 fn default_true() -> bool {
     true
+}
+
+/// One persisted turn in a direct human-to-peer-Bot chat session (independent
+/// from any local Bot's Home session).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerDirectChatMessage {
+    pub id: String,
+    pub instance_id: PeerInstanceId,
+    pub remote_bot_id: BotId,
+    #[serde(default)]
+    pub remote_bot_name: String,
+    pub trace_id: String,
+    pub idempotency_key: String,
+    pub prompt_text: String,
+    pub phase: PeerCollaborationPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_text: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Request sent by the local human owner directly to a linked remote Bot
+/// without routing through a local Bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendPeerDirectChatRequest {
+    pub instance_id: PeerInstanceId,
+    pub remote_bot_id: BotId,
+    #[serde(default)]
+    pub remote_bot_name: String,
+    pub text: String,
+}
+
+/// Summary of an inbound `PeerBotOnly` device that paired with this runtime
+/// (used as passive visibility fallback when reciprocal outbound linking was
+/// not possible because the peer has no remote route).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboundPeerLinkSummary {
+    pub device_id: crate::DeviceId,
+    pub display_name: String,
+    pub online: bool,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at_ms: Option<i64>,
 }
 
 #[cfg(test)]

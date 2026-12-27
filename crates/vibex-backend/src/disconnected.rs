@@ -2529,6 +2529,45 @@ impl crate::BotBackend for DisconnectedBackend {
     ) -> BackendFuture<'_, Vec<vibex_core::PeerWorkspaceSummary>> {
         disconnected_future!()
     }
+
+    fn list_peer_direct_messages(
+        &self,
+        _instance_id: String,
+        _remote_bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::PeerDirectChatMessage>> {
+        disconnected_future!()
+    }
+
+    fn send_peer_direct_message(
+        &self,
+        _request: vibex_core::SendPeerDirectChatRequest,
+    ) -> BackendFuture<'_, vibex_core::PeerDirectChatMessage> {
+        disconnected_future!()
+    }
+
+    fn clear_peer_direct_messages(
+        &self,
+        _instance_id: String,
+        _remote_bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, usize> {
+        disconnected_future!()
+    }
+
+    fn list_inbound_peer_links(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::InboundPeerLinkSummary>> {
+        disconnected_future!()
+    }
+
+    fn push_reciprocal_peer_link(
+        &self,
+        _instance_id: String,
+        _pairing_link: String,
+        _sender_display_name: Option<String>,
+        _default_preset: vibex_core::BotPeerLinkPreset,
+    ) -> BackendFuture<'_, bool> {
+        disconnected_future!()
+    }
 }
 
 impl crate::ForgeBackend for DisconnectedBackend {

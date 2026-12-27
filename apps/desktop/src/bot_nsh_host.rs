@@ -930,6 +930,13 @@ impl VibexWorkbench {
         let base_target = match self.bot_shell.space_target.as_ref() {
             Some(BotSpaceTarget::Bot(id)) => BotSpaceViewTarget::Bot(id.clone()),
             Some(BotSpaceTarget::Room(id)) => BotSpaceViewTarget::Room(id.clone()),
+            Some(BotSpaceTarget::PeerBot {
+                instance_id,
+                bot_id,
+            }) => BotSpaceViewTarget::PeerBot {
+                instance_id: instance_id.clone(),
+                bot_id: bot_id.clone(),
+            },
             Some(BotSpaceTarget::NewGroup) => BotSpaceViewTarget::NewGroup,
             None => BotSpaceViewTarget::None,
         };
@@ -1476,6 +1483,9 @@ impl VibexWorkbench {
             bot_peer_link_overrides: self.bot_shell.selected_peer_link_overrides.clone(),
             room_shared_items: self.bot_shell.selected_room_shared_items.clone(),
             colleague_link_dialog: self.bot_shell.colleague_link_dialog.clone(),
+            peer_direct_messages: self.bot_shell.peer_direct_messages.clone(),
+            peer_direct_sending: self.bot_shell.peer_direct_sending,
+            inbound_peer_links: self.bot_shell.inbound_peer_links.clone(),
             active_live_copilot: self.bot_shell.active_live_copilot.clone(),
             takeoff_pending_live_bot_id: self.bot_shell.takeoff_pending_live_bot_id.clone(),
             returning_live_bot_id: self.bot_shell.returning_live_bot_id.clone(),
@@ -2607,6 +2617,35 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::DisconnectColleague { instance_id } => {
                 self.disconnect_colleague_from_nsh(instance_id, cx);
+            }
+            BotSpaceCommand::OpenPeerBotChat {
+                instance_id,
+                bot_id,
+            } => {
+                self.open_peer_bot_chat_from_nsh(instance_id, bot_id, cx);
+            }
+            BotSpaceCommand::SendPeerDirectMessage {
+                instance_id,
+                bot_id,
+                remote_bot_name,
+                text,
+            } => {
+                self.send_peer_direct_message_from_nsh(
+                    instance_id,
+                    bot_id,
+                    remote_bot_name,
+                    text,
+                    cx,
+                );
+            }
+            BotSpaceCommand::ClearPeerDirectChat {
+                instance_id,
+                bot_id,
+            } => {
+                self.clear_peer_direct_chat_from_nsh(instance_id, bot_id, cx);
+            }
+            BotSpaceCommand::RevokeInboundPeerLink { device_id } => {
+                self.revoke_inbound_peer_link_from_nsh(device_id, cx);
             }
             BotSpaceCommand::SetBotPeerLinkPreset { bot_id, preset } => {
                 self.set_bot_peer_link_preset_from_nsh(bot_id, preset, cx);
@@ -5724,6 +5763,7 @@ impl VibexWorkbench {
         self.bot_shell.colleague_link_dialog.connect_error = None;
         self.bot_shell.colleague_link_dialog.invite_error = None;
         cx.notify();
+        self.refresh_peer_catalog(cx);
         self.refresh_lan_nearby_colleagues_from_nsh(cx);
         self.start_peer_lan_window_poller_from_nsh(cx);
         self.refresh_colleague_remote_methods_and_invite_from_nsh(cx);
@@ -6039,6 +6079,18 @@ impl VibexWorkbench {
         let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
         let peer_name_for_task = display_name.clone();
         let is_remote_authority = self.local_authority().is_none();
+        let existing_colleague_slots: std::collections::HashMap<String, String> = self
+            .runtime_registry
+            .colleague_links
+            .iter()
+            .map(|r| (r.credential.expected_server_id.clone(), r.id.clone()))
+            .collect();
+        let same_owner_ids: std::collections::HashSet<String> = self
+            .runtime_registry
+            .runtimes
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let credential = crate::remote_client::connect_desktop_lan_peer(
                 direct_origin,
@@ -6051,7 +6103,21 @@ impl VibexWorkbench {
                 code_tx,
             )
             .await?;
-            let instance_id = credential.expected_server_id.clone();
+            let server_id = credential.expected_server_id.clone();
+            let instance_id = if !is_remote_authority {
+                existing_colleague_slots
+                    .get(&server_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if same_owner_ids.contains(&server_id) {
+                            format!("peer-{server_id}")
+                        } else {
+                            server_id.clone()
+                        }
+                    })
+            } else {
+                server_id.clone()
+            };
             let resolved_name = credential
                 .display_name
                 .clone()
@@ -6062,7 +6128,7 @@ impl VibexWorkbench {
                 .bot()
                 .upsert_peer_instance(vibex_core::UpsertPeerInstanceRequest {
                     instance_id: instance_id.clone(),
-                    server_id: instance_id,
+                    server_id,
                     display_name: resolved_name,
                     transport_kind: vibex_core::PeerTransportKind::Direct,
                     endpoint_json,
@@ -6073,7 +6139,7 @@ impl VibexWorkbench {
                     enabled: true,
                 })
                 .await?;
-            Ok::<_, vibex_backend::BackendError>(credential)
+            Ok::<_, vibex_backend::BackendError>((instance_id, credential))
         });
 
         let code_watcher = gpui_tokio::Tokio::spawn(cx, async move { code_rx.await.ok() });
@@ -6098,7 +6164,7 @@ impl VibexWorkbench {
                 this.bot_shell.colleague_link_dialog.active_lan_verification_code = None;
                 this.bot_shell.colleague_link_dialog.active_lan_peer_name = None;
                 match outcome {
-                    Ok(Ok(credential)) => {
+                    Ok(Ok((peer_instance_id, credential))) => {
                         if !is_remote_authority {
                             let now_ms = unix_timestamp_ms();
                             let runtime_id = this.runtime_registry.upsert_colleague(
@@ -6108,11 +6174,12 @@ impl VibexWorkbench {
                             );
                             this.persist_runtime_registry(cx);
                             if let Some(runtime) =
-                                this.runtime_registry.remote(&runtime_id).cloned()
+                                this.runtime_registry.colleague(&runtime_id).cloned()
                             {
                                 this.connect_pooled_runtime_in_background(runtime, cx);
                             }
                         }
+                        this.spawn_reciprocal_peer_link_push(peer_instance_id, default_preset, cx);
                         this.close_colleague_link_dialog_from_nsh(cx);
                         this.refresh_peer_catalog(cx);
                         if let Some(bot_id) = this.bot_shell.selected_bot_id.clone() {
@@ -6312,13 +6379,39 @@ impl VibexWorkbench {
         };
         let allow_insecure = cfg!(debug_assertions);
         let is_remote_authority = self.local_authority().is_none();
+        let existing_colleague_slots: std::collections::HashMap<String, String> = self
+            .runtime_registry
+            .colleague_links
+            .iter()
+            .map(|r| (r.credential.expected_server_id.clone(), r.id.clone()))
+            .collect();
+        let same_owner_ids: std::collections::HashSet<String> = self
+            .runtime_registry
+            .runtimes
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
         self.bot_shell.colleague_link_dialog.connect_busy = true;
         self.bot_shell.colleague_link_dialog.connect_error = None;
         cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let credential =
                 crate::remote_client::claim_desktop_pairing_offer(trimmed, allow_insecure).await?;
-            let instance_id = credential.expected_server_id.clone();
+            let server_id = credential.expected_server_id.clone();
+            let instance_id = if !is_remote_authority {
+                existing_colleague_slots
+                    .get(&server_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if same_owner_ids.contains(&server_id) {
+                            format!("peer-{server_id}")
+                        } else {
+                            server_id.clone()
+                        }
+                    })
+            } else {
+                server_id.clone()
+            };
             let display_name = credential
                 .display_name
                 .clone()
@@ -6334,7 +6427,7 @@ impl VibexWorkbench {
                 .bot()
                 .upsert_peer_instance(vibex_core::UpsertPeerInstanceRequest {
                     instance_id: instance_id.clone(),
-                    server_id: instance_id,
+                    server_id,
                     display_name,
                     transport_kind,
                     endpoint_json,
@@ -6345,14 +6438,14 @@ impl VibexWorkbench {
                     enabled: true,
                 })
                 .await?;
-            Ok::<_, vibex_backend::BackendError>(credential)
+            Ok::<_, vibex_backend::BackendError>((instance_id, credential))
         });
         self.bot_shell.colleague_link_task = Some(cx.spawn(async move |this, cx| {
             let outcome = runner.await;
             let _ = this.update(cx, |this, cx| {
                 this.bot_shell.colleague_link_dialog.connect_busy = false;
                 match outcome {
-                    Ok(Ok(credential)) => {
+                    Ok(Ok((peer_instance_id, credential))) => {
                         if !is_remote_authority {
                             let now_ms = unix_timestamp_ms();
                             let runtime_id = this.runtime_registry.upsert_colleague(
@@ -6362,11 +6455,12 @@ impl VibexWorkbench {
                             );
                             this.persist_runtime_registry(cx);
                             if let Some(runtime) =
-                                this.runtime_registry.remote(&runtime_id).cloned()
+                                this.runtime_registry.colleague(&runtime_id).cloned()
                             {
                                 this.connect_pooled_runtime_in_background(runtime, cx);
                             }
                         }
+                        this.spawn_reciprocal_peer_link_push(peer_instance_id, default_preset, cx);
                         this.bot_shell.colleague_link_dialog.open = false;
                         this.bot_shell.colleague_link_dialog.connect_error = None;
                         this.refresh_peer_catalog(cx);
@@ -6398,9 +6492,9 @@ impl VibexWorkbench {
             return;
         };
         let normalized = vibex_core::normalize_peer_instance_id(&instance_id);
-        let matching_runtime_ids: Vec<String> = self
+        let matching_colleague_ids: Vec<String> = self
             .runtime_registry
-            .runtimes
+            .colleague_links
             .iter()
             .filter(|rt| {
                 vibex_core::normalize_peer_instance_id(&rt.id) == normalized
@@ -6408,7 +6502,24 @@ impl VibexWorkbench {
             })
             .map(|rt| rt.id.clone())
             .collect();
-        for rid in matching_runtime_ids {
+        for rid in matching_colleague_ids {
+            self.disconnect_pooled_runtime(rid.clone(), cx);
+            self.runtime_registry.remove_colleague(&rid);
+        }
+        // Also clean up any legacy RestrictedPeer entry left in `runtimes` from
+        // older versions, without touching SameOwner SSH/remote runtimes.
+        let matching_legacy_ids: Vec<String> = self
+            .runtime_registry
+            .runtimes
+            .iter()
+            .filter(|rt| {
+                rt.trust_tier == vibex_core::PeerTrustTier::RestrictedPeer
+                    && (vibex_core::normalize_peer_instance_id(&rt.id) == normalized
+                        || rt.credential.expected_server_id == instance_id)
+            })
+            .map(|rt| rt.id.clone())
+            .collect();
+        for rid in matching_legacy_ids {
             self.disconnect_pooled_runtime(rid.clone(), cx);
             self.runtime_registry.remove(&rid);
         }
@@ -6432,6 +6543,191 @@ impl VibexWorkbench {
                 }
             });
         }));
+    }
+
+    fn spawn_reciprocal_peer_link_push(
+        &mut self,
+        peer_instance_id: String,
+        default_preset: vibex_core::BotPeerLinkPreset,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        gpui_tokio::Tokio::spawn(cx, async move {
+            let Ok(offer_resp) = backend
+                .device()
+                .create_pairing_offer_v2(vibex_backend::MutationRequest::new(
+                    vibex_core::RemoteCreatePairingOfferRequest {
+                        permission_level: vibex_core::RemoteDevicePermissionLevel::PeerBotOnly,
+                        ttl_ms: Some(5 * 60 * 1000),
+                        direct_candidates: Vec::new(),
+                        relay_candidate: None,
+                    },
+                ))
+                .await
+            else {
+                return;
+            };
+            let offer_methods = colleague_offer_methods(&offer_resp.offer.summary);
+            let Some(chosen) = [
+                vibex_bot_ui::bridge::BotLinkRemoteMethod::OfficialRelay,
+                vibex_bot_ui::bridge::BotLinkRemoteMethod::SelfHostedRelay,
+                vibex_bot_ui::bridge::BotLinkRemoteMethod::TailscaleServe,
+                vibex_bot_ui::bridge::BotLinkRemoteMethod::DirectHttps,
+            ]
+            .into_iter()
+            .find(|m| offer_methods.contains(m)) else {
+                return;
+            };
+            let Some(link) = format_colleague_invite_link(chosen, &offer_resp.launch_fragment)
+            else {
+                return;
+            };
+            let sender_name = backend
+                .device()
+                .runtime_name()
+                .await
+                .ok()
+                .filter(|n| !n.trim().is_empty());
+            let _ = backend
+                .bot()
+                .push_reciprocal_peer_link(peer_instance_id, link, sender_name, default_preset)
+                .await;
+        })
+        .detach();
+    }
+
+    fn open_peer_bot_chat_from_nsh(
+        &mut self,
+        instance_id: String,
+        bot_id: BotId,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_shell.nsh_subview = None;
+        self.bot_shell.space_target = Some(BotSpaceTarget::PeerBot {
+            instance_id: instance_id.clone(),
+            bot_id: bot_id.clone(),
+        });
+        self.bot_shell.peer_direct_messages.clear();
+        self.bot_shell.peer_direct_sending = false;
+        self.refresh_peer_direct_messages(instance_id, bot_id, cx);
+        cx.notify();
+    }
+
+    fn send_peer_direct_message_from_nsh(
+        &mut self,
+        instance_id: String,
+        bot_id: BotId,
+        remote_bot_name: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() || self.bot_shell.peer_direct_sending {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.peer_direct_sending = true;
+        cx.notify();
+        let req_iid = instance_id.clone();
+        let req_bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .send_peer_direct_message(vibex_core::SendPeerDirectChatRequest {
+                    instance_id,
+                    remote_bot_id: bot_id,
+                    remote_bot_name,
+                    text: trimmed,
+                })
+                .await
+        });
+        self.bot_shell.peer_direct_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.peer_direct_sending = false;
+                match outcome {
+                    Ok(Ok(_msg)) => {
+                        this.refresh_peer_direct_messages(req_iid, req_bid, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn clear_peer_direct_chat_from_nsh(
+        &mut self,
+        instance_id: String,
+        bot_id: BotId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let req_iid = instance_id.clone();
+        let req_bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .clear_peer_direct_messages(instance_id, bot_id)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(_)) = runner.await {
+                let _ = this.update(cx, |this, cx| {
+                    let still_target = matches!(
+                        this.bot_shell.space_target.as_ref(),
+                        Some(BotSpaceTarget::PeerBot { instance_id, bot_id })
+                            if instance_id == &req_iid && bot_id == &req_bid
+                    );
+                    if still_target {
+                        this.bot_shell.peer_direct_messages.clear();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn revoke_inbound_peer_link_from_nsh(
+        &mut self,
+        device_id: vibex_core::DeviceId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .device()
+                .revoke_device(vibex_backend::MutationRequest::new(
+                    vibex_core::RemoteRevokeDeviceRequest {
+                        device_id,
+                        reason: Some("revoked_from_bot_link".to_string()),
+                    },
+                ))
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Err(err)) = outcome {
+                    this.bot_shell.action_error = Some(err.message);
+                }
+                this.refresh_peer_catalog(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn set_bot_peer_link_preset_from_nsh(
@@ -8113,7 +8409,9 @@ fn resolve_active_direct_bot_id(
 ) -> Option<BotId> {
     match space_target {
         Some(BotSpaceTarget::Bot(id)) => Some(id.clone()),
-        Some(BotSpaceTarget::Room(_) | BotSpaceTarget::NewGroup) => None,
+        Some(
+            BotSpaceTarget::Room(_) | BotSpaceTarget::PeerBot { .. } | BotSpaceTarget::NewGroup,
+        ) => None,
         None => selected_bot_id.cloned(),
     }
 }

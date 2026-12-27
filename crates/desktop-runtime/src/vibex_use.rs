@@ -6787,6 +6787,7 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::BotMessagePeer => {
                     Box::pin(self.bot_message_peer(&actor, &arguments)).await
                 }
+                VibexUseTool::BotPeerList => Box::pin(self.bot_peer_list(&actor, &arguments)).await,
                 VibexUseTool::BotPeerEscalateOwner => {
                     self.bot_peer_escalate_owner(&actor, &arguments)
                 }
@@ -7885,6 +7886,137 @@ impl VibexUseService {
         }))
     }
 
+    async fn bot_peer_list(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, _caller_bot) = self.require_bot_context(actor)?;
+        let include_offline = arguments
+            .get("includeOffline")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let peers = bots.list_peer_instances()?;
+        let mut out = Vec::new();
+        for peer in peers {
+            if !include_offline && !peer.online {
+                continue;
+            }
+            let remote_bots = if peer.online {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    bots.list_remote_discoverable_peer_bots(&peer.instance_id),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let bots_json: Vec<serde_json::Value> = remote_bots
+                .into_iter()
+                .map(|rb| {
+                    let bot_ref =
+                        format!("vibex://@{}/bot/{}", peer.instance_id, rb.bot_id.as_str());
+                    serde_json::json!({
+                        "botId": rb.bot_id.as_str(),
+                        "slug": rb.slug,
+                        "name": rb.name,
+                        "description": rb.description,
+                        "paused": rb.paused,
+                        "ref": bot_ref,
+                    })
+                })
+                .collect();
+            out.push(serde_json::json!({
+                "instanceId": peer.instance_id,
+                "displayName": peer.display_name,
+                "online": peer.online,
+                "trustTier": peer.trust_tier,
+                "transport": peer.transport_kind,
+                "bots": bots_json,
+            }));
+        }
+        Ok(serde_json::json!({ "peers": out }))
+    }
+
+    async fn resolve_remote_peer_bot_by_name(
+        bots: &crate::bot::BotHandle,
+        raw_target: &str,
+    ) -> VibexResult<Option<(String, vibex_core::BotId)>> {
+        let cleaned = raw_target.trim().trim_start_matches('@').trim();
+        if cleaned.is_empty() {
+            return Ok(None);
+        }
+        let (peer_filter, bot_needle) = match cleaned.split_once('/') {
+            Some((peer_part, bot_part))
+                if !peer_part.trim().is_empty() && !bot_part.trim().is_empty() =>
+            {
+                (
+                    Some(peer_part.trim().to_ascii_lowercase()),
+                    bot_part.trim().to_ascii_lowercase(),
+                )
+            }
+            _ => (None, cleaned.to_ascii_lowercase()),
+        };
+        let peers = bots.list_peer_instances().unwrap_or_default();
+        let mut matches: Vec<(String, String, vibex_core::DiscoverablePeerBotSummary)> = Vec::new();
+        for peer in peers.into_iter().filter(|p| p.online) {
+            if let Some(ref pf) = peer_filter {
+                let peer_matches = peer.instance_id.eq_ignore_ascii_case(pf)
+                    || peer.display_name.trim().to_ascii_lowercase() == *pf;
+                if !peer_matches {
+                    continue;
+                }
+            }
+            let catalog = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                bots.list_remote_discoverable_peer_bots(&peer.instance_id),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+            for entry in catalog {
+                let name_lower = entry.name.trim().to_ascii_lowercase();
+                if entry.bot_id.as_str().eq_ignore_ascii_case(&bot_needle)
+                    || entry.slug.eq_ignore_ascii_case(&bot_needle)
+                    || name_lower == bot_needle
+                    || name_lower.replace(' ', "-") == bot_needle
+                {
+                    matches.push((peer.instance_id.clone(), peer.display_name.clone(), entry));
+                }
+            }
+        }
+        match matches.len() {
+            0 => Ok(None),
+            1 => {
+                let (inst, _name, entry) = matches.remove(0);
+                Ok(Some((inst, entry.bot_id)))
+            }
+            _ => {
+                let options: Vec<String> = matches
+                    .into_iter()
+                    .map(|(inst, peer_name, entry)| {
+                        format!(
+                            "{} ({peer_name}): vibex://@{inst}/bot/{}",
+                            entry.name,
+                            entry.bot_id.as_str()
+                        )
+                    })
+                    .collect();
+                Err(VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    format!(
+                        "multiple linked peer Bots match '{cleaned}'; specify one using targetBot ref: {}",
+                        options.join(", ")
+                    ),
+                ))
+            }
+        }
+    }
+
     async fn bot_message_peer(
         &self,
         actor: &VibexUseActor,
@@ -7930,6 +8062,10 @@ impl VibexUseService {
                 .map_err(|msg| VibexError::validation(use_codes::REQUEST_INVALID, msg))?
         {
             Some((instance_id, target_ref.clone()))
+        } else if Self::resolve_bot_by_ref(bots, &target_ref).is_err() {
+            Self::resolve_remote_peer_bot_by_name(bots, &target_ref)
+                .await?
+                .map(|(inst, bot_id)| (inst, bot_id.into_string()))
         } else {
             None
         };

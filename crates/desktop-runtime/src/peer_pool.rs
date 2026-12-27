@@ -136,6 +136,23 @@ pub trait PeerRuntimePool: Send + Sync {
             .is_some_and(|client| client.is_online())
     }
     fn refresh_from_registry(&self) {}
+
+    /// Claims a one-time `PeerBotOnly` reciprocal pairing link sent by an
+    /// authenticated peer so both sides establish bidirectional Bot Link
+    /// visibility without creating crate cycles in `vibex-desktop-runtime`.
+    fn claim_reciprocal_peer_link(
+        &self,
+        _pairing_link: String,
+        _sender_display_name: Option<String>,
+        _default_preset: vibex_core::BotPeerLinkPreset,
+    ) -> PeerFuture<'_, vibex_core::PeerInstanceRecord> {
+        Box::pin(async {
+            Err(VibexError::capability(
+                "reciprocal_peer_link_unsupported",
+                "this host does not support automatic reciprocal Bot Link pairing",
+            ))
+        })
+    }
 }
 
 /// Default no-op pool installed before a host attaches a real remote pool.
@@ -368,7 +385,19 @@ impl PeerPoolHandle {
                 .entry(live.instance_id.clone())
                 .and_modify(|existing| {
                     existing.online = live.online;
-                    if existing.display_name.trim().is_empty() {
+                    let existing_placeholder = existing.display_name.trim().is_empty()
+                        || existing
+                            .display_name
+                            .eq_ignore_ascii_case(&existing.instance_id)
+                        || (!existing.server_id.trim().is_empty()
+                            && existing
+                                .display_name
+                                .eq_ignore_ascii_case(&existing.server_id));
+                    let live_has_real_name = !live.display_name.trim().is_empty()
+                        && !live.display_name.eq_ignore_ascii_case(&live.instance_id)
+                        && (live.server_id.trim().is_empty()
+                            || !live.display_name.eq_ignore_ascii_case(&live.server_id));
+                    if existing_placeholder && live_has_real_name {
                         existing.display_name = live.display_name.clone();
                     }
                     if existing.server_id.trim().is_empty() {
@@ -461,6 +490,18 @@ impl PeerPoolHandle {
         instance_id: &str,
     ) -> VibexResult<Vec<DiscoverablePeerBotSummary>> {
         self.execute_bot_action(instance_id, RemoteBotAction::ListDiscoverablePeerBots)
+            .await
+    }
+
+    /// Delegates a reciprocal `PeerBotOnly` pairing claim to the host pool.
+    pub async fn claim_reciprocal_peer_link(
+        &self,
+        pairing_link: String,
+        sender_display_name: Option<String>,
+        default_preset: vibex_core::BotPeerLinkPreset,
+    ) -> VibexResult<vibex_core::PeerInstanceRecord> {
+        let pool = self.current_pool();
+        pool.claim_reciprocal_peer_link(pairing_link, sender_display_name, default_preset)
             .await
     }
 
@@ -1337,6 +1378,97 @@ fn handle_peer_collaboration_updated_event(
         }
     });
     let Some(row) = row else {
+        // Fallback: settle direct human-to-peer-Bot chat turns persisted in
+        // `bot_peer_direct_messages` (independent from any local Bot).
+        let direct_row = if !event.idempotency_key.trim().is_empty() {
+            vibex_db::BotPeerDirectMessageRepository::get_by_idempotency_key(
+                &conn,
+                event.idempotency_key.trim(),
+            )
+            .ok()
+            .flatten()
+        } else {
+            None
+        }
+        .or_else(|| {
+            if !event.trace_id.trim().is_empty() {
+                vibex_db::BotPeerDirectMessageRepository::get_by_trace_id(
+                    &conn,
+                    event.trace_id.trim(),
+                )
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
+        });
+        let Some(direct_row) = direct_row else {
+            return;
+        };
+        if direct_row.phase.is_terminal() {
+            return;
+        }
+        let expected_instance = normalize_peer_instance_id(&direct_row.instance_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| direct_row.instance_id.clone());
+        let expected_server_id = PeerInstanceRepository::get(&conn, &direct_row.instance_id)
+            .ok()
+            .flatten()
+            .and_then(|rec| {
+                normalize_peer_instance_id(&rec.server_id)
+                    .ok()
+                    .flatten()
+                    .or_else(|| (!rec.server_id.trim().is_empty()).then_some(rec.server_id))
+            });
+        let actual_instance = normalize_peer_instance_id(instance_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| instance_id.to_string());
+        let instance_matches = expected_instance == actual_instance
+            || expected_server_id
+                .as_deref()
+                .is_some_and(|sid| sid == actual_instance);
+        if !instance_matches || direct_row.remote_bot_id != event.from_bot_id {
+            return;
+        }
+        let raw_summary = event
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let reply_text = if event.phase == PeerCollaborationPhase::Completed {
+            raw_summary
+        } else {
+            None
+        };
+        let error_text = if matches!(
+            event.phase,
+            PeerCollaborationPhase::Failed
+                | PeerCollaborationPhase::Declined
+                | PeerCollaborationPhase::Canceled
+                | PeerCollaborationPhase::Expired
+        ) {
+            raw_summary
+        } else {
+            None
+        };
+        if vibex_db::BotPeerDirectMessageRepository::update_status(
+            &conn,
+            &direct_row.id,
+            event.phase,
+            reply_text,
+            error_text,
+        )
+        .is_ok()
+        {
+            if let Some(cb) = callbacks {
+                (cb.emit_bot_event)(BotEvent::PeerCollaborationUpdated {
+                    event: Box::new(event.clone()),
+                });
+            }
+            progress_notify.notify_waiters();
+        }
         return;
     };
     if row.status.is_terminal() {

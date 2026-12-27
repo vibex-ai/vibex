@@ -444,7 +444,7 @@ pub fn render_colleague_link_dialog(
         .iter()
         .filter(|p| p.trust_tier == PeerTrustTier::RestrictedPeer)
         .collect();
-    let linked_count = linked_peers.len();
+    let linked_count = linked_peers.len() + snap.inbound_peer_links.len();
 
     let b_close_backdrop = bridge.clone();
     let b_close_btn = bridge.clone();
@@ -643,7 +643,15 @@ pub fn render_colleague_link_dialog(
     } else if active_tab == 1 {
         render_connect_tab(dlg, selected_preset, locale, theme, bridge.clone(), sig).into_element()
     } else {
-        render_linked_peers_tab(&linked_peers, locale, theme, bridge.clone(), sig).into_element()
+        render_linked_peers_tab(
+            &linked_peers,
+            &snap.inbound_peer_links,
+            locale,
+            theme,
+            bridge.clone(),
+            sig,
+        )
+        .into_element()
     };
 
     // Global incoming LAN Bot Link approval banner (visible on every tab)
@@ -1704,15 +1712,18 @@ fn render_connect_tab(
         .child(lan_card)
 }
 
-/// Tab 2 (`已互联`): linked peer Bots management list (mirrors `Paired devices`).
+/// Tab 2 (`已互联`): linked peer Bots management list (mirrors `Paired devices`),
+/// including both bidirectional/outbound `RestrictedPeer` instances and passive
+/// one-way inbound `PeerBotOnly` grants.
 fn render_linked_peers_tab(
     linked_peers: &[&vibex_core::PeerInstanceSummary],
+    inbound_links: &[vibex_core::InboundPeerLinkSummary],
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     sig: ColleagueLinkDialogSignals,
 ) -> View {
-    if linked_peers.is_empty() {
+    if linked_peers.is_empty() && inbound_links.is_empty() {
         return view()
             .w_full()
             .p(px(28.0))
@@ -1861,7 +1872,538 @@ fn render_linked_peers_tab(
         );
     }
 
+    for (in_idx, inbound) in inbound_links.iter().enumerate() {
+        let b_revoke = bridge.clone();
+        let dev_id = inbound.device_id.clone();
+        let status_color = if inbound.online {
+            theme.success
+        } else {
+            theme.fg_muted
+        };
+        let status_label = if inbound.online {
+            locale.tr("Connected", "已连接", "已連線")
+        } else {
+            locale.tr("Paired", "已授权", "已授權")
+        };
+        if !linked_peers.is_empty() || in_idx > 0 {
+            list = list.child(hairline_h(theme));
+        }
+        list = list.child(
+            view()
+                .w_full()
+                .px(px(16.0))
+                .py(px(12.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(3.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    view()
+                                        .size(px(7.0))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(status_color),
+                                )
+                                .child(
+                                    text(inbound.display_name.clone())
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                )
+                                .child(badge_pill(
+                                    locale.tr("Inbound", "单向来访", "單向來訪"),
+                                    theme.surface_card,
+                                    theme.fg_muted,
+                                )),
+                        )
+                        .child(
+                            text(format!(
+                                "{status_label} · {}",
+                                locale.tr(
+                                    "Peer connected via your invite link",
+                                    "对方通过你的邀请链接连入本机",
+                                    "對方透過你的邀請連結連入本機",
+                                )
+                            ))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                        ),
+                )
+                .child(
+                    button()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(7.0))
+                        .hover(move |s| s.bg(with_alpha(theme.danger, 0.12)))
+                        .items_center()
+                        .justify_center()
+                        .on_press(move || {
+                            b_revoke.send(BotSpaceCommand::RevokeInboundPeerLink {
+                                device_id: dev_id.clone(),
+                            });
+                        })
+                        .child(
+                            text(locale.tr("Revoke", "撤销授权", "撤銷授權"))
+                                .text_size(px(12.0))
+                                .text_color(theme.danger),
+                        ),
+                ),
+        );
+    }
+
     list
+}
+
+/// Dedicated human-to-peer-Bot direct chat surface (`BotSpaceViewTarget::PeerBot`).
+/// Allows the user to ask a linked external Bot directly without routing through
+/// a local Bot, while preserving the peer owner's 4-tier permission policy and
+/// isolated `PeerConsult` execution boundary.
+pub fn render_peer_bot_direct_chat(
+    snap: &BotSpaceSnapshot,
+    instance_id: &str,
+    remote_bot_id: &vibex_core::BotId,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    draft_sig: Signal<String>,
+) -> View {
+    let locale = snap.locale;
+    let peer = snap
+        .peer_instances
+        .iter()
+        .find(|p| p.instance_id == instance_id);
+    let peer_name = peer
+        .map(|p| p.display_name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| instance_id.to_string());
+    let peer_online = peer.is_some_and(|p| p.online);
+
+    let remote_bot = snap
+        .remote_peer_bots
+        .get(instance_id)
+        .and_then(|bots| bots.iter().find(|b| &b.bot_id == remote_bot_id));
+    let bot_name = remote_bot
+        .map(|b| b.name.clone())
+        .unwrap_or_else(|| remote_bot_id.as_str().to_string());
+    let remote_avatar = crate::avatar::resolve_peer_bot_avatar(
+        &format!("peer:{instance_id}:{}", remote_bot_id.as_str()),
+        remote_bot,
+    );
+    let bot_desc = crate::controls::resolved_peer_bot_description(
+        remote_bot.map(|b| b.description.as_str()).unwrap_or(""),
+        &bot_name,
+        &remote_avatar,
+        locale,
+    );
+
+    let has_messages = !snap.peer_direct_messages.is_empty();
+    let sending = snap.peer_direct_sending;
+
+    let b_clear = bridge.clone();
+    let clear_iid = instance_id.to_string();
+    let clear_bid = remote_bot_id.clone();
+
+    let mut header = view()
+        .w_full()
+        .px(px(20.0))
+        .py(px(12.0))
+        .border_b_1()
+        .border_color(theme.border_subtle)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(crate::avatar::bot_avatar_circle(
+                    &remote_avatar,
+                    vibex_core::BotExpressionState::Idle,
+                    32.0,
+                    theme.dark,
+                    false,
+                ))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    text(bot_name.clone())
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                )
+                                .child(badge_pill(
+                                    locale.tr("Peer direct chat", "外部互联直聊", "外部互聯直聊"),
+                                    with_alpha(theme.primary, 0.13),
+                                    theme.primary,
+                                )),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(view().size(px(6.0)).rounded_full().bg(if peer_online {
+                                    theme.success
+                                } else {
+                                    theme.fg_muted
+                                }))
+                                .child(
+                                    text(format!(
+                                        "{} · {}",
+                                        locale.tr_fmt(
+                                            "From {peer}",
+                                            "来自 {peer}",
+                                            "來自 {peer}",
+                                            &[("peer", peer_name.clone())],
+                                        ),
+                                        if peer_online {
+                                            locale.tr("Online", "在线", "在線")
+                                        } else {
+                                            locale.tr("Offline", "离线", "離線")
+                                        }
+                                    ))
+                                    .text_size(px(11.5))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
+                                ),
+                        ),
+                ),
+        );
+
+    if has_messages {
+        header = header.child(
+            button()
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(7.0))
+                .hover(move |s| s.bg(theme.surface_hover))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .on_press(move || {
+                    b_clear.send(BotSpaceCommand::ClearPeerDirectChat {
+                        instance_id: clear_iid.clone(),
+                        bot_id: clear_bid.clone(),
+                    });
+                })
+                .child(
+                    svg(icons::trash())
+                        .size(px(12.0))
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    text(locale.tr("Clear", "清空记录", "清空記錄"))
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_secondary),
+                ),
+        );
+    }
+
+    let timeline_body: AnyElement = if !has_messages {
+        view()
+            .w_full()
+            .flex_1()
+            .px(px(24.0))
+            .py(px(40.0))
+            .items_center()
+            .justify_center()
+            .gap(px(12.0))
+            .child(crate::avatar::bot_avatar_circle(
+                &remote_avatar,
+                vibex_core::BotExpressionState::Idle,
+                56.0,
+                theme.dark,
+                false,
+            ))
+            .child(
+                text(bot_name.clone())
+                    .text_size(px(16.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg),
+            )
+            .child(
+                text(bot_desc)
+                    .text_size(px(12.5))
+                    .text_color(theme.fg_muted)
+                    .text_center(),
+            )
+            .child(
+                view()
+                    .max_w(px(440.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(theme.surface_subtle)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        text(locale.tr(
+                            "Direct read-only chat with this linked external Bot. Your questions are sent straight to it and follow its owner's Bot Link permission policy.",
+                            "这是你与该外部互联 Bot 的独立直聊会话。消息会直接发给对方 Bot，并遵循对方主人的互联权限（只传话 / 先审后发 / 信任互联）。",
+                            "這是你與該外部互聯 Bot 的獨立直聊會話。訊息會直接發給對方 Bot，並遵循對方主人的互聯權限（只傳話 / 先審後發 / 信任互聯）。",
+                        ))
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted)
+                        .text_center(),
+                    ),
+            )
+            .into_element()
+    } else {
+        let mut msg_list = view()
+            .w_full()
+            .max_w(px(760.0))
+            .px(px(24.0))
+            .py(px(18.0))
+            .gap(px(16.0));
+        for msg in &snap.peer_direct_messages {
+            let (badge_label, badge_tone) =
+                peer_collaboration_phase_badge(msg.phase, 1, 1, &peer_name, locale);
+            let (badge_bg, badge_fg) = phase_tone_colors(badge_tone, theme);
+
+            // User prompt bubble (right aligned)
+            msg_list = msg_list.child(
+                view().w_full().flex_row().justify_end().child(
+                    view()
+                        .max_w(relative(0.76))
+                        .px(px(13.0))
+                        .py(px(9.0))
+                        .rounded(px(14.0))
+                        .bg(theme.primary)
+                        .child(
+                            text(msg.prompt_text.clone())
+                                .text_size(px(13.0))
+                                .text_color(theme.primary_fg),
+                        ),
+                ),
+            );
+
+            // Remote Bot reply / live status bubble (left aligned)
+            let mut reply_card = view()
+                .max_w(relative(0.80))
+                .px(px(13.0))
+                .py(px(10.0))
+                .rounded(px(14.0))
+                .bg(theme.surface_subtle)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .gap(px(6.0));
+
+            if let Some(reply) = msg
+                .reply_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                reply_card = reply_card.child(
+                    text(reply.to_string())
+                        .text_size(px(13.0))
+                        .text_color(theme.fg),
+                );
+            } else {
+                reply_card = reply_card.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(badge_pill(badge_label, badge_bg, badge_fg)),
+                );
+                if let Some(err) = msg
+                    .error_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    reply_card = reply_card.child(
+                        text(err.to_string())
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_secondary),
+                    );
+                }
+            }
+
+            msg_list = msg_list.child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(9.0))
+                    .child(crate::avatar::bot_avatar_circle(
+                        &remote_avatar,
+                        if msg.phase.is_terminal() {
+                            vibex_core::BotExpressionState::Idle
+                        } else {
+                            vibex_core::BotExpressionState::Working
+                        },
+                        28.0,
+                        theme.dark,
+                        !msg.phase.is_terminal(),
+                    ))
+                    .child(reply_card),
+            );
+        }
+
+        scroll()
+            .w_full()
+            .flex_1()
+            .child(view().w_full().items_center().child(msg_list))
+            .into_element()
+    };
+
+    let b_submit = bridge.clone();
+    let b_btn = bridge.clone();
+    let send_iid_sub = instance_id.to_string();
+    let send_bid_sub = remote_bot_id.clone();
+    let send_name_sub = bot_name.clone();
+    let send_iid_btn = instance_id.to_string();
+    let send_bid_btn = remote_bot_id.clone();
+    let send_name_btn = bot_name.clone();
+
+    let placeholder = if peer_online {
+        locale.tr_fmt(
+            "Ask {bot} directly",
+            "直接向 {bot} 提问",
+            "直接向 {bot} 提問",
+            &[("bot", bot_name.clone())],
+        )
+    } else {
+        locale
+            .tr(
+                "Peer instance is currently offline",
+                "对方实例当前离线，暂无法发送",
+                "對方實例目前離線，暫無法傳送",
+            )
+            .to_string()
+    };
+
+    let composer = view()
+        .w_full()
+        .px(px(20.0))
+        .py(px(14.0))
+        .border_t_1()
+        .border_color(theme.border_subtle)
+        .items_center()
+        .child(
+            view()
+                .w_full()
+                .max_w(px(760.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(38.0))
+                        .px(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(theme.input_bg)
+                        .border_1()
+                        .border_color(theme.border)
+                        .justify_center()
+                        .child(
+                            input()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .value(move || draft_sig.get())
+                                .placeholder(placeholder)
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.primary)
+                                .text_size(px(13.0))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| draft_sig.set(v.to_string()))
+                                .on_submit(move |v: &str| {
+                                    let trimmed = v.trim().to_string();
+                                    if peer_online && !sending && !trimmed.is_empty() {
+                                        draft_sig.set(String::new());
+                                        b_submit.send(BotSpaceCommand::SendPeerDirectMessage {
+                                            instance_id: send_iid_sub.clone(),
+                                            bot_id: send_bid_sub.clone(),
+                                            remote_bot_name: send_name_sub.clone(),
+                                            text: trimmed,
+                                        });
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    button()
+                        .disabled(!peer_online || sending)
+                        .on_press(move || {
+                            let trimmed = draft_sig.get_untracked().trim().to_string();
+                            if peer_online && !sending && !trimmed.is_empty() {
+                                draft_sig.set(String::new());
+                                b_btn.send(BotSpaceCommand::SendPeerDirectMessage {
+                                    instance_id: send_iid_btn.clone(),
+                                    bot_id: send_bid_btn.clone(),
+                                    remote_bot_name: send_name_btn.clone(),
+                                    text: trimmed,
+                                });
+                            }
+                        })
+                        .h(px(38.0))
+                        .px(px(16.0))
+                        .rounded(px(10.0))
+                        .bg(if peer_online && !sending {
+                            theme.primary
+                        } else {
+                            theme.surface_subtle
+                        })
+                        .hover(move |s| {
+                            if peer_online && !sending {
+                                s.bg(theme.primary_hover)
+                            } else {
+                                s
+                            }
+                        })
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text(if sending {
+                                locale.tr("Sending", "发送中", "傳送中")
+                            } else {
+                                locale.tr("Send", "发送", "傳送")
+                            })
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if peer_online && !sending {
+                                theme.primary_fg
+                            } else {
+                                theme.fg_muted
+                            }),
+                        ),
+                ),
+        );
+
+    view()
+        .size_full()
+        .flex_col()
+        .bg(theme.canvas_bg)
+        .child(header)
+        .child(timeline_body)
+        .child(composer)
 }
 
 fn render_security_scope_note(locale: BotSpaceLocale, theme: SpaceTheme) -> View {

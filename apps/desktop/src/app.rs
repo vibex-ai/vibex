@@ -33568,6 +33568,111 @@ impl VibexWorkbench {
                     rt.peer_pool().notify_progress();
                 }
             }));
+            let (recip_tx, mut recip_rx) = tokio::sync::mpsc::unbounded_channel::<(
+                crate::remote_client::DesktopRemoteCredential,
+                vibex_core::BotPeerLinkPreset,
+            )>();
+            let rt_weak_recip = Arc::downgrade(&runtime);
+            let store_opt = self.runtime_registry_store.clone();
+            peer_pool.set_on_reciprocal_peer_claim(Arc::new(
+                move |pairing_link, sender_display_name, default_preset| {
+                    let rt_weak_inner = rt_weak_recip.clone();
+                    let store_inner = store_opt.clone();
+                    let tx_inner = recip_tx.clone();
+                    Box::pin(async move {
+                        let Some(rt) = rt_weak_inner.upgrade() else {
+                            return Err(vibex_core::VibexError::process(
+                                "runtime_unavailable",
+                                "local runtime is unavailable",
+                            ));
+                        };
+                        let allow_insecure = cfg!(debug_assertions);
+                        let mut credential = crate::remote_client::claim_desktop_pairing_offer(
+                            pairing_link,
+                            allow_insecure,
+                        )
+                        .await
+                        .map_err(|err| {
+                            vibex_core::VibexError::new(
+                                vibex_core::ErrorCategory::Remote,
+                                err.code,
+                                err.message,
+                            )
+                        })?;
+                        let server_id = credential.expected_server_id.clone();
+                        let instance_id = store_inner
+                            .as_ref()
+                            .map(|store| store.load_or_migrate().colleague_slot_id(&server_id))
+                            .unwrap_or_else(|| server_id.clone());
+                        let display_name = sender_display_name
+                            .filter(|n| !n.trim().is_empty())
+                            .or_else(|| {
+                                credential
+                                    .display_name
+                                    .clone()
+                                    .filter(|n| !n.trim().is_empty())
+                            })
+                            .unwrap_or_else(|| server_id.clone());
+                        if credential
+                            .display_name
+                            .as_deref()
+                            .is_none_or(|n| n.trim().is_empty())
+                        {
+                            credential.display_name = Some(display_name.clone());
+                        }
+                        let transport_kind = if credential.relay.is_some() {
+                            vibex_core::PeerTransportKind::Relay
+                        } else {
+                            vibex_core::PeerTransportKind::Direct
+                        };
+                        let record = rt.bots().upsert_peer_instance(
+                            vibex_core::UpsertPeerInstanceRequest {
+                                instance_id,
+                                server_id,
+                                display_name,
+                                transport_kind,
+                                endpoint_json: serde_json::json!({
+                                    "serverUrl": credential.record.server_url,
+                                    "deviceId": credential.record.auth.device_id.as_str(),
+                                }),
+                                credential_ref: credential
+                                    .record
+                                    .auth
+                                    .device_id
+                                    .as_str()
+                                    .to_string(),
+                                trust_tier: vibex_core::PeerTrustTier::RestrictedPeer,
+                                default_peer_link_preset: default_preset,
+                                confirm_before_autonomous_ask: true,
+                                enabled: true,
+                            },
+                        )?;
+                        let _ = tx_inner.send((credential, default_preset));
+                        Ok(record)
+                    })
+                },
+            ));
+            self.bot_shell.reciprocal_peer_rx_task = Some(cx.spawn(async move |this, cx| {
+                while let Some((credential, default_preset)) = recip_rx.recv().await {
+                    let ok = this.update(cx, |this, cx| {
+                        let now_ms = unix_timestamp_ms();
+                        let runtime_id = this.runtime_registry.upsert_colleague(
+                            credential,
+                            default_preset,
+                            now_ms,
+                        );
+                        this.persist_runtime_registry(cx);
+                        if let Some(runtime) = this.runtime_registry.colleague(&runtime_id).cloned()
+                        {
+                            this.connect_pooled_runtime_in_background(runtime, cx);
+                        }
+                        this.refresh_peer_catalog(cx);
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            }));
             runtime.attach_peer_pool(peer_pool);
         }
         runtime
@@ -37138,7 +37243,9 @@ impl VibexWorkbench {
     }
 
     fn remote_runtime_kind_for(&self, runtime_id: &str) -> RemoteRuntimeKind {
-        if self.ssh_profile_for_runtime(runtime_id).is_some() {
+        if self.runtime_registry.colleague(runtime_id).is_some() {
+            RemoteRuntimeKind::DirectOrRelay
+        } else if self.ssh_profile_for_runtime(runtime_id).is_some() {
             RemoteRuntimeKind::Ssh
         } else if self.wsl_profile_for_runtime(runtime_id).is_some()
             || self.wsl_runtime_labels.contains_key(runtime_id)
@@ -37193,6 +37300,12 @@ impl VibexWorkbench {
         );
         for runtime in candidates {
             self.connect_pooled_runtime_in_background(runtime, cx);
+        }
+        let colleagues = self.runtime_registry.colleague_links.clone();
+        for colleague in colleagues {
+            if colleague.auto_connect {
+                self.connect_pooled_runtime_in_background(colleague, cx);
+            }
         }
         self.sync_connections_live_status(cx);
     }
@@ -37762,10 +37875,14 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.runtime_connect_errors.remove(&runtime_id);
+        let mut observed_display_name: Option<String> = None;
         if let Some(info) = client.backend.transport().server_info() {
             let server_kind = info.server_kind;
             let display_name = info.server_display_name.clone();
-            if let Some(runtime) = self.runtime_registry.remote_mut(&runtime_id) {
+            if !display_name.trim().is_empty() {
+                observed_display_name = Some(display_name.clone());
+            }
+            if let Some(runtime) = self.runtime_registry.remote_or_colleague_mut(&runtime_id) {
                 let kind_changed = runtime.observe_server_kind(server_kind);
                 let name_changed = runtime.observe_server_display_name(&display_name);
                 if kind_changed || name_changed {
@@ -37775,12 +37892,19 @@ impl VibexWorkbench {
         }
         let (trust_tier, default_peer_link_preset) = self
             .runtime_registry
-            .remote(&runtime_id)
+            .remote_or_colleague(&runtime_id)
             .map(|r| (r.trust_tier, r.default_peer_link_preset))
             .unwrap_or((
                 vibex_core::PeerTrustTier::SameOwner,
                 vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
             ));
+        if let Some(ref name) = observed_display_name
+            && let Some(local_rt) = self.local_authority()
+        {
+            let _ = local_rt
+                .bots()
+                .sync_peer_instance_display_name(&runtime_id, name);
+        }
         let route = self.runtime_route_badge_for(&runtime_id, &client);
         self.runtime_pool.install_online_client_with_trust(
             &runtime_id,
@@ -37828,7 +37952,7 @@ impl VibexWorkbench {
         self.sidebar_mirrors.mark_offline(&runtime_id);
         let auto_connect = self
             .runtime_registry
-            .remote(&runtime_id)
+            .remote_or_colleague(&runtime_id)
             .is_some_and(|rt| rt.auto_connect);
         if auto_connect {
             self.schedule_pooled_reconnect(runtime_id, Some(error), cx);
@@ -37866,7 +37990,11 @@ impl VibexWorkbench {
                     {
                         return;
                     }
-                    let Some(runtime) = this.runtime_registry.remote(&retry_id).cloned() else {
+                    let Some(runtime) = this
+                        .runtime_registry
+                        .remote_or_colleague(&retry_id)
+                        .cloned()
+                    else {
                         return;
                     };
                     if !runtime.auto_connect {
@@ -38271,7 +38399,11 @@ impl VibexWorkbench {
     }
 
     fn reconnect_pooled_runtime(&mut self, runtime_id: String, cx: &mut Context<Self>) {
-        let Some(runtime) = self.runtime_registry.remote(&runtime_id).cloned() else {
+        let Some(runtime) = self
+            .runtime_registry
+            .remote_or_colleague(&runtime_id)
+            .cloned()
+        else {
             return;
         };
         if let Some((inspection, upgrade_required)) =

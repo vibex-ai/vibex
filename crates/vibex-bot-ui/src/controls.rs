@@ -61,6 +61,38 @@ pub fn resolved_bot_description(bot: &BotRecord, locale: BotSpaceLocale) -> Stri
     preset_bot_bio(&preset, locale).to_string()
 }
 
+/// Resolves a remote peer Bot's user-facing description into localized copy
+/// instead of leaking generic English fallback text (`Persistent engineering Bot`).
+pub fn resolved_peer_bot_description(
+    description: &str,
+    name: &str,
+    avatar: &vibex_core::BotAvatar,
+    locale: BotSpaceLocale,
+) -> String {
+    let trimmed = description.trim();
+    if !is_generic_bot_description(trimmed) {
+        if let Some(matched_preset) = gallery_presets()
+            .into_iter()
+            .find(|p| trimmed == p.bio_en || trimmed == p.bio_zh_cn || trimmed == p.bio_zh_tw)
+        {
+            return preset_bot_bio(&matched_preset, locale).to_string();
+        }
+        return trimmed.to_string();
+    }
+    let name_trimmed = name.trim();
+    if let Some(preset) = gallery_preset_for_avatar(avatar).or_else(|| {
+        gallery_presets().into_iter().find(|p| {
+            p.sample_names_zh.contains(&name_trimmed)
+                || p.sample_names_en
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(name_trimmed))
+        })
+    }) {
+        return preset_bot_bio(&preset, locale).to_string();
+    }
+    locale.tr("Remote Bot", "远程 Bot", "遠端 Bot").to_string()
+}
+
 /// Spring-animated native-style toggle switch.
 pub fn toggle_switch(
     checked: bool,

@@ -2738,6 +2738,41 @@ pub enum RemoteBotAction {
         bot_id: BotId,
         task_id: crate::ScheduledTaskId,
     },
+    /// Lists direct human-to-peer-Bot chat turns for `(instance_id, remote_bot_id)`.
+    ListPeerDirectMessages {
+        instance_id: String,
+        remote_bot_id: BotId,
+    },
+    /// Sends a direct human question to a linked remote Bot without routing
+    /// through a local Bot.
+    SendPeerDirectMessage(crate::SendPeerDirectChatRequest),
+    /// Clears local direct human-to-peer-Bot chat history for one remote Bot.
+    ClearPeerDirectMessages {
+        instance_id: String,
+        remote_bot_id: BotId,
+    },
+    /// Lists active inbound `PeerBotOnly` grants paired with this runtime.
+    ListInboundPeerLinks,
+    /// Pushes a one-time `PeerBotOnly` reciprocal invite link to an already
+    /// paired peer so both sides establish bidirectional Bot Link visibility.
+    PushReciprocalPeerLink {
+        instance_id: String,
+        pairing_link: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_display_name: Option<String>,
+        #[serde(default)]
+        default_preset: crate::BotPeerLinkPreset,
+    },
+    /// Receives a one-time `PeerBotOnly` reciprocal pairing link over an
+    /// authenticated peer channel so this runtime can connect back as a
+    /// `RestrictedPeer`.
+    RegisterReciprocalPeerLink {
+        pairing_link: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_display_name: Option<String>,
+        #[serde(default)]
+        default_preset: crate::BotPeerLinkPreset,
+    },
 }
 
 impl RemoteBotAction {
@@ -2824,6 +2859,8 @@ impl RemoteBotAction {
                 | Self::ListBotWorkspaceFiles { .. }
                 | Self::ReadBotWorkspaceFile { .. }
                 | Self::ReadBotDoc { .. }
+                | Self::ListPeerDirectMessages { .. }
+                | Self::ListInboundPeerLinks
         )
     }
 
@@ -2838,6 +2875,7 @@ impl RemoteBotAction {
                 | Self::SendPeerNegotiationTurn { .. }
                 | Self::ExecuteRemoteRoomTurn { .. }
                 | Self::GetPeerCollaborationStatus { .. }
+                | Self::RegisterReciprocalPeerLink { .. }
         )
     }
 }

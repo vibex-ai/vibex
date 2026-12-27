@@ -225,6 +225,7 @@ enum MainStageKey {
     CreatingBot,
     DirectChat(BotId),
     RoomChat(String),
+    PeerBotChat { instance_id: String, bot_id: BotId },
     NewGroup,
     CreateBot { has_existing_bots: bool },
     MemoryDoc,
@@ -251,6 +252,13 @@ fn resolve_main_stage_key(snap: &BotSpaceSnapshot) -> MainStageKey {
                 MainStageKey::FallbackCreateBot
             }
         }
+        BotSpaceViewTarget::PeerBot {
+            instance_id,
+            bot_id,
+        } => MainStageKey::PeerBotChat {
+            instance_id: instance_id.clone(),
+            bot_id: bot_id.clone(),
+        },
         BotSpaceViewTarget::NewGroup => MainStageKey::NewGroup,
         BotSpaceViewTarget::CreateBot => MainStageKey::CreateBot { has_existing_bots },
         BotSpaceViewTarget::MemoryDoc => {
@@ -374,6 +382,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     let new_group_reply_mode = signal(BotRoomReplyMode::DefaultBot);
     let selected_idle_bots = signal(Vec::<BotId>::new());
     let colleague_dialog_signals = colleague_link::ColleagueLinkDialogSignals::new();
+    let peer_direct_draft = signal(String::new());
     let avatar_clock = avatar::use_avatar_clock();
 
     let mut dismiss_rx = bridge.subscribe_dismiss_overlays();
@@ -908,6 +917,23 @@ pub fn BotMainRoot() -> impl IntoElement {
                         )
                         .into_element()
                     }
+                })
+                .into_element(),
+                MainStageKey::PeerBotChat {
+                    instance_id,
+                    bot_id,
+                } => dynamic(move || {
+                    let snap = snapshot.get();
+                    let theme = SpaceTheme::from_snapshot(&snap);
+                    colleague_link::render_peer_bot_direct_chat(
+                        &snap,
+                        &instance_id,
+                        &bot_id,
+                        theme,
+                        b.clone(),
+                        peer_direct_draft,
+                    )
+                    .into_element()
                 })
                 .into_element(),
                 MainStageKey::FallbackCreateBot => dynamic(move || {

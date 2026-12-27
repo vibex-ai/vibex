@@ -286,6 +286,7 @@ impl RenderOnce for FrostedSidebarModeTabs {
 pub(super) enum BotSpaceTarget {
     Bot(BotId),
     Room(String),
+    PeerBot { instance_id: String, bot_id: BotId },
     NewGroup,
 }
 
@@ -597,6 +598,11 @@ pub(super) struct BotShellState {
     pub colleague_link_task: Option<Task<()>>,
     pub colleague_lan_scan_task: Option<Task<()>>,
     pub colleague_lan_window_task: Option<Task<()>>,
+    pub peer_direct_messages: Vec<vibex_core::PeerDirectChatMessage>,
+    pub peer_direct_sending: bool,
+    pub peer_direct_task: Option<Task<()>>,
+    pub inbound_peer_links: Vec<vibex_core::InboundPeerLinkSummary>,
+    pub reciprocal_peer_rx_task: Option<Task<()>>,
     /// Currently active host-wide Bot Live Co-Pilot session snapshot (synced from `BackendFacade`).
     pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
     /// Latest measured `(main_stage_bounds, main_window_bounds)` captured from
@@ -1455,6 +1461,10 @@ impl BotShellState {
         self.colleague_link_task = None;
         self.colleague_lan_scan_task = None;
         self.colleague_lan_window_task = None;
+        self.peer_direct_messages.clear();
+        self.peer_direct_sending = false;
+        self.peer_direct_task = None;
+        self.inbound_peer_links.clear();
         self.nsh_workspace_bot_id = None;
         self.nsh_workspace_dir.clear();
         self.nsh_workspace_files.clear();
@@ -2476,6 +2486,7 @@ impl VibexWorkbench {
                 Some(BotSpaceTarget::Room(id)) => {
                     self.bot_shell.bot_rooms.iter().any(|r| &r.id == id)
                 }
+                Some(BotSpaceTarget::PeerBot { .. }) => true,
                 Some(BotSpaceTarget::NewGroup) => true,
                 None => false,
             };
@@ -2664,6 +2675,16 @@ impl VibexWorkbench {
                         ) {
                             this.schedule_bot_event_refresh(true, cx);
                         }
+                    }
+                    BotEvent::PeerCollaborationUpdated { .. } => {
+                        if let Some(BotSpaceTarget::PeerBot {
+                            instance_id,
+                            bot_id,
+                        }) = this.bot_shell.space_target.clone()
+                        {
+                            this.refresh_peer_direct_messages(instance_id, bot_id, cx);
+                        }
+                        this.schedule_bot_event_refresh(true, cx);
                     }
                     _ => {
                         this.schedule_bot_event_refresh(true, cx);
@@ -3050,7 +3071,12 @@ impl VibexWorkbench {
         };
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let bot_api = backend.bot();
-            let peer_instances = bot_api.list_peer_instances().await.unwrap_or_default();
+            let (peer_instances, inbound_peer_links) = tokio::join!(
+                bot_api.list_peer_instances(),
+                bot_api.list_inbound_peer_links(),
+            );
+            let peer_instances = peer_instances.unwrap_or_default();
+            let inbound_peer_links = inbound_peer_links.unwrap_or_default();
             let mut remote_peer_bots = HashMap::new();
             let mut remote_peer_workspaces = HashMap::new();
             for peer in &peer_instances {
@@ -3067,21 +3093,63 @@ impl VibexWorkbench {
                     }
                 }
             }
-            (peer_instances, remote_peer_bots, remote_peer_workspaces)
+            (
+                peer_instances,
+                inbound_peer_links,
+                remote_peer_bots,
+                remote_peer_workspaces,
+            )
         });
         cx.spawn(async move |this, cx| {
-            let Ok((peer_instances, remote_peer_bots, remote_peer_workspaces)) = runner.await
+            let Ok((peer_instances, inbound_peer_links, remote_peer_bots, remote_peer_workspaces)) =
+                runner.await
             else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
                 this.bot_shell.peer_instances = peer_instances;
+                this.bot_shell.inbound_peer_links = inbound_peer_links;
                 this.bot_shell.remote_peer_bots = remote_peer_bots;
                 this.bot_shell.remote_peer_workspaces = remote_peer_workspaces;
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(super) fn refresh_peer_direct_messages(
+        &mut self,
+        instance_id: String,
+        remote_bot_id: BotId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let req_iid = instance_id.clone();
+        let req_bid = remote_bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .list_peer_direct_messages(instance_id, remote_bot_id)
+                .await
+        });
+        self.bot_shell.peer_direct_task = Some(cx.spawn(async move |this, cx| {
+            let Ok(Ok(messages)) = runner.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let still_target = matches!(
+                    this.bot_shell.space_target.as_ref(),
+                    Some(BotSpaceTarget::PeerBot { instance_id, bot_id })
+                        if instance_id == &req_iid && bot_id == &req_bid
+                );
+                if still_target {
+                    this.bot_shell.peer_direct_messages = messages;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     pub(super) fn refresh_bot_home_sessions(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
