@@ -522,6 +522,27 @@ enum RuntimeManagerStage {
     Detail,
 }
 
+const SSH_PROFILE_RUNTIME_ID_PREFIX: &str = "ssh-profile:";
+
+fn pending_ssh_runtime_id(profile_id: &str) -> String {
+    format!("{SSH_PROFILE_RUNTIME_ID_PREFIX}{profile_id}")
+}
+
+fn parse_pending_ssh_runtime_id(id: &str) -> Option<&str> {
+    id.strip_prefix(SSH_PROFILE_RUNTIME_ID_PREFIX)
+}
+
+/// Tracks an SSH profile temporarily unbound from its previous `runtime_id`
+/// while automatically reconnecting to a newly chosen runtime data directory.
+#[derive(Debug, Clone)]
+struct SshDataDirReconnectState {
+    previous_runtime_id: Option<String>,
+    previous_auto_connect: Option<bool>,
+    restore_single_scope: bool,
+    restore_selected_tab: bool,
+    last_error: Option<String>,
+}
+
 /// Why a remote runtime is being connected: the first frame of a session, or
 /// an operator switching authorities. Only the boot case may fall back to the
 /// embedded runtime, because only the boot case has nothing installed yet.
@@ -16676,6 +16697,9 @@ pub struct VibexWorkbench {
     runtime_compatibility: BTreeMap<String, crate::ssh_connection::compat::CompatibilityReport>,
     /// Persisted SSH profiles cached in memory to avoid disk reads on render.
     ssh_profiles: Vec<SshConnectionProfile>,
+    /// Unbound SSH profiles that switched data directories and are automatically
+    /// reconnecting (or awaiting retry) so they stay visible in the instance list.
+    ssh_data_dir_reconnects: BTreeMap<String, SshDataDirReconnectState>,
     /// Persisted WSL profiles and the runtime labels derived from them.
     wsl_profiles: Vec<crate::ssh_connection::wsl_profile::WslConnectionProfile>,
     wsl_runtime_labels: BTreeMap<String, String>,
@@ -19736,6 +19760,7 @@ impl VibexWorkbench {
             pending_sidebar_locate_selected: false,
             runtime_compatibility: BTreeMap::new(),
             ssh_profiles,
+            ssh_data_dir_reconnects: BTreeMap::new(),
             wsl_profiles,
             wsl_runtime_labels,
             runtime_manager_open: false,
@@ -28998,6 +29023,7 @@ impl VibexWorkbench {
         let local_port = self.runtime_edit_local_port_input.clone();
         let home = self.runtime_edit_home_input.clone();
         let endpoint = ssh_profile_endpoint_label(profile, None);
+        let managed_home = format!("{}/home", profile.remote_install_root.trim_end_matches('/'));
         let is_bound = profile.registered_runtime_id.is_some();
         let current_port = profile.local_tunnel_port;
         let workbench = cx.weak_entity();
@@ -29169,16 +29195,24 @@ impl VibexWorkbench {
                         .text_color(cx.theme().muted_foreground)
                         .whitespace_normal()
                         .child(locale::text(
-                            "Leave empty to use an isolated directory. Choosing an existing host directory reuses its sessions and Agents, and re-pairs on next connect.",
-                            "留空则使用此连接的独立目录。选用主机已有目录可复用其中的会话与 Agent，保存后需重新配对。",
-                            "留空則使用此連線的獨立目錄。選用主機現有目錄可沿用其中的工作階段與 Agent，儲存後需重新配對。",
+                            "Leave empty to use an isolated directory. Choosing an existing host directory reuses its sessions and Agents, and reconnects automatically after saving.",
+                            "留空则使用此连接的独立目录。选用主机已有目录可复用其中的会话与 Agent，保存后将自动重新连接。",
+                            "留空則使用此連線的獨立目錄。選用主機現有目錄可沿用其中的工作階段與 Agent，儲存後將自動重新連線。",
                         )),
                 );
 
             if !homes.is_empty() {
+                let effective_current_home = if current_home.is_empty() {
+                    managed_home.as_str()
+                } else {
+                    current_home.as_str()
+                };
                 let candidate_rows = homes.into_iter().enumerate().map(|(index, candidate)| {
                     let (english, chinese, traditional) = runtime_home_kind_labels(candidate.kind);
-                    let is_selected = current_home == candidate.path;
+                    let is_selected = crate::ssh_connection::supervisor::homes_equal(
+                        effective_current_home,
+                        &candidate.path,
+                    );
                     let adoptable = candidate.adoptable();
                     let cooperative_busy = candidate.is_cooperative_busy();
                     let status_label = if is_selected {
@@ -29715,7 +29749,6 @@ impl VibexWorkbench {
             .trim()
             .to_string();
         let runtime_home = (!runtime_home.is_empty()).then_some(runtime_home);
-        let adopted_home_changed = runtime_home != profile.runtime_home;
         if display_name.is_empty() {
             self.runtime_edit_error = Some(
                 locale::text(
@@ -29765,35 +29798,68 @@ impl VibexWorkbench {
             return;
         }
         let previous_name = profile.display_name.trim().to_string();
+        let previous_home_path = profile.runtime_home_path();
         let runtime_id = profile.registered_runtime_id.clone();
+        let had_previous_connection = runtime_id.is_some()
+            || profile.last_connected_at_ms.is_some()
+            || self.ssh_data_dir_reconnects.contains_key(&profile_id)
+            || self
+                .ssh_provisioning_snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.profile_id == profile_id);
         profile.display_name = display_name.clone();
         profile.ssh_client_path = (!client.is_empty()).then(|| PathBuf::from(client));
         profile.ssh_config_path = (!config_path.is_empty()).then(|| PathBuf::from(config_path));
         profile.workspace_roots = workspaces;
         profile.local_tunnel_port = port;
         profile.runtime_home = runtime_home;
+        let new_home_path = profile.runtime_home_path();
+        let adopted_home_changed =
+            !crate::ssh_connection::supervisor::homes_equal(&previous_home_path, &new_home_path);
+        if adopted_home_changed {
+            // A different data directory can have a different lock owner, so
+            // reset any policy remembered for the previous home.
+            profile.home_conflict_policy = RemoteHomeConflictPolicy::Ask;
+        }
         if let Err(error) = profile.validate() {
             self.runtime_edit_error = Some(format!("{}: {}", error.code, error.message));
             cx.notify();
             return;
         }
         // The runtime identity lives in the database the home holds, so another
-        // directory is another server. Dropping the binding makes the next
-        // connect provision against the adopted home and pair again instead of
-        // failing against a pinned identity that no longer answers.
-        let mut disconnect_previous_active: Option<(String, SshConnectionProfile)> = None;
-        if adopted_home_changed && runtime_id.is_some() {
+        // directory is another server. Drop the old binding and immediately
+        // re-provision against the newly selected home so the instance stays
+        // visible in the switcher and reconnects without a trip to Settings.
+        let should_auto_reconnect = adopted_home_changed && had_previous_connection;
+        let mut disconnect_previous: Option<(
+            String,
+            SshConnectionProfile,
+            SshDataDirReconnectState,
+        )> = None;
+        if adopted_home_changed && let Some(previous) = runtime_id.as_deref() {
             let profile_snapshot = profile.clone();
+            let previous_auto_connect = self
+                .runtime_registry
+                .remote(previous)
+                .map(|runtime| runtime.auto_connect);
+            let restore_single_scope = matches!(
+                &self.ui_state.sidebar.runtime_scope,
+                SidebarRuntimeScope::Single { runtime_id: scope_id } if scope_id == previous
+            );
+            let restore_selected_tab =
+                self.sidebar_multi_instance_selected_tab_id.as_deref() == Some(previous);
             profile.registered_runtime_id = None;
-            if let Some(previous) = runtime_id.as_deref() {
-                if self.runtime_registry.active_runtime_id() == previous {
-                    disconnect_previous_active = Some((previous.to_string(), profile_snapshot));
-                } else {
-                    self.runtime_registry.remove(previous);
-                    self.runtime_compatibility.remove(previous);
-                    self.persist_runtime_registry(cx);
-                }
-            }
+            disconnect_previous = Some((
+                previous.to_string(),
+                profile_snapshot,
+                SshDataDirReconnectState {
+                    previous_runtime_id: Some(previous.to_string()),
+                    previous_auto_connect,
+                    restore_single_scope,
+                    restore_selected_tab,
+                    last_error: None,
+                },
+            ));
         }
         let active = profile.registered_runtime_id.as_deref()
             == Some(self.runtime_registry.active_runtime_id());
@@ -29803,26 +29869,15 @@ impl VibexWorkbench {
             return;
         }
         self.ssh_profiles = profiles;
-        if let Some((previous, profile_snapshot)) = disconnect_previous_active {
-            if self
-                .ssh_tunnel_spec
-                .as_ref()
-                .is_some_and(|spec| ssh_tunnel_spec_matches_profile(spec, &profile_snapshot))
-            {
-                self.ssh_tunnel = None;
-                self.ssh_tunnel_spec = None;
-                self.ssh_tunnel_generation = self.ssh_tunnel_generation.wrapping_add(1);
-                self.ssh_tunnel_task = None;
-            }
-            self.runtime_registry.remove(&previous);
-            self.runtime_compatibility.remove(&previous);
-            self.persist_runtime_registry(cx);
-            self.activate_local_runtime(cx);
+        let mut pending_reconnect_state = None;
+        if let Some((previous, profile_snapshot, reconnect_state)) = disconnect_previous {
+            self.teardown_runtime_for_ssh_data_dir_switch(&previous, &profile_snapshot, cx);
+            pending_reconnect_state = Some(reconnect_state);
         }
         // The runtime row shows this connection's name while the operator has
         // not renamed the runtime itself. Keep that derived label in step with
         // an edited connection, but never overwrite an explicit rename.
-        if let Some(runtime_id) = runtime_id.as_deref() {
+        if !adopted_home_changed && let Some(runtime_id) = runtime_id.as_deref() {
             let derived = self
                 .runtime_registry
                 .remote(runtime_id)
@@ -29842,26 +29897,274 @@ impl VibexWorkbench {
         let settings_view = self.settings_view.clone();
         settings_view.update(cx, |settings, cx| {
             settings.reload_connections_profiles();
+            if should_auto_reconnect
+                && settings
+                    .connections_progress_dismissed
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &profile_id)
+            {
+                settings.connections_progress_dismissed = None;
+            }
             cx.notify();
         });
         self.runtime_edit_pending = None;
         self.runtime_edit_error = None;
-        self.runtime_note = Some(if adopted_home_changed && runtime_id.is_some() {
-            locale::text(
-                "Data directory changed. Connect in Settings → Remote instances to re-pair.",
-                "运行时数据目录已更改，请在“设置 → 远程实例”中重新连接配对。",
-                "執行階段資料目錄已變更，請在「設定 → 遠端執行個體」中重新連線配對。",
+        if should_auto_reconnect {
+            let next_state = pending_reconnect_state.unwrap_or_else(|| {
+                self.ssh_data_dir_reconnects
+                    .get(&profile_id)
+                    .cloned()
+                    .map(|mut existing| {
+                        existing.last_error = None;
+                        existing
+                    })
+                    .unwrap_or(SshDataDirReconnectState {
+                        previous_runtime_id: None,
+                        previous_auto_connect: None,
+                        restore_single_scope: false,
+                        restore_selected_tab: false,
+                        last_error: None,
+                    })
+            });
+            self.ssh_data_dir_reconnects
+                .insert(profile_id.clone(), next_state);
+            let provisioning_same_profile = self.ssh_provisioning_resolving.as_deref()
+                == Some(profile_id.as_str())
+                || self.ssh_provisioning_snapshot.as_ref().is_some_and(|snap| {
+                    snap.profile_id == profile_id && !snap.status.is_terminal()
+                });
+            if provisioning_same_profile {
+                self.cancel_ssh_provisioning(cx);
+            }
+            self.start_ssh_profile_provisioning(profile_id, cx);
+            let message = locale::text(
+                "Data directory changed. Reconnecting…",
+                "运行时数据目录已更改，正在重新连接…",
+                "執行階段資料目錄已變更，正在重新連線…",
             )
-            .to_string()
-        } else if active {
-            locale::text(
-                "Reconnect to apply connection changes",
-                "重新连接后生效",
-                "重新連線後生效",
-            )
-            .to_string()
+            .to_string();
+            self.runtime_note = Some(message.clone());
+            self.queue_settings_operation_notice(SettingsOperationNotice::info(message), cx);
         } else {
-            locale::text("SSH connection updated", "SSH 连接已更新", "SSH 連線已更新").to_string()
+            self.runtime_note = Some(if active {
+                locale::text(
+                    "Reconnect to apply connection changes",
+                    "重新连接后生效",
+                    "重新連線後生效",
+                )
+                .to_string()
+            } else {
+                locale::text("SSH connection updated", "SSH 连接已更新", "SSH 連線已更新")
+                    .to_string()
+            });
+        }
+        cx.notify();
+    }
+
+    /// Tears down the previous paired runtime and all transports/mirrors tied
+    /// to it before re-provisioning the SSH profile against a new data home.
+    fn teardown_runtime_for_ssh_data_dir_switch(
+        &mut self,
+        previous_runtime_id: &str,
+        profile_snapshot: &SshConnectionProfile,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_pending_runtime_switch_for(previous_runtime_id);
+        let was_active = self.runtime_registry.active_runtime_id() == previous_runtime_id
+            || self
+                .remote_client
+                .as_ref()
+                .is_some_and(|client| client.runtime_id == previous_runtime_id);
+        if let Some(pooled_client) = self.runtime_pool.remove_runtime(previous_runtime_id) {
+            gpui_tokio::Tokio::handle(cx).spawn(async move {
+                let _ = pooled_client.backend.disconnect().await;
+            });
+        }
+        if self
+            .ssh_tunnel_spec
+            .as_ref()
+            .is_some_and(|spec| ssh_tunnel_spec_matches_profile(spec, profile_snapshot))
+        {
+            self.ssh_tunnel = None;
+            self.ssh_tunnel_spec = None;
+            self.ssh_tunnel_generation = self.ssh_tunnel_generation.wrapping_add(1);
+            self.ssh_tunnel_task = None;
+        }
+        self.sidebar_store.remove_runtime(previous_runtime_id);
+        if self.sidebar_mirrors.remove(previous_runtime_id) {
+            self.schedule_sidebar_mirror_flush(cx);
+        }
+        self.bot_shell.runtime_mirrors.remove(previous_runtime_id);
+        if self
+            .bot_shell
+            .pending_scoped_target
+            .as_ref()
+            .is_some_and(|(rt, _)| rt == previous_runtime_id)
+        {
+            self.bot_shell.pending_scoped_target = None;
+        }
+        self.config_scope.prune_removed_runtime(previous_runtime_id);
+        if self.config_bound_runtime_id.as_deref() == Some(previous_runtime_id) {
+            self.config_bound_runtime_id = None;
+        }
+        self.runtime_registry.remove(previous_runtime_id);
+        self.runtime_compatibility.remove(previous_runtime_id);
+        self.runtime_connect_errors.remove(previous_runtime_id);
+        self.persist_runtime_registry(cx);
+        if was_active {
+            self.activate_local_runtime(cx);
+        } else {
+            self.sync_connections_live_status(cx);
+        }
+    }
+
+    fn ssh_profile_by_id(&self, profile_id: &str) -> Option<SshConnectionProfile> {
+        self.ssh_profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .cloned()
+    }
+
+    fn ssh_profile_for_runtime_or_pending(&self, id: &str) -> Option<SshConnectionProfile> {
+        if let Some(profile_id) = parse_pending_ssh_runtime_id(id) {
+            self.ssh_profile_by_id(profile_id)
+        } else {
+            self.ssh_profile_for_runtime(id)
+        }
+    }
+
+    fn is_ssh_profile_provisioning(&self, profile_id: &str) -> bool {
+        self.ssh_provisioning_resolving.as_deref() == Some(profile_id)
+            || self
+                .ssh_provisioning_pending
+                .iter()
+                .any(|pending| pending == profile_id)
+            || self
+                .ssh_provisioning_snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.profile_id == profile_id && !snap.status.is_terminal())
+    }
+
+    /// Unbound SSH profiles that stay visible in the runtime manager while
+    /// reconnecting to a switched data directory or actively provisioning.
+    fn pending_ssh_runtime_profiles(&self) -> Vec<SshConnectionProfile> {
+        self.ssh_profiles
+            .iter()
+            .filter(|profile| {
+                profile.registered_runtime_id.is_none()
+                    && (self.ssh_data_dir_reconnects.contains_key(&profile.id)
+                        || self.is_ssh_profile_provisioning(&profile.id))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn pending_ssh_profile_home_locked(&self, profile_id: &str) -> bool {
+        self.ssh_provisioning_snapshot.as_ref().is_some_and(|snap| {
+            snap.profile_id == profile_id
+                && snap.status == ProvisioningStatus::Failed
+                && snap
+                    .failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.code == "ssh_runtime_home_locked")
+        })
+    }
+
+    fn pending_ssh_profile_error(&self, profile_id: &str) -> Option<String> {
+        if let Some(error) = self
+            .ssh_data_dir_reconnects
+            .get(profile_id)
+            .and_then(|state| state.last_error.clone())
+        {
+            return Some(error);
+        }
+        self.ssh_provisioning_snapshot
+            .as_ref()
+            .filter(|snap| {
+                snap.profile_id == profile_id && snap.status == ProvisioningStatus::Failed
+            })
+            .and_then(|snap| {
+                snap.failure
+                    .as_ref()
+                    .map(|failure| format!("{}: {}", failure.code, failure.message))
+            })
+    }
+
+    /// When a Single-scope SSH runtime disconnected to switch data directories
+    /// and is actively reconnecting, returns its profile so the switcher pill
+    /// keeps showing that instance as connecting instead of collapsing to Local.
+    fn active_reconnecting_single_scope_ssh_profile(&self) -> Option<SshConnectionProfile> {
+        if !self.runtime_registry.is_local_active() || self.runtime_switch_pending.is_some() {
+            return None;
+        }
+        self.ssh_data_dir_reconnects
+            .iter()
+            .find(|(profile_id, state)| {
+                state.restore_single_scope && self.is_ssh_profile_provisioning(profile_id)
+            })
+            .and_then(|(profile_id, _)| self.ssh_profile_by_id(profile_id))
+    }
+
+    fn rename_pending_ssh_profile(
+        &mut self,
+        profile_id: &str,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        let store = SshProfileStore::at_home(&config.home_dir);
+        let Ok(mut profiles) = store.load() else {
+            return;
+        };
+        let Some(profile) = profiles.iter_mut().find(|profile| profile.id == profile_id) else {
+            return;
+        };
+        profile.display_name = trimmed;
+        if profile.validate().is_err() || store.save(&profiles).is_err() {
+            return;
+        }
+        self.ssh_profiles = profiles;
+        let settings_view = self.settings_view.clone();
+        settings_view.update(cx, |settings, cx| {
+            settings.reload_connections_profiles();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn remove_pending_ssh_profile(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        self.ssh_data_dir_reconnects.remove(profile_id);
+        let removed_profile = self.config.as_ref().and_then(|config| {
+            let store = SshProfileStore::at_home(&config.home_dir);
+            let mut profiles = store.load().ok()?;
+            let index = profiles
+                .iter()
+                .position(|profile| profile.id == profile_id)?;
+            let removed = profiles.remove(index);
+            let _ = store.save(&profiles);
+            Some(removed)
+        });
+        if let Some(profile) = removed_profile {
+            self.remove_ssh_connection_runtime(profile, cx);
+        } else {
+            self.reload_ssh_profiles();
+        }
+        if self.runtime_manager_target.as_deref()
+            == Some(pending_ssh_runtime_id(profile_id).as_str())
+        {
+            self.runtime_manager_stage = RuntimeManagerStage::List;
+            self.runtime_manager_target = None;
+        }
+        let settings_view = self.settings_view.clone();
+        settings_view.update(cx, |settings, cx| {
+            settings.reload_connections_profiles();
+            cx.notify();
         });
         cx.notify();
     }
@@ -30887,6 +31190,7 @@ impl VibexWorkbench {
                             }
                             .to_string();
                             this.runtime_note = Some(message.clone());
+                            this.ssh_data_dir_reconnects.remove(&profile_id);
                             this.clear_ssh_profile_binding(&profile_id);
                             if this.ssh_tunnel_spec.as_ref().is_some_and(|spec| {
                                 ssh_tunnel_spec_matches_profile(spec, &profile_for_teardown)
@@ -30904,6 +31208,13 @@ impl VibexWorkbench {
                                         .remote_client
                                         .as_ref()
                                         .is_some_and(|client| client.runtime_id == runtime_id);
+                                if let Some(pooled_client) =
+                                    this.runtime_pool.remove_runtime(runtime_id)
+                                {
+                                    gpui_tokio::Tokio::handle(cx).spawn(async move {
+                                        let _ = pooled_client.backend.disconnect().await;
+                                    });
+                                }
                                 this.runtime_compatibility.remove(runtime_id);
                                 if this.runtime_registry.remove(runtime_id) {
                                     this.persist_runtime_registry(cx);
@@ -30982,6 +31293,7 @@ impl VibexWorkbench {
             self.ssh_provisioning_start_task = None;
             self.ssh_provisioning_starting = false;
             self.discard_ssh_provisioning_preparing(cx);
+            self.runtime_note = None;
             self.ssh_provisioning_error = Some(
                 locale::text(
                     "SSH provisioning was cancelled.",
@@ -31000,6 +31312,7 @@ impl VibexWorkbench {
         };
         service.cancel();
         self.ssh_provisioning_upload_progress = None;
+        self.runtime_note = None;
         self.ssh_provisioning_error = Some(
             locale::text(
                 "Cancelling SSH provisioning…",
@@ -31111,6 +31424,9 @@ impl VibexWorkbench {
     /// on disk, no error was raised, and the row sat at "Offline / Not
     /// installed" for good.
     fn start_ssh_profile_provisioning(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        if let Some(state) = self.ssh_data_dir_reconnects.get_mut(&profile_id) {
+            state.last_error = None;
+        }
         if !self.ssh_provisioning_pending.contains(&profile_id) {
             self.ssh_provisioning_pending.push_back(profile_id);
         }
@@ -31141,8 +31457,19 @@ impl VibexWorkbench {
     /// A start that never reaches the worker has to leave the queue moving:
     /// otherwise one unreachable host would park every host added after it.
     fn fail_ssh_provisioning_start(&mut self, error: String, cx: &mut Context<Self>) {
+        let failed_profile_id = self.ssh_provisioning_resolving.clone().or_else(|| {
+            self.ssh_provisioning_snapshot
+                .as_ref()
+                .map(|snap| snap.profile_id.clone())
+        });
+        if let Some(profile_id) = failed_profile_id.as_deref()
+            && let Some(state) = self.ssh_data_dir_reconnects.get_mut(profile_id)
+        {
+            state.last_error = Some(error.clone());
+        }
         self.ssh_provisioning_starting = false;
         self.discard_ssh_provisioning_preparing(cx);
+        self.runtime_note = None;
         self.ssh_provisioning_error = Some(error.clone());
         self.queue_settings_operation_notice(SettingsOperationNotice::error(error), cx);
         self.sync_ssh_provisioning_settings(cx);
@@ -31909,12 +32236,17 @@ impl VibexWorkbench {
                 let tunnel = effects.take_tunnel_process();
                 match (tunnel, tunnel_spec) {
                     (Some(tunnel), Some(spec)) => {
-                        self.runtime_pool
-                            .reserve_external_port(&runtime_id, spec.local_port);
-                        self.adopt_ssh_tunnel(tunnel, spec, cx);
+                        if self.ssh_tunnel.is_some() {
+                            self.adopt_pooled_ssh_tunnel(runtime_id.clone(), tunnel, spec, cx);
+                        } else {
+                            self.runtime_pool
+                                .reserve_external_port(&runtime_id, spec.local_port);
+                            self.adopt_ssh_tunnel(tunnel, spec, cx);
+                        }
                     }
                     (tunnel, _) => self.ssh_tunnel = tunnel,
                 }
+                let reconnect_state = self.ssh_data_dir_reconnects.remove(&profile_id);
                 self.ssh_provisioning_snapshot = Some(snapshot);
                 self.bind_ssh_profile_runtime(&profile_id, &runtime_id, version);
                 self.install_remote_client(
@@ -31927,6 +32259,63 @@ impl VibexWorkbench {
                 );
                 self.mark_runtime_active(&runtime_id, cx);
                 self.sync_ssh_profile_display_name(&runtime_id, cx);
+                if let Some(state) = reconnect_state {
+                    if let Some(auto_connect) = state.previous_auto_connect
+                        && let Some(runtime) = self.runtime_registry.remote_mut(&runtime_id)
+                        && runtime.auto_connect != auto_connect
+                    {
+                        runtime.auto_connect = auto_connect;
+                        self.persist_runtime_registry(cx);
+                    }
+                    let mut sidebar_state_changed = false;
+                    if let Some(prev_id) = state.previous_runtime_id.as_deref()
+                        && let Some(pos) = self
+                            .ui_state
+                            .sidebar
+                            .runtime_order
+                            .iter()
+                            .position(|entry| entry == prev_id)
+                    {
+                        self.ui_state.sidebar.runtime_order[pos] = runtime_id.clone();
+                        sidebar_state_changed = true;
+                    }
+                    if state.restore_single_scope
+                        && matches!(
+                            self.ui_state.sidebar.runtime_scope,
+                            SidebarRuntimeScope::Single { .. }
+                        )
+                    {
+                        self.ui_state.sidebar.runtime_scope =
+                            SidebarRuntimeScope::single(&runtime_id);
+                        sidebar_state_changed = true;
+                    }
+                    if sidebar_state_changed {
+                        self.queue_ui_state();
+                    }
+                    if state.restore_selected_tab && self.is_sidebar_instance_tabs_view_active() {
+                        self.sidebar_multi_instance_selected_tab_id = Some(runtime_id.clone());
+                    }
+                    if self.runtime_manager_target.as_deref()
+                        == Some(pending_ssh_runtime_id(&profile_id).as_str())
+                    {
+                        self.runtime_manager_target = Some(runtime_id.clone());
+                    }
+                    self.queue_settings_operation_notice(
+                        SettingsOperationNotice::success(
+                            locale::text(
+                                "Reconnected with the new data directory",
+                                "已按新数据目录重新连接",
+                                "已依新資料目錄重新連線",
+                            )
+                            .to_string(),
+                        ),
+                        cx,
+                    );
+                }
+                self.settings_view.update(cx, |settings, cx| {
+                    settings.reload_connections_profiles();
+                    cx.notify();
+                });
                 self.sync_ssh_provisioning_settings(cx);
                 cx.notify();
             }
@@ -31943,6 +32332,10 @@ impl VibexWorkbench {
                     .as_ref()
                     .map(|failure| format!("{}: {}", failure.code, failure.message));
                 self.ssh_provisioning_error = error.clone();
+                self.runtime_note = None;
+                if let Some(state) = self.ssh_data_dir_reconnects.get_mut(&snapshot.profile_id) {
+                    state.last_error = error.clone();
+                }
                 self.sync_ssh_provisioning_settings(cx);
                 if home_locked
                     && self.open_ssh_home_conflict_dialog(
@@ -31968,12 +32361,22 @@ impl VibexWorkbench {
             }
             Ok(ProvisioningRunOutcome::Cancelled(snapshot))
             | Ok(ProvisioningRunOutcome::AlreadyExists(snapshot)) => {
+                self.runtime_note = None;
                 self.ssh_provisioning_snapshot = Some(snapshot);
                 self.sync_ssh_provisioning_settings(cx);
                 cx.notify();
             }
             Err(error) => {
                 let error = error.to_string();
+                self.runtime_note = None;
+                if let Some(profile_id) = self
+                    .ssh_provisioning_snapshot
+                    .as_ref()
+                    .map(|snap| snap.profile_id.clone())
+                    && let Some(state) = self.ssh_data_dir_reconnects.get_mut(&profile_id)
+                {
+                    state.last_error = Some(error.clone());
+                }
                 self.ssh_provisioning_error = Some(error.clone());
                 self.queue_settings_operation_notice(SettingsOperationNotice::error(error), cx);
                 self.sync_ssh_provisioning_settings(cx);
@@ -35840,6 +36243,7 @@ impl VibexWorkbench {
         profile: SshConnectionProfile,
         cx: &mut Context<Self>,
     ) {
+        self.ssh_data_dir_reconnects.remove(&profile.id);
         let provisioning_matches = self
             .ssh_provisioning_snapshot
             .as_ref()
@@ -36096,8 +36500,9 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let aggregated_scope = !self.runtime_registry.runtimes.is_empty()
-            && self.ui_state.sidebar.runtime_scope.is_aggregated();
+        let has_remotes = !self.runtime_registry.runtimes.is_empty()
+            || !self.pending_ssh_runtime_profiles().is_empty();
+        let aggregated_scope = has_remotes && self.ui_state.sidebar.runtime_scope.is_aggregated();
         h_flex()
             .w_full()
             .items_center()
@@ -36129,11 +36534,14 @@ impl VibexWorkbench {
         let open = self.runtime_manager_open && closing.is_none();
         let popover_mounted = self.runtime_manager_open || closing.is_some();
         let is_dark = cx.theme().is_dark();
-        let has_remotes = !self.runtime_registry.runtimes.is_empty();
+        let pending_ssh_profiles = self.pending_ssh_runtime_profiles();
+        let reconnecting_single_profile = self.active_reconnecting_single_scope_ssh_profile();
+        let has_remotes =
+            !self.runtime_registry.runtimes.is_empty() || !pending_ssh_profiles.is_empty();
         let multi_host = has_remotes || self.local_attached.is_some();
         let scope = self.ui_state.sidebar.runtime_scope.clone();
         let aggregated_scope = has_remotes && scope.is_aggregated();
-        let total_count = 1 + self.runtime_registry.runtimes.len();
+        let total_count = 1 + self.runtime_registry.runtimes.len() + pending_ssh_profiles.len();
         let online_count = 1 + self
             .runtime_registry
             .runtimes
@@ -36150,7 +36558,12 @@ impl VibexWorkbench {
             .runtime_registry
             .runtimes
             .iter()
-            .any(|rt| self.runtime_pool.pending_home_conflict(&rt.id).is_some());
+            .any(|rt| self.runtime_pool.pending_home_conflict(&rt.id).is_some())
+            || pending_ssh_profiles.iter().any(|profile| {
+                !self.is_ssh_profile_provisioning(&profile.id)
+                    && (self.pending_ssh_profile_home_locked(&profile.id)
+                        || self.pending_ssh_profile_error(&profile.id).is_some())
+            });
 
         let active_remote_name = self.active_or_pending_remote_label();
         let is_remote = active_remote_name.is_some();
@@ -36179,8 +36592,12 @@ impl VibexWorkbench {
             .runtime_switch_pending
             .as_deref()
             .unwrap_or_else(|| self.runtime_registry.active_runtime_id());
-        let is_wsl = is_remote && self.wsl_runtime_labels.contains_key(active_or_pending_id);
-        let is_ssh = is_remote && self.ssh_profile_for_runtime(active_or_pending_id).is_some();
+        let is_wsl = is_remote
+            && reconnecting_single_profile.is_none()
+            && self.wsl_runtime_labels.contains_key(active_or_pending_id);
+        let is_ssh = is_remote
+            && (reconnecting_single_profile.is_some()
+                || self.ssh_profile_for_runtime(active_or_pending_id).is_some());
         let is_abnormal = !aggregated_scope && state != RuntimeStatePresentation::Ready;
         let state_cue = is_abnormal.then(|| runtime_state_label(state));
         let owns_fill = is_abnormal || open;
@@ -36221,7 +36638,9 @@ impl VibexWorkbench {
             sidebar_nav_ghost_variant(cx)
         };
 
-        let active_os_kind = if is_remote {
+        let active_os_kind = if let Some(profile) = reconnecting_single_profile.as_ref() {
+            vibex_topbar_ui::RuntimeOsKind::from_os_hint(profile.remote_os.as_deref())
+        } else if is_remote {
             self.remote_runtime_os_kind(active_or_pending_id)
         } else {
             self.local_runtime_os_kind()
@@ -36442,8 +36861,10 @@ impl VibexWorkbench {
             } else {
                 sidebar_floating_width(self.last_visibility.layout.viewport_width)
             };
-        let single_host =
-            self.runtime_registry.runtimes.is_empty() && self.local_attached.is_none();
+        let pending_ssh_count = self.pending_ssh_runtime_profiles().len();
+        let single_host = self.runtime_registry.runtimes.is_empty()
+            && pending_ssh_count == 0
+            && self.local_attached.is_none();
         let list_width = runtime_manager_list_panel_width(
             self.runtime_manager_trigger_width,
             sidebar_width,
@@ -36460,7 +36881,9 @@ impl VibexWorkbench {
                     .as_deref()
                     .unwrap_or(LOCAL_RUNTIME_ID);
                 let is_local = target_id == LOCAL_RUNTIME_ID;
-                let has_error = self.runtime_connect_errors.contains_key(target_id);
+                let has_error = parse_pending_ssh_runtime_id(target_id)
+                    .is_some_and(|profile_id| self.pending_ssh_profile_error(profile_id).is_some())
+                    || self.runtime_connect_errors.contains_key(target_id);
                 if is_local {
                     let mut h = 258.0_f32;
                     if has_error {
@@ -36468,7 +36891,7 @@ impl VibexWorkbench {
                     }
                     h.clamp(240.0, RUNTIME_MANAGER_PANEL_MAX_HEIGHT)
                 } else {
-                    let ssh_profile = self.ssh_profile_for_runtime(target_id);
+                    let ssh_profile = self.ssh_profile_for_runtime_or_pending(target_id);
                     let is_ssh = ssh_profile.is_some();
                     let is_macos = ssh_profile.as_ref().is_some_and(|p| {
                         p.remote_os.as_deref().is_some_and(|os| {
@@ -36492,7 +36915,7 @@ impl VibexWorkbench {
                 }
             }
             RuntimeManagerStage::List => {
-                let remotes_count = self.runtime_registry.runtimes.len();
+                let remotes_count = self.runtime_registry.runtimes.len() + pending_ssh_count;
                 let mut h = 152.0_f32;
                 if self.local_attached.is_some() {
                     h += 42.0;
@@ -36565,7 +36988,10 @@ impl VibexWorkbench {
 
         let active_id = self.runtime_registry.active_runtime_id().to_string();
         let switching = self.runtime_switch_pending.as_deref();
-        let show_shortcuts = !self.runtime_registry.runtimes.is_empty();
+        let pending_ssh_profiles = self.pending_ssh_runtime_profiles();
+        let has_remotes =
+            !self.runtime_registry.runtimes.is_empty() || !pending_ssh_profiles.is_empty();
+        let show_shortcuts = has_remotes;
         let shortcut_prefix = if cfg!(target_os = "macos") {
             "⌘"
         } else {
@@ -36574,7 +37000,7 @@ impl VibexWorkbench {
         let active_sessions = self.active_runtime_session_count();
         let locale = crate::topbar_nsh::current_topbar_locale();
         let now_ms = unix_timestamp_ms();
-        let scope = if self.runtime_registry.runtimes.is_empty() {
+        let scope = if !has_remotes {
             RuntimeScopeKind::Single
         } else {
             match self.ui_state.sidebar.runtime_scope {
@@ -36615,7 +37041,7 @@ impl VibexWorkbench {
         });
 
         let mut online_count = 1usize;
-        let remotes: Vec<RuntimeListItem> = self
+        let mut remotes: Vec<RuntimeListItem> = self
             .runtime_registry
             .runtimes
             .iter()
@@ -36712,6 +37138,70 @@ impl VibexWorkbench {
                 }
             })
             .collect();
+        for profile in pending_ssh_profiles {
+            let is_provisioning = self.is_ssh_profile_provisioning(&profile.id);
+            let home_locked = self.pending_ssh_profile_home_locked(&profile.id);
+            let last_error = self.pending_ssh_profile_error(&profile.id);
+            let state = if is_provisioning {
+                RuntimeStatePresentation::Connecting
+            } else if home_locked {
+                RuntimeStatePresentation::NeedsAttention
+            } else if last_error.is_some() {
+                RuntimeStatePresentation::Failed
+            } else {
+                RuntimeStatePresentation::Offline
+            };
+            let meta = if is_provisioning {
+                self.ssh_provisioning_snapshot
+                    .as_ref()
+                    .filter(|snap| snap.profile_id == profile.id && !snap.status.is_terminal())
+                    .map(|snap| FoundationSettings::connection_step_label(snap.step).to_string())
+                    .unwrap_or_else(|| {
+                        ssh_profile_endpoint_label(&profile, Some(&profile.display_name))
+                    })
+            } else {
+                ssh_profile_endpoint_label(&profile, Some(&profile.display_name))
+            };
+            let issue_note = if is_provisioning {
+                None
+            } else if home_locked {
+                Some(
+                    locale::text(
+                        "Remote home in use · click to choose",
+                        "远端目录正在使用 · 点击选择",
+                        "遠端目錄正在使用 · 點擊選擇",
+                    )
+                    .to_string(),
+                )
+            } else {
+                last_error
+            };
+            let offline_since_label = if !is_provisioning && !home_locked && issue_note.is_none() {
+                profile
+                    .last_connected_at_ms
+                    .map(|ts| format_offline_relative_age(ts, now_ms))
+            } else {
+                None
+            };
+            remotes.push(RuntimeListItem {
+                id: pending_ssh_runtime_id(&profile.id),
+                name: profile.display_name.clone(),
+                meta,
+                transport_tag: Some("SSH".to_string()),
+                is_local: false,
+                os_kind: vibex_topbar_ui::RuntimeOsKind::from_os_hint(profile.remote_os.as_deref()),
+                session_count: None,
+                shortcut_hint: None,
+                state_label: runtime_state_label(state).to_string(),
+                state_tone: tone_of(state),
+                offline_since_label,
+                active: false,
+                switching: is_provisioning,
+                can_reconnect: !is_provisioning,
+                detail_available: true,
+                issue_note,
+            });
+        }
         let total_count = 1 + remotes.len();
 
         let (stage, detail) = match self.runtime_manager_stage {
@@ -36753,6 +37243,123 @@ impl VibexWorkbench {
         };
 
         let id = self.runtime_manager_target.clone()?;
+        if let Some(profile_id) = parse_pending_ssh_runtime_id(&id) {
+            let profile = self.ssh_profile_by_id(profile_id)?;
+            let name = profile.display_name.clone();
+            let is_provisioning = self.is_ssh_profile_provisioning(profile_id);
+            let home_locked = self.pending_ssh_profile_home_locked(profile_id);
+            let last_error = self.pending_ssh_profile_error(profile_id);
+            let state = if is_provisioning {
+                RuntimeStatePresentation::Connecting
+            } else if home_locked {
+                RuntimeStatePresentation::NeedsAttention
+            } else if last_error.is_some() {
+                RuntimeStatePresentation::Failed
+            } else {
+                RuntimeStatePresentation::Offline
+            };
+            let state_tone = match state {
+                RuntimeStatePresentation::Ready => RuntimeTone::Success,
+                RuntimeStatePresentation::Connecting
+                | RuntimeStatePresentation::Reconnecting
+                | RuntimeStatePresentation::Degraded
+                | RuntimeStatePresentation::NeedsAttention => RuntimeTone::Warning,
+                RuntimeStatePresentation::Offline
+                | RuntimeStatePresentation::Revoked
+                | RuntimeStatePresentation::Failed
+                | RuntimeStatePresentation::Incompatible => RuntimeTone::Danger,
+                RuntimeStatePresentation::Stopped | RuntimeStatePresentation::Paused => {
+                    RuntimeTone::Muted
+                }
+            };
+            let base_kind = locale::text("Remote runtime", "远程运行时", "遠端執行階段");
+            let type_label = match profile
+                .runtime_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|version| !version.is_empty())
+            {
+                Some(version) => format!("SSH · {base_kind} · v{version}"),
+                None => format!("SSH · {base_kind}"),
+            };
+            let endpoint_label = Some((
+                locale::text("Host", "主机", "主機").to_string(),
+                ssh_profile_endpoint_label(&profile, Some(&name)),
+            ));
+            let last_connected = profile
+                .last_connected_at_ms
+                .map(relative_time_label)
+                .unwrap_or_else(|| locale::text("Never", "从未", "從未").to_string());
+            let home_conflict_policy = Some(match profile.home_conflict_policy {
+                RemoteHomeConflictPolicy::Ask => RuntimeHomeConflictPolicyKind::Ask,
+                RemoteHomeConflictPolicy::Attach => RuntimeHomeConflictPolicyKind::Attach,
+                RemoteHomeConflictPolicy::TakeOver => RuntimeHomeConflictPolicyKind::TakeOver,
+            });
+            let ssh_upgrade_policy = Some(match profile.upgrade_policy {
+                SshUpgradePolicy::Notify => RuntimeUpgradePolicyKind::Notify,
+                SshUpgradePolicy::WhenIdle => RuntimeUpgradePolicyKind::WhenIdle,
+                SshUpgradePolicy::Pinned => RuntimeUpgradePolicyKind::Pin,
+            });
+            let macos_lifecycle = profile
+                .remote_os
+                .as_deref()
+                .is_some_and(|os| {
+                    matches!(
+                        os.trim().to_ascii_lowercase().as_str(),
+                        "macos" | "mac" | "osx" | "darwin"
+                    )
+                })
+                .then_some(match profile.macos_lifecycle {
+                    SshMacOsLifecycle::Nohup => RuntimeMacosLifecycleKind::Nohup,
+                    SshMacOsLifecycle::LaunchAgent => RuntimeMacosLifecycleKind::LaunchAgent,
+                });
+            let tech_details = vec![RuntimeTechDetailItem {
+                key: "home".to_string(),
+                label: locale::text("Data dir", "数据目录", "資料目錄").to_string(),
+                value: profile.runtime_home_path(),
+                copyable: true,
+            }];
+            let auto_connect = self
+                .ssh_data_dir_reconnects
+                .get(profile_id)
+                .and_then(|state| state.previous_auto_connect)
+                .unwrap_or(true);
+            return Some(RuntimeDetailSnapshot {
+                runtime_id: id,
+                name: name.clone(),
+                is_local: false,
+                is_active: false,
+                is_ssh: true,
+                is_wsl: false,
+                auto_connect,
+                can_reconnect: !is_provisioning,
+                can_disconnect: is_provisioning,
+                state_label: runtime_state_label(state).to_string(),
+                state_tone,
+                type_label,
+                endpoint_label,
+                session_summary: None,
+                compatibility: None,
+                missing_capabilities: None,
+                last_connected,
+                last_error,
+                ssh_upgrade_running: false,
+                ssh_upgrade_error: None,
+                ssh_uninstall_running: false,
+                ssh_uninstall_error: None,
+                home_conflict_policy,
+                ssh_upgrade_policy,
+                macos_lifecycle,
+                show_update_runtime: false,
+                show_update_vibex: false,
+                tech_details,
+                can_edit_ssh: true,
+                can_uninstall_ssh: false,
+                can_remove: true,
+                remove_title: self.runtime_remove_title(&name),
+                rename_pending: false,
+            });
+        }
         let is_local = id == LOCAL_RUNTIME_ID;
         let runtime = self.runtime_registry.remote(&id).cloned();
         if !is_local && runtime.is_none() {
@@ -37115,7 +37722,26 @@ impl VibexWorkbench {
                 cx.open_url(DOCS_SELF_HOSTED_SERVER_URL);
             }
             RuntimeManagerCommand::SwitchRuntime(id) => {
-                self.select_single_runtime_scope(id, cx);
+                if let Some(profile_id) = parse_pending_ssh_runtime_id(&id).map(str::to_string) {
+                    self.close_runtime_manager(cx);
+                    if !self.is_ssh_profile_provisioning(&profile_id) {
+                        if let Some(state) = self.ssh_data_dir_reconnects.get_mut(&profile_id) {
+                            state.last_error = None;
+                        }
+                        self.settings_view.update(cx, |settings, _| {
+                            if settings
+                                .connections_progress_dismissed
+                                .as_ref()
+                                .is_some_and(|(pid, _)| pid == &profile_id)
+                            {
+                                settings.connections_progress_dismissed = None;
+                            }
+                        });
+                        self.reconnect_ssh_connection(profile_id, cx);
+                    }
+                } else {
+                    self.select_single_runtime_scope(id, cx);
+                }
             }
             RuntimeManagerCommand::SetScopeSingle => {
                 let active_id = self.runtime_registry.active_runtime_id().to_string();
@@ -37153,15 +37779,21 @@ impl VibexWorkbench {
                 self.open_settings_section(SettingsSection::About, window, cx);
             }
             RuntimeManagerCommand::RenameRuntime { runtime_id, name } => {
-                self.commit_runtime_rename(runtime_id, name, cx);
+                if let Some(profile_id) =
+                    parse_pending_ssh_runtime_id(&runtime_id).map(str::to_string)
+                {
+                    self.rename_pending_ssh_profile(&profile_id, name, cx);
+                } else {
+                    self.commit_runtime_rename(runtime_id, name, cx);
+                }
             }
             RuntimeManagerCommand::EditSshProfile(runtime_id) => {
-                if let Some(profile) = self.ssh_profile_for_runtime(&runtime_id) {
+                if let Some(profile) = self.ssh_profile_for_runtime_or_pending(&runtime_id) {
                     self.open_ssh_profile_edit_dialog(&profile, None, window, cx);
                 }
             }
             RuntimeManagerCommand::SetHomeConflictPolicy { runtime_id, policy } => {
-                if let Some(profile) = self.ssh_profile_for_runtime(&runtime_id) {
+                if let Some(profile) = self.ssh_profile_for_runtime_or_pending(&runtime_id) {
                     let mapped = match policy {
                         RuntimeHomeConflictPolicyKind::Ask => RemoteHomeConflictPolicy::Ask,
                         RuntimeHomeConflictPolicyKind::Attach => RemoteHomeConflictPolicy::Attach,
@@ -37173,7 +37805,7 @@ impl VibexWorkbench {
                 }
             }
             RuntimeManagerCommand::SetSshUpgradePolicy { runtime_id, policy } => {
-                if let Some(profile) = self.ssh_profile_for_runtime(&runtime_id) {
+                if let Some(profile) = self.ssh_profile_for_runtime_or_pending(&runtime_id) {
                     let mapped = match policy {
                         RuntimeUpgradePolicyKind::Notify => SshUpgradePolicy::Notify,
                         RuntimeUpgradePolicyKind::WhenIdle => SshUpgradePolicy::WhenIdle,
@@ -37183,7 +37815,7 @@ impl VibexWorkbench {
                 }
             }
             RuntimeManagerCommand::SetMacosLifecycle { runtime_id, mode } => {
-                if let Some(profile) = self.ssh_profile_for_runtime(&runtime_id) {
+                if let Some(profile) = self.ssh_profile_for_runtime_or_pending(&runtime_id) {
                     let mapped = match mode {
                         RuntimeMacosLifecycleKind::Nohup => SshMacOsLifecycle::Nohup,
                         RuntimeMacosLifecycleKind::LaunchAgent => SshMacOsLifecycle::LaunchAgent,
@@ -37213,19 +37845,56 @@ impl VibexWorkbench {
                 cx.notify();
             }
             RuntimeManagerCommand::ReconnectRuntime(runtime_id) => {
-                self.reconnect_pooled_runtime(runtime_id, cx);
+                if let Some(profile_id) =
+                    parse_pending_ssh_runtime_id(&runtime_id).map(str::to_string)
+                {
+                    if let Some(state) = self.ssh_data_dir_reconnects.get_mut(&profile_id) {
+                        state.last_error = None;
+                    }
+                    self.settings_view.update(cx, |settings, _| {
+                        if settings
+                            .connections_progress_dismissed
+                            .as_ref()
+                            .is_some_and(|(pid, _)| pid == &profile_id)
+                        {
+                            settings.connections_progress_dismissed = None;
+                        }
+                    });
+                    self.reconnect_ssh_connection(profile_id, cx);
+                } else {
+                    self.reconnect_pooled_runtime(runtime_id, cx);
+                }
             }
             RuntimeManagerCommand::DisconnectRuntime(runtime_id) => {
-                self.disconnect_pooled_runtime(runtime_id, cx);
+                if let Some(profile_id) = parse_pending_ssh_runtime_id(&runtime_id) {
+                    if self.is_ssh_profile_provisioning(profile_id) {
+                        self.cancel_ssh_provisioning(cx);
+                    }
+                } else {
+                    self.disconnect_pooled_runtime(runtime_id, cx);
+                }
             }
             RuntimeManagerCommand::SetAutoConnect {
                 runtime_id,
                 enabled,
             } => {
-                self.set_runtime_auto_connect(runtime_id, enabled, cx);
+                if let Some(profile_id) = parse_pending_ssh_runtime_id(&runtime_id) {
+                    if let Some(state) = self.ssh_data_dir_reconnects.get_mut(profile_id) {
+                        state.previous_auto_connect = Some(enabled);
+                    }
+                    cx.notify();
+                } else {
+                    self.set_runtime_auto_connect(runtime_id, enabled, cx);
+                }
             }
             RuntimeManagerCommand::ConfirmRemoveRuntime(runtime_id) => {
-                self.remove_runtime(runtime_id, cx);
+                if let Some(profile_id) =
+                    parse_pending_ssh_runtime_id(&runtime_id).map(str::to_string)
+                {
+                    self.remove_pending_ssh_profile(&profile_id, cx);
+                } else {
+                    self.remove_runtime(runtime_id, cx);
+                }
             }
             RuntimeManagerCommand::CopyText { value, .. } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(value));
@@ -37436,6 +38105,9 @@ impl VibexWorkbench {
                 .map(RegisteredRuntime::display_label)
                 .or_else(|| Some(pending_id.to_string()));
         }
+        if let Some(profile) = self.active_reconnecting_single_scope_ssh_profile() {
+            return Some(profile.display_name);
+        }
         if self.runtime_registry.is_local_active() {
             return None;
         }
@@ -37459,6 +38131,13 @@ impl VibexWorkbench {
                 .map(RegisteredRuntime::display_label)
                 .unwrap_or_else(|| pending_id.to_string());
             return (state, format!("{label} · {}", runtime_state_label(state)));
+        }
+        if let Some(profile) = self.active_reconnecting_single_scope_ssh_profile() {
+            let state = RuntimeStatePresentation::Connecting;
+            return (
+                state,
+                format!("{} · {}", profile.display_name, runtime_state_label(state)),
+            );
         }
         if self.runtime_registry.is_local_active() {
             let state = self.runtime_state(RuntimeTarget::Local);
@@ -186336,6 +187015,89 @@ Intro paragraph.
             .expect("handle_runtime_manager_command should remain inspectable");
         assert!(handler_fn.contains("RuntimeManagerCommand::SetHomeConflictPolicy"));
         assert!(handler_fn.contains("set_ssh_home_conflict_policy("));
+    }
+
+    /// Changing an SSH instance's runtime data directory disconnects its
+    /// previous runtime cleanly (including pooled tunnels/clients), keeps the
+    /// instance visible in the switcher while reconnecting, and immediately
+    /// triggers re-provisioning against the chosen data directory instead of
+    /// disappearing and telling the user to manually reconnect in Settings.
+    #[test]
+    fn switching_ssh_data_directory_auto_reconnects_and_stays_in_instance_list() {
+        assert_eq!(
+            parse_pending_ssh_runtime_id(&pending_ssh_runtime_id("ssh-dev")),
+            Some("ssh-dev")
+        );
+        assert_eq!(parse_pending_ssh_runtime_id("server-123"), None);
+
+        let source = include_str!("app.rs");
+        let save_fn = source
+            .split_once("    fn save_ssh_profile_edit(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    /// Tears down the previous paired runtime")
+            })
+            .map(|(body, _)| body)
+            .expect("save_ssh_profile_edit should remain inspectable");
+        assert!(
+            save_fn.contains("homes_equal("),
+            "effective runtime_home comparison must normalize managed default vs explicit path"
+        );
+        assert!(
+            save_fn.contains("teardown_runtime_for_ssh_data_dir_switch("),
+            "switching data directory must tear down the previous runtime and its tunnels"
+        );
+        assert!(
+            save_fn.contains("self.start_ssh_profile_provisioning("),
+            "switching data directory must immediately start automatic reconnect/re-provisioning"
+        );
+        assert!(
+            save_fn.contains("self.ssh_data_dir_reconnects"),
+            "switching data directory must track the unbound profile so it stays in the instance list"
+        );
+        assert!(
+            !save_fn.contains("Connect in Settings"),
+            "saving a changed data directory must not send the user to Settings to reconnect manually"
+        );
+
+        let teardown_fn = source
+            .split_once("    fn teardown_runtime_for_ssh_data_dir_switch(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn ssh_profile_by_id("))
+            .map(|(body, _)| body)
+            .expect("teardown_runtime_for_ssh_data_dir_switch should remain inspectable");
+        assert!(
+            teardown_fn.contains("self.runtime_pool.remove_runtime("),
+            "teardown must drop any pooled SSH tunnel and loopback port before re-provisioning"
+        );
+
+        let snapshot_fn = source
+            .split_once("    fn build_runtime_manager_snapshot(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn build_runtime_detail_snapshot("))
+            .map(|(body, _)| body)
+            .expect("build_runtime_manager_snapshot should remain inspectable");
+        assert!(
+            snapshot_fn.contains("pending_ssh_runtime_profiles()"),
+            "instance list snapshot must include reconnecting/pending SSH profiles"
+        );
+
+        let trigger_fn = source
+            .split_once("    fn render_runtime_manager_trigger(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_manager_panel("))
+            .map(|(body, _)| body)
+            .expect("render_runtime_manager_trigger should remain inspectable");
+        assert!(
+            trigger_fn.contains("pending_ssh_runtime_profiles()"),
+            "sidebar switcher trigger must keep multi-instance counts while an SSH profile reconnects"
+        );
+
+        let detail_fn = source
+            .split_once("    fn build_runtime_detail_snapshot(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn ensure_runtime_manager_nsh("))
+            .map(|(body, _)| body)
+            .expect("build_runtime_detail_snapshot should remain inspectable");
+        assert!(
+            detail_fn.contains("parse_pending_ssh_runtime_id("),
+            "instance detail view must remain accessible for reconnecting/failed SSH profiles"
+        );
     }
 
     /// A runtime's state belongs to its row's status lane. The identity line
