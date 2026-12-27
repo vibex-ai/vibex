@@ -10481,10 +10481,13 @@ pub fn render_direct_chat_stage(
                                         },
                                     ));
                                 }
-                                if let Some(ref instance_label) = entry
-                                    .source_instance_label
-                                    .as_ref()
-                                    .or(entry.source_instance_id.as_ref())
+                                if let Some(instance_label) =
+                                    crate::colleague_link::readable_peer_label(
+                                        entry
+                                            .source_instance_label
+                                            .as_deref()
+                                            .or(entry.source_instance_id.as_deref()),
+                                    )
                                 {
                                     right = right.child(badge_pill(
                                         &format!("@{instance_label}"),
@@ -10709,7 +10712,26 @@ pub fn render_direct_chat_stage(
                 if multi || !expanded {
                     let count_str = work_items.len().to_string();
                     let header_title = if work_items.len() == 1 {
-                        work_items[0].entry.title.clone()
+                        let first = &work_items[0].entry;
+                        if first.peer_collaboration_id.is_some() {
+                            let recipient = crate::colleague_link::readable_peer_recipient_label(
+                                first.peer_recipient_label.as_deref(),
+                                first.source_instance_label.as_deref(),
+                                first.source_instance_id.as_deref(),
+                                locale,
+                            );
+                            let action_kind = first.peer_action_kind.unwrap_or(
+                                vibex_core::PeerNeedsYouActionKind::AnswerColleagueQuestion,
+                            );
+                            crate::colleague_link::format_peer_needs_you_title(
+                                &first.title,
+                                &recipient,
+                                action_kind,
+                                locale,
+                            )
+                        } else {
+                            first.title.clone()
+                        }
                     } else {
                         locale.tr_fmt(
                             "{count} items need your input",
@@ -10842,6 +10864,33 @@ pub fn render_direct_chat_stage(
                                     ),
                             );
                         }
+                        let peer_recipient = entry.peer_collaboration_id.as_ref().map(|_| {
+                            crate::colleague_link::readable_peer_recipient_label(
+                                entry.peer_recipient_label.as_deref(),
+                                entry.source_instance_label.as_deref(),
+                                entry.source_instance_id.as_deref(),
+                                locale,
+                            )
+                        });
+                        let peer_action_kind = entry
+                            .peer_action_kind
+                            .unwrap_or(vibex_core::PeerNeedsYouActionKind::AnswerColleagueQuestion);
+                        let display_title = if let Some(ref recipient) = peer_recipient {
+                            crate::colleague_link::format_peer_needs_you_title(
+                                &entry.title,
+                                recipient,
+                                peer_action_kind,
+                                locale,
+                            )
+                        } else {
+                            entry.title.clone()
+                        };
+                        let display_detail = if entry.peer_collaboration_id.is_some() {
+                            crate::colleague_link::sanitize_peer_needs_you_text(&entry.detail)
+                        } else {
+                            entry.detail.clone()
+                        };
+
                         let b_title = bridge.clone();
                         let bid_title = memo.bot_id.clone();
                         let iid_title = item_id.clone();
@@ -10869,7 +10918,7 @@ pub fn render_direct_chat_stage(
                                 .items_center()
                                 .cursor_pointer()
                                 .child(
-                                    text(entry.title.clone())
+                                    text(display_title.clone())
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .text_size(px(12.5))
@@ -10903,11 +10952,12 @@ pub fn render_direct_chat_stage(
                                 },
                             ));
                         }
-                        if let Some(ref instance_label) = entry
-                            .source_instance_label
-                            .as_ref()
-                            .or(entry.source_instance_id.as_ref())
-                        {
+                        if let Some(instance_label) = crate::colleague_link::readable_peer_label(
+                            entry
+                                .source_instance_label
+                                .as_deref()
+                                .or(entry.source_instance_id.as_deref()),
+                        ) {
                             title_row_right = title_row_right.child(badge_pill(
                                 &format!("@{instance_label}"),
                                 theme.surface_subtle,
@@ -10949,15 +10999,15 @@ pub fn render_direct_chat_stage(
                                     .child(title_row_right),
                             );
 
-                        if !entry.detail.trim().is_empty() {
+                        if !display_detail.trim().is_empty() {
                             item_box = item_box.child(
-                                text(entry.detail.clone())
+                                text(display_detail.clone())
                                     .text_size(px(12.0))
                                     .text_color(theme.fg_secondary),
                             );
                         }
                         if let Some(q_detail) = format_needs_you_question_detail(
-                            &entry.detail,
+                            &display_detail,
                             entry.question_detail.as_deref(),
                         ) {
                             item_box = item_box.child(
@@ -10986,8 +11036,8 @@ pub fn render_direct_chat_stage(
                             .flex_wrap()
                             .items_center()
                             .gap(px(6.0));
-                        let quote_title = entry.title.clone();
-                        let quote_excerpt = make_quote_excerpt(&entry.detail);
+                        let quote_title = display_title;
+                        let quote_excerpt = make_quote_excerpt(&display_detail);
                         let quote_bot_id = memo.bot_id.clone();
                         let quote_item_id = item_id.clone();
                         let quote_session_id = entry.session_id.clone();
@@ -10996,17 +11046,10 @@ pub fn render_direct_chat_stage(
                         let quote_input_ref = composer_input_ref;
 
                         if let Some(peer_collab_id) = entry.peer_collaboration_id.clone() {
-                            let recipient = entry
-                                .peer_recipient_label
-                                .clone()
-                                .or_else(|| entry.source_instance_label.clone())
-                                .or_else(|| entry.source_instance_id.clone())
-                                .unwrap_or_else(|| {
-                                    locale.tr("Peer Bot", "互联 Bot", "互聯 Bot").to_string()
-                                });
-                            let action_kind = entry.peer_action_kind.unwrap_or(
-                                vibex_core::PeerNeedsYouActionKind::AnswerColleagueQuestion,
-                            );
+                            let recipient = peer_recipient.unwrap_or_else(|| {
+                                locale.tr("Peer Bot", "互联 Bot", "互聯 Bot").to_string()
+                            });
+                            let action_kind = peer_action_kind;
                             if !peer_needs_you_drafts
                                 .with_untracked(|m| m.contains_key(&peer_collab_id))
                             {
@@ -11017,9 +11060,9 @@ pub fn render_direct_chat_stage(
                             }
 
                             let context_banner = locale.tr_fmt(
-                                "From {name} · Reply will be sent to {name}",
-                                "来自 {name} · 回复将发给 {name}",
-                                "來自 {name} · 回覆將發給 {name}",
+                                "From {name} · Reply is sent only after you confirm",
+                                "来自 {name} · 仅在你确认后发给对方",
+                                "來自 {name} · 僅在你確認後發給對方",
                                 &[("name", recipient.clone())],
                             );
                             item_box = item_box.child(

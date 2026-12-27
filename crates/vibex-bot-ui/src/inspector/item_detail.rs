@@ -696,12 +696,12 @@ pub(crate) fn render_bot_item_detail_view(
     if let Some(peer_entry) = linked_needs_you
         && let Some(collab_id) = peer_entry.peer_collaboration_id.clone()
     {
-        let recipient = peer_entry
-            .peer_recipient_label
-            .clone()
-            .or_else(|| peer_entry.source_instance_label.clone())
-            .or_else(|| peer_entry.source_instance_id.clone())
-            .unwrap_or_else(|| locale.tr("Peer Bot", "互联 Bot", "互聯 Bot").to_string());
+        let recipient = crate::colleague_link::readable_peer_recipient_label(
+            peer_entry.peer_recipient_label.as_deref(),
+            peer_entry.source_instance_label.as_deref(),
+            peer_entry.source_instance_id.as_deref(),
+            locale,
+        );
         let action_kind = peer_entry
             .peer_action_kind
             .unwrap_or(vibex_core::PeerNeedsYouActionKind::AnswerColleagueQuestion);
@@ -724,9 +724,9 @@ pub(crate) fn render_bot_item_detail_view(
         }
 
         let context_banner = locale.tr_fmt(
-            "From {name} · Reply will be sent to {name}",
-            "来自 {name} · 回复将发给 {name}",
-            "來自 {name} · 回覆將發給 {name}",
+            "From {name} · Reply is sent only after you confirm",
+            "来自 {name} · 仅在你确认后发给对方",
+            "來自 {name} · 僅在你確認後發給對方",
             &[("name", recipient.clone())],
         );
 
@@ -822,11 +822,11 @@ pub(crate) fn render_bot_item_detail_view(
         if let Some(prompt) = item
             .question
             .as_ref()
-            .map(|q| q.prompt.trim())
+            .map(|q| crate::colleague_link::sanitize_peer_needs_you_text(&q.prompt))
             .filter(|s| !s.is_empty())
         {
             peer_card = peer_card.child(
-                text(prompt.to_string())
+                text(prompt)
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg),

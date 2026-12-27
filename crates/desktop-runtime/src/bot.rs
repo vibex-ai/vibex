@@ -8516,16 +8516,8 @@ impl BotService {
                 .map(|q| q.options.clone())
                 .unwrap_or_default();
             let peer_meta = inbound_by_item.get(&item.id).map(|collab| {
-                let peer_display = PeerInstanceRepository::get(conn, &collab.origin_instance_id)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.display_name)
-                    .filter(|name| !name.trim().is_empty())
-                    .or_else(|| {
-                        self.peer_pool()
-                            .map(|pool| pool.peer_display_name(&collab.origin_instance_id))
-                    })
-                    .unwrap_or_else(|| collab.origin_instance_id.clone());
+                let peer_display =
+                    self.resolve_peer_origin_display_name(conn, &collab.origin_instance_id);
                 let action_kind = match collab.phase {
                     PeerCollaborationPhase::DraftReady => {
                         PeerNeedsYouActionKind::ReviewOutboundDraft
@@ -8538,11 +8530,8 @@ impl BotService {
                     }
                     _ => PeerNeedsYouActionKind::AnswerColleagueQuestion,
                 };
-                let recipient = if collab.origin_bot_name.trim().is_empty() {
-                    peer_display.clone()
-                } else {
-                    format!("{peer_display} · {}", collab.origin_bot_name.trim())
-                };
+                let recipient =
+                    format_peer_recipient_label(peer_display.as_deref(), &collab.origin_bot_name);
                 (
                     collab.origin_instance_id.clone(),
                     peer_display,
@@ -8551,8 +8540,12 @@ impl BotService {
                     recipient,
                     collab.draft_reply.clone(),
                     collab.redaction_warning.clone(),
+                    collab.title.clone(),
+                    collab.request_body.clone(),
                 )
             });
+            let mut clean_item_title = item.title.clone();
+            let mut clean_detail = detail;
             let (
                 source_instance_id,
                 source_instance_label,
@@ -8562,15 +8555,43 @@ impl BotService {
                 peer_reply_draft,
                 peer_redaction_warning,
             ) = match peer_meta {
-                Some((inst_id, inst_label, collab_id, action_kind, recipient, draft, warning)) => (
-                    Some(inst_id),
-                    Some(inst_label),
-                    Some(collab_id),
-                    Some(action_kind),
-                    Some(recipient),
+                Some((
+                    inst_id,
+                    inst_label,
+                    collab_id,
+                    action_kind,
+                    recipient,
                     draft,
                     warning,
-                ),
+                    collab_title,
+                    collab_prompt,
+                )) => {
+                    if contains_raw_peer_machine_id(&clean_item_title) {
+                        let fallback = collab_title.trim();
+                        if !fallback.is_empty() && !contains_raw_peer_machine_id(fallback) {
+                            clean_item_title = fallback.to_string();
+                        } else if let Some(ref label) = recipient {
+                            clean_item_title = label.clone();
+                        }
+                    }
+                    if contains_raw_peer_machine_id(&clean_detail)
+                        || clean_detail.contains("asked (Relay Only):")
+                    {
+                        let prompt_trimmed = collab_prompt.trim();
+                        if !prompt_trimmed.is_empty() {
+                            clean_detail = prompt_trimmed.to_string();
+                        }
+                    }
+                    (
+                        Some(inst_id),
+                        inst_label,
+                        Some(collab_id),
+                        Some(action_kind),
+                        recipient,
+                        draft,
+                        warning,
+                    )
+                }
                 None => (None, None, None, None, None, None, None),
             };
             entries.push(BotNeedsYouEntry {
@@ -8584,8 +8605,8 @@ impl BotService {
                     .question
                     .as_ref()
                     .and_then(|q| q.worker_session_id.clone()),
-                title: format!("#{} {}", item.number, item.title),
-                detail,
+                title: format!("#{} {}", item.number, clean_item_title),
+                detail: clean_detail,
                 question_detail,
                 linked_pr_url,
                 options,
@@ -13772,6 +13793,59 @@ impl BotService {
             })
     }
 
+    fn resolve_peer_origin_display_name(
+        &self,
+        conn: &DbConnection,
+        origin_instance_id: &str,
+    ) -> Option<String> {
+        let trimmed = origin_instance_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(Some(peer)) = PeerInstanceRepository::get(conn, trimmed) {
+            let name = peer.display_name.trim();
+            if !name.is_empty() && !is_raw_peer_machine_id(name) {
+                return Some(name.to_string());
+            }
+        }
+        if let Some(dev_id_raw) = trimmed.strip_prefix("peer:device:") {
+            let dev_id_raw = dev_id_raw.trim();
+            if let Ok(peers) = PeerInstanceRepository::list(conn, false)
+                && let Some(peer) = peers.into_iter().find(|p| p.credential_ref == dev_id_raw)
+            {
+                let name = peer.display_name.trim();
+                if !name.is_empty() && !is_raw_peer_machine_id(name) {
+                    return Some(name.to_string());
+                }
+            }
+            if let Ok(dev_id) = vibex_core::DeviceId::parse(dev_id_raw)
+                && let Ok(Some(dev)) = vibex_db::RemoteDeviceRepository::get(conn, &dev_id)
+            {
+                let name = dev.detail.display_name.trim();
+                if !name.is_empty() && !is_raw_peer_machine_id(name) {
+                    return Some(name.to_string());
+                }
+            }
+        }
+        if let Some(pool) = self.peer_pool() {
+            let pool_name = pool.peer_display_name(trimmed);
+            let name = pool_name.trim();
+            if !name.is_empty() && name != trimmed && !is_raw_peer_machine_id(name) {
+                return Some(name.to_string());
+            }
+        }
+        (!is_raw_peer_machine_id(trimmed)).then(|| trimmed.to_string())
+    }
+
+    fn resolve_peer_origin_display_name_open(&self, origin_instance_id: &str) -> Option<String> {
+        let Ok(conn) = self.open() else {
+            return (!is_raw_peer_machine_id(origin_instance_id.trim()))
+                .then(|| origin_instance_id.trim().to_string())
+                .filter(|s| !s.is_empty());
+        };
+        self.resolve_peer_origin_display_name(&conn, origin_instance_id)
+    }
+
     fn parse_peer_sender_identity(sender_label: &str) -> (Option<String>, bool) {
         let trimmed = sender_label.trim();
         if let Some(origin) = trimmed.strip_prefix("peer:colleague:") {
@@ -14215,11 +14289,16 @@ impl BotService {
         {
             return Ok(link.session_id);
         }
+        let peer_label = self.resolve_peer_origin_display_name_open(origin_instance_id);
+        let thread_title = match peer_label.as_deref() {
+            Some(label) => format!("Bot Link visit · {label}"),
+            None => "Bot Link visit".to_string(),
+        };
         let session = self
             .create_bot_thread(
                 &target_bot.id,
                 BotSessionKind::PeerConsult,
-                Some(format!("Bot Link visit · @{}", origin_instance_id.trim())),
+                Some(thread_title),
                 Some(external_ref),
             )
             .await?;
@@ -14262,14 +14341,17 @@ impl BotService {
         };
 
         if hold_for_review {
+            let peer_label = self
+                .resolve_peer_origin_display_name_open(origin_instance_id)
+                .unwrap_or_else(|| "Peer Bot".to_string());
             let item = self
                 .upsert_item(
                     target_bot_id,
                     None,
                     if title.trim().is_empty() {
-                        format!("Review reply for @{origin_instance_id}")
+                        format!("Review reply for {peer_label}")
                     } else {
-                        format!("Review reply for @{origin_instance_id}: {}", title.trim())
+                        title.trim().to_string()
                     },
                     Some(draft_text.clone()),
                     BotItemStatus::NeedsYou,
@@ -14277,16 +14359,14 @@ impl BotService {
                     Vec::new(),
                     Vec::new(),
                     Some(BotItemQuestion {
-                        prompt: format!(
-                            "Review drafted reply before sending to @{origin_instance_id}"
-                        ),
+                        prompt: format!("Review drafted reply before sending to {peer_label}"),
                         detail: redaction_warning
                             .clone()
                             .or_else(|| Some(draft_text.clone())),
                         worker_session_id: None,
                         approval_request_id: None,
                         options: vec![
-                            format!("Send to @{origin_instance_id}"),
+                            format!("Send to {peer_label}"),
                             "Keep for my Bot only".to_string(),
                             "Decline".to_string(),
                         ],
@@ -14464,13 +14544,20 @@ impl BotService {
             None => (None, None),
         };
 
+        let peer_label = self
+            .resolve_peer_origin_display_name_open(&inbound.origin_instance_id)
+            .or_else(|| {
+                let name = inbound.origin_bot_name.trim();
+                (!name.is_empty() && !is_raw_peer_machine_id(name)).then(|| name.to_string())
+            })
+            .unwrap_or_else(|| "Peer Bot".to_string());
         let item = self.upsert_item(
             &link.bot_id,
             inbound.linked_item_id.clone(),
             if inbound.title.trim().is_empty() {
-                format!("Question from @{}", inbound.origin_instance_id)
+                format!("Question from {peer_label}")
             } else {
-                format!("@{}: {}", inbound.origin_instance_id, inbound.title.trim())
+                inbound.title.trim().to_string()
             },
             Some(reason.trim().to_string()),
             BotItemStatus::NeedsYou,
@@ -15390,6 +15477,9 @@ impl BotService {
             combined_for_scan.push('\n');
             combined_for_scan.push_str(action.trim());
         }
+        let consensus_peer_label = self
+            .resolve_peer_origin_display_name_open(&inbound.origin_instance_id)
+            .unwrap_or_else(|| "Peer Bot".to_string());
         match evaluate_peer_egress_redaction(&combined_for_scan) {
             PeerEgressRedactionDecision::HoldForOwnerReview {
                 masked_draft,
@@ -15399,10 +15489,11 @@ impl BotService {
                 let item = self.upsert_item(
                     &link.bot_id,
                     inbound.linked_item_id.clone(),
-                    format!(
-                        "Review consensus for @{}: {}",
-                        inbound.origin_instance_id, inbound.title
-                    ),
+                    if inbound.title.trim().is_empty() {
+                        format!("Review consensus for {consensus_peer_label}")
+                    } else {
+                        inbound.title.trim().to_string()
+                    },
                     Some(masked_draft.clone()),
                     BotItemStatus::NeedsYou,
                     Some(session_id.clone()),
@@ -15410,14 +15501,13 @@ impl BotService {
                     Vec::new(),
                     Some(BotItemQuestion {
                         prompt: format!(
-                            "Secret detected in consensus proposal for @{}; review before sending",
-                            inbound.origin_instance_id
+                            "Secret detected in consensus proposal for {consensus_peer_label}; review before sending"
                         ),
                         detail: Some(warning.clone()),
                         worker_session_id: None,
                         approval_request_id: None,
                         options: vec![
-                            format!("Send to @{}", inbound.origin_instance_id),
+                            format!("Send to {consensus_peer_label}"),
                             "Keep for my Bot only".to_string(),
                             "Decline".to_string(),
                         ],
@@ -15478,7 +15568,7 @@ impl BotService {
             &link.bot_id,
             inbound.linked_item_id.clone(),
             if inbound.title.trim().is_empty() {
-                format!("Consensus with @{}", inbound.origin_instance_id)
+                format!("Consensus with {consensus_peer_label}")
             } else {
                 format!("Consensus · {}", inbound.title.trim())
             },
@@ -17629,13 +17719,21 @@ impl BotService {
             }
             BotPeerMessageKind::Consult => {
                 if enforce_colleague_preset && effective_preset == BotPeerLinkPreset::RelayOnly {
+                    let peer_label = self
+                        .resolve_peer_origin_display_name_open(&origin_instance_id)
+                        .or_else(|| {
+                            let name = envelope.origin_bot_name.trim();
+                            (!name.is_empty() && !is_raw_peer_machine_id(name))
+                                .then(|| name.to_string())
+                        })
+                        .unwrap_or_else(|| "Peer Bot".to_string());
                     let item = self.upsert_item(
                         &target_bot.id,
                         request.item_id,
                         if request.title.trim().is_empty() {
-                            format!("Question from @{origin_instance_id}")
+                            format!("Question from {peer_label}")
                         } else {
-                            format!("@{origin_instance_id}: {}", request.title.trim())
+                            request.title.trim().to_string()
                         },
                         Some(request.message.trim().to_string()),
                         BotItemStatus::NeedsYou,
@@ -17643,10 +17741,7 @@ impl BotService {
                         Vec::new(),
                         Vec::new(),
                         Some(BotItemQuestion {
-                            prompt: format!(
-                                "Peer @{origin_instance_id} asked (Relay Only): {}",
-                                request.message.trim()
-                            ),
+                            prompt: request.message.trim().to_string(),
                             detail: None,
                             worker_session_id: None,
                             approval_request_id: None,
@@ -18134,11 +18229,19 @@ impl BotService {
                 // Colleague handoffs NEVER execute local code mutations automatically:
                 // surface as a `NeedsYou` claim card under the receiving owner's authority.
                 if enforce_colleague_preset {
+                    let peer_label = self
+                        .resolve_peer_origin_display_name_open(&origin_instance_id)
+                        .or_else(|| {
+                            let name = envelope.origin_bot_name.trim();
+                            (!name.is_empty() && !is_raw_peer_machine_id(name))
+                                .then(|| name.to_string())
+                        })
+                        .unwrap_or_else(|| "Peer Bot".to_string());
                     let item = self.upsert_item(
                         &target_bot.id,
                         request.item_id,
                         if request.title.trim().is_empty() {
-                            format!("Bot Link handoff from @{origin_instance_id}")
+                            format!("Task handoff from {peer_label}")
                         } else {
                             request.title.trim().to_string()
                         },
@@ -18149,7 +18252,7 @@ impl BotService {
                         Vec::new(),
                         Some(BotItemQuestion {
                             prompt: format!(
-                                "Claim task handoff from @{origin_instance_id}? Work will execute locally under your Bot's authority only."
+                                "Claim task handoff from {peer_label}? Work will execute locally under your Bot's authority only."
                             ),
                             detail: Some(request.message.trim().to_string()),
                             worker_session_id: None,
@@ -20146,22 +20249,23 @@ impl BotService {
             ));
         }
         if enforce_colleague_preset && effective_preset == BotPeerLinkPreset::RelayOnly {
+            let room_peer_label = self.resolve_peer_origin_display_name_open(&verified_host);
+            let title_str = match room_peer_label.as_deref() {
+                Some(label) => format!("群聊「{room_title}」提及 ({label})"),
+                None => format!("群聊「{room_title}」提及"),
+            };
             let item = self
                 .upsert_item(
                     &target_bot.id,
                     None,
-                    format!("群聊「{room_title}」提及 (@{verified_host})"),
+                    title_str,
                     Some(text.trim().to_string()),
                     BotItemStatus::NeedsYou,
                     None,
                     Vec::new(),
                     Vec::new(),
                     Some(BotItemQuestion {
-                        prompt: format!(
-                            "互联群聊「{room_title}」(@{verified_host}) 提及了 {}（只传话模式）：{}",
-                            target_bot.name,
-                            text.trim()
-                        ),
+                        prompt: text.trim().to_string(),
                         detail: None,
                         worker_session_id: None,
                         approval_request_id: None,
@@ -22106,6 +22210,66 @@ fn atomic_write_bot_file(path: &std::path::Path, bytes: &[u8]) -> VibexResult<()
             format!("failed to write {} atomically: {err}", path.display()),
         )
     })
+}
+
+fn is_raw_peer_machine_id(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches('@');
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with("peer:device:")
+        || trimmed.starts_with("peer:colleague:")
+        || trimmed.starts_with("peer:origin:")
+        || trimmed == "bot_owner_direct"
+    {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("device_")
+        && rest.len() >= 12
+        && rest.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return true;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("peer-server-")
+        .or_else(|| trimmed.strip_prefix("colleague-server-"))
+        .or_else(|| trimmed.strip_prefix("server-"))
+        && rest.len() >= 16
+        && rest.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return true;
+    }
+    false
+}
+
+fn contains_raw_peer_machine_id(text: &str) -> bool {
+    text.contains("peer:device:")
+        || text.contains("peer:colleague:")
+        || text.contains("peer:origin:")
+        || text.split_whitespace().any(|tok| {
+            let clean = tok.trim_matches(|c: char| matches!(c, '@' | ':' | '(' | ')' | ',' | '·'));
+            is_raw_peer_machine_id(clean) && !clean.is_empty()
+        })
+}
+
+fn format_peer_recipient_label(
+    peer_display: Option<&str>,
+    origin_bot_name: &str,
+) -> Option<String> {
+    let peer = peer_display
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_raw_peer_machine_id(s));
+    let sender = {
+        let trimmed = origin_bot_name.trim();
+        (!trimmed.is_empty() && !is_raw_peer_machine_id(trimmed)).then_some(trimmed)
+    };
+    match (sender, peer) {
+        (Some(s), Some(p)) if s.eq_ignore_ascii_case(p) => Some(s.to_string()),
+        (Some(s), Some(p)) => Some(format!("{s} ({p})")),
+        (Some(s), None) => Some(s.to_string()),
+        (None, Some(p)) => Some(p.to_string()),
+        (None, None) => None,
+    }
 }
 
 #[cfg(test)]

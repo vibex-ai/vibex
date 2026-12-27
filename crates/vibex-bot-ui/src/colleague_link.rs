@@ -20,6 +20,190 @@ use crate::{
     theme::{SpaceTheme, mix_hsla, with_alpha},
 };
 
+/// Returns `true` when `raw` looks like an internal peer/device machine ID
+/// (e.g. `peer:device:device_...`, `device_<hex>`, `server-<hex>`) that should
+/// never be shown verbatim to users in UI chrome.
+pub(crate) fn is_raw_peer_machine_id(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches('@');
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with("peer:device:")
+        || trimmed.starts_with("peer:colleague:")
+        || trimmed.starts_with("peer:origin:")
+        || trimmed == "bot_owner_direct"
+    {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("device_")
+        && rest.len() >= 12
+        && rest.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return true;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("peer-server-")
+        .or_else(|| trimmed.strip_prefix("colleague-server-"))
+        .or_else(|| trimmed.strip_prefix("server-"))
+        && rest.len() >= 16
+        && rest.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return true;
+    }
+    false
+}
+
+/// Extracts a human-readable peer label from a candidate string, stripping raw
+/// machine IDs (including compound `"peer:device:... · Alice"` legacy labels).
+pub(crate) fn readable_peer_label(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.contains('·') {
+        return (!is_raw_peer_machine_id(raw)).then(|| raw.to_string());
+    }
+    let parts: Vec<&str> = raw
+        .split('·')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && !is_raw_peer_machine_id(part))
+        .collect();
+    if parts.is_empty() {
+        None
+    } else if parts.len() == 1 {
+        Some(parts[0].to_string())
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+/// Resolves the best human-readable recipient label for a peer NeedsYou card,
+/// falling back gracefully to localized `"Peer Bot"` / `"互联 Bot"` instead of
+/// exposing a raw device/server ID.
+pub(crate) fn readable_peer_recipient_label(
+    peer_recipient_label: Option<&str>,
+    source_instance_label: Option<&str>,
+    source_instance_id: Option<&str>,
+    locale: BotSpaceLocale,
+) -> String {
+    readable_peer_label(peer_recipient_label)
+        .or_else(|| readable_peer_label(source_instance_label))
+        .or_else(|| readable_peer_label(source_instance_id))
+        .unwrap_or_else(|| locale.tr("Peer Bot", "互联 Bot", "互聯 Bot").to_string())
+}
+
+/// Strips legacy technical prefixes (such as `@peer:device:...:` or
+/// `Peer @peer:device:... asked (Relay Only): `) from NeedsYou titles and
+/// prompt text so both newly received and older persisted items read cleanly.
+pub(crate) fn sanitize_peer_needs_you_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((_, rest)) = trimmed.split_once("asked (Relay Only):") {
+        let cleaned = rest.trim();
+        if !cleaned.is_empty() {
+            return cleaned.to_string();
+        }
+    }
+    // Strip leading `#<num> ` temporarily if present so we can clean `@peer:device:...: `.
+    let (num_prefix, body) = if let Some(after_hash) = trimmed.strip_prefix('#') {
+        if let Some((digits, rest)) = after_hash.split_once(' ')
+            && !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+        {
+            (Some(format!("#{digits} ")), rest.trim())
+        } else {
+            (None, trimmed)
+        }
+    } else {
+        (None, trimmed)
+    };
+
+    let cleaned_body = if let Some(after_at) = body.strip_prefix('@') {
+        if let Some((token, rest)) = after_at.split_once(": ")
+            && is_raw_peer_machine_id(token)
+            && !rest.trim().is_empty()
+        {
+            rest.trim().to_string()
+        } else if is_raw_peer_machine_id(after_at) {
+            String::new()
+        } else {
+            body.to_string()
+        }
+    } else if let Some(rest) = body.strip_prefix("Question from @") {
+        if is_raw_peer_machine_id(rest) {
+            String::new()
+        } else {
+            body.to_string()
+        }
+    } else {
+        body.to_string()
+    };
+
+    match (num_prefix, cleaned_body.is_empty()) {
+        (Some(prefix), false) => format!("{prefix}{cleaned_body}"),
+        (Some(prefix), true) => prefix.trim_end().to_string(),
+        (None, _) => cleaned_body,
+    }
+}
+
+/// Short, scannable display title for a peer NeedsYou card header.
+pub(crate) fn format_peer_needs_you_title(
+    raw_title: &str,
+    recipient: &str,
+    action_kind: PeerNeedsYouActionKind,
+    locale: BotSpaceLocale,
+) -> String {
+    let cleaned = sanitize_peer_needs_you_text(raw_title);
+    // Extract `#N` prefix if the remaining body was only a raw machine ID.
+    let (num_prefix, bare) = if let Some(after_hash) = cleaned.strip_prefix('#') {
+        match after_hash.split_once(' ') {
+            Some((digits, rest))
+                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) =>
+            {
+                (Some(format!("#{digits}")), rest.trim())
+            }
+            None if !after_hash.is_empty() && after_hash.chars().all(|c| c.is_ascii_digit()) => {
+                (Some(format!("#{after_hash}")), "")
+            }
+            _ => (None, cleaned.as_str()),
+        }
+    } else {
+        (None, cleaned.as_str())
+    };
+    if !bare.is_empty() && !is_raw_peer_machine_id(bare) {
+        return cleaned;
+    }
+    let fallback = match action_kind {
+        PeerNeedsYouActionKind::AnswerColleagueQuestion => locale.tr_fmt(
+            "Question from {name}",
+            "来自 {name} 的提问",
+            "來自 {name} 的提問",
+            &[("name", recipient.to_string())],
+        ),
+        PeerNeedsYouActionKind::ReviewOutboundDraft => locale.tr_fmt(
+            "Review reply for {name}",
+            "审核发给 {name} 的回复",
+            "審核發給 {name} 的回覆",
+            &[("name", recipient.to_string())],
+        ),
+        PeerNeedsYouActionKind::ApproveConsensus => locale.tr_fmt(
+            "Consensus with {name}",
+            "与 {name} 的协作共识",
+            "與 {name} 的協作共識",
+            &[("name", recipient.to_string())],
+        ),
+        PeerNeedsYouActionKind::ClaimHandoffTask => locale.tr_fmt(
+            "Task handoff from {name}",
+            "来自 {name} 的任务交办",
+            "來自 {name} 的任務交辦",
+            &[("name", recipient.to_string())],
+        ),
+    };
+    match num_prefix {
+        Some(num) => format!("{num} {fallback}"),
+        None => fallback,
+    }
+}
+
 /// Ordered 4-preset list rendered in Bot Settings.
 pub const ALL_PEER_LINK_PRESETS: [BotPeerLinkPreset; 4] = [
     BotPeerLinkPreset::Off,
@@ -2179,5 +2363,52 @@ mod tests {
         assert_eq!(deduped[0].0.instance_id, "peer-srv_company");
         assert_eq!(deduped[0].1.len(), 1);
         assert_eq!(deduped[0].1[0].bot_id, bot_enabled);
+    }
+
+    #[test]
+    fn peer_needs_you_sanitizers_hide_raw_device_ids_and_relay_prefix() {
+        let raw_id = "peer:device:device_1b689a5e6efb40fdab2ec502af492ebd";
+        assert!(is_raw_peer_machine_id(raw_id));
+        assert!(is_raw_peer_machine_id(
+            "device_1b689a5e6efb40fdab2ec502af492ebd"
+        ));
+        assert!(!is_raw_peer_machine_id("dev-home"));
+        assert!(!is_raw_peer_machine_id("peatboy"));
+
+        assert_eq!(readable_peer_label(Some(raw_id)), None);
+        assert_eq!(
+            readable_peer_label(Some(&format!("{raw_id} · peatboy"))),
+            Some("peatboy".to_string())
+        );
+        assert_eq!(
+            readable_peer_recipient_label(
+                Some(&format!("{raw_id} · peatboy")),
+                Some(raw_id),
+                Some(raw_id),
+                BotSpaceLocale::ZhCn,
+            ),
+            "peatboy"
+        );
+        assert_eq!(
+            readable_peer_recipient_label(None, Some(raw_id), Some(raw_id), BotSpaceLocale::ZhCn),
+            "互联 Bot"
+        );
+        assert_eq!(
+            sanitize_peer_needs_you_text(&format!("Peer @{raw_id} asked (Relay Only): hi")),
+            "hi"
+        );
+        assert_eq!(
+            sanitize_peer_needs_you_text(&format!("#9 @{raw_id}: hi")),
+            "#9 hi"
+        );
+        assert_eq!(
+            format_peer_needs_you_title(
+                &format!("#9 @{raw_id}"),
+                "peatboy",
+                PeerNeedsYouActionKind::AnswerColleagueQuestion,
+                BotSpaceLocale::ZhCn,
+            ),
+            "#9 来自 peatboy 的提问"
+        );
     }
 }

@@ -330,8 +330,24 @@ fn render_colleague_visits_section(
                 .peer_instances
                 .iter()
                 .find(|p| p.instance_id == visit.origin_instance_id)
-                .map(|p| p.display_name.as_str())
-                .unwrap_or(visit.origin_instance_id.as_str());
+                .and_then(|p| crate::colleague_link::readable_peer_label(Some(&p.display_name)))
+                .or_else(|| {
+                    let dev_id = visit.origin_instance_id.strip_prefix("peer:device:")?;
+                    snap.inbound_peer_links
+                        .iter()
+                        .find(|l| l.device_id.as_str() == dev_id)
+                        .and_then(|l| {
+                            crate::colleague_link::readable_peer_label(Some(&l.display_name))
+                        })
+                })
+                .or_else(|| {
+                    crate::colleague_link::readable_peer_label(Some(&visit.origin_instance_id))
+                })
+                .or_else(|| {
+                    crate::colleague_link::readable_peer_label(Some(&visit.origin_bot_name))
+                })
+                .unwrap_or_else(|| locale.tr("Peer Bot", "互联 Bot", "互聯 Bot").to_string());
+            let visit_title = crate::colleague_link::sanitize_peer_needs_you_text(&visit.title);
             let rel_time = format_short_relative_time(visit.updated_at_ms, now_ms, locale);
             let is_open = expanded_ids.contains(&visit.id);
             let vid_toggle = visit.id.clone();
@@ -362,10 +378,10 @@ fn render_colleague_visits_section(
                                 .min_w(px(0.0))
                                 .gap(px(1.5))
                                 .child(
-                                    text(if visit.title.trim().is_empty() {
-                                        visit.origin_bot_name.clone()
+                                    text(if visit_title.is_empty() {
+                                        peer_name.clone()
                                     } else {
-                                        visit.title.clone()
+                                        visit_title
                                     })
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
@@ -373,7 +389,7 @@ fn render_colleague_visits_section(
                                     .truncate(),
                                 )
                                 .child(
-                                    text(format!("@{peer_name} · {rel_time}"))
+                                    text(format!("{peer_name} · {rel_time}"))
                                         .text_size(px(10.5))
                                         .text_color(theme.fg_muted)
                                         .truncate(),
