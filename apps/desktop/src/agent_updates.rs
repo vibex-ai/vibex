@@ -69,7 +69,7 @@ pub(crate) fn model_picker_update_item<'a>(
 
 /// Renders a quiet, inline managed-adapter update strip inside the desktop
 /// model picker footer so users looking for newly released models can update
-/// the adapter in one click.
+/// the adapter in one click or dismiss the prompt for that version.
 pub(crate) fn render_model_picker_update_row<F>(
     item: &AgentUpdateItem,
     menu_prefix: &str,
@@ -79,6 +79,7 @@ pub(crate) fn render_model_picker_update_row<F>(
 where
     F: Fn(AgentUpdatePanelAction, &mut Window, &mut App) + 'static,
 {
+    let on_action = std::rc::Rc::new(on_action);
     let agent_key = item.agent_id.as_str().to_string();
     let version_delta = format!("{} -> {}", item.installed_version, item.available_version);
 
@@ -147,28 +148,63 @@ where
         _ => format!("{} {version_delta}", item.label),
     };
 
+    let make_dismiss_button = |agent_id: AgentId, version: String| {
+        let on_dismiss = on_action.clone();
+        Button::new(SharedString::from(format!(
+            "{menu_prefix}-runtime-model-picker-dismiss-{agent_key}"
+        )))
+        .xsmall()
+        .ghost()
+        .compact()
+        .icon(IconName::Close)
+        .tooltip(locale::text(
+            "Skip this version",
+            "忽略此版本",
+            "略過此版本",
+        ))
+        .on_click(move |_, window, cx| {
+            on_dismiss(
+                AgentUpdatePanelAction::SkipVersion {
+                    agent_id: agent_id.clone(),
+                    version: version.clone(),
+                },
+                window,
+                cx,
+            );
+        })
+    };
+
     let trailing_action: Option<AnyElement> = match &item.lifecycle {
         AgentUpdateItemLifecycle::UpdateAvailable => {
             let agent_id = item.agent_id.clone();
+            let dismiss = make_dismiss_button(agent_id.clone(), item.available_version.clone());
+            let on_update = on_action.clone();
             Some(
-                Button::new(SharedString::from(format!(
-                    "{menu_prefix}-runtime-model-picker-update-{agent_key}"
-                )))
-                .xsmall()
-                .outline()
-                .label(locale::text("Update", "更新", "更新"))
-                .on_click(move |_, window, cx| {
-                    on_action(
-                        AgentUpdatePanelAction::UpdateOne(agent_id.clone()),
-                        window,
-                        cx,
-                    );
-                })
-                .into_any_element(),
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "{menu_prefix}-runtime-model-picker-update-{agent_key}"
+                        )))
+                        .xsmall()
+                        .outline()
+                        .label(locale::text("Update", "更新", "更新"))
+                        .on_click(move |_, window, cx| {
+                            on_update(
+                                AgentUpdatePanelAction::UpdateOne(agent_id.clone()),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(dismiss)
+                    .into_any_element(),
             )
         }
         AgentUpdateItemLifecycle::PendingIdle { .. } => {
             let agent_id = item.agent_id.clone();
+            let on_cancel = on_action.clone();
             Some(
                 Button::new(SharedString::from(format!(
                     "{menu_prefix}-runtime-model-picker-cancel-{agent_key}"
@@ -177,7 +213,7 @@ where
                 .ghost()
                 .label(locale::text("Cancel", "取消", "取消"))
                 .on_click(move |_, window, cx| {
-                    on_action(
+                    on_cancel(
                         AgentUpdatePanelAction::CancelPending(agent_id.clone()),
                         window,
                         cx,
@@ -188,21 +224,29 @@ where
         }
         AgentUpdateItemLifecycle::Failed { .. } => {
             let agent_id = item.agent_id.clone();
+            let dismiss = make_dismiss_button(agent_id.clone(), item.available_version.clone());
+            let on_retry = on_action.clone();
             Some(
-                Button::new(SharedString::from(format!(
-                    "{menu_prefix}-runtime-model-picker-retry-{agent_key}"
-                )))
-                .xsmall()
-                .outline()
-                .label(locale::text("Retry", "重试", "重試"))
-                .on_click(move |_, window, cx| {
-                    on_action(
-                        AgentUpdatePanelAction::UpdateOne(agent_id.clone()),
-                        window,
-                        cx,
-                    );
-                })
-                .into_any_element(),
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "{menu_prefix}-runtime-model-picker-retry-{agent_key}"
+                        )))
+                        .xsmall()
+                        .outline()
+                        .label(locale::text("Retry", "重试", "重試"))
+                        .on_click(move |_, window, cx| {
+                            on_retry(
+                                AgentUpdatePanelAction::UpdateOne(agent_id.clone()),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(dismiss)
+                    .into_any_element(),
             )
         }
         AgentUpdateItemLifecycle::Updating | AgentUpdateItemLifecycle::Updated { .. } => None,
@@ -214,7 +258,8 @@ where
         .items_center()
         .justify_between()
         .gap_2()
-        .px(px(12.0))
+        .pl(px(12.0))
+        .pr(px(8.0))
         .py(px(6.0))
         .child(
             h_flex()

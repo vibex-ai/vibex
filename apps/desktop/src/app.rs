@@ -99986,7 +99986,10 @@ impl VibexWorkbench {
         }
 
         let agent_row = self.render_runtime_agent_row(catalog, agent_id, new_session, cx);
-        let model_picker_update = if self.local_authority().is_some() && !favorites_view {
+        let model_picker_update = if self.local_authority().is_some()
+            && !favorites_view
+            && self.agent_update_surfaces_enabled()
+        {
             agent_updates::model_picker_update_item(&self.agent_update_snapshot, agent_id).cloned()
         } else {
             None
