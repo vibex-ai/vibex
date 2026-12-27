@@ -380,6 +380,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     let new_group_title = signal(String::new());
     let new_group_title_focused = signal(false);
     let new_group_reply_mode = signal(BotRoomReplyMode::DefaultBot);
+    let new_group_linked_expanded = signal(false);
     let selected_idle_bots = signal(Vec::<BotId>::new());
     let colleague_dialog_signals = colleague_link::ColleagueLinkDialogSignals::new();
     let peer_direct_draft = signal(String::new());
@@ -541,6 +542,11 @@ pub fn BotMainRoot() -> impl IntoElement {
                 inspector_signals.route.set(BotInspectorRoute::WorkTabs);
                 inspector_resizing.set(false);
                 new_group_title_focused.set(false);
+                new_group_linked_expanded.set(false);
+                peer_direct_draft.set(String::new());
+                if matches!(next_key, MainStageKey::PeerBotChat { .. }) {
+                    inspector_open.set(false);
+                }
             }
         }
     });
@@ -875,6 +881,8 @@ pub fn BotMainRoot() -> impl IntoElement {
                         new_group_title,
                         new_group_title_focused,
                         new_group_reply_mode,
+                        new_group_linked_expanded,
+                        avatar_clock,
                     )
                     .into_element()
                 })
@@ -922,19 +930,16 @@ pub fn BotMainRoot() -> impl IntoElement {
                 MainStageKey::PeerBotChat {
                     instance_id,
                     bot_id,
-                } => dynamic(move || {
-                    let snap = snapshot.get();
-                    let theme = SpaceTheme::from_snapshot(&snap);
-                    colleague_link::render_peer_bot_direct_chat(
-                        &snap,
-                        &instance_id,
-                        &bot_id,
-                        theme,
-                        b.clone(),
-                        peer_direct_draft,
-                    )
-                    .into_element()
-                })
+                } => chat::render_peer_bot_chat_stage(
+                    instance_id,
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    b,
+                    peer_direct_draft,
+                    bubble_context_menu,
+                    avatar_clock,
+                )
                 .into_element(),
                 MainStageKey::FallbackCreateBot => dynamic(move || {
                     let snap = snapshot.get();

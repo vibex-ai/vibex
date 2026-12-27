@@ -475,7 +475,17 @@ impl BotHandle {
         remote_bot_id: &BotId,
     ) -> VibexResult<Vec<vibex_core::PeerDirectChatMessage>> {
         let conn = self.service.open()?;
-        vibex_db::BotPeerDirectMessageRepository::list_thread(&conn, instance_id, remote_bot_id)
+        let messages = vibex_db::BotPeerDirectMessageRepository::list_thread(
+            &conn,
+            instance_id,
+            remote_bot_id,
+        )?;
+        if messages.iter().any(|msg| !msg.phase.is_terminal())
+            && let Some(pool) = self.service.peer_pool()
+        {
+            pool.ensure_pump(instance_id);
+        }
+        Ok(messages)
     }
 
     pub fn clear_peer_direct_messages(
@@ -13887,6 +13897,13 @@ impl BotService {
                     .map(|rec| rec.default_peer_link_preset)
                     .unwrap_or(BotPeerLinkPreset::ReviewBeforeSend);
                 (is_colleague, default_preset, Some(origin))
+            } else if let Some(dev_id) = sender_label.trim().strip_prefix("human:device:") {
+                let fallback_origin = format!("peer:device:{}", dev_id.trim());
+                (
+                    true,
+                    BotPeerLinkPreset::ReviewBeforeSend,
+                    Some(fallback_origin),
+                )
             } else {
                 (false, BotPeerLinkPreset::TrustedAuto, None)
             };
@@ -14053,30 +14070,61 @@ impl BotService {
         let idemp_key = idempotency_key.trim();
         let (verified_origin, _) = Self::parse_peer_sender_identity(sender_label);
 
+        let mut candidate_origins: Vec<String> = Vec::new();
+        if let Some(origin) = verified_origin.as_deref() {
+            candidate_origins.push(origin.to_string());
+            if let Ok(conn) = self.open() {
+                if let Some(dev_id) = origin.strip_prefix("peer:device:") {
+                    if let Ok(peers) = PeerInstanceRepository::list(&conn, false) {
+                        for peer in peers {
+                            if peer.credential_ref == dev_id
+                                && !candidate_origins.iter().any(|o| o == &peer.instance_id)
+                            {
+                                candidate_origins.push(peer.instance_id);
+                            }
+                        }
+                    }
+                } else if let Ok(Some(peer)) = PeerInstanceRepository::get(&conn, origin)
+                    && !peer.credential_ref.trim().is_empty()
+                {
+                    let dev_origin = format!("peer:device:{}", peer.credential_ref.trim());
+                    if !candidate_origins.iter().any(|o| o == &dev_origin) {
+                        candidate_origins.push(dev_origin);
+                    }
+                }
+            }
+        }
+
         // 1. Check durable inbound collaboration table first (tenant-scoped by verified_origin).
         if let Ok(conn) = self.open()
-            && let Some(origin) = verified_origin.as_deref()
+            && !candidate_origins.is_empty()
         {
-            let durable = if !idemp_key.is_empty() {
-                BotPeerInboundCollaborationRepository::get_by_origin_and_key(
-                    &conn, origin, idemp_key,
-                )
-                .ok()
-                .flatten()
-            } else {
-                None
-            }
-            .or_else(|| {
-                if !trace_key.is_empty() {
-                    BotPeerInboundCollaborationRepository::get_by_origin_and_trace(
-                        &conn, origin, trace_key,
+            let mut durable = None;
+            for origin in &candidate_origins {
+                durable = if !idemp_key.is_empty() {
+                    BotPeerInboundCollaborationRepository::get_by_origin_and_key(
+                        &conn, origin, idemp_key,
                     )
                     .ok()
                     .flatten()
                 } else {
                     None
                 }
-            });
+                .or_else(|| {
+                    if !trace_key.is_empty() {
+                        BotPeerInboundCollaborationRepository::get_by_origin_and_trace(
+                            &conn, origin, trace_key,
+                        )
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    }
+                });
+                if durable.is_some() {
+                    break;
+                }
+            }
             if let Some(rec) = durable {
                 // Never expose unapproved `draft_reply` while awaiting owner review.
                 let safe_summary = rec.final_reply.clone();
@@ -14099,13 +14147,13 @@ impl BotService {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let origin_matches = |entry: &PeerCollaborationStatusEntry| -> bool {
-            match (
-                verified_origin.as_deref(),
-                entry.origin_instance_id.as_deref(),
-            ) {
-                (Some(caller), Some(owner)) => caller == owner,
-                (Some(_), None) => false,
-                (None, _) => true,
+            if candidate_origins.is_empty() {
+                true
+            } else {
+                entry
+                    .origin_instance_id
+                    .as_deref()
+                    .is_some_and(|owner| candidate_origins.iter().any(|caller| caller == owner))
             }
         };
         let entry = map
@@ -16735,6 +16783,10 @@ impl BotService {
                     error_text,
                 )?
                 .unwrap_or(created);
+                drop(conn);
+                if !next_phase.is_terminal() {
+                    pool.ensure_pump(&target_instance_id);
+                }
                 self.emit(BotEvent::PeerCollaborationUpdated {
                     event: Box::new(PeerCollaborationUpdatedEvent {
                         target_origin_instance_id: target_instance_id.clone(),
@@ -17921,7 +17973,6 @@ impl BotService {
                                             &title_owned,
                                             &summary,
                                         )
-                                        && callback_ref.is_some()
                                     {
                                         service
                                             .send_remote_collaboration_callback_text(
@@ -17958,24 +18009,38 @@ impl BotService {
                                     &trace_id_owned,
                                     &idempotency_key_owned,
                                     vibex_core::BotRemoteDelegationStatus::Completed,
-                                    Some(summary),
+                                    Some(summary.clone()),
                                     target_session_owned.clone(),
                                 );
-                                if callback_ref.is_some() {
-                                    service
-                                        .send_remote_collaboration_callback(
-                                            &origin_owned,
-                                            trace_id_owned,
-                                            idempotency_key_owned,
-                                            &target_bot_id,
-                                            &from_bot_id_owned,
-                                            target_session_owned,
-                                            callback_ref,
-                                            "completed",
-                                            &items,
-                                        )
-                                        .await;
-                                }
+                                service.emit(BotEvent::PeerCollaborationUpdated {
+                                    event: Box::new(PeerCollaborationUpdatedEvent {
+                                        target_origin_instance_id: origin_owned.clone(),
+                                        trace_id: trace_id_owned.clone(),
+                                        idempotency_key: idempotency_key_owned.clone(),
+                                        from_bot_id: target_bot_id.clone(),
+                                        phase: PeerCollaborationPhase::Completed,
+                                        round_index: 1,
+                                        latest_turn: None,
+                                        consensus: None,
+                                        summary: Some(summary.clone()),
+                                        linked_pr_url: None,
+                                        owner_confirmed: false,
+                                        updated_at_ms: unix_timestamp_ms(),
+                                    }),
+                                });
+                                service
+                                    .send_remote_collaboration_callback_text(
+                                        &origin_owned,
+                                        trace_id_owned,
+                                        idempotency_key_owned,
+                                        &target_bot_id,
+                                        &from_bot_id_owned,
+                                        target_session_owned,
+                                        callback_ref,
+                                        "completed",
+                                        summary,
+                                    )
+                                    .await;
                             }
                         }
                         Err(err) => {
@@ -18023,24 +18088,22 @@ impl BotService {
                                     Some(err_text.clone()),
                                     target_session_owned.clone(),
                                 );
-                                if enforce_colleague_preset {
-                                    service.emit(BotEvent::PeerCollaborationUpdated {
-                                        event: Box::new(PeerCollaborationUpdatedEvent {
-                                            target_origin_instance_id: origin_owned.clone(),
-                                            trace_id: trace_id_owned.clone(),
-                                            idempotency_key: idempotency_key_owned.clone(),
-                                            from_bot_id: target_bot_id.clone(),
-                                            phase: PeerCollaborationPhase::Failed,
-                                            round_index: 1,
-                                            latest_turn: None,
-                                            consensus: None,
-                                            summary: Some(err_text),
-                                            linked_pr_url: None,
-                                            owner_confirmed: false,
-                                            updated_at_ms: unix_timestamp_ms(),
-                                        }),
-                                    });
-                                }
+                                service.emit(BotEvent::PeerCollaborationUpdated {
+                                    event: Box::new(PeerCollaborationUpdatedEvent {
+                                        target_origin_instance_id: origin_owned.clone(),
+                                        trace_id: trace_id_owned.clone(),
+                                        idempotency_key: idempotency_key_owned.clone(),
+                                        from_bot_id: target_bot_id.clone(),
+                                        phase: PeerCollaborationPhase::Failed,
+                                        round_index: 1,
+                                        latest_turn: None,
+                                        consensus: None,
+                                        summary: Some(err_text),
+                                        linked_pr_url: None,
+                                        owner_confirmed: false,
+                                        updated_at_ms: unix_timestamp_ms(),
+                                    }),
+                                });
                             }
                             tracing::warn!(
                                 target: "vibex_bot",
@@ -18413,10 +18476,23 @@ impl BotService {
         let Some(pool) = self.peer_pool() else {
             return;
         };
+        let target_peer_id = if pool.get_peer(origin_instance_id).is_some() {
+            origin_instance_id.to_string()
+        } else if let Some(dev_id) = origin_instance_id.strip_prefix("peer:device:")
+            && let Ok(conn) = self.open()
+            && let Ok(peers) = PeerInstanceRepository::list(&conn, false)
+            && let Some(peer) = peers
+                .into_iter()
+                .find(|p| p.credential_ref == dev_id && pool.get_peer(&p.instance_id).is_some())
+        {
+            peer.instance_id
+        } else {
+            origin_instance_id.to_string()
+        };
         let local_id = self.local_instance_id();
         let _ = pool
             .execute_bot_action::<bool>(
-                origin_instance_id,
+                &target_peer_id,
                 vibex_core::RemoteBotAction::ReceivePeerCollaborationResult {
                     trace_id,
                     idempotency_key,

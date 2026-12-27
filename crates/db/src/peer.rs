@@ -2848,6 +2848,70 @@ impl BotPeerDirectMessageRepository {
         Ok(out)
     }
 
+    pub fn list_active_for_instance(
+        conn: &Connection,
+        instance_id: &str,
+    ) -> VibexResult<Vec<vibex_core::PeerDirectChatMessage>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, instance_id, remote_bot_id, remote_bot_name,
+                        trace_id, idempotency_key, prompt_text, phase,
+                        reply_text, error_text, created_at_ms, updated_at_ms
+                 FROM bot_peer_direct_messages
+                 WHERE instance_id = ?1
+                   AND phase NOT IN ('completed', 'declined', 'canceled', 'expired', 'failed')
+                 ORDER BY created_at_ms ASC, id ASC",
+            )
+            .map_err(storage_err(
+                "peer_direct_message_list_active_failed",
+                "failed to prepare active direct peer Bot messages query",
+            ))?;
+        let rows = stmt
+            .query_map(params![instance_id], peer_direct_message_from_row)
+            .map_err(storage_err(
+                "peer_direct_message_list_active_failed",
+                "failed to query active direct peer Bot messages",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "peer_direct_message_decode_failed",
+                "failed to decode direct peer Bot message row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_active(conn: &Connection) -> VibexResult<Vec<vibex_core::PeerDirectChatMessage>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, instance_id, remote_bot_id, remote_bot_name,
+                        trace_id, idempotency_key, prompt_text, phase,
+                        reply_text, error_text, created_at_ms, updated_at_ms
+                 FROM bot_peer_direct_messages
+                 WHERE phase NOT IN ('completed', 'declined', 'canceled', 'expired', 'failed')
+                 ORDER BY created_at_ms ASC, id ASC",
+            )
+            .map_err(storage_err(
+                "peer_direct_message_list_active_failed",
+                "failed to prepare active direct peer Bot messages query",
+            ))?;
+        let rows = stmt
+            .query_map([], peer_direct_message_from_row)
+            .map_err(storage_err(
+                "peer_direct_message_list_active_failed",
+                "failed to query active direct peer Bot messages",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "peer_direct_message_decode_failed",
+                "failed to decode direct peer Bot message row",
+            ))?);
+        }
+        Ok(out)
+    }
+
     pub fn update_status(
         conn: &Connection,
         id: &str,

@@ -2016,7 +2016,8 @@ fn render_single_instance_body(
         }
     }
 
-    let colleagues_section = render_linked_colleagues_section(snap, locale, theme, bridge, signals);
+    let colleagues_section =
+        render_linked_colleagues_section(snap, locale, theme, bridge, signals, avatar_clock);
 
     view()
         .w_full()
@@ -2034,6 +2035,7 @@ fn render_linked_colleagues_section(
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     signals: BotSidebarSignals,
+    avatar_clock: AvatarLiveClock,
 ) -> AnyElement {
     let colleagues: Vec<&vibex_core::PeerInstanceSummary> = snap
         .peer_instances
@@ -2350,12 +2352,22 @@ fn render_linked_colleagues_section(
                                             theme.sidebar_hover_surface()
                                         })
                                     })
-                                    .child(crate::avatar::bot_avatar_circle(
+                                    .child(crate::avatar::bot_avatar_live_passive(
+                                        &format!(
+                                            "sidebar-peer:{}:{}",
+                                            peer.instance_id,
+                                            remote_bot.bot_id.as_str()
+                                        ),
                                         &remote_avatar,
-                                        vibex_core::BotExpressionState::Idle,
-                                        20.0,
+                                        if !peer.online || remote_bot.paused {
+                                            vibex_core::BotExpressionState::Paused
+                                        } else {
+                                            vibex_core::BotExpressionState::Idle
+                                        },
+                                        24.0,
                                         theme.dark,
                                         false,
+                                        avatar_clock,
                                     ))
                                     .child(
                                         text(remote_bot.name.clone())
@@ -2409,6 +2421,18 @@ fn render_linked_colleagues_section(
                             ),
                     );
                 }
+            } else if peer.online {
+                peer_card = peer_card.child(
+                    view().w_full().px(px(6.0)).py(px(3.0)).child(
+                        text(locale.tr(
+                            "No Bots enabled for Bot Link yet",
+                            "对方暂未开启互联 Bot",
+                            "對方暫未開啟互聯 Bot",
+                        ))
+                        .text_size(px(10.5))
+                        .text_color(theme.fg_muted),
+                    ),
+                );
             }
 
             section = section.child(peer_card);

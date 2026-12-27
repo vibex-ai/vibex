@@ -606,19 +606,26 @@ impl PeerPoolHandle {
         pumps.insert(normalized, task);
     }
 
-    /// Scans `bot_remote_delegations` for any non-terminal delegations and
-    /// ensures a pump is running for each referenced peer instance.
+    /// Scans `bot_remote_delegations` and `bot_peer_direct_messages` for any
+    /// non-terminal items and ensures a pump is running for each referenced
+    /// peer instance.
     pub fn ensure_pumps_for_active_delegations(&self) {
         let Ok(conn) = open_database(&self.db_path) else {
             return;
         };
-        let Ok(records) = BotRemoteDelegationRepository::list(&conn, None, false) else {
-            return;
-        };
         let mut seen = HashSet::new();
-        for record in records {
-            if seen.insert(record.instance_id.clone()) {
-                self.ensure_pump(&record.instance_id);
+        if let Ok(records) = BotRemoteDelegationRepository::list(&conn, None, false) {
+            for record in records {
+                if seen.insert(record.instance_id.clone()) {
+                    self.ensure_pump(&record.instance_id);
+                }
+            }
+        }
+        if let Ok(direct_msgs) = vibex_db::BotPeerDirectMessageRepository::list_active(&conn) {
+            for msg in direct_msgs {
+                if seen.insert(msg.instance_id.clone()) {
+                    self.ensure_pump(&msg.instance_id);
+                }
             }
         }
     }
@@ -667,12 +674,18 @@ impl PeerPoolHandle {
             .pumps
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let still_active = open_database(&self.db_path)
-            .ok()
-            .and_then(|conn| {
-                BotRemoteDelegationRepository::list_active_for_instance(&conn, instance_id).ok()
-            })
-            .is_some_and(|rows| !rows.is_empty());
+        let still_active = open_database(&self.db_path).ok().is_some_and(|conn| {
+            let has_delegations =
+                BotRemoteDelegationRepository::list_active_for_instance(&conn, instance_id)
+                    .ok()
+                    .is_some_and(|rows| !rows.is_empty());
+            if has_delegations {
+                return true;
+            }
+            vibex_db::BotPeerDirectMessageRepository::list_active_for_instance(&conn, instance_id)
+                .ok()
+                .is_some_and(|rows| !rows.is_empty())
+        });
         if still_active {
             false
         } else {
@@ -684,15 +697,29 @@ impl PeerPoolHandle {
     async fn run_peer_event_pump(self, instance_id: String) {
         let mut backoff = Duration::from_secs(1);
         loop {
-            // Stop the pump cleanly if no active delegations remain for this peer.
-            let active_rows = open_database(&self.db_path)
+            // Stop the pump cleanly if no active delegations or direct peer
+            // chat messages remain for this peer.
+            let (active_rows, active_direct_msgs) = open_database(&self.db_path)
                 .ok()
-                .and_then(|conn| {
-                    BotRemoteDelegationRepository::list_active_for_instance(&conn, &instance_id)
-                        .ok()
+                .map(|conn| {
+                    let delegations = BotRemoteDelegationRepository::list_active_for_instance(
+                        &conn,
+                        &instance_id,
+                    )
+                    .unwrap_or_default();
+                    let direct_msgs =
+                        vibex_db::BotPeerDirectMessageRepository::list_active_for_instance(
+                            &conn,
+                            &instance_id,
+                        )
+                        .unwrap_or_default();
+                    (delegations, direct_msgs)
                 })
                 .unwrap_or_default();
-            if active_rows.is_empty() && self.try_exit_pump_if_idle(&instance_id) {
+            if active_rows.is_empty()
+                && active_direct_msgs.is_empty()
+                && self.try_exit_pump_if_idle(&instance_id)
+            {
                 break;
             }
             let has_worker_delegation = active_rows
@@ -862,22 +889,34 @@ impl PeerPoolHandle {
                         }
                     }
                     _ = poll_interval.tick() => {
-                        let active_rows = open_database(&self.db_path)
+                        let (active_rows, active_direct_msgs) = open_database(&self.db_path)
                             .ok()
-                            .and_then(|conn| {
-                                BotRemoteDelegationRepository::list_active_for_instance(
-                                    &conn,
-                                    &instance_id,
-                                )
-                                .ok()
+                            .map(|conn| {
+                                let delegations =
+                                    BotRemoteDelegationRepository::list_active_for_instance(
+                                        &conn,
+                                        &instance_id,
+                                    )
+                                    .unwrap_or_default();
+                                let direct_msgs =
+                                    vibex_db::BotPeerDirectMessageRepository::list_active_for_instance(
+                                        &conn,
+                                        &instance_id,
+                                    )
+                                    .unwrap_or_default();
+                                (delegations, direct_msgs)
                             })
                             .unwrap_or_default();
-                        if active_rows.is_empty() && self.try_exit_pump_if_idle(&instance_id) {
+                        if active_rows.is_empty()
+                            && active_direct_msgs.is_empty()
+                            && self.try_exit_pump_if_idle(&instance_id)
+                        {
                             return;
                         }
                         let has_peer_collab = active_rows
                             .iter()
-                            .any(|row| row.delegation_kind.is_peer_collaboration());
+                            .any(|row| row.delegation_kind.is_peer_collaboration())
+                            || !active_direct_msgs.is_empty();
                         if lacks_bot_events || has_peer_collab {
                             let _ = reconcile_peer_delegations(
                                 &self.db_path,
@@ -1759,6 +1798,107 @@ async fn reconcile_peer_delegations(
         .await;
         reconciled += 1;
     }
+
+    // Reconcile active direct human-to-peer-Bot chat turns via
+    // `GetPeerCollaborationStatus` so owner-confirmed replies or TrustedAuto
+    // replies settle promptly even if a live push event was missed or the peer
+    // lacks a reverse connection.
+    let active_direct_msgs = open_database(db_path)
+        .ok()
+        .and_then(|conn| {
+            vibex_db::BotPeerDirectMessageRepository::list_active_for_instance(&conn, instance_id)
+                .ok()
+        })
+        .unwrap_or_default();
+    for direct_msg in active_direct_msgs {
+        let trace_id = direct_msg.trace_id.clone();
+        let idempotency_key = direct_msg.idempotency_key.clone();
+        if trace_id.is_empty() && idempotency_key.is_empty() {
+            continue;
+        }
+        let Ok(value) = client
+            .execute_bot_action(RemoteBotAction::GetPeerCollaborationStatus {
+                trace_id: trace_id.clone(),
+                idempotency_key: idempotency_key.clone(),
+            })
+            .await
+        else {
+            continue;
+        };
+        let Ok(resp) = serde_json::from_value::<PeerCollaborationStatusResponse>(value) else {
+            continue;
+        };
+        if !resp.found {
+            continue;
+        }
+        let resolved_phase = resp.phase.unwrap_or(match resp.status {
+            BotRemoteDelegationStatus::Completed => PeerCollaborationPhase::Completed,
+            BotRemoteDelegationStatus::Canceled => PeerCollaborationPhase::Canceled,
+            BotRemoteDelegationStatus::Failed => PeerCollaborationPhase::Failed,
+            BotRemoteDelegationStatus::BlockedApproval => {
+                PeerCollaborationPhase::AwaitingOwnerReply
+            }
+            _ => PeerCollaborationPhase::Running,
+        });
+        let raw_summary = resp
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let reply_text = if resolved_phase == PeerCollaborationPhase::Completed {
+            raw_summary
+        } else {
+            None
+        };
+        let error_text = if matches!(
+            resolved_phase,
+            PeerCollaborationPhase::Failed
+                | PeerCollaborationPhase::Declined
+                | PeerCollaborationPhase::Canceled
+                | PeerCollaborationPhase::Expired
+        ) {
+            raw_summary
+        } else {
+            None
+        };
+        let changed = resolved_phase != direct_msg.phase
+            || (reply_text.is_some() && direct_msg.reply_text.as_deref() != reply_text)
+            || (error_text.is_some() && direct_msg.error_text.as_deref() != error_text);
+        if !changed {
+            continue;
+        }
+        if let Ok(conn) = open_database(db_path)
+            && vibex_db::BotPeerDirectMessageRepository::update_status(
+                &conn,
+                &direct_msg.id,
+                resolved_phase,
+                reply_text,
+                error_text,
+            )
+            .is_ok()
+        {
+            reconciled += 1;
+            if let Some(cb) = callbacks {
+                (cb.emit_bot_event)(BotEvent::PeerCollaborationUpdated {
+                    event: Box::new(PeerCollaborationUpdatedEvent {
+                        target_origin_instance_id: direct_msg.instance_id.clone(),
+                        trace_id,
+                        idempotency_key,
+                        from_bot_id: direct_msg.remote_bot_id.clone(),
+                        phase: resolved_phase,
+                        round_index: resp.round_index.unwrap_or(1),
+                        latest_turn: None,
+                        consensus: resp.consensus,
+                        summary: raw_summary.map(ToString::to_string),
+                        linked_pr_url: None,
+                        owner_confirmed: resolved_phase == PeerCollaborationPhase::Completed,
+                        updated_at_ms: resp.updated_at_ms.unwrap_or_else(unix_timestamp_ms),
+                    }),
+                });
+            }
+        }
+    }
+
     if reconciled > 0 {
         progress_notify.notify_waiters();
     }
@@ -6978,5 +7118,109 @@ mod tests {
         }
 
         drop(active_guard);
+    }
+
+    #[tokio::test]
+    async fn peer_direct_message_keeps_pump_active_and_reconciles_owner_reply() {
+        let dir_a = tempfile::tempdir().expect("tempdir A");
+        let dir_b = tempfile::tempdir().expect("tempdir B");
+        let runtime_a = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(dir_a.path()))
+            .await
+            .expect("boot runtime A");
+        let runtime_b = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(dir_b.path()))
+            .await
+            .expect("boot runtime B");
+        let bots_a = runtime_a.bots();
+        let bots_b = runtime_b.bots();
+
+        let bot_b = bots_b
+            .create_bot(CreateBotRequest {
+                name: "Dev Steward".to_string(),
+                description: Some("Remote linked bot".to_string()),
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: Some("Answer safely.".to_string()),
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: Some(BotExecutionPolicy::DelegateCodeWork),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot_b");
+        bots_b
+            .set_bot_peer_link_preset(&bot_b.id, vibex_core::BotPeerLinkPreset::RelayOnly)
+            .expect("enable RelayOnly on bot_b");
+
+        let peer_b_client = Arc::new(LoopbackPeerClient {
+            instance_id: "peer-dev".to_string(),
+            display_name: "公司".to_string(),
+            sender_label: "peer:colleague:peer:device:dev_local_colleague".to_string(),
+            target_bots: bots_b.clone(),
+            online: Arc::new(AtomicBool::new(true)),
+            room_turn_reply_override: None,
+        });
+        runtime_a.attach_peer_pool(Arc::new(LoopbackPeerPool {
+            peers: vec![peer_b_client],
+        }));
+
+        // 1. Send direct peer message from A -> B (RelayOnly -> AwaitingOwnerReply).
+        let sent = bots_a
+            .send_peer_direct_message(vibex_core::SendPeerDirectChatRequest {
+                instance_id: "peer-dev".to_string(),
+                remote_bot_id: bot_b.id.clone(),
+                remote_bot_name: bot_b.name.clone(),
+                text: "你最近在干什么？".to_string(),
+            })
+            .await
+            .expect("send peer direct message");
+        assert_eq!(sent.phase, PeerCollaborationPhase::AwaitingOwnerReply);
+        assert!(sent.reply_text.is_none());
+
+        // Pump must NOT consider itself idle while an active direct peer chat message awaits reply.
+        assert!(
+            !runtime_a.peer_pool().try_exit_pump_if_idle("peer-dev"),
+            "pump must stay active while direct peer chat message is non-terminal"
+        );
+
+        // 2. Owner on B replies via NeedsYou (`resolve_peer_inbound_collaboration`),
+        //    without B holding any reverse peer pool connection back to A.
+        let inbound_list = bots_b
+            .list_peer_inbound_collaborations(&bot_b.id, false)
+            .expect("list inbound on B");
+        assert_eq!(inbound_list.len(), 1);
+        bots_b
+            .resolve_peer_inbound_collaboration(
+                &inbound_list[0].id,
+                vibex_core::ResolvePeerInboundAction::SendReply {
+                    text: "我正在修 Bot 互联的回复同步问题。".to_string(),
+                },
+            )
+            .await
+            .expect("resolve inbound reply on B");
+
+        // 3. Reconcile on A pulls the completed reply via GetPeerCollaborationStatus.
+        let reconciled = runtime_a
+            .peer_pool()
+            .reconcile_instance("peer-dev")
+            .await
+            .expect("reconcile peer-dev");
+        assert!(reconciled >= 1);
+
+        let thread = bots_a
+            .list_peer_direct_messages("peer-dev", &bot_b.id)
+            .expect("list direct thread on A");
+        assert_eq!(thread.len(), 1);
+        assert_eq!(thread[0].phase, PeerCollaborationPhase::Completed);
+        assert_eq!(
+            thread[0].reply_text.as_deref(),
+            Some("我正在修 Bot 互联的回复同步问题。")
+        );
+
+        // Once settled, pump can cleanly exit as idle.
+        assert!(runtime_a.peer_pool().try_exit_pump_if_idle("peer-dev"));
     }
 }
