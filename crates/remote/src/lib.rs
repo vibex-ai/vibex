@@ -13435,7 +13435,12 @@ fn search_sessions_in_database(
         let session_id_raw: String = row.get(0).unwrap_or_default();
         let sequence: i64 = row.get(1).unwrap_or(0);
         let payload_json: String = row.get(2).unwrap_or_default();
-        if per_session_counts.get(&session_id_raw).copied().unwrap_or(0) >= 3 {
+        if per_session_counts
+            .get(&session_id_raw)
+            .copied()
+            .unwrap_or(0)
+            >= 3
+        {
             continue;
         }
         let Some(text) = extract_searchable_timeline_text(&payload_json) else {
@@ -13584,9 +13589,9 @@ fn stage_remote_attachment_chunk(
         safe_name
     };
 
-    let home_dir = database_path
-        .parent()
-        .ok_or_else(|| VibexError::storage("remote_home_unavailable", "runtime home unavailable"))?;
+    let home_dir = database_path.parent().ok_or_else(|| {
+        VibexError::storage("remote_home_unavailable", "runtime home unavailable")
+    })?;
     let stage_dir = home_dir.join("staged-attachments");
     std::fs::create_dir_all(&stage_dir)
         .map_err(|err| VibexError::storage("remote_attachment_dir_failed", err.to_string()))?;
@@ -13667,20 +13672,37 @@ fn format_remote_workspace_code(
         "rust" => vec![
             (
                 "rustfmt",
-                vec!["--emit".into(), "stdout".into(), "--edition".into(), "2024".into()],
+                vec![
+                    "--emit".into(),
+                    "stdout".into(),
+                    "--edition".into(),
+                    "2024".into(),
+                ],
             ),
             (
                 "rustfmt",
-                vec!["--emit".into(), "stdout".into(), "--edition".into(), "2021".into()],
+                vec![
+                    "--emit".into(),
+                    "stdout".into(),
+                    "--edition".into(),
+                    "2021".into(),
+                ],
             ),
         ],
         "typescript" | "tsx" | "javascript" | "jsx" | "css" | "scss" | "html" | "markdown"
         | "yaml" | "json" => vec![
             (
                 "biome",
-                vec!["format".into(), "--stdin-file-path".into(), relative_path.to_string()],
+                vec![
+                    "format".into(),
+                    "--stdin-file-path".into(),
+                    relative_path.to_string(),
+                ],
             ),
-            ("prettier", vec!["--stdin-filepath".into(), relative_path.to_string()]),
+            (
+                "prettier",
+                vec!["--stdin-filepath".into(), relative_path.to_string()],
+            ),
         ],
         "go" => vec![("gofmt", vec![])],
         "python" => vec![
@@ -13757,8 +13779,12 @@ fn format_remote_workspace_code(
                 }
             }
         };
-        let stdout_bytes = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-        let stderr_bytes = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
         if status.is_some_and(|st| st.success())
             && let Ok(formatted) = String::from_utf8(stdout_bytes)
         {

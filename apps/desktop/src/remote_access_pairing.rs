@@ -5097,7 +5097,9 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn rename_device("))
             .map(|(body, _)| body)
             .expect("device deletion should remain inspectable");
-        assert!(deletion.contains("remote.delete_device(RemoteDeleteDeviceRequest {"));
+        assert!(
+            deletion.contains(".delete_device(MutationRequest::new(RemoteDeleteDeviceRequest {")
+        );
         assert!(deletion.contains("this.refresh_devices(cx);"));
 
         let state = source
@@ -5131,7 +5133,10 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn delete_device("))
             .map(|(body, _)| body)
             .expect("device restore should remain inspectable");
-        assert!(restoration.contains("remote.restore_device(RemoteRestoreDeviceRequest {"));
+        assert!(
+            restoration
+                .contains(".restore_device(MutationRequest::new(RemoteRestoreDeviceRequest {")
+        );
         assert!(restoration.contains("this.refresh_devices(cx);"));
 
         let dispatcher = source

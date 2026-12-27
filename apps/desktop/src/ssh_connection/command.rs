@@ -73,11 +73,7 @@ pub fn run_ssh_askpass_helper_from_env(prompt: &str) -> Result<String, String> {
     run_ssh_askpass_helper_against(port, &token, prompt)
 }
 
-fn run_ssh_askpass_helper_against(
-    port: u16,
-    token: &str,
-    prompt: &str,
-) -> Result<String, String> {
+fn run_ssh_askpass_helper_against(port: u16, token: &str, prompt: &str) -> Result<String, String> {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .map_err(|e| format!("failed to connect to askpass bridge: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));

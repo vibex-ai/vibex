@@ -1,6 +1,6 @@
 name = "vibex-desktop"
 productName = "Vibex Preview"
-version = "0.2.0"
+version = "0.2.1"
 identifier = "dev.vibex.desktop.preview"
 description = "Vibex native GPUI preview with Terminal, PDF, and Office content surfaces"
 authors = ["Vibex"]

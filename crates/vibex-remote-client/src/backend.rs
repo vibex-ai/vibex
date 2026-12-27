@@ -393,7 +393,9 @@ async fn inline_local_image_attachments_in_sidebar_mutation(
             attachments, ..
         } => {
             inline_local_image_attachments(attachments).await;
-            backend.stage_local_non_inlined_attachments(attachments).await;
+            backend
+                .stage_local_non_inlined_attachments(attachments)
+                .await;
         }
         _ => {}
     }
@@ -4430,12 +4432,11 @@ impl FileBackend for WebRemoteBackend {
         Box::pin(async move {
             request.validate()?;
             let key = Self::mutation_key(&request);
-            let payload =
-                RemoteWorkbenchRequest::FileTrash(vibex_core::RemoteFileTrashRequest {
-                    auth: this.auth(),
-                    workspace_id,
-                    paths: request.payload,
-                });
+            let payload = RemoteWorkbenchRequest::FileTrash(vibex_core::RemoteFileTrashRequest {
+                auth: this.auth(),
+                workspace_id,
+                paths: request.payload,
+            });
             let value = this
                 .rpc(
                     RemoteOperationKind::WorkspaceFile,
@@ -4455,11 +4456,10 @@ impl FileBackend for WebRemoteBackend {
     ) -> BackendFuture<'_, vibex_core::FileFormatResponse> {
         let this = self.clone();
         Box::pin(async move {
-            let payload =
-                RemoteWorkbenchRequest::FileFormat(vibex_core::RemoteFileFormatRequest {
-                    auth: this.auth(),
-                    request,
-                });
+            let payload = RemoteWorkbenchRequest::FileFormat(vibex_core::RemoteFileFormatRequest {
+                auth: this.auth(),
+                request,
+            });
             let value = this
                 .rpc(
                     RemoteOperationKind::WorkspaceFile,
@@ -7948,12 +7948,11 @@ impl ManagementBackend for WebRemoteBackend {
     ) -> BackendFuture<'_, vibex_core::TranscribeAudioResponse> {
         let this = self.clone();
         Box::pin(async move {
-            let payload = RemoteProviderRequest::TranscribeAudio(
-                vibex_core::RemoteTranscribeAudioRequest {
+            let payload =
+                RemoteProviderRequest::TranscribeAudio(vibex_core::RemoteTranscribeAudioRequest {
                     auth: this.auth(),
                     request,
-                },
-            );
+                });
             let value = this
                 .rpc(
                     RemoteOperationKind::ProviderSettings,
@@ -16723,9 +16722,16 @@ mod tests {
             "mock_unavailable"
         );
         let sent = transport.requests();
-        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent.len(),
+            2,
+            "local non-image file attachment attempts remote staging before sending the message"
+        );
+        let send_request = sent
+            .last()
+            .expect("send_message_with_mentions request should be dispatched");
         let attachments =
-            sent[0].payload.as_ref().unwrap()["data"]["request"]["message"]["attachments"]
+            send_request.payload.as_ref().unwrap()["data"]["request"]["message"]["attachments"]
                 .as_array()
                 .expect("send_message_with_mentions should carry attachments");
         assert_eq!(attachments.len(), 4);
@@ -18542,7 +18548,10 @@ mod tests {
             fn send_binary(&self, frame: vibex_core::RemoteBinaryFrame) -> BackendFuture<'_, ()> {
                 if self.fail_binary.load(Ordering::SeqCst) {
                     return Box::pin(async {
-                        Err(BackendError::offline("binary_down", "binary channel closed"))
+                        Err(BackendError::offline(
+                            "binary_down",
+                            "binary channel closed",
+                        ))
                     });
                 }
                 self.binary_frames.lock().unwrap().push(frame);
@@ -18597,7 +18606,10 @@ mod tests {
         {
             let frames = transport.binary_frames.lock().unwrap();
             assert_eq!(frames.len(), 2);
-            assert_eq!(frames[0].header.kind, vibex_core::RemoteBinaryFrameKind::TerminalInput);
+            assert_eq!(
+                frames[0].header.kind,
+                vibex_core::RemoteBinaryFrameKind::TerminalInput
+            );
             assert_eq!(frames[0].header.stream_id, tid.as_str());
             assert_eq!(frames[0].header.generation, 7);
             assert_eq!(frames[0].header.sequence, 1);

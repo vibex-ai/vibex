@@ -4723,7 +4723,7 @@ mod tests {
         );
         assert_eq!(
             relay_card.peer_recipient_label.as_deref(),
-            Some("Alice · AliceFrontend")
+            Some("AliceFrontend (Alice)")
         );
 
         // Give A's PeerEventPump a brief moment to attach its `bot_events.v1` stream.
@@ -5365,7 +5365,7 @@ mod tests {
         );
         assert_eq!(
             card.peer_recipient_label.as_deref(),
-            Some("Alice · AliceDurable")
+            Some("AliceDurable (Alice)")
         );
 
         // Owner B approves and sends AFTER restart (while A2 is still detached/offline).

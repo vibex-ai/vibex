@@ -8476,10 +8476,6 @@ mod ui_bundle_tests {
 
     #[test]
     fn layer1_mcp_sync_never_persists_plaintext_secrets_and_compat_reconcile_preserves_settings() {
-        let secret_dir = tempfile::tempdir().expect("secret dir");
-        crate::secrets::configure_provider_secret_store(
-            crate::secrets::ProviderSecretStoreConfig::host_file(secret_dir.path()),
-        );
         let dir = tempfile::tempdir().expect("compat tempdir");
         let home = dir.path().join("home");
         fs::create_dir_all(&home).expect("home");

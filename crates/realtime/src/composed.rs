@@ -538,10 +538,7 @@ pub async fn transcribe_utterance(
     transcribe_wav(cfg, &wav).await
 }
 
-pub async fn transcribe_wav(
-    cfg: &ComposedSttEndpoint,
-    wav: &[u8],
-) -> RealtimeResult<String> {
+pub async fn transcribe_wav(cfg: &ComposedSttEndpoint, wav: &[u8]) -> RealtimeResult<String> {
     if cfg.local_loopback_only {
         validate_loopback_base_url(&cfg.base_url)?;
     }

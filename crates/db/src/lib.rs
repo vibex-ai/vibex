@@ -226,7 +226,7 @@ pub use runtime::{
     SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 113;
+pub const CURRENT_SCHEMA_VERSION: i64 = 114;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -21723,6 +21723,7 @@ mod tests {
                 "111:bot_peer_link_collaboration",
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
+                "114:bot_peer_direct_messages",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -21920,6 +21921,7 @@ mod tests {
                 "111:bot_peer_link_collaboration",
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
+                "114:bot_peer_direct_messages",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -22102,6 +22104,7 @@ mod tests {
                 "111:bot_peer_link_collaboration",
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
+                "114:bot_peer_direct_messages",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -22318,6 +22321,7 @@ mod tests {
                 "111:bot_peer_link_collaboration",
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
+                "114:bot_peer_direct_messages",
             ]
         );
         assert_eq!(
@@ -24142,6 +24146,7 @@ mod tests {
                 "111:bot_peer_link_collaboration",
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
+                "114:bot_peer_direct_messages",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)

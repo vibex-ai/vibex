@@ -165,7 +165,7 @@ function resolveCommitList(fromRef, toRef) {
   let effectiveFrom = fromRef.trim();
   if (!effectiveFrom) {
     try {
-      effectiveFrom = git(["describe", "--tags", "--abbrev=0", `${toRef}^`]);
+      effectiveFrom = git(["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", `${toRef}^`]);
     } catch {
       effectiveFrom = "";
     }

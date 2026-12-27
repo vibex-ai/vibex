@@ -19015,7 +19015,9 @@ mod tests {
     #[test]
     fn a_withheld_builtin_panel_never_reaches_that_agents_session() {
         use vibex_core::AgentBuiltinTool;
-        let db_path = temp_db_path("agent-tool-preferences");
+        let home_dir = temp_workspace_path("agent-tool-preferences-home");
+        fs::create_dir_all(&home_dir).unwrap();
+        let db_path = home_dir.join("vibex.db");
         let manager = AgentManager::new(&db_path).unwrap();
         manager
             .install_browser_mcp_tool(BrowserMcpToolConfig {
@@ -19103,13 +19105,16 @@ mod tests {
         );
 
         cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(&home_dir);
     }
 
     #[test]
     fn a_session_answer_beats_the_agent_default_and_survives_card_edits() {
         use vibex_core::{AgentBuiltinTool, SessionToolChoice};
 
-        let db_path = temp_db_path("session-tool-answer");
+        let home_dir = temp_workspace_path("session-tool-answer-home");
+        fs::create_dir_all(&home_dir).unwrap();
+        let db_path = home_dir.join("vibex.db");
         let manager = AgentManager::new(&db_path).unwrap();
         manager
             .install_browser_mcp_tool(BrowserMcpToolConfig {
@@ -19216,6 +19221,7 @@ mod tests {
         assert!(browser(&resources));
 
         cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(&home_dir);
         let _ = fs::remove_dir_all(workspace_root);
     }
 

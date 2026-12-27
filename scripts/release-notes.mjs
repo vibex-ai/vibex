@@ -125,8 +125,13 @@ function notesPath(version) {
 function previousTag(version) {
   const tag = `v${version}`;
   const exists = git(["rev-parse", "--verify", "--quiet", `${tag}^{commit}`], "");
-  if (exists) return git(["describe", "--tags", "--abbrev=0", `${tag}^`], "");
-  return git(["describe", "--tags", "--abbrev=0"], "");
+  if (exists) return git(["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", `${tag}^`], "");
+  return git(["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*"], "");
+}
+
+function revisionFor(tag) {
+  const exists = git(["rev-parse", "--verify", "--quiet", `${tag}^{commit}`], "");
+  return exists ? tag : "HEAD";
 }
 
 // Conventional commit subjects carry the area a change belongs to in their
@@ -349,14 +354,15 @@ function main(argv) {
   }
   const version = options.version;
   const tag = `v${version}`;
+  const to = revisionFor(tag);
   const from = options.previousTag ?? previousTag(version);
-  const commits = readCommits(from, tag);
+  const commits = readCommits(from, to);
   const brief = renderContext({
     version,
     tag,
     from,
     commits,
-    areas: changedAreas(from, tag),
+    areas: changedAreas(from, to),
     headings: previousHeadings(from),
     pullRequests: openPullRequests(from)
   });

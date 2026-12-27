@@ -669,7 +669,10 @@ fn virtual_shims_and_bytecode_cache_compile_desktop_and_run_headless_quickjs() {
         matches!(desktop_bundle.code, BundleCode::Bytecode(_)),
         "desktop bundle should compile to host-authenticated QuickJS bytecode"
     );
-    assert_eq!(desktop_bundle.chunks.len(), 2);
+    assert_eq!(
+        desktop_bundle.chunks.len(),
+        vibex_core::plugin_virtual_shim_chunks(PluginUiShimProfile::Desktop).len()
+    );
 
     // 2. Headless profile compiles & executes the same `@vibex/api` + `@vibex/ui`
     //    imports inside a real QuickJS Engine thread and invokes KV storage.

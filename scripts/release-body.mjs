@@ -465,7 +465,7 @@ function readGitRange({ from, to, loginByEmail = new Map() }) {
 
 function previousTagFor(to) {
   try {
-    return git(["describe", "--tags", "--abbrev=0", `${to}^`]);
+    return git(["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", `${to}^`]);
   } catch {
     return "";
   }

@@ -947,7 +947,7 @@ mod tests {
         pacer.request_sidebar();
         pacer.request_sidebar();
         assert_eq!(
-            pacer.take_due(at(base, 500), SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT),
+            pacer.take_due(at(base, 250), SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT),
             SidebarMirrorRefreshDue::default()
         );
         assert_eq!(

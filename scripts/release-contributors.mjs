@@ -85,7 +85,7 @@ function parseArguments(argv) {
 
 function previousTagFor(tag) {
   try {
-    return git(["describe", "--tags", "--abbrev=0", `${tag}^`]);
+    return git(["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", `${tag}^`]);
   } catch {
     return "";
   }

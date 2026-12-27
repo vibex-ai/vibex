@@ -1513,6 +1513,31 @@ fn write_private(path: &Path, bytes: &[u8]) -> BackendResult<()> {
     Ok(())
 }
 
+/// Returns `true` when `server_url` addresses a loopback host (`127.0.0.1`,
+/// `localhost`, or `[::1]`), such as an SSH or WSL tunnel endpoint.
+pub(crate) fn is_loopback_server_url(server_url: &str) -> bool {
+    let Some((_, rest)) = server_url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map(|end| &host_port[..=end])
+            .unwrap_or(host_port)
+    } else {
+        host_port
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port)
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2464,29 +2489,4 @@ mod tests {
             "relay fallback transport must not inherit the direct loopback TLS pin"
         );
     }
-}
-
-/// Returns `true` when `server_url` addresses a loopback host (`127.0.0.1`,
-/// `localhost`, or `[::1]`), such as an SSH or WSL tunnel endpoint.
-pub(crate) fn is_loopback_server_url(server_url: &str) -> bool {
-    let Some((_, rest)) = server_url.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority
-        .rsplit_once('@')
-        .map(|(_, hp)| hp)
-        .unwrap_or(authority);
-    let host = if host_port.starts_with('[') {
-        host_port
-            .find(']')
-            .map(|end| &host_port[..=end])
-            .unwrap_or(host_port)
-    } else {
-        host_port
-            .rsplit_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(host_port)
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
 }
