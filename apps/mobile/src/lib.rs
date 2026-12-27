@@ -726,7 +726,10 @@ fn start_host_poller(
                 }
             }
             if let Some(service) = services.get_untracked() {
-                service.sync_voice_available(host::voice_available());
+                service.sync_voice_capabilities(
+                    host::voice_available(),
+                    host::voice_microphone_available(),
+                );
                 for event in host::take_voice_events() {
                     service.handle_voice_event(event);
                 }

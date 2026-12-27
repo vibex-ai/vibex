@@ -142,14 +142,19 @@ pub struct SharedAttachment {
 /// Files another app shared (or the capture tool staged) into Vibex.
 static SHARED_ATTACHMENTS: OnceLock<Mutex<Vec<SharedAttachment>>> = OnceLock::new();
 
-/// Whether the host has an on-device speech recognizer available.
+/// Whether the host has a usable system speech recognizer available.
 static VOICE_AVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the host has a microphone available for local audio capture (desktop STT fallback).
+static VOICE_MICROPHONE_AVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Speech recognition and voice recording updates reported by the platform host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VoiceEvent {
     Partial(String),
     Final(String),
+    FallbackRecording,
     Recording { elapsed_ms: u64, level: u8 },
     AudioClip(SharedAttachment),
     Error(String),
@@ -825,12 +830,14 @@ pub enum HostRequest {
     Camera,
     /// Open this app's system settings page (a denied local-network grant).
     AppSettings,
-    /// Begin listening with the platform speech recognizer.
+    /// Begin listening with the platform speech recognizer (allowing local WAV fallback for desktop STT).
     VoiceStart,
     /// Finish listening and deliver the final transcript.
     VoiceStop,
     /// Abort listening and discard partial results.
     VoiceCancel,
+    /// Begin listening with the platform speech recognizer only (no WAV fallback).
+    VoiceStartSystemOnly,
 }
 
 impl HostRequest {
@@ -845,22 +852,43 @@ impl HostRequest {
             HostRequest::VoiceStart => 6,
             HostRequest::VoiceStop => 7,
             HostRequest::VoiceCancel => 8,
+            HostRequest::VoiceStartSystemOnly => 9,
         }
     }
 }
 
-/// Records whether the host can run speech recognition.
+/// Records whether the host can run system speech recognition.
 #[cfg_attr(
     not(any(target_os = "android", target_os = "ios")),
     allow(dead_code, reason = "the phone hosts set this")
 )]
 pub fn set_voice_available(available: bool) {
     VOICE_AVAILABLE.store(available, std::sync::atomic::Ordering::Relaxed);
+    VOICE_MICROPHONE_AVAILABLE.store(available, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether the composer should expose the hold-to-talk voice button.
+/// Records whether the host has a usable system speech recognizer and/or a microphone
+/// capable of recording audio for desktop STT transcription.
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "the phone hosts set this")
+)]
+pub fn set_voice_capabilities(system_speech_available: bool, microphone_available: bool) {
+    VOICE_AVAILABLE.store(
+        system_speech_available,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    VOICE_MICROPHONE_AVAILABLE.store(microphone_available, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host has a usable on-device system speech recognizer.
 pub fn voice_available() -> bool {
     VOICE_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host has a microphone capable of recording local audio for desktop STT.
+pub fn voice_microphone_available() -> bool {
+    VOICE_MICROPHONE_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn push_voice_event_into(queue: &mut VecDeque<VoiceEvent>, event: VoiceEvent) {
@@ -948,6 +976,14 @@ pub fn push_voice_ended() {
     not(any(target_os = "android", target_os = "ios")),
     allow(dead_code, reason = "called by the platform hosts")
 )]
+pub fn push_voice_fallback_recording() {
+    push_voice_event(VoiceEvent::FallbackRecording);
+}
+
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "called by the platform hosts")
+)]
 pub fn push_voice_recording(elapsed_ms: u64, level: u8) {
     push_voice_event(VoiceEvent::Recording {
         elapsed_ms,
@@ -975,7 +1011,7 @@ pub fn push_voice_audio_clip(path: &str, label: &str, mime_type: &str) {
         label.trim().to_owned()
     };
     let resolved_mime = if mime_type.trim().is_empty() {
-        "audio/mp4".to_owned()
+        infer_mime_from_path(trimmed_path).to_owned()
     } else {
         mime_type.trim().to_owned()
     };
@@ -999,12 +1035,18 @@ pub fn take_voice_events() -> Vec<VoiceEvent> {
         .unwrap_or_default()
 }
 
-/// Asks the host to start speech recognition.
-pub fn request_voice_start() -> bool {
-    if !voice_available() {
+/// Asks the host to start voice input, optionally allowing local WAV recording
+/// fallback for desktop STT transcription when system recognition is unavailable.
+pub fn request_voice_start(allow_audio_fallback: bool) -> bool {
+    let can_start = voice_available() || (allow_audio_fallback && voice_microphone_available());
+    if !can_start {
         return false;
     }
-    push_request(HostRequest::VoiceStart);
+    push_request(if allow_audio_fallback {
+        HostRequest::VoiceStart
+    } else {
+        HostRequest::VoiceStartSystemOnly
+    });
     true
 }
 
@@ -1432,22 +1474,35 @@ mod shared_text_tests {
     fn voice_events_and_requests_preserve_order() {
         let _guard = host_queue_test_lock();
         let _ = take_voice_events();
-        set_voice_available(true);
+        set_voice_capabilities(true, true);
         assert!(voice_available());
+        assert!(voice_microphone_available());
         while take_request_code() != 0 {}
-        assert!(request_voice_start());
+        assert!(request_voice_start(true));
         request_voice_stop();
         request_voice_cancel();
+        assert!(request_voice_start(false));
         assert_eq!(take_request_code(), 6);
         assert_eq!(take_request_code(), 7);
         assert_eq!(take_request_code(), 8);
+        assert_eq!(take_request_code(), 9);
 
+        // Without system recognition, only fallback-allowed start succeeds when a mic exists.
+        set_voice_capabilities(false, true);
+        assert!(!voice_available());
+        assert!(voice_microphone_available());
+        assert!(!request_voice_start(false));
+        assert!(request_voice_start(true));
+        assert_eq!(take_request_code(), 6);
+
+        push_voice_fallback_recording();
         push_voice_partial("hello");
         push_voice_final("hello world");
         push_voice_ended();
         assert_eq!(
             take_voice_events(),
             vec![
+                VoiceEvent::FallbackRecording,
                 VoiceEvent::Partial("hello".to_owned()),
                 VoiceEvent::Final("hello world".to_owned()),
                 VoiceEvent::Ended,

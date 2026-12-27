@@ -1169,6 +1169,7 @@ pub struct PhoneControlBannerHost {
 pub struct VoiceComposerHost {
     pub available: Signal<bool>,
     pub listening: Signal<bool>,
+    pub transcribing: Signal<bool>,
     pub partial: Signal<String>,
     pub recording_ms: Signal<u64>,
     pub level: Signal<u8>,
@@ -9129,7 +9130,11 @@ fn composer(
         .child(when(
             {
                 let v = voice_for_overlay.clone();
-                move || voice_holding.get() || v.as_ref().is_some_and(|host| host.listening.get())
+                move || {
+                    voice_holding.get()
+                        || v.as_ref()
+                            .is_some_and(|host| host.listening.get() || host.transcribing.get())
+                }
             },
             move || {
                 let v = voice_for_overlay.clone();
@@ -9601,6 +9606,7 @@ fn voice_hold_button(
     let on_cancel = voice.on_cancel.clone();
     let on_terminate_cancel = voice.on_cancel.clone();
     let listening = voice.listening;
+    let transcribing = voice.transcribing;
 
     view()
         .role(AccessibilityRole::Button)
@@ -9625,6 +9631,9 @@ fn voice_hold_button(
         .claim_touches(TouchClaim::on_start())
         .keep_touches(true)
         .on_responder_grant(move |_: &ResponderEvent| {
+            if transcribing.get_untracked() {
+                return;
+            }
             dismiss_keyboard();
             holding.set(true);
             zone.set(VoiceGestureZone::FillDraft);
@@ -9663,6 +9672,8 @@ fn voice_hold_button(
                 .text_color(move || {
                     if holding.get() || listening.get() {
                         theme::action_primary_label()
+                    } else if transcribing.get() {
+                        theme::muted_foreground()
                     } else {
                         theme::foreground()
                     }
@@ -9682,12 +9693,16 @@ fn voice_listening_overlay(
     let Some(voice) = voice else {
         return view().w(px(0.0)).h(px(0.0)).into_element();
     };
+    let listening = voice.listening;
+    let transcribing = voice.transcribing;
     let partial = voice.partial;
     let recording_ms = voice.recording_ms;
     let level = voice.level;
     let on_stop_send = voice.on_stop.clone();
     let on_stop_fill = voice.on_stop.clone();
     let on_cancel = voice.on_cancel.clone();
+
+    let is_transcribing = move || transcribing.get() && !holding.get() && !listening.get();
 
     let bar_weights: [f32; 5] = [0.42, 0.78, 1.0, 0.72, 0.45];
     let mut waveform = view().flex_row().items_center().gap(px(2.5)).h(px(18.0));
@@ -9740,10 +9755,16 @@ fn voice_listening_overlay(
         .px(px(14.0))
         .py(px(10.0))
         .shadow(theme::floating_pane_shadow())
-        .bg(move || match zone.get() {
-            VoiceGestureZone::Cancel => theme::accent_red(),
-            VoiceGestureZone::Send => theme::accent_success(),
-            VoiceGestureZone::FillDraft => theme::action_primary(),
+        .bg(move || {
+            if is_transcribing() {
+                theme::action_primary()
+            } else {
+                match zone.get() {
+                    VoiceGestureZone::Cancel => theme::accent_red(),
+                    VoiceGestureZone::Send => theme::accent_success(),
+                    VoiceGestureZone::FillDraft => theme::action_primary(),
+                }
+            }
         })
         .child(
             view()
@@ -9759,18 +9780,28 @@ fn voice_listening_overlay(
                         .gap(px(8.0))
                         .child(waveform)
                         .child(
-                            text(move || match zone.get() {
-                                VoiceGestureZone::Cancel => {
-                                    copy::text("Release to cancel", "松开取消", "放開取消")
-                                }
-                                VoiceGestureZone::Send => {
-                                    copy::text("Release to send", "松开发送", "放開發送")
-                                }
-                                VoiceGestureZone::FillDraft => {
-                                    if holding.get() {
-                                        copy::text("Release to fill", "松开填入", "放開填入")
-                                    } else {
-                                        copy::text("Listening", "正在录音", "正在錄音")
+                            text(move || {
+                                if is_transcribing() {
+                                    copy::text("Transcribing…", "正在转写…", "正在轉寫…")
+                                } else {
+                                    match zone.get() {
+                                        VoiceGestureZone::Cancel => {
+                                            copy::text("Release to cancel", "松开取消", "放開取消")
+                                        }
+                                        VoiceGestureZone::Send => {
+                                            copy::text("Release to send", "松开发送", "放開發送")
+                                        }
+                                        VoiceGestureZone::FillDraft => {
+                                            if holding.get() {
+                                                copy::text(
+                                                    "Release to fill",
+                                                    "松开填入",
+                                                    "放開填入",
+                                                )
+                                            } else {
+                                                copy::text("Listening", "正在录音", "正在錄音")
+                                            }
+                                        }
                                     }
                                 }
                             })
@@ -9779,7 +9810,7 @@ fn voice_listening_overlay(
                             .text_color(theme::action_primary_label),
                         )
                         .child(when(
-                            move || recording_ms.get() > 0,
+                            move || !is_transcribing() && recording_ms.get() > 0,
                             move || {
                                 text(move || {
                                     let secs = recording_ms.get() / 1000;
@@ -9844,33 +9875,44 @@ fn voice_listening_overlay(
                                     }),
                             ),
                     )
-                    .child(
-                        button()
-                            .on_press(move || on_stop_fill(false))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded_full()
-                            .bg(move || theme::action_primary_label().opacity(0.16))
-                            .child(
-                                text(copy::text("Insert", "填入", "填入"))
-                                    .text_size(px(theme::font_micro()))
-                                    .text_color(theme::action_primary_label),
-                            ),
-                    )
-                    .child(
-                        button()
-                            .on_press(move || on_stop_send(true))
-                            .px(px(12.0))
-                            .py(px(4.0))
-                            .rounded_full()
-                            .bg(theme::accent_success)
-                            .child(
-                                text(copy::text("Send", "发送", "傳送"))
-                                    .text_size(px(theme::font_micro()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::action_primary_label),
-                            ),
-                    )
+                    .child(when(
+                        move || !is_transcribing(),
+                        move || {
+                            let on_stop_fill = on_stop_fill.clone();
+                            let on_stop_send = on_stop_send.clone();
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    button()
+                                        .on_press(move || on_stop_fill(false))
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .bg(move || theme::action_primary_label().opacity(0.16))
+                                        .child(
+                                            text(copy::text("Insert", "填入", "填入"))
+                                                .text_size(px(theme::font_micro()))
+                                                .text_color(theme::action_primary_label),
+                                        ),
+                                )
+                                .child(
+                                    button()
+                                        .on_press(move || on_stop_send(true))
+                                        .px(px(12.0))
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .bg(theme::accent_success)
+                                        .child(
+                                            text(copy::text("Send", "发送", "傳送"))
+                                                .text_size(px(theme::font_micro()))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::action_primary_label),
+                                        ),
+                                )
+                        },
+                    ))
             },
         ))
         .into_element()

@@ -534,12 +534,19 @@ pub async fn transcribe_utterance(
     cfg: &ComposedSttEndpoint,
     pcm: &[i16],
 ) -> RealtimeResult<String> {
+    let wav = encode_pcm16_wav(pcm, CAPTURE_SAMPLE_RATE_HZ);
+    transcribe_wav(cfg, &wav).await
+}
+
+pub async fn transcribe_wav(
+    cfg: &ComposedSttEndpoint,
+    wav: &[u8],
+) -> RealtimeResult<String> {
     if cfg.local_loopback_only {
         validate_loopback_base_url(&cfg.base_url)?;
     }
-    let wav = encode_pcm16_wav(pcm, CAPTURE_SAMPLE_RATE_HZ);
     let boundary = format!("vibex-stt-{}", uuid::Uuid::new_v4().simple());
-    let body = build_stt_multipart_body(&boundary, &wav, &cfg.model, cfg.language.as_deref());
+    let body = build_stt_multipart_body(&boundary, wav, &cfg.model, cfg.language.as_deref());
 
     let client = composed_http_client(cfg.local_loopback_only)
         .map_err(|e| RealtimeError::SttUnavailable(format!("STT client error: {e}")))?;

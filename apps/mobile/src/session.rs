@@ -1341,9 +1341,15 @@ pub struct SessionService {
     on_device_renamed: Rc<dyn Fn(&str)>,
     /// Tells the pairing store what kind of runtime the peer reported.
     on_server_kind: Rc<dyn Fn(RemoteServerKind)>,
-    /// Hold-to-talk voice recognition state bridged from the platform host.
+    /// Hold-to-talk voice recognition state bridged from the platform host
+    /// and paired desktop runtime STT fallback.
+    voice_system_available: Rc<Cell<bool>>,
+    voice_mic_available: Rc<Cell<bool>>,
+    desktop_speech_available: Rc<Cell<bool>>,
     voice_available: Signal<bool>,
     voice_listening: Signal<bool>,
+    voice_transcribing: Signal<bool>,
+    voice_transcribe_gen: Rc<Cell<u64>>,
     voice_partial: Signal<String>,
     voice_recording_ms: Signal<u64>,
     voice_level: Signal<u8>,
@@ -1782,8 +1788,13 @@ impl SessionService {
             on_runtime_renamed,
             on_device_renamed,
             on_server_kind,
+            voice_system_available: Rc::new(Cell::new(crate::host::voice_available())),
+            voice_mic_available: Rc::new(Cell::new(crate::host::voice_microphone_available())),
+            desktop_speech_available: Rc::new(Cell::new(false)),
             voice_available: signal(crate::host::voice_available()),
             voice_listening: signal(false),
+            voice_transcribing: signal(false),
+            voice_transcribe_gen: Rc::new(Cell::new(0)),
             voice_partial: signal(String::new()),
             voice_recording_ms: signal(0),
             voice_level: signal(0),
@@ -1895,8 +1906,13 @@ impl SessionService {
         if !self.alive.get() || self.foreground.replace(foreground) == foreground {
             return;
         }
-        if foreground && self.refresh.borrow_mut().promote_queued() {
-            self.refresh_wake.notify_one();
+        if foreground {
+            if self.refresh.borrow_mut().promote_queued() {
+                self.refresh_wake.notify_one();
+            }
+            if self.connection.get_untracked() == ConnectionState::Online {
+                self.refresh_desktop_speech_status();
+            }
         }
         self.sync_live_subscription();
     }
@@ -2929,6 +2945,7 @@ impl SessionService {
             voice: Some(VoiceComposerHost {
                 available: self.voice_available,
                 listening: self.voice_listening,
+                transcribing: self.voice_transcribing,
                 partial: self.voice_partial,
                 recording_ms: self.voice_recording_ms,
                 level: self.voice_level,
@@ -3458,6 +3475,7 @@ impl SessionService {
                 self.probe_now.set(false);
                 self.connection.set(ConnectionState::Online);
                 self.connection_error.set(None);
+                self.refresh_desktop_speech_status();
                 // The handshake queued one `ResyncRequired` per topic it had a
                 // cursor for before the catalog read above started; that read
                 // and the transcript reload below answer them.
@@ -3988,6 +4006,7 @@ impl SessionService {
                     // Reconcile any messages or new-session creations whose RPC
                     // outcome became unknown before the connection came back.
                     self.reconcile_unknown_mutations();
+                    self.refresh_desktop_speech_status();
                 }
                 self.refresh_active_palettes();
                 self.schedule_recent_timeline_prefetch();
@@ -6297,13 +6316,69 @@ impl SessionService {
         }
     }
 
-    pub fn sync_voice_available(&self, available: bool) {
+    fn recompute_voice_available(&self) {
+        let online = self.connection.get_untracked() == ConnectionState::Online;
+        let available = effective_voice_available(
+            self.voice_system_available.get(),
+            self.voice_mic_available.get(),
+            online,
+            self.desktop_speech_available.get(),
+        );
         if self.voice_available.get_untracked() != available {
             self.voice_available.set(available);
         }
     }
 
+    pub fn sync_voice_capabilities(
+        &self,
+        system_speech_available: bool,
+        microphone_available: bool,
+    ) {
+        self.voice_system_available.set(system_speech_available);
+        self.voice_mic_available.set(microphone_available);
+        self.recompute_voice_available();
+    }
+
+    pub fn refresh_desktop_speech_status(&self) {
+        if !self.alive.get() {
+            return;
+        }
+        let service = self.clone();
+        detach(async move {
+            let available = match service.web.speech_status().await {
+                Ok(status) => status.available,
+                Err(_) => false,
+            };
+            if !service.alive.get() {
+                return;
+            }
+            service.desktop_speech_available.set(available);
+            service.recompute_voice_available();
+        });
+    }
+
+    fn prepare_desktop_speech(&self) {
+        if !self.alive.get()
+            || self.connection.get_untracked() != ConnectionState::Online
+            || !self.desktop_speech_available.get()
+        {
+            return;
+        }
+        let service = self.clone();
+        detach(async move {
+            let _ = service.web.prepare_speech().await;
+        });
+    }
+
+    fn desktop_stt_fallback_ready(&self) -> bool {
+        self.connection.get_untracked() == ConnectionState::Online
+            && self.desktop_speech_available.get()
+    }
+
     pub fn start_voice_input(&self) {
+        if self.voice_transcribing.get_untracked() {
+            return;
+        }
         self.error.set(None);
         self.voice_cancelled.set(false);
         self.voice_auto_send.set(false);
@@ -6311,8 +6386,15 @@ impl SessionService {
         self.voice_recording_ms.set(0);
         self.voice_level.set(0);
         self.voice_last_partial.borrow_mut().clear();
-        if crate::host::request_voice_start() {
+        let allow_desktop_fallback = self.desktop_stt_fallback_ready();
+        if crate::host::request_voice_start(allow_desktop_fallback) {
             self.voice_listening.set(true);
+            // When the device lacks a usable system recognizer, audio recording
+            // starts immediately; pre-warm the desktop speech worker on press so
+            // cold model loading completes while the user is still speaking.
+            if allow_desktop_fallback && !self.voice_system_available.get() {
+                self.prepare_desktop_speech();
+            }
         } else {
             self.voice_listening.set(false);
             self.fail_text(copy::text(
@@ -6335,6 +6417,9 @@ impl SessionService {
         self.voice_cancelled.set(true);
         self.voice_auto_send.set(false);
         self.voice_listening.set(false);
+        self.voice_transcribe_gen
+            .set(self.voice_transcribe_gen.get().wrapping_add(1));
+        self.voice_transcribing.set(false);
         self.voice_partial.set(String::new());
         self.voice_recording_ms.set(0);
         self.voice_level.set(0);
@@ -6353,6 +6438,12 @@ impl SessionService {
                     self.voice_partial.set(text);
                 }
             }
+            crate::host::VoiceEvent::FallbackRecording => {
+                if self.voice_cancelled.get() || !self.voice_listening.get_untracked() {
+                    return;
+                }
+                self.prepare_desktop_speech();
+            }
             crate::host::VoiceEvent::Recording { elapsed_ms, level } => {
                 if self.voice_cancelled.get() || !self.voice_listening.get_untracked() {
                     return;
@@ -6368,18 +6459,10 @@ impl SessionService {
                 self.voice_last_partial.borrow_mut().clear();
                 let auto_send = self.voice_auto_send.replace(false);
                 if self.voice_cancelled.replace(false) {
-                    let _ = std::fs::remove_file(&clip.path);
+                    remove_regular_staged_file(std::path::Path::new(&clip.path));
                     return;
                 }
-                self.receive_shared_attachments(vec![clip]);
-                if auto_send
-                    && self.active.get_untracked().is_some()
-                    && !self.editing.get_untracked()
-                    && !self.sending.get_untracked()
-                {
-                    let draft = self.draft.get_untracked();
-                    self.send(&draft);
-                }
+                self.transcribe_recorded_voice_clip(clip, auto_send);
             }
             crate::host::VoiceEvent::Final(text) => {
                 self.voice_listening.set(false);
@@ -6427,6 +6510,131 @@ impl SessionService {
                 }
             }
         }
+    }
+
+    fn transcribe_recorded_voice_clip(&self, clip: crate::host::SharedAttachment, auto_send: bool) {
+        if !self.desktop_stt_fallback_ready() {
+            remove_regular_staged_file(std::path::Path::new(&clip.path));
+            self.fail_text(copy::text(
+                "Desktop speech recognition is unavailable.",
+                "桌面端语音识别当前不可用，请在桌面端「设置 › 语音输入」中开启。",
+                "桌面端語音辨識目前不可用，請在桌面端「設定 › 語音輸入」中開啟。",
+            ));
+            return;
+        }
+        let generation = self.voice_transcribe_gen.get().wrapping_add(1);
+        self.voice_transcribe_gen.set(generation);
+        self.voice_transcribing.set(true);
+
+        let service = self.clone();
+        detach(async move {
+            let path = std::path::PathBuf::from(&clip.path);
+            let encoded = crate::runtime::handle()
+                .spawn_blocking(move || {
+                    let result =
+                        read_bounded_regular_file(&path, crate::host::MAX_SHARED_ATTACHMENT_BYTES);
+                    remove_regular_staged_file(&path);
+                    result.map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+                })
+                .await;
+
+            if !service.alive.get() || service.voice_transcribe_gen.get() != generation {
+                return;
+            }
+
+            let wav_base64 = match encoded {
+                Ok(Ok(b64)) => b64,
+                Ok(Err(BoundedReadError::TooLarge)) => {
+                    service.voice_transcribing.set(false);
+                    service.fail_text(copy::text(
+                        "Voice recording is too long to transcribe.",
+                        "录音过长，无法转写。",
+                        "錄音過長，無法轉寫。",
+                    ));
+                    return;
+                }
+                Ok(Err(BoundedReadError::Io(err))) => {
+                    service.voice_transcribing.set(false);
+                    service.fail_text(&format!(
+                        "{}: {err}",
+                        copy::text(
+                            "Reading voice recording failed",
+                            "读取录音文件失败",
+                            "讀取錄音檔案失敗",
+                        )
+                    ));
+                    return;
+                }
+                Err(_) => {
+                    service.voice_transcribing.set(false);
+                    service.fail_text(copy::text(
+                        "Voice transcription was interrupted.",
+                        "语音转写已中断。",
+                        "語音轉寫已中斷。",
+                    ));
+                    return;
+                }
+            };
+
+            let result = service
+                .web
+                .transcribe_audio(vibex_core::TranscribeAudioRequest {
+                    wav_base64,
+                    model: None,
+                    language: "auto".to_string(),
+                    provider_profile_id: None,
+                })
+                .await;
+
+            if !service.alive.get() || service.voice_transcribe_gen.get() != generation {
+                return;
+            }
+            service.voice_transcribing.set(false);
+
+            match result {
+                Ok(resp) => {
+                    let trimmed = resp.text.trim();
+                    if trimmed.is_empty() {
+                        service.fail_text(copy::text(
+                            "No speech detected.",
+                            "未检测到有效语音。",
+                            "未偵測到有效語音。",
+                        ));
+                    } else {
+                        service.apply_voice_transcript(trimmed, auto_send);
+                    }
+                }
+                Err(err) => match err.code.as_str() {
+                    "speech_not_enabled" => {
+                        service.desktop_speech_available.set(false);
+                        service.recompute_voice_available();
+                        service.fail_text(copy::text(
+                            "Speech recognition is disabled on desktop. Enable it in Desktop Settings > Speech.",
+                            "桌面端未开启语音识别，请在桌面端「设置 › 语音输入」中开启。",
+                            "桌面端未開啟語音辨識，請在桌面端「設定 › 語音輸入」中開啟。",
+                        ));
+                    }
+                    "speech_model_downloading" => {
+                        service.fail_text(copy::text(
+                            "Desktop is downloading the offline speech model. Try again once installation finishes.",
+                            "桌面端正在下载离线语音模型，安装完成后请重试。",
+                            "桌面端正在下載離線語音模型，安裝完成後請重試。",
+                        ));
+                    }
+                    _ => {
+                        service.fail_text(&format!(
+                            "{}: {}",
+                            copy::text(
+                                "Voice transcription failed",
+                                "语音转写失败",
+                                "語音轉寫失敗"
+                            ),
+                            error_text(&err),
+                        ));
+                    }
+                },
+            }
+        });
     }
 
     fn apply_voice_transcript(&self, text: &str, auto_send: bool) {
@@ -33631,4 +33839,27 @@ mod background_send_reconciliation_tests {
             Headless::start(EngineConfig::new(Root::of::<SafeAttachmentsGuardView>())).unwrap();
         app.wait_for("safe-attachments-ok").unwrap();
     }
+
+    #[test]
+    fn effective_voice_available_hides_button_without_system_or_desktop_stt() {
+        // Neither system recognition nor desktop STT -> hide button even if mic exists.
+        assert!(!super::effective_voice_available(false, true, true, false));
+        assert!(!super::effective_voice_available(false, false, true, true));
+        // Desktop STT enabled while offline -> hide button if no system recognizer.
+        assert!(!super::effective_voice_available(false, true, false, true));
+        // Desktop STT enabled while online with mic -> show button.
+        assert!(super::effective_voice_available(false, true, true, true));
+        // System recognition available -> always show button regardless of desktop STT.
+        assert!(super::effective_voice_available(true, false, false, false));
+        assert!(super::effective_voice_available(true, true, true, false));
+    }
+}
+
+fn effective_voice_available(
+    system_speech: bool,
+    microphone: bool,
+    online: bool,
+    desktop_speech: bool,
+) -> bool {
+    system_speech || (microphone && online && desktop_speech)
 }

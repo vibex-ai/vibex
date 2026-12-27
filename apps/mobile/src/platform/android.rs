@@ -183,6 +183,26 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeSetVoiceAvailable(
     host::set_voice_available(available);
 }
 
+/// Tells the app whether system speech recognition and microphone capture are available.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeSetVoiceCapabilities(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    system_speech_available: jni::sys::jboolean,
+    microphone_available: jni::sys::jboolean,
+) {
+    host::set_voice_capabilities(system_speech_available, microphone_available);
+}
+
+/// Reports that system speech recognition fell back to local WAV recording for desktop STT.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeVoiceFallbackRecording(
+    _env: *mut c_void,
+    _class: *mut c_void,
+) {
+    host::push_voice_fallback_recording();
+}
+
 /// Reports an interim speech transcript while listening.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeVoicePartial(

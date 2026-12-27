@@ -160,6 +160,7 @@ fn the_host_answers_every_request_the_app_makes() {
         (6, "voiceStart"),
         (7, "voiceStop"),
         (8, "voiceCancel"),
+        (9, "voiceStartSystemOnly"),
     ] {
         let arm = format!("case .{name}:");
         assert!(

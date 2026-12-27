@@ -3302,6 +3302,9 @@ pub enum RemoteProviderOperationKind {
     ProbeModelProviderEndpoints,
     GetAgentModelProviderProfileDetail,
     HelperComplete,
+    SpeechStatus,
+    PrepareSpeech,
+    TranscribeAudio,
     RelayStatus,
     ListImChannels,
     CreateImChannel,
@@ -5256,6 +5259,78 @@ pub struct RemoteHelperCompleteResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DesktopSpeechStatus {
+    pub available: bool,
+    pub source: String,
+    pub model_ready: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSpeechStatusRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSpeechStatusResponse {
+    pub status: DesktopSpeechStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePrepareSpeechRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePrepareSpeechResponse {
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscribeAudioRequest {
+    pub wav_base64: String,
+    pub model: Option<String>,
+    pub language: String,
+    pub provider_profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscribeAudioResponse {
+    pub text: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTranscribeAudioRequest {
+    pub auth: RemoteAuthProof,
+    pub request: TranscribeAudioRequest,
+}
+
+impl fmt::Debug for RemoteTranscribeAudioRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteTranscribeAudioRequest")
+            .field("auth", &self.auth)
+            .field("model", &self.request.model)
+            .field("language", &self.request.language)
+            .field("wav_base64_len", &self.request.wav_base64.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTranscribeAudioResponse {
+    pub result: TranscribeAudioResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteRelayStatusRequest {
     pub auth: RemoteAuthProof,
 }
@@ -5735,6 +5810,9 @@ pub enum RemoteProviderRequest {
     ProbeModelProviderEndpoints(RemoteModelProviderEndpointProbeRequest),
     GetAgentModelProviderProfileDetail(RemoteAgentModelProviderProfileDetailRequest),
     HelperComplete(RemoteHelperCompleteRequest),
+    SpeechStatus(RemoteSpeechStatusRequest),
+    PrepareSpeech(RemotePrepareSpeechRequest),
+    TranscribeAudio(RemoteTranscribeAudioRequest),
     RelayStatus(RemoteRelayStatusRequest),
     ListImChannels(RemoteImChannelListRequest),
     CreateImChannel(RemoteImChannelCreateRequest),
@@ -5830,6 +5908,7 @@ impl RemoteProviderRequest {
             | Self::ListAllAgentModelRouteBindings(_)
             | Self::ModelCatalogStatus(_)
             | Self::GetAgentModelProviderProfileDetail(_)
+            | Self::SpeechStatus(_)
             | Self::RelayStatus(_)
             | Self::ListImChannels(_)
             | Self::ListImPrincipals(_)
@@ -5934,6 +6013,8 @@ impl RemoteProviderRequest {
             | Self::TestModelProviderProxy(_)
             | Self::ProbeModelProviderEndpoints(_)
             | Self::HelperComplete(_)
+            | Self::PrepareSpeech(_)
+            | Self::TranscribeAudio(_)
             | Self::CreateImChannel(_)
             | Self::SetImChannelEnabled(_)
             | Self::SetImChannelBotToken(_)
@@ -6292,6 +6373,9 @@ impl RemoteProviderRequest {
                 RemoteProviderOperationKind::GetAgentModelProviderProfileDetail
             }
             Self::HelperComplete(_) => RemoteProviderOperationKind::HelperComplete,
+            Self::SpeechStatus(_) => RemoteProviderOperationKind::SpeechStatus,
+            Self::PrepareSpeech(_) => RemoteProviderOperationKind::PrepareSpeech,
+            Self::TranscribeAudio(_) => RemoteProviderOperationKind::TranscribeAudio,
             Self::RelayStatus(_) => RemoteProviderOperationKind::RelayStatus,
             Self::ListImChannels(_) => RemoteProviderOperationKind::ListImChannels,
             Self::CreateImChannel(_) => RemoteProviderOperationKind::CreateImChannel,

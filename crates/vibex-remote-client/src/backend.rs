@@ -7619,6 +7619,71 @@ impl ManagementBackend for WebRemoteBackend {
         })
     }
 
+    fn speech_status(&self) -> BackendFuture<'_, vibex_core::DesktopSpeechStatus> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteProviderRequest::SpeechStatus(vibex_core::RemoteSpeechStatusRequest {
+                    auth: this.auth(),
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Interactive,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteSpeechStatusResponse>(value)?.status)
+        })
+    }
+
+    fn prepare_speech(&self) -> BackendFuture<'_, bool> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteProviderRequest::PrepareSpeech(vibex_core::RemotePrepareSpeechRequest {
+                    auth: this.auth(),
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Interactive,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemotePrepareSpeechResponse>(value)?.ready)
+        })
+    }
+
+    fn transcribe_audio(
+        &self,
+        request: vibex_core::TranscribeAudioRequest,
+    ) -> BackendFuture<'_, vibex_core::TranscribeAudioResponse> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteProviderRequest::TranscribeAudio(
+                vibex_core::RemoteTranscribeAudioRequest {
+                    auth: this.auth(),
+                    request,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteTranscribeAudioResponse>(value)?.result)
+        })
+    }
+
     fn clear_model_gateway_requests(&self) -> BackendFuture<'_, usize> {
         self.gateway_rpc(
             vibex_core::RemoteProviderRequest::ClearModelGatewayRequests(

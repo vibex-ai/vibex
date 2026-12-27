@@ -31,6 +31,7 @@ enum HostRequest: Int32 {
     case voiceStart = 6
     case voiceStop = 7
     case voiceCancel = 8
+    case voiceStartSystemOnly = 9
 }
 
 @MainActor
@@ -158,6 +159,8 @@ final class HostBridge {
             case .voiceStop:
                 vibex_mobile_voice_ended()
             case .voiceCancel:
+                vibex_mobile_voice_ended()
+            case .voiceStartSystemOnly:
                 vibex_mobile_voice_ended()
             case .none:
                 break

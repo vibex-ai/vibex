@@ -274,6 +274,44 @@ pub trait ManagementBackend: BackendBound {
         })
     }
 
+    /// Reports whether speech recognition is enabled and configured on the
+    /// authoritative runtime so remote clients know whether runtime STT fallback
+    /// is available.
+    fn speech_status(&self) -> BackendFuture<'_, vibex_core::DesktopSpeechStatus> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "speech_status_unavailable",
+                "remote speech status is unavailable on this backend",
+            ))
+        })
+    }
+
+    /// Triggers a best-effort, non-blocking pre-warm of the authoritative
+    /// runtime's configured offline speech worker before audio arrives.
+    fn prepare_speech(&self) -> BackendFuture<'_, bool> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "speech_prepare_unavailable",
+                "remote speech pre-warming is unavailable on this backend",
+            ))
+        })
+    }
+
+    /// Transcribes WAV audio through a saved Provider Profile on the
+    /// authoritative runtime so thin-client desktops connected to a remote
+    /// instance can use Provider STT without copying API secrets locally.
+    fn transcribe_audio(
+        &self,
+        _request: vibex_core::TranscribeAudioRequest,
+    ) -> BackendFuture<'_, vibex_core::TranscribeAudioResponse> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "speech_transcribe_unavailable",
+                "remote provider speech transcription is unavailable on this backend",
+            ))
+        })
+    }
+
     /// Writes the gateway's Key-level policy.
     ///
     /// The member strategy and conversation pin belong to a route group, so

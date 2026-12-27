@@ -43,6 +43,13 @@ public final class NativeHost {
     /** Tells the app whether on-device speech recognition is available. */
     public static native void nativeSetVoiceAvailable(boolean available);
 
+    /** Tells the app whether system speech recognition and microphone capture are available. */
+    public static native void nativeSetVoiceCapabilities(
+            boolean systemSpeechAvailable, boolean microphoneAvailable);
+
+    /** Signals that system speech recognition fell back to local WAV recording for desktop STT. */
+    public static native void nativeVoiceFallbackRecording();
+
     /** Reports an interim speech transcript while listening. */
     public static native void nativeVoicePartial(String value);
 
@@ -87,8 +94,9 @@ public final class NativeHost {
 
     /**
      * The next thing the app asks the host to do: 0 none, 1 scan, 2 find
-     * start, 3 find stop, 4 camera, 5 app settings, 6 voice start,
-     * 7 voice stop, 8 voice cancel.
+     * start, 3 find stop, 4 camera, 5 app settings, 6 voice start (with
+     * desktop STT WAV fallback), 7 voice stop, 8 voice cancel, 9 voice start
+     * (system recognizer only).
      */
     public static native int nativeTakeHostRequest();
 

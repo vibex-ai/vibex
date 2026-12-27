@@ -1110,6 +1110,30 @@ pub trait RemoteManagementSnapshotSource: Send + Sync {
         ))
     }
 
+    async fn speech_status(&self) -> VibexResult<vibex_core::DesktopSpeechStatus> {
+        Err(VibexError::capability(
+            "speech_status_unavailable",
+            "speech status is not available on this service",
+        ))
+    }
+
+    async fn prepare_speech(&self) -> VibexResult<bool> {
+        Err(VibexError::capability(
+            "speech_prepare_unavailable",
+            "speech pre-warming is not available on this service",
+        ))
+    }
+
+    async fn transcribe_audio(
+        &self,
+        _request: vibex_core::TranscribeAudioRequest,
+    ) -> VibexResult<vibex_core::TranscribeAudioResponse> {
+        Err(VibexError::capability(
+            "speech_transcribe_unavailable",
+            "speech transcription is not available on this service",
+        ))
+    }
+
     async fn relay_status(&self) -> VibexResult<vibex_core::RelayStatusSummary> {
         Err(VibexError::capability(
             "remote_relay_status_unavailable",
@@ -4109,6 +4133,9 @@ async fn dispatch_provider_request(
         | RemoteProviderRequest::ProbeModelProviderEndpoints(..)
         | RemoteProviderRequest::GetAgentModelProviderProfileDetail(..)
         | RemoteProviderRequest::HelperComplete(..)
+        | RemoteProviderRequest::SpeechStatus(..)
+        | RemoteProviderRequest::PrepareSpeech(..)
+        | RemoteProviderRequest::TranscribeAudio(..)
         | RemoteProviderRequest::RelayStatus(..)
         | RemoteProviderRequest::ListImChannels(..)
         | RemoteProviderRequest::CreateImChannel(..)
@@ -6999,6 +7026,44 @@ async fn dispatch_provider_request_part_6(
                 .helper_complete(request.request)
                 .await?;
             serde_json::to_value(vibex_core::RemoteHelperCompleteResponse { completion })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::SpeechStatus(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let status = management_source()?.speech_status().await?;
+            serde_json::to_value(vibex_core::RemoteSpeechStatusResponse { status })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::PrepareSpeech(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let ready = management_source()?.prepare_speech().await?;
+            serde_json::to_value(vibex_core::RemotePrepareSpeechResponse { ready })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::TranscribeAudio(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let result = management_source()?
+                .transcribe_audio(request.request)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteTranscribeAudioResponse { result })
                 .map_err(remote_payload_encode_error)
         }
         RemoteProviderRequest::RelayStatus(request) => {

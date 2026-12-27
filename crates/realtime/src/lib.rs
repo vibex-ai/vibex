@@ -43,7 +43,7 @@ pub use backend::{
 pub use composed::{
     ComposedBackendConfig, ComposedBrainEndpoint, ComposedStreamingBackend, ComposedSttEndpoint,
     ComposedTtsEndpoint, LocalVadConfig, join_openai_v1_path, synthesize_system_native_tts_24k,
-    transcribe_utterance, validate_loopback_base_url,
+    transcribe_utterance, transcribe_wav, validate_loopback_base_url,
 };
 pub use demo::{DemoRecorder, DemoReplayStep};
 pub use error::{RealtimeError, RealtimeResult};

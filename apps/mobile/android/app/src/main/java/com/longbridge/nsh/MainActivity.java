@@ -76,11 +76,13 @@ public final class MainActivity extends Activity {
                 } else if (request == 5) {
                     openAppSettings();
                 } else if (request == 6 && voiceInput != null) {
-                    voiceInput.start(MainActivity.this);
+                    voiceInput.start(MainActivity.this, true);
                 } else if (request == 7 && voiceInput != null) {
                     voiceInput.stop();
                 } else if (request == 8 && voiceInput != null) {
                     voiceInput.cancel();
+                } else if (request == 9 && voiceInput != null) {
+                    voiceInput.start(MainActivity.this, false);
                 }
             }
             String updateUrl = NativeHost.nativeTakeUpdateUrl();
@@ -125,7 +127,9 @@ public final class MainActivity extends Activity {
         NativeHost.nativeSetCameraAvailable(true);
         NativeHost.nativeSetDiscoveryAvailable(true);
         voiceInput = new ai.vibex.mobile.VoiceInputController(this);
-        NativeHost.nativeSetVoiceAvailable(voiceInput.isAvailable());
+        NativeHost.nativeSetVoiceCapabilities(
+                voiceInput.hasSystemSpeechRecognizer(),
+                voiceInput.hasMicrophone());
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.attachActivity(this);
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.init(getApplicationContext());
         lanDiscovery = new LanDiscovery(this, NativeHost::nativeDiscoveryEvent);

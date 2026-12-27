@@ -457,7 +457,8 @@ pub use relay::{
     RelayTrafficQuotaStatus, RelayTransportMode,
 };
 pub use remote::{
-    ManagementSnapshotPayload, RemoteAcpProfileConfigEntry, RemoteActionClass,
+    DesktopSpeechStatus, ManagementSnapshotPayload, RemoteAcpProfileConfigEntry,
+    RemoteActionClass,
     RemoteAddModelProviderCredentialRequest, RemoteAgentArchivedSessionListRequest,
     RemoteAgentArchivedSessionListResponse, RemoteAgentAttachRuntimeRequest,
     RemoteAgentAttachRuntimeResponse, RemoteAgentAuthContextListRequest,
@@ -751,7 +752,9 @@ pub use remote::{
     RemoteTerminalCreateResponse, RemoteTerminalKillRequest, RemoteTerminalKillResponse,
     RemoteTerminalListRequest, RemoteTerminalListResponse, RemoteTerminalResizeRequest,
     RemoteTerminalResizeResponse, RemoteTerminalSnapshotRequest, RemoteTerminalSnapshotResponse,
-    RemoteTerminalWriteRequest, RemoteTerminalWriteResponse,
+    RemotePrepareSpeechRequest, RemotePrepareSpeechResponse, RemoteSpeechStatusRequest,
+    RemoteSpeechStatusResponse, RemoteTerminalWriteRequest, RemoteTerminalWriteResponse,
+    RemoteTranscribeAudioRequest, RemoteTranscribeAudioResponse,
     RemoteWorkbenchBrowseDirectoriesRequest, RemoteWorkbenchBrowseDirectoriesResponse,
     RemoteWorkbenchDeleteProjectRequest, RemoteWorkbenchDeleteProjectResponse,
     RemoteWorkbenchDeleteWorkspaceRequest, RemoteWorkbenchDeleteWorkspaceResponse,
@@ -761,6 +764,7 @@ pub use remote::{
     RemoteWorkbenchRenameProjectResponse, RemoteWorkbenchRequest,
     RemoteWorkbenchTemporarySessionRootRequest, RemoteWorkbenchTemporarySessionRootResponse,
     RemoteWorkspaceDirectoryEntry, RemoteWorkspaceDirectoryListing, RemoteWorktreeLifecycle,
+    TranscribeAudioRequest, TranscribeAudioResponse,
     redact_agent_snapshot_for_remote,
 };
 pub use remote_connectivity::*;

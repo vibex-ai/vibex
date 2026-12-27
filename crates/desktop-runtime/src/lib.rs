@@ -2037,6 +2037,145 @@ impl ManagementSnapshotSource {
     }
 }
 
+fn load_desktop_speech_state(runtime: &DesktopRuntime) -> vibex_desktop_model::SpeechUiState {
+    let path = runtime.ui_state_path();
+    let mut speech = if path.exists() {
+        vibex_desktop_model::UiStateStore::new(path)
+            .load_read_only()
+            .map(|loaded| loaded.state.speech)
+            .unwrap_or_default()
+    } else {
+        vibex_desktop_model::SpeechUiState::default()
+    };
+    speech.normalize();
+    speech
+}
+
+fn resolve_desktop_speech_status(runtime: &DesktopRuntime) -> vibex_core::DesktopSpeechStatus {
+    let speech = load_desktop_speech_state(runtime);
+    if !speech.enabled || speech.stt_source == vibex_desktop_model::SpeechSttSource::Off {
+        return vibex_core::DesktopSpeechStatus {
+            available: false,
+            source: "off".to_string(),
+            model_ready: false,
+        };
+    }
+    match speech.stt_source {
+        vibex_desktop_model::SpeechSttSource::Off => vibex_core::DesktopSpeechStatus {
+            available: false,
+            source: "off".to_string(),
+            model_ready: false,
+        },
+        vibex_desktop_model::SpeechSttSource::Builtin => {
+            let model_id = if speech.builtin_model_id.trim().is_empty() {
+                vibex_desktop_model::DEFAULT_SPEECH_BUILTIN_MODEL_ID
+            } else {
+                speech.builtin_model_id.trim()
+            };
+            let model_ready = runtime.speech().is_builtin_model_ready(model_id);
+            vibex_core::DesktopSpeechStatus {
+                available: true,
+                source: "builtin".to_string(),
+                model_ready,
+            }
+        }
+        vibex_desktop_model::SpeechSttSource::LocalLoopback => {
+            let ready = vibex_realtime::validate_loopback_base_url(&speech.local_base_url).is_ok();
+            vibex_core::DesktopSpeechStatus {
+                available: ready,
+                source: "local_loopback".to_string(),
+                model_ready: ready,
+            }
+        }
+        vibex_desktop_model::SpeechSttSource::Provider => {
+            let ready = runtime.resolve_speech_transcription_source(&speech).is_ok();
+            vibex_core::DesktopSpeechStatus {
+                available: ready,
+                source: "provider".to_string(),
+                model_ready: ready,
+            }
+        }
+    }
+}
+
+/// Decodes an in-memory RIFF/WAVE PCM16LE buffer (mono or stereo) into
+/// canonical 16 kHz mono PCM16 samples for [`vibex_speech::SpeechService`].
+fn decode_pcm16_wav_to_16k(wav: &[u8]) -> Option<Vec<i16>> {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut offset = 12usize;
+    let mut audio_format: Option<u16> = None;
+    let mut channels: Option<u16> = None;
+    let mut sample_rate: Option<u32> = None;
+    let mut bits_per_sample: Option<u16> = None;
+    let mut pcm_bytes: Option<&[u8]> = None;
+
+    while offset + 8 <= wav.len() {
+        let chunk_id = &wav[offset..offset + 4];
+        let chunk_len = u32::from_le_bytes([
+            wav[offset + 4],
+            wav[offset + 5],
+            wav[offset + 6],
+            wav[offset + 7],
+        ]) as usize;
+        let data_start = offset + 8;
+        let data_end = data_start.saturating_add(chunk_len).min(wav.len());
+        if chunk_id == b"fmt " && data_end.saturating_sub(data_start) >= 16 {
+            let f = &wav[data_start..data_end];
+            audio_format = Some(u16::from_le_bytes([f[0], f[1]]));
+            channels = Some(u16::from_le_bytes([f[2], f[3]]));
+            sample_rate = Some(u32::from_le_bytes([f[4], f[5], f[6], f[7]]));
+            bits_per_sample = Some(u16::from_le_bytes([f[14], f[15]]));
+        } else if chunk_id == b"data" {
+            pcm_bytes = Some(&wav[data_start..data_end]);
+            break;
+        }
+        let padded = chunk_len.saturating_add(chunk_len & 1);
+        offset = data_start.saturating_add(padded);
+    }
+
+    let (1, Some(ch @ (1 | 2)), Some(hz), Some(16), Some(raw)) = (
+        audio_format?,
+        channels,
+        sample_rate,
+        bits_per_sample,
+        pcm_bytes,
+    ) else {
+        return None;
+    };
+    if hz == 0 || raw.len() < 2 {
+        return None;
+    }
+
+    let mono: Vec<i16> = if ch == 1 {
+        raw.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| i16::from_le_bytes(pair))
+            .collect()
+    } else {
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&quad| {
+                let l = i32::from(i16::from_le_bytes([quad[0], quad[1]]));
+                let r = i32::from(i16::from_le_bytes([quad[2], quad[3]]));
+                ((l + r) / 2) as i16
+            })
+            .collect()
+    };
+
+    if mono.is_empty() {
+        return None;
+    }
+    Some(vibex_realtime::resample_pcm16_mono(
+        &mono,
+        hz,
+        vibex_realtime::CAPTURE_SAMPLE_RATE_HZ,
+    ))
+}
+
 #[async_trait]
 impl vibex_remote::RemoteManagementSnapshotSource for ManagementSnapshotSource {
     async fn management_snapshot(
@@ -2814,6 +2953,219 @@ impl vibex_remote::RemoteManagementSnapshotSource for ManagementSnapshotSource {
         let gateway = management.model_gateway();
         let providers = management.providers().service();
         helper_ai::complete(&gateway, &providers, request).await
+    }
+
+    async fn speech_status(&self) -> VibexResult<vibex_core::DesktopSpeechStatus> {
+        let Some(runtime) = self.runtime.get().and_then(Weak::upgrade) else {
+            return Ok(vibex_core::DesktopSpeechStatus {
+                available: false,
+                source: "off".to_string(),
+                model_ready: false,
+            });
+        };
+        Ok(resolve_desktop_speech_status(&runtime))
+    }
+
+    async fn prepare_speech(&self) -> VibexResult<bool> {
+        let Some(runtime) = self.runtime.get().and_then(Weak::upgrade) else {
+            return Ok(false);
+        };
+        let speech = load_desktop_speech_state(&runtime);
+        if !speech.enabled || speech.stt_source == vibex_desktop_model::SpeechSttSource::Off {
+            return Ok(false);
+        }
+        match speech.stt_source {
+            vibex_desktop_model::SpeechSttSource::Off => Ok(false),
+            vibex_desktop_model::SpeechSttSource::Builtin => {
+                let model_id = if speech.builtin_model_id.trim().is_empty() {
+                    vibex_desktop_model::DEFAULT_SPEECH_BUILTIN_MODEL_ID.to_string()
+                } else {
+                    speech.builtin_model_id.trim().to_string()
+                };
+                let service = runtime.speech();
+                if !service.is_builtin_model_ready(&model_id) {
+                    return Ok(false);
+                }
+                let acceleration = speech.acceleration;
+                let idle_unload_secs = speech.idle_unload_secs;
+                tokio::spawn(async move {
+                    service
+                        .prepare_model_if_installed(&model_id, acceleration, idle_unload_secs)
+                        .await;
+                });
+                Ok(true)
+            }
+            vibex_desktop_model::SpeechSttSource::LocalLoopback => {
+                Ok(vibex_realtime::validate_loopback_base_url(&speech.local_base_url).is_ok())
+            }
+            vibex_desktop_model::SpeechSttSource::Provider => {
+                Ok(runtime.resolve_speech_transcription_source(&speech).is_ok())
+            }
+        }
+    }
+
+    async fn transcribe_audio(
+        &self,
+        request: vibex_core::TranscribeAudioRequest,
+    ) -> VibexResult<vibex_core::TranscribeAudioResponse> {
+        use base64::Engine as _;
+
+        const MAX_REMOTE_SPEECH_WAV_BYTES: usize = 25 * 1024 * 1024;
+        if request.wav_base64.len() > MAX_REMOTE_SPEECH_WAV_BYTES * 4 / 3 + 16 {
+            return Err(VibexError::validation(
+                "speech_audio_too_large",
+                "dictation audio exceeds the 25 MiB remote transcription ceiling",
+            ));
+        }
+        let wav = base64::engine::general_purpose::STANDARD
+            .decode(request.wav_base64.trim())
+            .map_err(|_| {
+                VibexError::validation("speech_audio_invalid", "dictation WAV base64 is invalid")
+            })?;
+        if wav.is_empty() || wav.len() > MAX_REMOTE_SPEECH_WAV_BYTES {
+            return Err(VibexError::validation(
+                "speech_audio_invalid",
+                "dictation WAV payload is empty or exceeds size bounds",
+            ));
+        }
+        let request_language = {
+            let trimmed = request.language.trim();
+            (!trimmed.is_empty() && trimmed != "auto").then(|| trimmed.to_string())
+        };
+        let explicit_provider_override = request
+            .provider_profile_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            || request
+                .model
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+
+        if !explicit_provider_override {
+            let runtime = self.runtime.get().and_then(Weak::upgrade).ok_or_else(|| {
+                VibexError::process(
+                    "desktop_runtime_unavailable",
+                    "the desktop runtime is not installed yet",
+                )
+            })?;
+            let speech = load_desktop_speech_state(&runtime);
+            let Some(source) = runtime.resolve_speech_transcription_source(&speech)? else {
+                return Err(VibexError::validation(
+                    "speech_not_enabled",
+                    "speech recognition is not enabled in desktop Settings > Speech",
+                ));
+            };
+            let text = match source {
+                vibex_speech::SpeechTranscriptionSource::Builtin {
+                    model_id,
+                    acceleration,
+                    idle_unload_secs,
+                    language,
+                } => {
+                    let resolved_id = if model_id.trim().is_empty() {
+                        vibex_desktop_model::DEFAULT_SPEECH_BUILTIN_MODEL_ID.to_string()
+                    } else {
+                        model_id.trim().to_string()
+                    };
+                    let service = runtime.speech();
+                    if !service.is_builtin_model_ready(&resolved_id) {
+                        let _ = service.start_model_download(resolved_id).await;
+                        return Err(VibexError::validation(
+                            "speech_model_downloading",
+                            "offline speech model is downloading on desktop; try again once installation finishes",
+                        ));
+                    }
+                    let pcm_16k = decode_pcm16_wav_to_16k(&wav).ok_or_else(|| {
+                        VibexError::validation(
+                            "speech_audio_invalid",
+                            "dictation WAV payload must be 16-bit PCM RIFF/WAVE audio",
+                        )
+                    })?;
+                    let effective_source = vibex_speech::SpeechTranscriptionSource::Builtin {
+                        model_id: resolved_id,
+                        acceleration,
+                        idle_unload_secs,
+                        language: language.or(request_language),
+                    };
+                    service
+                        .transcribe_pcm_16k(&pcm_16k, &effective_source)
+                        .await
+                        .map_err(|err| {
+                            VibexError::process("speech_transcribe_failed", err.to_string())
+                        })?
+                }
+                vibex_speech::SpeechTranscriptionSource::HttpEndpoint(mut endpoint) => {
+                    if endpoint.language.is_none() {
+                        endpoint.language = request_language;
+                    }
+                    vibex_realtime::transcribe_wav(&endpoint, &wav)
+                        .await
+                        .map_err(|err| {
+                            VibexError::process("speech_transcribe_failed", err.to_string())
+                        })?
+                }
+            };
+            return Ok(vibex_core::TranscribeAudioResponse { text });
+        }
+
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let providers = management.providers().service();
+        let (base_url, bearer_token) = if let Some(pid) = request
+            .provider_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Ok(resolved) = crate::bot_live::resolve_provider_http_endpoint(&providers, pid)
+        {
+            resolved
+        } else {
+            let profiles = providers.list_model_provider_profiles()?;
+            let mut picked = None;
+            for profile in profiles {
+                if profile.status != vibex_core::ModelProviderProfileStatus::Enabled {
+                    continue;
+                }
+                if let Ok((url, secret)) =
+                    crate::bot_live::resolve_provider_http_endpoint(&providers, profile.id.as_str())
+                    && secret.as_deref().is_some_and(|s| !s.trim().is_empty())
+                {
+                    picked = Some((url, secret));
+                    break;
+                }
+            }
+            picked.ok_or_else(|| {
+                VibexError::validation(
+                    "speech_provider_not_configured",
+                    "no enabled Provider Profile with an HTTP endpoint and API key is configured on the remote runtime",
+                )
+            })?
+        };
+        let model = request
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("whisper-1")
+            .to_string();
+        let endpoint = vibex_realtime::ComposedSttEndpoint {
+            base_url,
+            model,
+            language: request_language,
+            bearer_token,
+            local_loopback_only: false,
+            timeout: std::time::Duration::from_secs(30),
+        };
+        let text = vibex_realtime::transcribe_wav(&endpoint, &wav)
+            .await
+            .map_err(|err| VibexError::process("speech_transcribe_failed", err.to_string()))?;
+        Ok(vibex_core::TranscribeAudioResponse { text })
     }
 
     async fn relay_status(&self) -> VibexResult<vibex_core::RelayStatusSummary> {
@@ -11520,5 +11872,21 @@ mod tests {
 
         attacker_server.abort();
         victim_server.abort();
+    }
+
+    #[test]
+    fn decode_pcm16_wav_to_16k_handles_mono_resampled_and_invalid() {
+        let pcm_16k: Vec<i16> = vec![0, 500, -500, 1200, -1200, 32767, -32768];
+        let wav_16k = vibex_realtime::encode_pcm16_wav(&pcm_16k, 16_000);
+        assert_eq!(decode_pcm16_wav_to_16k(&wav_16k), Some(pcm_16k));
+
+        let pcm_48k: Vec<i16> = vec![1_000; 960];
+        let wav_48k = vibex_realtime::encode_pcm16_wav(&pcm_48k, 48_000);
+        let decoded = decode_pcm16_wav_to_16k(&wav_48k).expect("48kHz WAV should decode");
+        assert_eq!(decoded.len(), 320);
+        assert_eq!(decoded[0], 1_000);
+
+        assert!(decode_pcm16_wav_to_16k(b"not a wav").is_none());
+        assert!(decode_pcm16_wav_to_16k(&[]).is_none());
     }
 }
