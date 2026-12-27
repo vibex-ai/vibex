@@ -2667,6 +2667,7 @@ fn move_entry_to_host_trash(workspace_root: &Path, entry: &Path) -> VibexResult<
     };
     let stamp = unix_timestamp_ms();
     let candidate_dirs = {
+        #[allow(clippy::vec_init_then_push)]
         let mut dirs = Vec::new();
         #[cfg(target_os = "macos")]
         if let Some(home) = std::env::var_os("HOME") {

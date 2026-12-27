@@ -789,6 +789,7 @@ fn ensure_private_home_tmp(home: &Path) -> Option<PathBuf> {
             Some(home_tmp)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            #[allow(unused_mut)]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -852,6 +853,7 @@ fn stress_workspace_in_with_seq(
     for _ in 0..MAX_STRESS_WORKSPACE_ATTEMPTS {
         let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
         let path = parent.join(format!("vibex-terminal-stress-{pid}-{seq}"));
+        #[allow(unused_mut)]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
