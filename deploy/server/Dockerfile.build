@@ -12,11 +12,14 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       build-essential \
       ca-certificates \
+      clang \
+      cmake \
       curl \
       git \
       g++-aarch64-linux-gnu \
       gcc-aarch64-linux-gnu \
       libc6-dev-arm64-cross \
+      libclang-dev \
       pkg-config \
       xz-utils \
  && rm -rf /var/lib/apt/lists/*

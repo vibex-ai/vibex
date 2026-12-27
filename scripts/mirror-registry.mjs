@@ -22,7 +22,7 @@ const ARCHITECTURES = ["amd64", "arm64"];
 const SERVICES = ["server", "relay"];
 
 const INSPECT_TIMEOUT_MS = 60_000;
-const CREATE_TIMEOUT_MS = 300_000;
+const CREATE_TIMEOUT_MS = 900_000;
 
 function fail(message) {
   throw new Error(message);
