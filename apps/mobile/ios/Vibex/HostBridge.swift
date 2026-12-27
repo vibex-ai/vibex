@@ -40,6 +40,7 @@ final class HostBridge {
     private weak var presenter: UIViewController?
     private let discovery = LanDiscovery()
     private let camera = CameraCapture()
+    private let voice = VoiceInputController()
 
     /// Whether a scanner is already up: a second press of Scan while it is
     /// open must not stack a second full-screen camera.
@@ -67,6 +68,36 @@ final class HostBridge {
         camera.onFailure = { reason in
             reason.withCString { vibex_mobile_camera_failed($0) }
         }
+        voice.onCapabilitiesChanged = { systemSpeech, microphone in
+            vibex_mobile_set_voice_capabilities(systemSpeech ? 1 : 0, microphone ? 1 : 0)
+        }
+        voice.onPartial = { text in
+            text.withCString { vibex_mobile_voice_partial($0) }
+        }
+        voice.onFinal = { text in
+            text.withCString { vibex_mobile_voice_final($0) }
+        }
+        voice.onRecording = { elapsedMs, level in
+            vibex_mobile_voice_recording(elapsedMs, level)
+        }
+        voice.onFallbackRecording = {
+            vibex_mobile_voice_fallback_recording()
+        }
+        voice.onAudioClip = { path, label, mimeType in
+            path.withCString { p in
+                label.withCString { l in
+                    mimeType.withCString { m in
+                        vibex_mobile_voice_audio_clip(p, l, m)
+                    }
+                }
+            }
+        }
+        voice.onError = { reason in
+            reason.withCString { vibex_mobile_voice_error($0) }
+        }
+        voice.onEnded = {
+            vibex_mobile_voice_ended()
+        }
     }
 
     /// Tells the app what this shell can do, then starts answering it.
@@ -79,6 +110,7 @@ final class HostBridge {
         vibex_mobile_set_scanner_available(1)
         vibex_mobile_set_camera_available(1)
         vibex_mobile_set_discovery_available(1)
+        voice.syncCapabilities()
         if let name = UIDevice.current.name.nilIfEmpty {
             name.withCString { vibex_mobile_set_device_name($0) }
         }
@@ -98,6 +130,7 @@ final class HostBridge {
     func stop() {
         pollTask?.cancel()
         pollTask = nil
+        voice.cancelIfActive()
         stopNetworkMonitor()
         discovery.stop()
         endBackgroundTask()
@@ -155,13 +188,13 @@ final class HostBridge {
             case .appSettings:
                 openAppSettings()
             case .voiceStart:
-                vibex_mobile_voice_ended()
+                voice.start(allowAudioFallback: true)
             case .voiceStop:
-                vibex_mobile_voice_ended()
+                voice.stop()
             case .voiceCancel:
-                vibex_mobile_voice_ended()
+                voice.cancel()
             case .voiceStartSystemOnly:
-                vibex_mobile_voice_ended()
+                voice.start(allowAudioFallback: false)
             case .none:
                 break
             }
@@ -330,6 +363,7 @@ final class HostBridge {
 
     /// The app went to the background with a connection: hold the task now.
     func didEnterBackground() {
+        voice.cancelIfActive()
         beginBackgroundTaskIfNeeded()
     }
 
@@ -338,6 +372,7 @@ final class HostBridge {
     /// the runtime is still connected.
     func willEnterForeground() {
         endBackgroundTask()
+        voice.syncCapabilities()
         vibex_mobile_connection_wake()
     }
 }

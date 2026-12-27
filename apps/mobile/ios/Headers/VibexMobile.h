@@ -73,11 +73,23 @@ void vibex_mobile_share_files(const char *json);
 /// Tells the app whether on-device speech recognition is available.
 void vibex_mobile_set_voice_available(int available);
 
+/// Tells the app whether system speech recognition and microphone capture are available.
+void vibex_mobile_set_voice_capabilities(int system_speech_available, int microphone_available);
+
 /// Reports an interim speech transcript while listening.
 void vibex_mobile_voice_partial(const char *value);
 
 /// Reports the finalized speech transcript.
 void vibex_mobile_voice_final(const char *value);
+
+/// Reports live recording elapsed time (ms) and normalized audio level (0..=100).
+void vibex_mobile_voice_recording(uint64_t elapsed_ms, uint8_t level);
+
+/// Signals that system speech recognition fell back to local WAV recording for desktop STT.
+void vibex_mobile_voice_fallback_recording(void);
+
+/// Reports a staged 16 kHz mono WAV clip recorded for desktop STT transcription.
+void vibex_mobile_voice_audio_clip(const char *path, const char *label, const char *mime_type);
 
 /// Reports a speech recognition error message.
 void vibex_mobile_voice_error(const char *reason);
@@ -95,8 +107,9 @@ void vibex_mobile_network_changed(void);
 void vibex_mobile_connection_wake(void);
 
 /// The next thing the app asks the shell to do: 0 none, 1 scan, 2 start
-/// discovery, 3 stop discovery, 4 camera, 5 app settings, 6 voice start,
-/// 7 voice stop, 8 voice cancel.
+/// discovery, 3 stop discovery, 4 camera, 5 app settings, 6 voice start (with
+/// desktop STT WAV fallback), 7 voice stop, 8 voice cancel, 9 voice start
+/// (system recognizer only).
 int32_t vibex_mobile_take_host_request(void);
 
 /// The pending screen-awake change: -1 none, 0 off, 1 on.

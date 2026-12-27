@@ -196,6 +196,15 @@ pub extern "C" fn vibex_mobile_set_voice_available(available: i32) {
     host::set_voice_available(available != 0);
 }
 
+/// Tells the app whether system speech recognition and microphone capture are available.
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_set_voice_capabilities(
+    system_speech_available: i32,
+    microphone_available: i32,
+) {
+    host::set_voice_capabilities(system_speech_available != 0, microphone_available != 0);
+}
+
 /// Reports an interim speech transcript while listening.
 ///
 /// # Safety
@@ -220,6 +229,38 @@ pub extern "C" fn vibex_mobile_voice_final(value: *const c_char) {
         return;
     };
     host::push_voice_final(&value);
+}
+
+/// Reports live voice recording elapsed time (ms) and normalized level (0..=100).
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_voice_recording(elapsed_ms: u64, level: u8) {
+    host::push_voice_recording(elapsed_ms, level.min(100));
+}
+
+/// Signals that system speech recognition fell back to local WAV recording for desktop STT.
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_voice_fallback_recording() {
+    host::push_voice_fallback_recording();
+}
+
+/// Reports a staged 16 kHz mono WAV clip recorded for desktop STT transcription.
+///
+/// # Safety
+///
+/// `path`, `label`, and `mime_type` must be valid NUL-terminated C strings, or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_voice_audio_clip(
+    path: *const c_char,
+    label: *const c_char,
+    mime_type: *const c_char,
+) {
+    let Some(path) = c_string(path) else {
+        host::push_voice_ended();
+        return;
+    };
+    let label = c_string(label).unwrap_or_default();
+    let mime_type = c_string(mime_type).unwrap_or_default();
+    host::push_voice_audio_clip(&path, &label, &mime_type);
 }
 
 /// Reports a speech recognition error message.
@@ -260,8 +301,9 @@ pub extern "C" fn vibex_mobile_connection_wake() {
 }
 
 /// The next thing the app asks the shell to do: 0 none, 1 scan, 2 start
-/// discovery, 3 stop discovery, 4 camera, 5 app settings. Poll it from the
-/// shell's own timer.
+/// discovery, 3 stop discovery, 4 camera, 5 app settings, 6 voice start (with
+/// desktop STT WAV fallback), 7 voice stop, 8 voice cancel, 9 voice start
+/// (system recognizer only). Poll it from the shell's own timer.
 #[unsafe(no_mangle)]
 pub extern "C" fn vibex_mobile_take_host_request() -> i32 {
     host::take_request_code()

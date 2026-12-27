@@ -82,6 +82,14 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Scan the QR code shown in Vibex desktop to pair this device, and take a photo to attach to a message.</string>
 	<!--
+		Microphone & Speech Recognition: hold-to-talk dictation in the composer
+		(system SFSpeechRecognizer first, with local WAV fallback to desktop STT).
+	-->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Record your voice for speech-to-text dictation in a Vibex session.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Transcribe your spoken prompt into text directly on this device.</string>
+	<!--
 		Bonjour discovery of a desktop runtime on the same network.
 	-->
 	<key>NSLocalNetworkUsageDescription</key>

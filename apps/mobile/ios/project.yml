@@ -79,6 +79,7 @@ targets:
       - sdk: ImageIO.framework
       - sdk: IOSurface.framework
       - sdk: AVFoundation.framework
+      - sdk: Speech.framework
       - sdk: Vision.framework
       - sdk: PhotosUI.framework
       - sdk: UniformTypeIdentifiers.framework
