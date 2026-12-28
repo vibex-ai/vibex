@@ -2288,6 +2288,7 @@ fn latest_direct_user_message_ts_ms(timeline: &[TimelineItem]) -> i64 {
 fn visible_direct_inline_offers(
     offers: &[BotOfferCard],
     active_session_id: Option<&VibexSessionId>,
+    home_session_id: Option<&VibexSessionId>,
     latest_user_ts_ms: i64,
     last_user_send_ms: i64,
 ) -> Vec<BotOfferCard> {
@@ -2297,11 +2298,18 @@ fn visible_direct_inline_offers(
             if offer.accepted || offer.dismissed || offer.kind == "authorize_project" {
                 return false;
             }
-            if let (Some(offer_sid), Some(active_sid)) =
-                (offer.session_id.as_ref(), active_session_id)
-                && offer_sid != active_sid
-            {
-                return false;
+            match (offer.session_id.as_ref(), active_session_id) {
+                (Some(offer_sid), Some(active_sid)) if offer_sid != active_sid => {
+                    return false;
+                }
+                // Legacy offers without a session_id belong only to the primary home topic,
+                // never leaking into sibling sub-topics.
+                (None, Some(active_sid))
+                    if home_session_id.is_some_and(|home| home != active_sid) =>
+                {
+                    return false;
+                }
+                _ => {}
             }
             // Hide stale offers once the user has sent a newer message in this conversation
             // so old cards never remain permanently glued to the chat tail.
@@ -2449,6 +2457,11 @@ struct AutoScrollState {
     /// us distinguish a delayed platform clamp (even after a transient shrink-then-
     /// regrow race during streaming) from a genuine user upward scroll.
     pending_clamp_floor_y: Option<f32>,
+    /// Tracks the lowest offset reachable when `nsh-core`'s paced overscan
+    /// `keep_resize_anchors` appends a negative `MountItem::ScrollBy` after our
+    /// `Command::ScrollTo` in the same `MountBatch`, causing a one-frame double
+    /// subtraction that would otherwise look like a user upward scroll.
+    pending_shrink_scrollby_floor_y: Option<f32>,
     last_offset_y: f32,
     last_viewport_h: f32,
     last_content_h: f32,
@@ -2465,6 +2478,7 @@ impl AutoScrollState {
             programmatic_target_y: None,
             programmatic_anchor_y: None,
             pending_clamp_floor_y: None,
+            pending_shrink_scrollby_floor_y: None,
             last_offset_y: 0.0,
             last_viewport_h: 0.0,
             last_content_h: 0.0,
@@ -2478,6 +2492,7 @@ impl AutoScrollState {
         self.pending_prepend_anchor = false;
         self.programmatic_anchor_y = None;
         self.pending_clamp_floor_y = None;
+        self.pending_shrink_scrollby_floor_y = None;
     }
 
     fn request_scroll_to_end_immediate(&mut self) {
@@ -2487,6 +2502,11 @@ impl AutoScrollState {
         self.pending_prepend_anchor = false;
         self.programmatic_anchor_y = None;
         self.pending_clamp_floor_y = None;
+        self.pending_shrink_scrollby_floor_y = None;
+    }
+
+    fn clear_pending_shrink_scrollby_floor(&mut self) {
+        self.pending_shrink_scrollby_floor_y = None;
     }
 
     /// Arms scroll-offset compensation for the next layout pass after older
@@ -2504,6 +2524,7 @@ impl AutoScrollState {
         self.pending_send_scroll = false;
         self.pending_send_animated = false;
         self.programmatic_target_y = None;
+        self.pending_shrink_scrollby_floor_y = None;
     }
 
     /// Returns `true` when the scroll view should fetch an older page:
@@ -2564,6 +2585,7 @@ impl AutoScrollState {
             self.pending_prepend_anchor = false;
             self.programmatic_anchor_y = None;
             self.pending_clamp_floor_y = None;
+            self.pending_shrink_scrollby_floor_y = None;
             if overflow > 1.0 && (overflow - offset_y) > 1.0 {
                 self.programmatic_target_y = Some(overflow);
                 return AutoScrollAction::ScrollToEnd { animated };
@@ -2579,9 +2601,16 @@ impl AutoScrollState {
         let content_changed = content_delta.abs() > 0.5;
         let viewport_changed = (viewport_h - self.last_viewport_h).abs() > 0.5;
         let scrolled_up = offset_y < prev_offset_y - USER_SCROLL_UP_EPSILON_PX;
+        let had_programmatic_target = self.programmatic_target_y.is_some();
         self.last_offset_y = offset_y;
         self.last_viewport_h = viewport_h;
         self.last_content_h = content_h;
+
+        if let Some(floor) = self.pending_shrink_scrollby_floor_y
+            && content_delta < -0.5
+        {
+            self.pending_shrink_scrollby_floor_y = Some((floor + content_delta).max(0.0));
+        }
 
         if offset_y > overflow + 0.5 {
             let floor = self
@@ -2599,9 +2628,20 @@ impl AutoScrollState {
             self.pinned_to_bottom = true;
             self.pending_prepend_anchor = false;
             self.programmatic_anchor_y = None;
-            self.pending_clamp_floor_y = None;
+            self.pending_shrink_scrollby_floor_y = None;
+            // Preserve `pending_clamp_floor_y` whenever the current offset still
+            // exceeds `overflow` (for example after switching to an uncached
+            // topic whose loading skeleton transiently shrinks `overflow` to 0
+            // before the host clamps `offset_y` to 0 on the next frame).
+            if offset_y <= overflow + 0.5 {
+                self.pending_clamp_floor_y = None;
+            }
             if overflow > 1.0 && (overflow - offset_y) > 1.0 {
                 self.programmatic_target_y = Some(overflow);
+                if content_delta < -0.5 {
+                    self.pending_shrink_scrollby_floor_y =
+                        Some((overflow + content_delta).max(0.0));
+                }
                 return AutoScrollAction::ScrollToEnd {
                     animated: want_animated && !near_bottom,
                 };
@@ -2616,6 +2656,7 @@ impl AutoScrollState {
             self.pending_prepend_anchor = false;
             self.programmatic_target_y = None;
             self.pending_clamp_floor_y = None;
+            self.pending_shrink_scrollby_floor_y = None;
             if overflow > 1.0 {
                 let target_y = (offset_y + content_delta).clamp(0.0, overflow);
                 if (target_y - offset_y).abs() > 0.5 {
@@ -2633,12 +2674,18 @@ impl AutoScrollState {
         // Upward movement is user intent UNLESS it matches a same-frame or
         // next-frame deferred platform clamp triggered when content shrinks
         // (e.g. typing indicator replaced by first streaming chunk, markdown
-        // reflow) or the viewport grows (e.g. composer dock collapses).
+        // reflow) or the viewport grows (e.g. composer dock collapses), or an
+        // `nsh-core` resize-anchor `ScrollBy(dy < 0)` appended after our
+        // `ScrollTo` in the same mount batch.
         if scrolled_up {
+            let is_shrink_scrollby_overshoot = self
+                .pending_shrink_scrollby_floor_y
+                .is_some_and(|floor| offset_y >= floor - 2.0);
             let is_platform_clamp = (prev_offset_y > overflow + 0.5 && offset_y >= overflow - 2.0)
                 || self
                     .pending_clamp_floor_y
                     .is_some_and(|floor| offset_y >= floor - 2.0)
+                || is_shrink_scrollby_overshoot
                 || ((content_changed || viewport_changed)
                     && overflow < prev_overflow - 0.5
                     && near_bottom);
@@ -2647,14 +2694,25 @@ impl AutoScrollState {
                 self.programmatic_target_y = None;
                 self.programmatic_anchor_y = None;
                 self.pending_clamp_floor_y = None;
+                self.pending_shrink_scrollby_floor_y = None;
                 return AutoScrollAction::None;
             }
             if offset_y <= overflow + 0.5 {
                 self.pending_clamp_floor_y = None;
             }
+            if is_shrink_scrollby_overshoot {
+                self.pending_shrink_scrollby_floor_y = None;
+            }
             if self.pinned_to_bottom && overflow > 1.0 && (overflow - offset_y) > 1.0 {
                 self.programmatic_target_y = Some(overflow);
+                if content_delta < -0.5 {
+                    self.pending_shrink_scrollby_floor_y =
+                        Some((overflow + content_delta).max(0.0));
+                }
                 return AutoScrollAction::ScrollToEnd { animated: false };
+            }
+            if self.pinned_to_bottom && had_programmatic_target && content_delta < -0.5 {
+                self.pending_shrink_scrollby_floor_y = Some((overflow + content_delta).max(0.0));
             }
             return AutoScrollAction::None;
         }
@@ -2663,31 +2721,63 @@ impl AutoScrollState {
             if self.pinned_to_bottom {
                 if overflow > 1.0 && (overflow - offset_y) > 1.0 {
                     self.programmatic_target_y = Some(overflow);
+                    if content_delta < -0.5 {
+                        self.pending_shrink_scrollby_floor_y =
+                            Some((overflow + content_delta).max(0.0));
+                    } else {
+                        self.pending_shrink_scrollby_floor_y = None;
+                    }
                     return AutoScrollAction::ScrollToEnd { animated: false };
                 }
                 self.programmatic_target_y = None;
+                if had_programmatic_target && content_delta < -0.5 {
+                    self.pending_shrink_scrollby_floor_y =
+                        Some((overflow + content_delta).max(0.0));
+                } else if content_delta >= -0.5 {
+                    self.pending_shrink_scrollby_floor_y = None;
+                }
             } else if overflow <= 4.0 {
                 self.pinned_to_bottom = true;
                 self.programmatic_target_y = None;
                 self.programmatic_anchor_y = None;
+                self.pending_shrink_scrollby_floor_y = None;
             }
             return AutoScrollAction::None;
         }
 
         if let Some(anchor_y) = self.programmatic_anchor_y {
             self.programmatic_anchor_y = None;
+            self.pending_shrink_scrollby_floor_y = None;
             if (offset_y - anchor_y).abs() <= 4.0 {
                 return AutoScrollAction::None;
             }
         }
 
         if let Some(target_y) = self.programmatic_target_y {
-            if offset_y >= target_y - 6.0 || near_bottom {
+            if offset_y >= target_y - 6.0 {
                 self.programmatic_target_y = None;
+                self.pending_shrink_scrollby_floor_y = None;
+                self.pinned_to_bottom = true;
+            } else if self.pinned_to_bottom
+                && self
+                    .pending_shrink_scrollby_floor_y
+                    .is_some_and(|floor| offset_y >= floor - 2.0)
+                && overflow > 1.0
+                && (overflow - offset_y) > 1.0
+            {
+                self.pending_shrink_scrollby_floor_y = None;
+                self.programmatic_target_y = Some(overflow);
+                return AutoScrollAction::ScrollToEnd { animated: false };
+            } else if near_bottom {
+                self.programmatic_target_y = None;
+                self.pending_shrink_scrollby_floor_y = None;
                 self.pinned_to_bottom = true;
             }
-        } else if offset_y > prev_offset_y + 0.5 || !near_bottom {
-            self.pinned_to_bottom = near_bottom;
+        } else {
+            self.pending_shrink_scrollby_floor_y = None;
+            if offset_y > prev_offset_y + 0.5 || !near_bottom {
+                self.pinned_to_bottom = near_bottom;
+            }
         }
 
         AutoScrollAction::None
@@ -2743,20 +2833,39 @@ fn bind_chat_autoscroll(scroll_ref: ElementRef) -> ChatAutoScroll {
     let state = Rc::new(RefCell::new(AutoScrollState::new()));
     let send_rev = signal(0u64);
     let wants_older = signal(false);
+    let shrink_guard_gen = Rc::new(std::cell::Cell::new(0u64));
 
     let watch_state = state.clone();
+    let watch_guard_gen = shrink_guard_gen.clone();
     watch_scroll(
         move || scroll_ref.node(),
         move |event: &ScrollEvent| {
-            let (action, next_wants_older) = {
+            let (action, next_wants_older, arm_shrink_guard_expiry) = {
                 let mut st = watch_state.borrow_mut();
                 let action = st.on_geometry_or_scroll(
                     event.offset.y.0,
                     event.size.height.0,
                     event.content_size.height.0,
                 );
-                (action, st.should_load_older())
+                (
+                    action,
+                    st.should_load_older(),
+                    st.pending_shrink_scrollby_floor_y.is_some(),
+                )
             };
+            if arm_shrink_guard_expiry {
+                let next_gen = watch_guard_gen.get().wrapping_add(1);
+                watch_guard_gen.set(next_gen);
+                let expiry_state = watch_state.clone();
+                let expiry_gen = watch_guard_gen.clone();
+                set_timeout(Duration::from_millis(120), move || {
+                    if expiry_gen.get() == next_gen {
+                        expiry_state
+                            .borrow_mut()
+                            .clear_pending_shrink_scrollby_floor();
+                    }
+                });
+            }
             if wants_older.get_untracked() != next_wants_older {
                 wants_older.set(next_wants_older);
             }
@@ -3179,12 +3288,18 @@ impl PendingOutgoingState {
                 self.pending_messages.is_empty() && !is_sending && latest_user_routed_empty;
             let bots_finished =
                 self.saw_bot_working && working_count == 0 && !is_sending && !has_active_streaming;
+            let send_completed_quietly = self.saw_backend_activity
+                && working_count == 0
+                && self.pending_messages.is_empty()
+                && !is_sending
+                && !has_active_streaming;
 
             if has_active_streaming
                 || persisted_reply_count > self.baseline_reply_count
                 || new_error
                 || unrouted_done
                 || bots_finished
+                || send_completed_quietly
             {
                 self.awaiting_reply = false;
                 self.saw_backend_activity = false;
@@ -4066,9 +4181,26 @@ struct DirectNeedsYouMemo {
     bot_name: String,
     tile_color: BotAvatarColor,
     needs_you: Vec<DirectNeedsYouCardMemo>,
+    /// True only when at least one card belongs directly to the currently
+    /// viewed topic session (not a sibling topic or background worker).
+    /// Controls whether the floating tray reserves extra bottom scroll padding
+    /// inside the active topic's `scroll()` container.
+    has_active_topic_cards: bool,
     content_max_w: Length,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
+}
+
+fn direct_needs_you_scroll_bottom_padding_px(
+    tray_height_px: f32,
+    has_active_topic_cards: bool,
+) -> f32 {
+    DIRECT_STREAM_BOTTOM_PADDING_PX
+        + if has_active_topic_cards {
+            tray_height_px.max(0.0)
+        } else {
+            0.0
+        }
 }
 
 fn direct_needs_you_memo(
@@ -4084,6 +4216,12 @@ fn direct_needs_you_memo(
     } else {
         snap.topics_for_bot(&bot.id)
     };
+    let has_active_topic_cards = status.needs_you.iter().any(|entry| {
+        entry.worker_session_id.is_none()
+            && active_session_id
+                .as_ref()
+                .is_none_or(|cur| cur == &entry.session_id)
+    });
     let needs_you: Vec<DirectNeedsYouCardMemo> = status
         .needs_you
         .iter()
@@ -4106,6 +4244,7 @@ fn direct_needs_you_memo(
         bot_name: bot.name.clone(),
         tile_color: bot.avatar.tile_color,
         needs_you,
+        has_active_topic_cards,
         content_max_w: content_max_w_length(&snap.appearance),
         locale: snap.locale,
         theme,
@@ -4280,6 +4419,9 @@ fn direct_stream_memo(
                                 let matched_del = snap.remote_delegations.iter().find(|d| {
                                     d.delegation_kind.is_peer_collaboration()
                                         && d.bot_id == bot.id
+                                        && active_session_id
+                                            .as_ref()
+                                            .is_none_or(|sid| &d.parent_session_id == sid)
                                         && event
                                             .title
                                             .as_deref()
@@ -4378,7 +4520,13 @@ fn direct_stream_memo(
     for del in snap
         .remote_delegations
         .iter()
-        .filter(|d| d.bot_id == bot.id && d.delegation_kind.is_peer_collaboration())
+        .filter(|d| {
+            d.bot_id == bot.id
+                && active_session_id
+                    .as_ref()
+                    .is_none_or(|sid| &d.parent_session_id == sid)
+                && d.delegation_kind.is_peer_collaboration()
+        })
         .filter(|d| !d.status.is_terminal() && !rendered_peer_del_ids.contains(&d.id))
     {
         let peer_label = snap
@@ -5102,15 +5250,6 @@ fn room_stream_memo(
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
         snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
 
-    let working_count = room
-        .member_bot_ids
-        .iter()
-        .filter_map(|id| status_by_id.get(id))
-        .filter(|s| {
-            matches!(s.expression, BotExpressionState::Working) || !s.active_workers.is_empty()
-        })
-        .count();
-
     let streaming: Vec<BotRoomStreamingReply> = snap
         .room_streaming_replies
         .iter()
@@ -5122,20 +5261,22 @@ fn room_stream_memo(
     let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
         room_message_counts_refs(&room_msgs);
     let is_sending_room = snap.is_sending_room(&room.id);
+    // Keep room typing strictly room-scoped so a member Bot generating in a
+    // direct chat or another room never injects a spurious Thinking row here.
+    let room_working_count = streaming.len();
     let effective_pending = pending.effective_room(
         persisted_user_count,
         persisted_reply_count,
         latest_user_routed_empty,
         !streaming.is_empty(),
-        working_count,
+        room_working_count,
         is_sending_room,
         snap.action_error.as_deref(),
         snap.action_error_revision,
     );
 
     let is_loading = snap.room_messages_loading_id.as_deref() == Some(room.id.as_str());
-    let show_typing = (working_count > 0 || is_sending_room || effective_pending.awaiting_reply)
-        && streaming.is_empty();
+    let show_typing = (is_sending_room || effective_pending.awaiting_reply) && streaming.is_empty();
     let empty_room_title = (!is_loading
         && room_msgs.is_empty()
         && effective_pending.optimistic_messages.is_empty()
@@ -5427,33 +5568,6 @@ fn resolve_room_pending_responders(
     room_msgs: &[&BotRoomMessage],
     optimistic_messages: &[OptimisticUserMessage],
 ) -> RoomPendingResponders {
-    let working: Vec<&BotStatusSnapshot> = room
-        .member_bot_ids
-        .iter()
-        .filter_map(|id| status_by_id.get(id).copied())
-        .filter(|s| {
-            matches!(s.expression, BotExpressionState::Working) || !s.active_workers.is_empty()
-        })
-        .collect();
-    if working.len() == 1 {
-        let st = working[0];
-        return RoomPendingResponders::Single {
-            bot_id: st.bot.id.clone(),
-            sender_label: st.bot.name.clone(),
-            avatar: st.bot.avatar.clone(),
-        };
-    }
-    if working.len() > 1 {
-        return RoomPendingResponders::Group {
-            members: working
-                .iter()
-                .take(3)
-                .map(|s| (s.bot.avatar.clone(), BotExpressionState::Working))
-                .collect(),
-            member_names: working.iter().map(|s| s.bot.name.clone()).collect(),
-        };
-    }
-
     let room_members: Vec<BotRoomMember> = room
         .member_bot_ids
         .iter()
@@ -5659,27 +5773,19 @@ fn room_optimistic_items_memo(
     let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
     let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
         room_message_counts_refs(&room_msgs);
-    let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
-        snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
-    let working_count = room
-        .member_bot_ids
-        .iter()
-        .filter_map(|id| status_by_id.get(id))
-        .filter(|s| {
-            matches!(s.expression, BotExpressionState::Working) || !s.active_workers.is_empty()
-        })
-        .count();
-    let has_active_streaming = snap
+    let room_working_count = snap
         .room_streaming_replies
         .iter()
-        .any(|r| r.room_id == room.id);
+        .filter(|r| r.room_id == room.id)
+        .count();
+    let has_active_streaming = room_working_count > 0;
     let is_sending_room = snap.is_sending_room(&room.id);
     let (keyed_optimistic, _) = pending.effective_room_keyed(
         persisted_user_count,
         persisted_reply_count,
         latest_user_routed_empty,
         has_active_streaming,
-        working_count,
+        room_working_count,
         is_sending_room,
         snap.action_error.as_deref(),
         snap.action_error_revision,
@@ -5742,14 +5848,6 @@ fn room_live_rows_memo(
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
         snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
     let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
-    let working_count = room
-        .member_bot_ids
-        .iter()
-        .filter_map(|id| status_by_id.get(id))
-        .filter(|s| {
-            matches!(s.expression, BotExpressionState::Working) || !s.active_workers.is_empty()
-        })
-        .count();
 
     let streaming: Vec<&BotRoomStreamingReply> = snap
         .room_streaming_replies
@@ -5760,12 +5858,13 @@ fn room_live_rows_memo(
     let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
         room_message_counts_refs(&room_msgs);
     let is_sending_room = snap.is_sending_room(&room.id);
+    let room_working_count = streaming.len();
     let effective_pending = pending.effective_room(
         persisted_user_count,
         persisted_reply_count,
         latest_user_routed_empty,
         !streaming.is_empty(),
-        working_count,
+        room_working_count,
         is_sending_room,
         snap.action_error.as_deref(),
         snap.action_error_revision,
@@ -5821,8 +5920,7 @@ fn room_live_rows_memo(
         });
     }
 
-    let show_typing = (working_count > 0 || is_sending_room || effective_pending.awaiting_reply)
-        && streaming.is_empty();
+    let show_typing = (is_sending_room || effective_pending.awaiting_reply) && streaming.is_empty();
     if show_typing {
         match resolve_room_pending_responders(
             room,
@@ -5908,20 +6006,12 @@ fn room_footer_status_memo(
 ) -> Option<RoomFooterStatusMemo> {
     let room = snap.rooms.iter().find(|r| r.id == room_id)?;
     let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
-    let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
-        snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
-    let working_count = room
-        .member_bot_ids
-        .iter()
-        .filter_map(|id| status_by_id.get(id))
-        .filter(|s| {
-            matches!(s.expression, BotExpressionState::Working) || !s.active_workers.is_empty()
-        })
-        .count();
-    let has_streaming = snap
+    let room_working_count = snap
         .room_streaming_replies
         .iter()
-        .any(|r| r.room_id == room.id);
+        .filter(|r| r.room_id == room.id)
+        .count();
+    let has_streaming = room_working_count > 0;
     let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
         room_message_counts_refs(&room_msgs);
     let is_sending_room = snap.is_sending_room(&room.id);
@@ -5930,13 +6020,12 @@ fn room_footer_status_memo(
         persisted_reply_count,
         latest_user_routed_empty,
         has_streaming,
-        working_count,
+        room_working_count,
         is_sending_room,
         snap.action_error.as_deref(),
         snap.action_error_revision,
     );
-    let show_typing = (working_count > 0 || is_sending_room || effective_pending.awaiting_reply)
-        && !has_streaming;
+    let show_typing = (is_sending_room || effective_pending.awaiting_reply) && !has_streaming;
     let is_empty_stream = room_msgs.is_empty()
         && effective_pending.optimistic_messages.is_empty()
         && !has_streaming
@@ -6337,12 +6426,22 @@ fn room_composer_top_memo(
     let mut room_members = Vec::with_capacity(room.member_bot_ids.len());
     for mid in &room.member_bot_ids {
         if let Some(st) = status_by_id.get(mid) {
+            let working_in_room = snap
+                .room_streaming_replies
+                .iter()
+                .any(|r| r.room_id == room.id && r.bot_id == *mid);
+            let pill_expression = if working_in_room {
+                BotExpressionState::Working
+            } else if st.bot.paused || matches!(st.expression, BotExpressionState::Paused) {
+                BotExpressionState::Paused
+            } else {
+                BotExpressionState::Idle
+            };
             mention_pills.push(RoomMentionPillMemo {
                 name: st.bot.name.clone(),
                 avatar: st.bot.avatar.clone(),
-                expression: st.expression,
-                working: matches!(st.expression, BotExpressionState::Working)
-                    || !st.active_workers.is_empty(),
+                expression: pill_expression,
+                working: working_in_room,
             });
             room_members.push(BotRoomMember {
                 bot_id: st.bot.id.clone(),
@@ -11962,6 +12061,7 @@ pub fn render_direct_chat_stage(
                 let offers = visible_direct_inline_offers(
                     &snap.direct_offers,
                     active_session_id.as_ref(),
+                    status.bot.home_session_id.as_ref(),
                     latest_user_ts_ms,
                     sent_ms,
                 );
@@ -13345,6 +13445,35 @@ pub fn render_direct_chat_stage(
             .into_element()
     });
 
+    #[derive(Clone, PartialEq)]
+    struct ComposerSpeechToolbarMemo {
+        is_recording_here: bool,
+        is_transcribing_here: bool,
+        elapsed_secs: u64,
+        download_percent: Option<u8>,
+        locale: BotSpaceLocale,
+    }
+
+    let speech_toolbar_memo = computed(move || {
+        let sk = direct_scope_key_memo.get();
+        snapshot.with(|snap| {
+            let matches_scope = snap.speech_dictation_scope.as_deref() == Some(sk.as_str());
+            let is_recording_here = !snap.speech_dictation_transcribing && matches_scope;
+            let is_transcribing_here = snap.speech_dictation_transcribing && matches_scope;
+            ComposerSpeechToolbarMemo {
+                is_recording_here,
+                is_transcribing_here,
+                elapsed_secs: if is_recording_here {
+                    snap.speech_dictation_elapsed_ms / 1000
+                } else {
+                    0
+                },
+                download_percent: snap.speech_download_percent,
+                locale: snap.locale,
+            }
+        })
+    });
+
     let build_runtime_chip_top = build_runtime_chip;
     let top_trailing_slot = {
         let bridge = bridge.clone();
@@ -13367,24 +13496,15 @@ pub fn render_direct_chat_stage(
 
             let b_attach = bridge.clone();
             let sk_attach = direct_scope_key_memo.get();
-            let (speech_rec_scope, speech_transcribing, speech_elapsed_ms, speech_dl_pct, locale) =
-                snapshot.with(|snap| {
-                    (
-                        snap.speech_dictation_scope.clone(),
-                        snap.speech_dictation_transcribing,
-                        snap.speech_dictation_elapsed_ms,
-                        snap.speech_download_percent,
-                        snap.locale,
-                    )
-                });
-            let is_rec_here =
-                !speech_transcribing && speech_rec_scope.as_deref() == Some(sk_attach.as_str());
-            let is_transcribing_here =
-                speech_transcribing && speech_rec_scope.as_deref() == Some(sk_attach.as_str());
+            let speech = speech_toolbar_memo.get();
+            let is_rec_here = speech.is_recording_here;
+            let is_transcribing_here = speech.is_transcribing_here;
+            let speech_dl_pct = speech.download_percent;
+            let locale = speech.locale;
             let b_mic = bridge.clone();
             let sk_mic = sk_attach.clone();
             let mic_control: AnyElement = if is_rec_here {
-                let secs = speech_elapsed_ms / 1000;
+                let secs = speech.elapsed_secs;
                 let timer = format!("{}:{:02}", secs / 60, secs % 60);
                 button()
                     .on_press(move || {
@@ -13597,20 +13717,11 @@ pub fn render_direct_chat_stage(
                         .child(badge_pill(status_txt, status_bg, status_fg)),
                 );
             }
-            let (speech_rec_scope, speech_transcribing, speech_elapsed_ms, speech_dl_pct, locale) =
-                snapshot.with(|snap| {
-                    (
-                        snap.speech_dictation_scope.clone(),
-                        snap.speech_dictation_transcribing,
-                        snap.speech_dictation_elapsed_ms,
-                        snap.speech_download_percent,
-                        snap.locale,
-                    )
-                });
-            let is_rec_here =
-                !speech_transcribing && speech_rec_scope.as_deref() == Some(sk_attach.as_str());
-            let is_transcribing_here =
-                speech_transcribing && speech_rec_scope.as_deref() == Some(sk_attach.as_str());
+            let speech = speech_toolbar_memo.get();
+            let is_rec_here = speech.is_recording_here;
+            let is_transcribing_here = speech.is_transcribing_here;
+            let speech_dl_pct = speech.download_percent;
+            let locale = speech.locale;
             let b_send_bottom = bridge.clone();
             right_cluster = right_cluster
                 .child(rt_chip)
@@ -13635,7 +13746,7 @@ pub fn render_direct_chat_stage(
             let b_mic = bridge.clone();
             let sk_mic = sk_attach.clone();
             let mic_control: AnyElement = if is_rec_here {
-                let secs = speech_elapsed_ms / 1000;
+                let secs = speech.elapsed_secs;
                 let timer = format!("{}:{:02}", secs / 60, secs % 60);
                 button()
                     .on_press(move || {
@@ -14915,6 +15026,11 @@ pub fn render_direct_chat_stage(
         )
     };
 
+    let has_active_topic_needs_you_memo = computed(move || {
+        direct_needs_you_memo_sig
+            .with(|memo| memo.as_ref().is_some_and(|m| m.has_active_topic_cards))
+    });
+
     view()
         .relative()
         .overflow_hidden()
@@ -14939,7 +15055,10 @@ pub fn render_direct_chat_stage(
                         .min_w(px(0.0))
                         .items_center()
                         .pb(move || {
-                            px(DIRECT_STREAM_BOTTOM_PADDING_PX + needs_you_tray_height.get())
+                            px(direct_needs_you_scroll_bottom_padding_px(
+                                needs_you_tray_height.get(),
+                                has_active_topic_needs_you_memo.get(),
+                            ))
                         })
                         .child(direct_banners_view)
                         .child(stream_view)
@@ -15050,21 +15169,12 @@ pub fn render_room_chat_stage(
             let Some(room) = snap.rooms.iter().find(|r| r.id == room_id) else {
                 return;
             };
-            let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
-                snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
-            let working_count = room
-                .member_bot_ids
-                .iter()
-                .filter_map(|id| status_by_id.get(id))
-                .filter(|s| {
-                    matches!(s.expression, BotExpressionState::Working)
-                        || !s.active_workers.is_empty()
-                })
-                .count();
-            let has_active_streaming = snap
+            let room_working_count = snap
                 .room_streaming_replies
                 .iter()
-                .any(|r| r.room_id == room.id);
+                .filter(|r| r.room_id == room.id)
+                .count();
+            let has_active_streaming = room_working_count > 0;
             let is_sending_room = snap.is_sending_room(&room_id);
             let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
             let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
@@ -15077,7 +15187,7 @@ pub fn render_room_chat_stage(
                         persisted_reply_count,
                         latest_user_routed_empty,
                         has_active_streaming,
-                        working_count,
+                        room_working_count,
                         is_sending_room,
                         snap.action_error.as_deref(),
                         snap.action_error_revision,
@@ -15093,7 +15203,7 @@ pub fn render_room_chat_stage(
                             persisted_reply_count,
                             latest_user_routed_empty,
                             has_active_streaming,
-                            working_count,
+                            room_working_count,
                             is_sending_room,
                             snap.action_error.as_deref(),
                             snap.action_error_revision,
@@ -15284,18 +15394,12 @@ pub fn render_room_chat_stage(
                     snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
                 let mut local_count = 0usize;
                 let mut paused_count = 0usize;
-                let mut working_count = 0usize;
                 let mut has_needs_you = false;
                 for id in &room.member_bot_ids {
                     if let Some(s) = status_by_id.get(id) {
                         local_count += 1;
                         if s.bot.paused || matches!(s.expression, BotExpressionState::Paused) {
                             paused_count += 1;
-                        }
-                        if matches!(s.expression, BotExpressionState::Working)
-                            || !s.active_workers.is_empty()
-                        {
-                            working_count += 1;
                         }
                         if !s.needs_you.is_empty()
                             || matches!(s.expression, BotExpressionState::NeedsYou)
@@ -15308,7 +15412,7 @@ pub fn render_room_chat_stage(
                     .room_streaming_replies
                     .iter()
                     .any(|r| r.room_id == room.id);
-                let is_busy = working_count > 0 || has_streaming || snap.is_sending_room(&room_id);
+                let is_busy = has_streaming || snap.is_sending_room(&room_id);
                 let all_paused =
                     local_count > 0 && paused_count == local_count && !room.has_remote_members();
                 Some(RoomHeaderStatusMemo {
@@ -26849,12 +26953,14 @@ mod tests {
         ];
 
         // Latest persisted user message is at 1500ms -> only `fresh` (2000ms) remains visible.
-        let visible = visible_direct_inline_offers(&offers, Some(&topic_a), 1_500, 0);
+        let visible =
+            visible_direct_inline_offers(&offers, Some(&topic_a), Some(&topic_a), 1_500, 0);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].offer_id, "fresh");
 
         // After the user sends a new message at 2500ms, `fresh` is also retired from the chat tail.
-        let after_send = visible_direct_inline_offers(&offers, Some(&topic_a), 1_500, 2_500);
+        let after_send =
+            visible_direct_inline_offers(&offers, Some(&topic_a), Some(&topic_a), 1_500, 2_500);
         assert!(after_send.is_empty());
     }
 
@@ -34388,5 +34494,613 @@ mod tests {
                 session_id: ref s,
             } if bid == &bot_id && s == &sid
         ));
+    }
+
+    #[test]
+    fn room_memos_ignore_member_bot_working_in_other_conversation() {
+        use std::collections::HashMap;
+        use vibex_core::{
+            AgentDelegationId, AgentSessionSafety, BotAutonomyPreset, BotAvatar,
+            BotExecutionPolicy, BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig,
+            BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
+            BotRoomSenderKind, BotStatusSnapshot, BotWorkerSummary, SessionToolSettings,
+            VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            bridge::{BotRoomStreamingReply, BotSpaceSnapshot, BotSpaceViewTarget},
+            theme::SpaceTheme,
+        };
+
+        let alpha = BotId::parse("bot_room_iso_a").unwrap();
+        let beta = BotId::parse("bot_room_iso_b").unwrap();
+        let room_id = "room_iso_1".to_string();
+
+        let make_status = |id: BotId, name: &str| BotStatusSnapshot {
+            bot: BotRecord {
+                id,
+                slug: name.to_ascii_lowercase(),
+                name: name.to_string(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(VibexSessionId::new()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        };
+
+        let mut snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Room(room_id.clone()),
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(make_status(alpha.clone(), "Alpha"));
+        snap.statuses.push(make_status(beta.clone(), "Beta"));
+        snap.rooms.push(BotRoomRecord {
+            id: room_id.clone(),
+            group_id: None,
+            title: "Project Room".into(),
+            member_bot_ids: vec![alpha.clone(), beta.clone()],
+            member_refs: Vec::new(),
+            lead_bot_id: alpha.clone(),
+            reply_mode: BotRoomReplyMode::DefaultBot,
+            last_addressed_bot_id: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        });
+        snap.room_messages.push(BotRoomMessage {
+            id: "rm-iso-1".into(),
+            room_id: room_id.clone(),
+            sender_kind: BotRoomSenderKind::User,
+            sender_bot_id: None,
+            sender_instance_id: None,
+            sender_label: "You".into(),
+            text: "Status update?".into(),
+            routed_bot_ids: vec![alpha.clone()],
+            created_at_ms: 1_100,
+        });
+
+        let pending = super::PendingOutgoingState::default();
+        let theme = SpaceTheme::from_snapshot(&snap);
+        let stream_base =
+            super::room_stream_memo(&snap, &room_id, &pending, theme).expect("room stream memo");
+        let live_base =
+            super::room_live_rows_memo(&snap, &room_id, &pending, theme).expect("live rows memo");
+        let footer_base =
+            super::room_footer_status_memo(&snap, &room_id, &pending, theme).expect("footer memo");
+        let top_base =
+            super::room_composer_top_memo(&snap, &room_id, "", theme).expect("composer top memo");
+        assert!(!stream_base.show_typing);
+        assert!(live_base.is_empty());
+
+        // Alpha starts generating in a different conversation (1:1 Direct Chat / background worker).
+        snap.revision += 1;
+        snap.statuses[0].expression = BotExpressionState::Working;
+        let alpha_home_sid = snap.statuses[0].bot.home_session_id.clone();
+        snap.statuses[0].active_workers.push(BotWorkerSummary {
+            delegation_id: AgentDelegationId::new(),
+            bot_id: alpha.clone(),
+            parent_session_id: alpha_home_sid,
+            item_id: Some(vibex_core::BotItemId::parse("bot_item_iso_1").unwrap()),
+            item_number: Some(1),
+            child_session_id: Some(VibexSessionId::new()),
+            project_id: None,
+            workspace_id: None,
+            title: "Other chat work".into(),
+            status: "running".into(),
+            needs_attention: false,
+            human_controlled: false,
+            updated_at_ms: 1_200,
+        });
+
+        let stream_after =
+            super::room_stream_memo(&snap, &room_id, &pending, theme).expect("stream after");
+        let live_after =
+            super::room_live_rows_memo(&snap, &room_id, &pending, theme).expect("live after");
+        let footer_after =
+            super::room_footer_status_memo(&snap, &room_id, &pending, theme).expect("footer after");
+        let top_after =
+            super::room_composer_top_memo(&snap, &room_id, "", theme).expect("composer top after");
+
+        assert!(
+            stream_after == stream_base && !stream_after.show_typing,
+            "member working outside this room must not inject typing into RoomStreamMemo"
+        );
+        assert!(
+            live_after.is_empty(),
+            "member working outside this room must not append a Thinking row into room scroll"
+        );
+        assert!(footer_after == footer_base);
+        assert!(
+            top_after == top_base,
+            "member working outside this room must not toggle mention pill working dots"
+        );
+
+        // Even while Alpha is busy elsewhere, addressing @Beta predicts Beta (not Alpha).
+        let by_id: HashMap<&BotId, &BotStatusSnapshot> =
+            snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+        let opt_beta = vec![super::OptimisticUserMessage {
+            text: "@Beta take a look".into(),
+            attachments: Vec::new(),
+        }];
+        assert!(matches!(
+            super::resolve_room_pending_responders(&snap.rooms[0], &by_id, &[], &opt_beta),
+            super::RoomPendingResponders::Single { ref bot_id, .. } if *bot_id == beta
+        ));
+
+        // Actual room-scoped streaming reply for Beta marks ONLY Beta working in this room.
+        snap.room_streaming_replies.push(BotRoomStreamingReply {
+            room_id: room_id.clone(),
+            bot_id: beta.clone(),
+            sender_label: "Beta".into(),
+            text: String::new(),
+        });
+        let live_room_stream = super::room_live_rows_memo(&snap, &room_id, &pending, theme)
+            .expect("live rows during room stream");
+        assert_eq!(live_room_stream.len(), 1);
+        assert_eq!(live_room_stream[0].sender_label, "Beta");
+        let top_room_stream = super::room_composer_top_memo(&snap, &room_id, "", theme)
+            .expect("composer top during room stream");
+        assert!(!top_room_stream.mention_pills[0].working);
+        assert!(top_room_stream.mention_pills[1].working);
+    }
+
+    #[test]
+    fn direct_topic_memos_isolate_cross_topic_needs_you_padding_delegations_workers_and_offers() {
+        use vibex_core::{
+            AgentDelegationId, AgentSessionSafety, AgentSessionState, BotAutonomyPreset, BotAvatar,
+            BotExecutionPolicy, BotExpressionState, BotHomeSessionSummary, BotId,
+            BotLookAroundConfig, BotMemoryConfig, BotNeedsYouEntry, BotOfferCard, BotRecord,
+            BotRemoteDelegationKind, BotRemoteDelegationRecord, BotRemoteDelegationStatus,
+            BotReplyStyle, BotStatusSnapshot, BotWorkerSummary, PeerCollaborationPhase,
+            SessionToolSettings, VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            bridge::{BotSpaceSnapshot, BotSpaceViewTarget},
+            theme::SpaceTheme,
+        };
+
+        let bot_id = BotId::parse("bot_topic_iso").unwrap();
+        let topic_a = VibexSessionId::new();
+        let topic_b = VibexSessionId::new();
+        let worker_sid = VibexSessionId::new();
+
+        let mut snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "alpha".into(),
+                name: "Alpha".into(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(topic_a.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        });
+        snap.bot_topics.insert(
+            bot_id.clone(),
+            vec![
+                BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: topic_a.clone(),
+                    is_home: true,
+                    title: "Main".into(),
+                    message_count: 2,
+                    preview: None,
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                    state: AgentSessionState::Idle,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    archived_at_ms: None,
+                    pending_context_reset_at_ms: None,
+                },
+                BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: topic_b.clone(),
+                    is_home: false,
+                    title: "Topic B".into(),
+                    message_count: 2,
+                    preview: None,
+                    created_at_ms: 1_100,
+                    updated_at_ms: 1_100,
+                    state: AgentSessionState::Idle,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    archived_at_ms: None,
+                    pending_context_reset_at_ms: None,
+                },
+            ],
+        );
+        // Currently viewing sibling Topic B.
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), topic_b.clone());
+
+        let theme = SpaceTheme::from_snapshot(&snap);
+        let pending = super::PendingOutgoingState::default();
+
+        // 1. Cross-topic & worker needs_you cards remain visible in the overlay memo,
+        //    but do NOT mark `has_active_topic_cards` or inflate Topic B's scroll padding.
+        snap.statuses[0].needs_you.push(BotNeedsYouEntry {
+            id: "ny-topic-a".into(),
+            bot_id: bot_id.clone(),
+            bot_name: "Alpha".into(),
+            item_id: None,
+            item_number: None,
+            session_id: topic_a.clone(),
+            worker_session_id: None,
+            title: "Topic A approval".into(),
+            detail: "Approve command".into(),
+            question_detail: None,
+            linked_pr_url: None,
+            options: Vec::new(),
+            approval_request_id: Some("req-topic-a".into()),
+            source_instance_id: None,
+            source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
+            unread: true,
+            created_at_ms: 1_200,
+        });
+        snap.statuses[0].needs_you.push(BotNeedsYouEntry {
+            id: "ny-worker-b".into(),
+            bot_id: bot_id.clone(),
+            bot_name: "Alpha".into(),
+            item_id: None,
+            item_number: None,
+            session_id: topic_b.clone(),
+            worker_session_id: Some(worker_sid),
+            title: "Background worker approval".into(),
+            detail: "Approve worker".into(),
+            question_detail: None,
+            linked_pr_url: None,
+            options: Vec::new(),
+            approval_request_id: Some("req-worker-b".into()),
+            source_instance_id: None,
+            source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
+            unread: true,
+            created_at_ms: 1_250,
+        });
+
+        let ny_other_only =
+            super::direct_needs_you_memo(&snap, &bot_id, theme).expect("needs_you memo");
+        assert_eq!(ny_other_only.needs_you.len(), 2);
+        assert!(!ny_other_only.has_active_topic_cards);
+        assert_eq!(
+            super::direct_needs_you_scroll_bottom_padding_px(
+                140.0,
+                ny_other_only.has_active_topic_cards
+            ),
+            super::DIRECT_STREAM_BOTTOM_PADDING_PX
+        );
+
+        // Adding a direct card on Topic B flips `has_active_topic_cards` and reserves padding.
+        snap.statuses[0].needs_you.push(BotNeedsYouEntry {
+            id: "ny-topic-b".into(),
+            bot_id: bot_id.clone(),
+            bot_name: "Alpha".into(),
+            item_id: None,
+            item_number: None,
+            session_id: topic_b.clone(),
+            worker_session_id: None,
+            title: "Topic B approval".into(),
+            detail: "Approve here".into(),
+            question_detail: None,
+            linked_pr_url: None,
+            options: Vec::new(),
+            approval_request_id: Some("req-topic-b".into()),
+            source_instance_id: None,
+            source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
+            unread: true,
+            created_at_ms: 1_300,
+        });
+        let ny_with_active =
+            super::direct_needs_you_memo(&snap, &bot_id, theme).expect("needs_you memo active");
+        assert!(ny_with_active.has_active_topic_cards);
+        assert_eq!(
+            super::direct_needs_you_scroll_bottom_padding_px(
+                140.0,
+                ny_with_active.has_active_topic_cards
+            ),
+            super::DIRECT_STREAM_BOTTOM_PADDING_PX + 140.0
+        );
+
+        // 2. Live PeerCollaborationCard from Topic A must NOT leak into Topic B's DirectStreamMemo.
+        snap.remote_delegations.push(BotRemoteDelegationRecord {
+            id: "del-topic-a".into(),
+            bot_id: bot_id.clone(),
+            parent_session_id: topic_a.clone(),
+            item_id: None,
+            instance_id: "peer-1".into(),
+            instance_label: Some("Peer 1".into()),
+            remote_workspace_id: WorkspaceId::new(),
+            remote_session_id: None,
+            remote_last_sequence: 0,
+            idempotency_key: "idem-1".into(),
+            status: BotRemoteDelegationStatus::Running,
+            title: Some("Topic A peer collab".into()),
+            summary: None,
+            last_error: None,
+            last_synced_at_ms: 1_400,
+            created_at_ms: 1_400,
+            updated_at_ms: 1_400,
+            delegation_kind: BotRemoteDelegationKind::PeerHandoff,
+            trace_id: None,
+            target_bot_id: None,
+            target_bot_label: None,
+            collab_phase: Some(PeerCollaborationPhase::Running),
+            round_index: 1,
+            max_rounds: 3,
+            turns: Vec::new(),
+            consensus: None,
+            expires_at_ms: None,
+        });
+        let stream_b =
+            super::direct_stream_memo(&snap, &bot_id, &pending, theme).expect("stream topic B");
+        assert!(
+            !stream_b
+                .entries
+                .iter()
+                .any(|e| matches!(e, super::DirectStreamEntry::PeerCollaborationCard { .. })),
+            "live peer delegation from Topic A must not appear in Topic B"
+        );
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), topic_a.clone());
+        let stream_a =
+            super::direct_stream_memo(&snap, &bot_id, &pending, theme).expect("stream topic A");
+        assert!(
+            stream_a
+                .entries
+                .iter()
+                .any(|e| matches!(e, super::DirectStreamEntry::PeerCollaborationCard { .. })),
+            "live peer delegation must appear in its own parent Topic A"
+        );
+
+        // 3. Topic-scoped workers and legacy unparented offers stay isolated from sibling sub-topic B.
+        let topic_a_worker = BotWorkerSummary {
+            delegation_id: AgentDelegationId::new(),
+            bot_id: bot_id.clone(),
+            parent_session_id: Some(topic_a.clone()),
+            item_id: Some(vibex_core::BotItemId::parse("bot_item_topic_a").unwrap()),
+            item_number: Some(2),
+            child_session_id: Some(VibexSessionId::new()),
+            project_id: None,
+            workspace_id: None,
+            title: "Topic A worker".into(),
+            status: "running".into(),
+            needs_attention: false,
+            human_controlled: false,
+            updated_at_ms: 1_500,
+        };
+        assert!(super::worker_belongs_to_direct_topic(
+            &topic_a_worker,
+            Some(&topic_a),
+        ));
+        assert!(!super::worker_belongs_to_direct_topic(
+            &topic_a_worker,
+            Some(&topic_b),
+        ));
+
+        let legacy_offer = vec![BotOfferCard {
+            offer_id: "legacy-offer".into(),
+            kind: "forge_default_branch_ci_fix".into(),
+            title: "Legacy Offer".into(),
+            description: "desc".into(),
+            action_label: "Run".into(),
+            payload: serde_json::json!({}),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: 2_000,
+            session_id: None,
+        }];
+        assert_eq!(
+            super::visible_direct_inline_offers(
+                &legacy_offer,
+                Some(&topic_a),
+                Some(&topic_a),
+                1_500,
+                0,
+            )
+            .len(),
+            1
+        );
+        assert!(
+            super::visible_direct_inline_offers(
+                &legacy_offer,
+                Some(&topic_b),
+                Some(&topic_a),
+                1_500,
+                0,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn autoscroll_stays_pinned_and_scrolls_to_end_across_same_bot_uncached_topic_switch() {
+        use super::{AutoScrollAction, AutoScrollState};
+
+        // Case A: host clamps offset to 0 on the same frame the newly selected topic's history lands.
+        let mut st = AutoScrollState::new();
+        assert_eq!(
+            st.on_geometry_or_scroll(1417.0, 606.0, 2023.0),
+            AutoScrollAction::None
+        );
+        assert!(st.pinned_to_bottom);
+
+        st.request_scroll_to_end_immediate();
+        // Uncached topic shows short loading skeleton (overflow = 0) while old offset_y is still 1417.
+        assert_eq!(
+            st.on_geometry_or_scroll(1417.0, 606.0, 292.0),
+            AutoScrollAction::None
+        );
+        // Next frame: platform clamps offset to 0 AND full history loads (content = 11379).
+        assert_eq!(
+            st.on_geometry_or_scroll(0.0, 606.0, 11379.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        assert!(
+            st.pinned_to_bottom,
+            "clamping from old topic offset to 0 during uncached topic switch must not unpin"
+        );
+        assert!(
+            !st.should_load_older(),
+            "must not spuriously request older history while jumping to the bottom of the new topic"
+        );
+
+        // Case B: platform clamps to 0 while still showing loading skeleton, then full history arrives.
+        let mut st2 = AutoScrollState::new();
+        assert_eq!(
+            st2.on_geometry_or_scroll(1417.0, 606.0, 2023.0),
+            AutoScrollAction::None
+        );
+        st2.request_scroll_to_end_immediate();
+        assert_eq!(
+            st2.on_geometry_or_scroll(1417.0, 606.0, 292.0),
+            AutoScrollAction::None
+        );
+        assert_eq!(
+            st2.on_geometry_or_scroll(0.0, 606.0, 292.0),
+            AutoScrollAction::None
+        );
+        assert!(st2.pinned_to_bottom);
+        assert_eq!(
+            st2.on_geometry_or_scroll(0.0, 606.0, 11379.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        assert!(st2.pinned_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_recovers_from_overscan_scrollby_without_blocking_user_scroll() {
+        use super::{AutoScrollAction, AutoScrollState};
+
+        let mut st = AutoScrollState::new();
+        // Initial mount with estimated heights; ScrollToEnd issued and refined as blocks realize.
+        assert_eq!(
+            st.on_geometry_or_scroll(0.0, 608.0, 8988.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        assert_eq!(
+            st.on_geometry_or_scroll(0.0, 608.0, 8842.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        // Frame 1: paced overscan shrinks content 8842 -> 8799 (-43px) while ScrollTo(8191) lands.
+        // Host executes ScrollTo(8191) then trailing ScrollBy(-43) -> 8148.
+        assert_eq!(
+            st.on_geometry_or_scroll(8191.0, 608.0, 8799.0),
+            AutoScrollAction::None
+        );
+        // Frame 2: next paced overscan shrinks 8799 -> 8754 (-45px) and applies ScrollBy(-44) -> 8104.
+        // Must stay pinned and issue ScrollToEnd(8146) instead of misclassifying as user scroll-up.
+        assert_eq!(
+            st.on_geometry_or_scroll(8104.0, 608.0, 8754.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        assert!(st.pinned_to_bottom);
+
+        // Frame 3: overscan settles (content unchanged at 8754), trailing ScrollBy from Frame 2
+        // left offset at 8102 -> recovers back to bottom 8146.
+        assert_eq!(
+            st.on_geometry_or_scroll(8102.0, 608.0, 8754.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        assert!(st.pinned_to_bottom);
+
+        // Frame 4: lands at bottom 8146 -> settled and pinned.
+        assert_eq!(
+            st.on_geometry_or_scroll(8146.0, 608.0, 8754.0),
+            AutoScrollAction::None
+        );
+        assert!(st.pinned_to_bottom);
+
+        // Genuine user scroll up afterward MUST immediately unpin.
+        assert_eq!(
+            st.on_geometry_or_scroll(8100.0, 608.0, 8754.0),
+            AutoScrollAction::None
+        );
+        assert!(
+            !st.pinned_to_bottom,
+            "genuine user scroll up after overscan settles must immediately unpin"
+        );
     }
 }

@@ -293,9 +293,37 @@ fn resolve_active_draft_scope_key(snap: &BotSpaceSnapshot) -> Option<String> {
 pub fn BotMainRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot();
 
+    #[derive(Clone, PartialEq)]
+    struct CodeTypographyMemo {
+        inline_code_px: f32,
+        code_block_px: f32,
+        code_font_weight: u16,
+        code_font_family: Option<SharedString>,
+    }
+
+    let code_typography_memo = computed(move || {
+        snapshot.with(|snap| {
+            let app = &snap.appearance;
+            CodeTypographyMemo {
+                inline_code_px: app.markdown_inline_code_px(),
+                code_block_px: app.code_font_base_px(),
+                code_font_weight: app.clamped_code_font_weight(),
+                code_font_family: app
+                    .code_font_family
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                    .map(|f| SharedString::from(f.to_string())),
+            }
+        })
+    });
+
     // Tune Markdown bubble rhythm (matching user-bubble 20.5px line height and
     // comfortable paragraph/list spacing) and propagate user code typography
     // into all inline code spans and fenced code blocks rendered by `text_view`.
+    // Reading through `code_typography_memo` prevents unrelated background
+    // conversation snapshot ticks from invalidating and rebuilding every
+    // mounted `TextView` block.
     provide_context(
         nsh_base::TextViewParts::new()
             .part(nsh_base::TextViewPart::Root, |s| {
@@ -310,34 +338,23 @@ pub fn BotMainRoot() -> impl IntoElement {
             })
             .part(nsh_base::TextViewPart::ListItemContent, |s| s.gap(px(4.0)))
             .part(nsh_base::TextViewPart::Code, move |s| {
-                let app = snapshot.with(|snap| snap.appearance.clone());
+                let typo = code_typography_memo.get();
                 let mut s = s
-                    .text_size(px(app.markdown_inline_code_px()))
-                    .font_weight(FontWeight(app.clamped_code_font_weight()));
-                if let Some(family) = app
-                    .code_font_family
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|f| !f.is_empty())
-                {
-                    s = s.font_family(SharedString::from(family.to_string()));
+                    .text_size(px(typo.inline_code_px))
+                    .font_weight(FontWeight(typo.code_font_weight));
+                if let Some(family) = typo.code_font_family {
+                    s = s.font_family(family);
                 }
                 s
             })
             .part(nsh_base::TextViewPart::CodeBlockCode, move |s| {
-                let app = snapshot.with(|snap| snap.appearance.clone());
-                let code_px = app.code_font_base_px();
+                let typo = code_typography_memo.get();
                 let mut s = s
-                    .text_size(px(code_px))
-                    .line_height(px(code_px * 1.5))
-                    .font_weight(FontWeight(app.clamped_code_font_weight()));
-                if let Some(family) = app
-                    .code_font_family
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|f| !f.is_empty())
-                {
-                    s = s.font_family(SharedString::from(family.to_string()));
+                    .text_size(px(typo.code_block_px))
+                    .line_height(px(typo.code_block_px * 1.5))
+                    .font_weight(FontWeight(typo.code_font_weight));
+                if let Some(family) = typo.code_font_family {
+                    s = s.font_family(family);
                 }
                 s
             }),
@@ -1749,5 +1766,193 @@ mod tests {
         assert!(chat::should_compact_chat_top_actions(false, 720.0));
         assert!(!chat::should_compact_chat_top_actions(false, 780.0));
         assert!(!chat::should_compact_chat_top_actions(true, 620.0));
+    }
+
+    #[test]
+    fn bot_main_root_unrelated_background_snapshot_causes_zero_mount_churn() {
+        use nsh_core::{
+            AttributedText, Core, MountItem, Points, Size, TextEngine, TextLayout,
+            element::{EngineContext, Root},
+        };
+        use vibex_core::{
+            AgentMessagePayload, AgentSessionSafety, BotAutonomyPreset, BotAvatar,
+            BotExecutionPolicy, BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig,
+            BotRecord, BotReplyStyle, BotStatusSnapshot, SessionToolSettings, TimelineItem,
+            TimelineItemId, TimelineItemKind, TimelinePayload, TimelinePayloadDepth,
+            TimelineRedactionState, TimelineSource, UserMessagePayload, VibexSessionId,
+            WorkspaceId,
+        };
+
+        struct SimpleTextEngine;
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars.max(1) as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => {
+                        let lines = (natural_w / max).ceil().max(1.0);
+                        Size {
+                            width: Points(max),
+                            height: Points(lines * 20.0),
+                        }
+                    }
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+
+            fn layout(&self, _prepared: &usize, _size: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_a = BotId::parse("bot_churn_a").unwrap();
+        let bot_b = BotId::parse("bot_churn_b").unwrap();
+        let sid_a = VibexSessionId::new();
+        let sid_b = VibexSessionId::new();
+
+        let make_status = |id: BotId, name: &str, sid: VibexSessionId| BotStatusSnapshot {
+            bot: BotRecord {
+                id,
+                slug: name.to_ascii_lowercase(),
+                name: name.to_string(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        };
+
+        let mut snap = BotSpaceSnapshot {
+            revision: 1,
+            target: BotSpaceViewTarget::Bot(bot_a.clone()),
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses
+            .push(make_status(bot_a.clone(), "Alpha", sid_a.clone()));
+        snap.statuses
+            .push(make_status(bot_b.clone(), "Beta", sid_b.clone()));
+        snap.direct_timeline = vec![
+            TimelineItem {
+                id: TimelineItemId::new(),
+                session_id: sid_a.clone(),
+                sequence: 1,
+                timestamp_ms: 1_000,
+                source: TimelineSource::User,
+                kind: TimelineItemKind::UserMessage,
+                payload: TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "Check `TextViewParts` with @Alpha".into(),
+                    ..Default::default()
+                }),
+                payload_depth: TimelinePayloadDepth::Summary,
+                redaction_state: TimelineRedactionState::None,
+                execution_attribution: None,
+                correlation_id: None,
+                provider_correlation_id: None,
+            },
+            TimelineItem {
+                id: TimelineItemId::new(),
+                session_id: sid_a,
+                sequence: 2,
+                timestamp_ms: 1_100,
+                source: TimelineSource::Agent,
+                kind: TimelineItemKind::AgentMessage,
+                payload: TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "Inspecting `code_typography_memo` and @Alpha:\n\n```\nlet x = 42;\n```"
+                        .into(),
+                    is_final: true,
+                }),
+                payload_depth: TimelinePayloadDepth::Summary,
+                redaction_state: TimelineRedactionState::None,
+                execution_attribution: None,
+                correlation_id: None,
+                provider_correlation_id: None,
+            },
+        ];
+
+        let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+        let _ctx = EngineContext::default().with(bridge.clone()).enter();
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(900.0),
+                height: Points(700.0),
+            },
+        );
+        let root = Root::new::<BotMainRoot>(|| ());
+        core.mount_root(&root);
+        let _ = core.commit();
+        let _ = core.commit();
+
+        // Push unrelated background Bot streaming ticks (status expression, preview, timestamp).
+        for tick in 1..=3_u64 {
+            let mut next = snap.clone();
+            next.revision = 1 + tick;
+            next.statuses[1].expression = BotExpressionState::Working;
+            next.statuses[1].unread_count = tick as usize;
+            next.bot_last_activity_ms
+                .insert(bot_b.clone(), 2_000 + (tick as i64) * 1_000);
+            next.bot_previews
+                .insert(bot_b.clone(), format!("Background chunk {tick}"));
+            bridge.push_snapshot(next);
+
+            let batch_items = core.commit().map(|b| b.items).unwrap_or_default();
+            let mut creates = 0usize;
+            let mut removes = 0usize;
+            let mut deletes = 0usize;
+            for item in &batch_items {
+                match item {
+                    MountItem::Create { .. } => creates += 1,
+                    MountItem::Remove { .. } => removes += 1,
+                    MountItem::Delete { .. } => deletes += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                (creates, removes, deletes),
+                (0, 0, 0),
+                "unrelated background Bot snapshot tick #{tick} must not recreate TextView or composer nodes (batch len={})",
+                batch_items.len()
+            );
+        }
     }
 }
