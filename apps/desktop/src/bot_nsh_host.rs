@@ -6129,7 +6129,7 @@ impl VibexWorkbench {
             return;
         };
         let allow_insecure = cfg!(debug_assertions);
-        let local_display_name = std::env::var("USER")
+        let fallback_display_name = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -6159,6 +6159,13 @@ impl VibexWorkbench {
             .map(|r| r.id.clone())
             .collect();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let local_display_name = backend
+                .device()
+                .runtime_name()
+                .await
+                .ok()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(fallback_display_name);
             let credential = crate::remote_client::connect_desktop_lan_peer(
                 direct_origin,
                 zero_config,
@@ -6462,8 +6469,18 @@ impl VibexWorkbench {
         self.bot_shell.colleague_link_dialog.connect_error = None;
         cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let credential =
-                crate::remote_client::claim_desktop_pairing_offer(trimmed, allow_insecure).await?;
+            let local_display_name = backend
+                .device()
+                .runtime_name()
+                .await
+                .ok()
+                .filter(|n| !n.trim().is_empty());
+            let credential = crate::remote_client::claim_desktop_pairing_offer_as(
+                trimmed,
+                local_display_name,
+                allow_insecure,
+            )
+            .await?;
             let server_id = credential.expected_server_id.clone();
             let instance_id = if !is_remote_authority {
                 existing_colleague_slots

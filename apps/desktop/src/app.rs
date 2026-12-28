@@ -345,7 +345,7 @@ use crate::platform::{
 use crate::remote_access_pairing::open_remote_access_pairing;
 use crate::remote_client::{
     DesktopRemoteCredential, DesktopRuntimeRegistry, DesktopRuntimeRegistryStore, LOCAL_RUNTIME_ID,
-    PairingEntryKind, RegisteredRuntime, claim_desktop_pairing_offer, claim_server_pairing_code,
+    PairingEntryKind, RegisteredRuntime, claim_desktop_pairing_offer_as, claim_server_pairing_code,
     claim_server_pairing_link,
 };
 use crate::responsive::WorkbenchVisibility;
@@ -34020,13 +34020,22 @@ impl VibexWorkbench {
         self.remote_pairing_pending = true;
         let kind = PairingEntryKind::classify(&entry);
         let allow_insecure_local_dev = cfg!(debug_assertions);
+        let local_display_name = self
+            .local_authority()
+            .and_then(|rt| rt.remote().runtime_display_name().ok())
+            .filter(|n| !n.trim().is_empty());
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let credential = match kind {
                 PairingEntryKind::CodeLink => {
                     claim_server_pairing_link(entry, allow_insecure_local_dev).await
                 }
                 PairingEntryKind::Offer => {
-                    claim_desktop_pairing_offer(entry, allow_insecure_local_dev).await
+                    claim_desktop_pairing_offer_as(
+                        entry,
+                        local_display_name,
+                        allow_insecure_local_dev,
+                    )
+                    .await
                 }
                 PairingEntryKind::BareCode => {
                     claim_server_pairing_code(server_url, entry, allow_insecure_local_dev).await
@@ -34349,8 +34358,14 @@ impl VibexWorkbench {
                             ));
                         };
                         let allow_insecure = cfg!(debug_assertions);
-                        let mut credential = crate::remote_client::claim_desktop_pairing_offer(
+                        let local_display_name = rt
+                            .remote()
+                            .runtime_display_name()
+                            .ok()
+                            .filter(|n| !n.trim().is_empty());
+                        let mut credential = crate::remote_client::claim_desktop_pairing_offer_as(
                             pairing_link,
+                            local_display_name,
                             allow_insecure,
                         )
                         .await
@@ -39172,6 +39187,7 @@ impl VibexWorkbench {
         );
         self.disconnect_retired_pooled_client(displaced, cx);
         if trust_tier == vibex_core::PeerTrustTier::RestrictedPeer {
+            self.ensure_pooled_colleague_monitor(runtime_id.clone(), client, cx);
             self.refresh_peer_catalog(cx);
         } else {
             self.ensure_pooled_sidebar_pump(runtime_id.clone(), client, cx);
@@ -39670,6 +39686,145 @@ impl VibexWorkbench {
             },
         );
         self.sidebar_mirrors.set_flush_task(Some(task));
+    }
+
+    /// Monitors an online `RestrictedPeer` Bot Link connection so drops or
+    /// remote restarts trigger pooled reconnect and refresh the Bot Link list.
+    fn ensure_pooled_colleague_monitor(
+        &mut self,
+        runtime_id: String,
+        client: DesktopRemoteClient,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .runtime_pool
+            .slot(&runtime_id)
+            .is_some_and(|slot| slot.sidebar_pump_task.is_some())
+        {
+            return;
+        }
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        enum ColleagueSignal {
+            Disconnected,
+            Terminal(String),
+        }
+
+        let (tx, mut rx) = mpsc::channel::<ColleagueSignal>(2);
+        let monitor_backend = client.backend.clone();
+        let monitor_guard = AbortOnDrop(gpui_tokio::Tokio::handle(cx).spawn(async move {
+            const POLL_INTERVAL: Duration = Duration::from_secs(5);
+            const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+            const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+            let mut last_heartbeat = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(POLL_INTERVAL).await;
+                let conn_state = monitor_backend.connection_state().state;
+                match conn_state {
+                    vibex_remote_client::RemoteConnectionState::Revoked => {
+                        let _ = tx
+                            .send(ColleagueSignal::Terminal(
+                                "remote_device_revoked".to_string(),
+                            ))
+                            .await;
+                        return;
+                    }
+                    vibex_remote_client::RemoteConnectionState::Incompatible => {
+                        let _ = tx
+                            .send(ColleagueSignal::Terminal(
+                                "remote_protocol_incompatible".to_string(),
+                            ))
+                            .await;
+                        return;
+                    }
+                    vibex_remote_client::RemoteConnectionState::Online
+                    | vibex_remote_client::RemoteConnectionState::Degraded
+                    | vibex_remote_client::RemoteConnectionState::Syncing => {}
+                    _ => {
+                        let _ = tx.send(ColleagueSignal::Disconnected).await;
+                        return;
+                    }
+                }
+                if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
+                    last_heartbeat = std::time::Instant::now();
+                    if let Err(err) = monitor_backend
+                        .transport()
+                        .heartbeat_with_timeout(HEARTBEAT_TIMEOUT)
+                        .await
+                    {
+                        let signal = if matches!(
+                            err.code.as_str(),
+                            "remote_device_revoked"
+                                | "relay_session_revoked"
+                                | "remote_protocol_incompatible"
+                        ) {
+                            ColleagueSignal::Terminal(err.code)
+                        } else {
+                            ColleagueSignal::Disconnected
+                        };
+                        let _ = tx.send(signal).await;
+                        return;
+                    }
+                }
+            }
+        }));
+
+        let watch_id = runtime_id.clone();
+        let generation = self.runtime_pool.generation(&runtime_id);
+        let task = cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let _guard = monitor_guard;
+                let Some(signal) = rx.recv().await else {
+                    return;
+                };
+                let _ = entity.update(cx, |this, cx| {
+                    if this.runtime_pool.generation(&watch_id) != generation {
+                        return;
+                    }
+                    let paused = this
+                        .runtime_pool
+                        .state(&watch_id)
+                        .is_some_and(RuntimeConnectionState::is_paused);
+                    if paused {
+                        return;
+                    }
+                    match signal {
+                        ColleagueSignal::Terminal(code) => {
+                            let kind = this.remote_runtime_kind_for(&watch_id);
+                            let retired =
+                                this.runtime_pool.mark_offline(&watch_id, kind, Some(code));
+                            this.disconnect_retired_pooled_client(retired, cx);
+                            this.refresh_peer_catalog(cx);
+                            this.sync_connections_live_status(cx);
+                            cx.notify();
+                        }
+                        ColleagueSignal::Disconnected => {
+                            let auto_connect = this
+                                .runtime_registry
+                                .colleague(&watch_id)
+                                .is_some_and(|rt| rt.auto_connect);
+                            if auto_connect {
+                                this.schedule_pooled_reconnect(watch_id.clone(), None, cx);
+                            } else {
+                                let kind = this.remote_runtime_kind_for(&watch_id);
+                                let retired = this.runtime_pool.mark_offline(&watch_id, kind, None);
+                                this.disconnect_retired_pooled_client(retired, cx);
+                                this.sync_connections_live_status(cx);
+                                cx.notify();
+                            }
+                            this.refresh_peer_catalog(cx);
+                        }
+                    }
+                });
+            },
+        );
+        self.runtime_pool
+            .set_sidebar_pump_task(&runtime_id, Some(task));
     }
 
     fn set_runtime_auto_connect(

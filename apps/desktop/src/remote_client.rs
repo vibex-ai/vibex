@@ -424,6 +424,21 @@ impl PairingEntryKind {
     }
 }
 
+fn sanitize_pairing_device_display_name(raw: Option<&str>) -> String {
+    const MAX_DISPLAY_NAME_CHARS: usize = 128;
+    raw.and_then(|value| {
+        let cleaned: String = value
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(MAX_DISPLAY_NAME_CHARS)
+            .collect();
+        let trimmed = cleaned.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+    .unwrap_or_else(|| "Vibex Desktop".to_string())
+}
+
 /// Pair with another desktop from the offer link it shows under "Connect a
 /// mobile device".
 ///
@@ -439,6 +454,17 @@ impl PairingEntryKind {
 /// candidate at all.
 pub async fn claim_desktop_pairing_offer(
     link: String,
+    allow_insecure_local_dev: bool,
+) -> BackendResult<DesktopRemoteCredential> {
+    claim_desktop_pairing_offer_as(link, None, allow_insecure_local_dev).await
+}
+
+/// Same as [`claim_desktop_pairing_offer`], announcing `device_display_name`
+/// (typically the claiming runtime's configured display name such as `"公司"`
+/// or `"dev-home"`) instead of the generic `"Vibex Desktop"` label.
+pub async fn claim_desktop_pairing_offer_as(
+    link: String,
+    device_display_name: Option<String>,
     allow_insecure_local_dev: bool,
 ) -> BackendResult<DesktopRemoteCredential> {
     use vibex_core::{RelayPeerId, RequestId};
@@ -466,9 +492,10 @@ pub async fn claim_desktop_pairing_offer(
     let relay = DesktopRemoteRelay::from_offer(&offer);
     // One credential per registered runtime, as with a pairing code.
     let identity = ClientDeviceIdentity::generate(vibex_core::DeviceId::new())?;
+    let label = sanitize_pairing_device_display_name(device_display_name.as_deref());
     let request = pairing_claim_request(
         &offer,
-        "Vibex Desktop",
+        &label,
         identity.public_key_base64(),
         RequestId::new().into_string(),
     )?;
@@ -2487,6 +2514,26 @@ mod tests {
         assert!(
             relay_cfg.remote.pinned_tls_certificate_der.is_none(),
             "relay fallback transport must not inherit the direct loopback TLS pin"
+        );
+    }
+
+    #[test]
+    fn sanitize_pairing_device_display_name_trims_bounds_and_falls_back() {
+        assert_eq!(
+            sanitize_pairing_device_display_name(Some("  dev-home\n ")),
+            "dev-home"
+        );
+        assert_eq!(
+            sanitize_pairing_device_display_name(Some("   ")),
+            "Vibex Desktop"
+        );
+        assert_eq!(sanitize_pairing_device_display_name(None), "Vibex Desktop");
+        let long = "a".repeat(200);
+        assert_eq!(
+            sanitize_pairing_device_display_name(Some(&long))
+                .chars()
+                .count(),
+            128
         );
     }
 }
