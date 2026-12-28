@@ -19,8 +19,8 @@ use std::time::Duration;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, Context, Decorations, Entity,
     FocusHandle, Hsla, IntoElement, KeyDownEvent, MouseButton, Render, Role, ScrollHandle,
-    SharedString, Task, WeakEntity, Window, WindowControlArea, div, linear_color_stop,
-    linear_gradient, prelude::*, px, relative,
+    SharedString, Task, Window, WindowControlArea, div, linear_color_stop, linear_gradient,
+    prelude::*, px, relative,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -5860,10 +5860,12 @@ fn folder_display_name(path: &str) -> String {
 // Network Proxy Modal (Step 3)
 // ============================================================================
 
+type ProxyApplyHandler = std::rc::Rc<dyn Fn(NetworkProxyUiState, &mut App) -> bool + 'static>;
+
 /// Compact modal dialog for configuring network proxy settings from Step 3
 /// without leaving onboarding.
 struct OnboardingProxyDialog {
-    workbench: WeakEntity<VibexWorkbench>,
+    on_apply: ProxyApplyHandler,
     mode: NetworkProxyMode,
     url_input: Entity<InputState>,
     bypass_input: Entity<InputState>,
@@ -5871,7 +5873,7 @@ struct OnboardingProxyDialog {
 
 impl OnboardingProxyDialog {
     fn new(
-        workbench: WeakEntity<VibexWorkbench>,
+        on_apply: ProxyApplyHandler,
         initial: &NetworkProxyUiState,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -5893,7 +5895,7 @@ impl OnboardingProxyDialog {
             input
         });
         Self {
-            workbench,
+            on_apply,
             mode: initial.mode,
             url_input,
             bypass_input,
@@ -5904,18 +5906,14 @@ impl OnboardingProxyDialog {
         let mode = self.mode;
         let url = self.url_input.read(cx).value().to_string();
         let bypass = self.bypass_input.read(cx).value().to_string();
-        self.workbench
-            .update(cx, |workbench, cx| {
-                workbench.onboarding_apply_network_proxy(
-                    NetworkProxyUiState {
-                        mode,
-                        proxy_url: (!url.trim().is_empty()).then_some(url.trim().to_string()),
-                        bypass,
-                    },
-                    cx,
-                )
-            })
-            .unwrap_or(false)
+        (self.on_apply)(
+            NetworkProxyUiState {
+                mode,
+                proxy_url: (!url.trim().is_empty()).then_some(url.trim().to_string()),
+                bypass,
+            },
+            cx,
+        )
     }
 
     fn apply_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6045,22 +6043,19 @@ impl Render for OnboardingProxyDialog {
     }
 }
 
-pub(crate) fn open_onboarding_proxy_dialog(
-    workbench: &mut VibexWorkbench,
+fn open_onboarding_proxy_dialog_with_handler(
+    initial: &NetworkProxyUiState,
+    on_apply: ProxyApplyHandler,
     window: &mut Window,
-    cx: &mut Context<VibexWorkbench>,
-) {
-    if window.has_active_dialog(cx) {
-        return;
-    }
-    let current = workbench.ui_state().network_proxy.clone();
-    let weak_wb = cx.weak_entity();
-    let dialog_view = cx.new(|cx| OnboardingProxyDialog::new(weak_wb, &current, window, cx));
+    cx: &mut App,
+) -> Entity<OnboardingProxyDialog> {
+    let dialog_view = cx.new(|cx| OnboardingProxyDialog::new(on_apply, initial, window, cx));
     let dialog_entity = dialog_view.downgrade();
     let title = locale::text("Network proxy", "网络代理", "網路代理");
     let viewport = window.viewport_size();
     let dialog_width = (f32::from(viewport.width) - 48.0).clamp(320.0, 480.0);
 
+    let dialog_for_open = dialog_view.clone();
     window.open_dialog(cx, move |dialog, _, cx| {
         let is_dark = cx.theme().is_dark();
         let popover = theme::semantic_color("popover", is_dark);
@@ -6069,7 +6064,7 @@ pub(crate) fn open_onboarding_proxy_dialog(
             .update(cx, |view, cx| view.render_footer(cx))
             .unwrap_or_else(|_| div().into_any_element());
         let dialog_for_ok = dialog_entity.clone();
-        let content_view = dialog_view.clone();
+        let content_view = dialog_for_open.clone();
 
         dialog
             .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
@@ -6090,6 +6085,27 @@ pub(crate) fn open_onboarding_proxy_dialog(
                     .unwrap_or(false)
             })
     });
+    dialog_view
+}
+
+pub(crate) fn open_onboarding_proxy_dialog(
+    workbench: &mut VibexWorkbench,
+    window: &mut Window,
+    cx: &mut Context<VibexWorkbench>,
+) {
+    if window.has_active_dialog(cx) {
+        return;
+    }
+    let current = workbench.ui_state().network_proxy.clone();
+    let weak_wb = cx.weak_entity();
+    let on_apply: ProxyApplyHandler = std::rc::Rc::new(move |next, cx| {
+        weak_wb
+            .update(cx, |workbench, cx| {
+                workbench.onboarding_apply_network_proxy(next, cx)
+            })
+            .unwrap_or(false)
+    });
+    open_onboarding_proxy_dialog_with_handler(&current, on_apply, window, cx);
 }
 
 #[cfg(test)]
@@ -6534,5 +6550,123 @@ mod tests {
                 );
             }
         }
+    }
+
+    struct EmptyDialogHost;
+
+    impl Render for EmptyDialogHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn proxy_dialog_enter_in_url_input_applies_and_closes(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| EmptyDialogHost);
+            gpui_component::Root::new(host, window, cx)
+        });
+        let applied: std::rc::Rc<std::cell::RefCell<Vec<NetworkProxyUiState>>> =
+            std::rc::Rc::default();
+        let applied_cb = applied.clone();
+        let initial = NetworkProxyUiState {
+            mode: NetworkProxyMode::Custom,
+            proxy_url: None,
+            bypass: String::new(),
+        };
+        let dialog = cx.update(|window, cx| {
+            open_onboarding_proxy_dialog_with_handler(
+                &initial,
+                std::rc::Rc::new(move |next, _| {
+                    applied_cb.borrow_mut().push(next);
+                    true
+                }),
+                window,
+                cx,
+            )
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| {
+            let url_input = dialog.read(cx).url_input.clone();
+            url_input.update(cx, |input, cx| {
+                input.focus(window, cx);
+            });
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.simulate_input("http://127.0.0.1:7890");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        let recorded = applied.borrow();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].mode, NetworkProxyMode::Custom);
+        assert_eq!(
+            recorded[0].proxy_url.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        cx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "Enter with accepted proxy settings must close the dialog"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn proxy_dialog_enter_stays_open_when_apply_rejects_invalid_proxy(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| EmptyDialogHost);
+            gpui_component::Root::new(host, window, cx)
+        });
+        let applied: std::rc::Rc<std::cell::RefCell<Vec<NetworkProxyUiState>>> =
+            std::rc::Rc::default();
+        let applied_cb = applied.clone();
+        let initial = NetworkProxyUiState {
+            mode: NetworkProxyMode::Custom,
+            proxy_url: None,
+            bypass: String::new(),
+        };
+        let dialog = cx.update(|window, cx| {
+            open_onboarding_proxy_dialog_with_handler(
+                &initial,
+                std::rc::Rc::new(move |next, _| {
+                    applied_cb.borrow_mut().push(next);
+                    false
+                }),
+                window,
+                cx,
+            )
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| {
+            let url_input = dialog.read(cx).url_input.clone();
+            url_input.update(cx, |input, cx| {
+                input.focus(window, cx);
+            });
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.simulate_input("not-a-valid-url");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert_eq!(applied.borrow().len(), 1);
+        cx.update(|window, cx| {
+            assert!(
+                window.has_active_dialog(cx),
+                "Enter with rejected proxy settings must keep the dialog open"
+            );
+        });
     }
 }

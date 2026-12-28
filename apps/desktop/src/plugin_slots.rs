@@ -3763,15 +3763,6 @@ impl VibexWorkbench {
                     ));
                     return;
                 };
-                let secret_input = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder(locale::text(
-                            "Enter secret value",
-                            "输入密钥值",
-                            "輸入金鑰值",
-                        ))
-                        .masked(true)
-                });
                 let gate = Arc::new(SecretResponder(Mutex::new(Some(responder))));
                 let gate_cancel = gate.clone();
                 let gate_save = gate.clone();
@@ -3789,96 +3780,59 @@ impl VibexWorkbench {
                     .to_owned()
                 });
                 let key_label = format!("{setting_title} ({setting_key})");
-                window.open_dialog(cx, move |dialog, _, _| {
-                    let gate_cancel = gate_cancel.clone();
-                    let gate_save = gate_save.clone();
-                    let input_for_view = secret_input.clone();
-                    let input_for_save = secret_input.clone();
+                let on_submit: PluginSecretSubmitHandler = std::rc::Rc::new(move |value, cx| {
+                    let gate_task = gate_save.clone();
                     let backend = backend.clone();
-                    let tokio_handle = tokio_handle.clone();
                     let plugin_id = plugin_id.clone();
                     let setting_key = setting_key.clone();
                     let wb_weak = wb_weak.clone();
-                    dialog
-                        .title(dialog_title.clone())
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .child(div().text_sm().child(body_note.clone()))
-                                .child(div().text_xs().font_medium().child(key_label.clone()))
-                                .child(Input::new(&input_for_view).mask_toggle()),
-                        )
-                        .footer(
-                            DialogFooter::new()
-                                .child(
-                                    DialogClose::new().child(
-                                        Button::new("plugin-secret-cancel")
-                                            .outline()
-                                            .label(locale::text("Cancel", "取消", "取消")),
-                                    ),
-                                )
-                                .child(
-                                    DialogAction::new().child(
-                                        Button::new("plugin-secret-save").primary().label(
-                                            locale::text("Save secret", "保存密钥", "儲存金鑰"),
-                                        ),
-                                    ),
-                                ),
-                        )
-                        .on_ok(move |_, _, cx| {
-                            let value = input_for_save.read(cx).value().to_string();
-                            if value.trim().is_empty() {
-                                return false;
-                            }
-                            let gate_task = gate_save.clone();
-                            let backend = backend.clone();
-                            let plugin_id = plugin_id.clone();
-                            let setting_key = setting_key.clone();
-                            let wb_weak = wb_weak.clone();
-                            let handle = tokio_handle.clone();
-                            cx.spawn(async move |cx| {
-                                let res = handle
-                                    .spawn(async move {
-                                        backend
-                                            .plugin()
-                                            .set_plugin_secret(MutationRequest::new(
-                                                PluginSecretSetRequest {
-                                                    plugin_id: plugin_id.clone(),
-                                                    setting_key,
-                                                    plaintext_value: Some(value),
-                                                },
-                                            ))
-                                            .await
-                                            .map(|_| plugin_id)
-                                    })
-                                    .await;
-                                match res {
-                                    Ok(Ok(pid)) => {
-                                        gate_task.send(Ok(true));
-                                        let _ = wb_weak.update(cx, |this, cx| {
-                                            this.plugin_slots
-                                                .notify_plugin_settings_changed(pid.as_str(), cx);
-                                        });
-                                    }
-                                    Ok(Err(err)) => {
-                                        gate_task
-                                            .send(Err(format!("{}: {}", err.code, err.message)));
-                                    }
-                                    Err(err) => {
-                                        gate_task.send(Err(format!(
-                                            "storage/secret_task_failed: {err}"
-                                        )));
-                                    }
-                                }
+                    let handle = tokio_handle.clone();
+                    cx.spawn(async move |cx| {
+                        let res = handle
+                            .spawn(async move {
+                                backend
+                                    .plugin()
+                                    .set_plugin_secret(MutationRequest::new(
+                                        PluginSecretSetRequest {
+                                            plugin_id: plugin_id.clone(),
+                                            setting_key,
+                                            plaintext_value: Some(value),
+                                        },
+                                    ))
+                                    .await
+                                    .map(|_| plugin_id)
                             })
-                            .detach();
-                            true
-                        })
-                        .on_cancel(move |_, _, _| {
-                            gate_cancel.send(Ok(false));
-                            true
-                        })
+                            .await;
+                        match res {
+                            Ok(Ok(pid)) => {
+                                gate_task.send(Ok(true));
+                                let _ = wb_weak.update(cx, |this, cx| {
+                                    this.plugin_slots
+                                        .notify_plugin_settings_changed(pid.as_str(), cx);
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                gate_task.send(Err(format!("{}: {}", err.code, err.message)));
+                            }
+                            Err(err) => {
+                                gate_task.send(Err(format!("storage/secret_task_failed: {err}")));
+                            }
+                        }
+                    })
+                    .detach();
                 });
+                let on_cancel: PluginSecretCancelHandler = std::rc::Rc::new(move |_| {
+                    gate_cancel.send(Ok(false));
+                });
+                open_plugin_secret_dialog(
+                    dialog_title,
+                    body_note,
+                    key_label,
+                    on_submit,
+                    on_cancel,
+                    window,
+                    cx,
+                );
             }
             PluginUiHostAction::SetStatusBadge { plugin_id, text } => {
                 match text {
@@ -4687,6 +4641,75 @@ fn rasterize_svg_plugin_icon(bytes: &[u8], max_edge: u32) -> Option<Arc<RenderIm
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])))
 }
 
+type PluginSecretSubmitHandler = std::rc::Rc<dyn Fn(String, &mut App) + 'static>;
+type PluginSecretCancelHandler = std::rc::Rc<dyn Fn(&mut App) + 'static>;
+
+fn open_plugin_secret_dialog(
+    dialog_title: String,
+    body_note: String,
+    key_label: String,
+    on_submit: PluginSecretSubmitHandler,
+    on_cancel: PluginSecretCancelHandler,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<InputState> {
+    let secret_input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(locale::text(
+                "Enter secret value",
+                "输入密钥值",
+                "輸入金鑰值",
+            ))
+            .masked(true)
+    });
+    let input_for_dialog = secret_input.clone();
+    window.open_dialog(cx, move |dialog, _, _| {
+        let on_submit = on_submit.clone();
+        let on_cancel = on_cancel.clone();
+        let input_for_view = input_for_dialog.clone();
+        let input_for_save = input_for_dialog.clone();
+        dialog
+            .title(dialog_title.clone())
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_sm().child(body_note.clone()))
+                    .child(div().text_xs().font_medium().child(key_label.clone()))
+                    .child(Input::new(&input_for_view).mask_toggle()),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        DialogClose::new().child(
+                            Button::new("plugin-secret-cancel")
+                                .outline()
+                                .label(locale::text("Cancel", "取消", "取消")),
+                        ),
+                    )
+                    .child(
+                        DialogAction::new().child(
+                            Button::new("plugin-secret-save")
+                                .primary()
+                                .label(locale::text("Save secret", "保存密钥", "儲存金鑰")),
+                        ),
+                    ),
+            )
+            .on_ok(move |_, _, cx| {
+                let value = input_for_save.read(cx).value().to_string();
+                if value.trim().is_empty() {
+                    return false;
+                }
+                (on_submit)(value, cx);
+                true
+            })
+            .on_cancel(move |_, _, cx| {
+                (on_cancel)(cx);
+                true
+            })
+    });
+    secret_input
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4969,5 +4992,126 @@ mod tests {
             !close_slot.contains("begin_right_rail_close(true)"),
             "closing a RightRail slot must not schedule disposal"
         );
+    }
+
+    struct EmptyDialogHost;
+
+    impl Render for EmptyDialogHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn plugin_secret_dialog_enter_submits_non_empty_secret_and_closes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| EmptyDialogHost);
+            gpui_component::Root::new(host, window, cx)
+        });
+        let submitted: std::rc::Rc<std::cell::RefCell<Vec<String>>> = std::rc::Rc::default();
+        let cancelled = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let submitted_cb = submitted.clone();
+        let cancelled_cb = cancelled.clone();
+        let secret_input = cx.update(|window, cx| {
+            open_plugin_secret_dialog(
+                "Set plugin secret · Demo".to_string(),
+                "Stored securely.".to_string(),
+                "API Key (api_key)".to_string(),
+                std::rc::Rc::new(move |value, _| {
+                    submitted_cb.borrow_mut().push(value);
+                }),
+                std::rc::Rc::new(move |_| {
+                    cancelled_cb.set(cancelled_cb.get() + 1);
+                }),
+                window,
+                cx,
+            )
+        });
+        cx.update(|window, cx| {
+            secret_input.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.simulate_input("sk-secret-123");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert_eq!(*submitted.borrow(), vec!["sk-secret-123".to_string()]);
+        assert_eq!(cancelled.get(), 0);
+        cx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "Enter with a non-empty secret must submit and close the dialog"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn plugin_secret_dialog_enter_with_empty_secret_keeps_dialog_open_and_escape_cancels(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| EmptyDialogHost);
+            gpui_component::Root::new(host, window, cx)
+        });
+        let submitted: std::rc::Rc<std::cell::RefCell<Vec<String>>> = std::rc::Rc::default();
+        let cancelled = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let submitted_cb = submitted.clone();
+        let cancelled_cb = cancelled.clone();
+        let secret_input = cx.update(|window, cx| {
+            open_plugin_secret_dialog(
+                "Set plugin secret · Demo".to_string(),
+                "Stored securely.".to_string(),
+                "API Key (api_key)".to_string(),
+                std::rc::Rc::new(move |value, _| {
+                    submitted_cb.borrow_mut().push(value);
+                }),
+                std::rc::Rc::new(move |_| {
+                    cancelled_cb.set(cancelled_cb.get() + 1);
+                }),
+                window,
+                cx,
+            )
+        });
+        cx.update(|window, cx| {
+            secret_input.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.simulate_input("   ");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert!(submitted.borrow().is_empty());
+        assert_eq!(cancelled.get(), 0);
+        cx.update(|window, cx| {
+            assert!(
+                window.has_active_dialog(cx),
+                "Enter with whitespace-only secret must keep the dialog open"
+            );
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert_eq!(cancelled.get(), 1);
+        cx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "Escape must cancel and close the plugin secret dialog"
+            );
+        });
     }
 }

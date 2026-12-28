@@ -150,8 +150,13 @@ pub(super) fn localized_clear_all_stashes_label(count: usize) -> String {
     }
 }
 
+type StashPushHandler =
+    std::rc::Rc<dyn Fn(Option<String>, bool, bool, &mut Window, &mut App) + 'static>;
+type StashBranchHandler =
+    std::rc::Rc<dyn Fn(GitStashEntry, String, &mut Window, &mut App) + 'static>;
+
 struct StashPushDialogBody {
-    workbench: WeakEntity<CodeWorkbench>,
+    on_submit: StashPushHandler,
     message_input: Entity<InputState>,
     selected_count: usize,
     total_count: usize,
@@ -164,7 +169,7 @@ struct StashPushDialogBody {
 
 impl StashPushDialogBody {
     fn new(
-        workbench: WeakEntity<CodeWorkbench>,
+        on_submit: StashPushHandler,
         selected_count: usize,
         total_count: usize,
         has_untracked_selected: bool,
@@ -190,7 +195,7 @@ impl StashPushDialogBody {
             focus_input.update(cx, |input, cx| input.focus(window, cx));
         });
         Self {
-            workbench,
+            on_submit,
             message_input,
             selected_count,
             total_count,
@@ -207,9 +212,7 @@ impl StashPushDialogBody {
         let message = (!raw.trim().is_empty()).then(|| raw.trim().to_string());
         let selected_only = self.scope_selected_only;
         let include_untracked = self.include_untracked;
-        let _ = self.workbench.update(cx, |workbench, cx| {
-            workbench.push_stash(message, selected_only, include_untracked, window, cx);
-        });
+        (self.on_submit)(message, selected_only, include_untracked, window, cx);
     }
 }
 
@@ -345,18 +348,18 @@ impl Render for StashPushDialogBody {
     }
 }
 
-pub(super) fn open_stash_push_dialog(
-    workbench: WeakEntity<CodeWorkbench>,
+fn open_stash_push_dialog_with_handler(
     selected_count: usize,
     total_count: usize,
     has_untracked_selected: bool,
     has_untracked_any: bool,
+    on_submit: StashPushHandler,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> Entity<StashPushDialogBody> {
     let body = cx.new(|cx| {
         StashPushDialogBody::new(
-            workbench,
+            on_submit,
             selected_count,
             total_count,
             has_untracked_selected,
@@ -365,12 +368,13 @@ pub(super) fn open_stash_push_dialog(
             cx,
         )
     });
+    let dialog_body = body.clone();
     window.open_dialog(cx, move |dialog, _, _| {
-        let submit_body = body.clone();
+        let submit_body = dialog_body.clone();
         dialog
             .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
             .title(locale::text("Stash changes", "储藏更改", "儲藏變更"))
-            .child(body.clone())
+            .child(dialog_body.clone())
             .footer(
                 DialogFooter::new()
                     .child(
@@ -393,10 +397,38 @@ pub(super) fn open_stash_push_dialog(
                 true
             })
     });
+    body
+}
+
+pub(super) fn open_stash_push_dialog(
+    workbench: WeakEntity<CodeWorkbench>,
+    selected_count: usize,
+    total_count: usize,
+    has_untracked_selected: bool,
+    has_untracked_any: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let on_submit: StashPushHandler = std::rc::Rc::new(
+        move |message, selected_only, include_untracked, window, cx| {
+            let _ = workbench.update(cx, |workbench, cx| {
+                workbench.push_stash(message, selected_only, include_untracked, window, cx);
+            });
+        },
+    );
+    open_stash_push_dialog_with_handler(
+        selected_count,
+        total_count,
+        has_untracked_selected,
+        has_untracked_any,
+        on_submit,
+        window,
+        cx,
+    );
 }
 
 struct StashBranchDialogBody {
-    workbench: WeakEntity<CodeWorkbench>,
+    on_submit: StashBranchHandler,
     entry: GitStashEntry,
     branch_input: Entity<InputState>,
     error: Option<SharedString>,
@@ -405,7 +437,7 @@ struct StashBranchDialogBody {
 
 impl StashBranchDialogBody {
     fn new(
-        workbench: WeakEntity<CodeWorkbench>,
+        on_submit: StashBranchHandler,
         entry: GitStashEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -426,7 +458,7 @@ impl StashBranchDialogBody {
             focus_input.update(cx, |input, cx| input.focus(window, cx));
         });
         Self {
-            workbench,
+            on_submit,
             entry,
             branch_input,
             error: None,
@@ -449,9 +481,7 @@ impl StashBranchDialogBody {
             return false;
         }
         let entry = self.entry.clone();
-        let _ = self.workbench.update(cx, |workbench, cx| {
-            workbench.create_branch_from_stash(entry, name, window, cx);
-        });
+        (self.on_submit)(entry, name, window, cx);
         true
     }
 }
@@ -499,15 +529,16 @@ impl Render for StashBranchDialogBody {
     }
 }
 
-pub(super) fn open_stash_branch_dialog(
-    workbench: WeakEntity<CodeWorkbench>,
+fn open_stash_branch_dialog_with_handler(
     entry: GitStashEntry,
+    on_submit: StashBranchHandler,
     window: &mut Window,
     cx: &mut App,
-) {
-    let body = cx.new(|cx| StashBranchDialogBody::new(workbench, entry, window, cx));
+) -> Entity<StashBranchDialogBody> {
+    let body = cx.new(|cx| StashBranchDialogBody::new(on_submit, entry, window, cx));
+    let dialog_body = body.clone();
     window.open_dialog(cx, move |dialog, _, _| {
-        let submit_body = body.clone();
+        let submit_body = dialog_body.clone();
         dialog
             .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
             .title(locale::text(
@@ -515,7 +546,7 @@ pub(super) fn open_stash_branch_dialog(
                 "基于储藏创建分支",
                 "基於儲藏建立分支",
             ))
-            .child(body.clone())
+            .child(dialog_body.clone())
             .footer(
                 DialogFooter::new()
                     .child(
@@ -537,6 +568,21 @@ pub(super) fn open_stash_branch_dialog(
                 submit_body.update(cx, |this, cx| this.try_submit(window, cx))
             })
     });
+    body
+}
+
+pub(super) fn open_stash_branch_dialog(
+    workbench: WeakEntity<CodeWorkbench>,
+    entry: GitStashEntry,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let on_submit: StashBranchHandler = std::rc::Rc::new(move |entry, name, window, cx| {
+        let _ = workbench.update(cx, |workbench, cx| {
+            workbench.create_branch_from_stash(entry, name, window, cx);
+        });
+    });
+    open_stash_branch_dialog_with_handler(entry, on_submit, window, cx);
 }
 
 pub(super) fn open_stash_drop_dialog(
@@ -1534,6 +1580,7 @@ impl CodeRightRail {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::Focusable as _;
 
     fn sample_entry(
         reference: &str,
@@ -1595,5 +1642,188 @@ mod tests {
 
         let detached = sample_entry("stash@{0}", None, "WIP", None);
         assert_eq!(suggested_branch_name(&detached), "stash/entry-0");
+    }
+
+    struct EmptyDialogHost;
+
+    impl Render for EmptyDialogHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    type StashPushCalls = std::rc::Rc<std::cell::RefCell<Vec<(Option<String>, bool, bool)>>>;
+
+    #[gpui::test]
+    fn stash_push_dialog_enter_submits_once_and_preserves_underlying_dialog(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| EmptyDialogHost);
+            gpui_component::Root::new(host, window, cx)
+        });
+        let calls = StashPushCalls::default();
+        let calls_cb = calls.clone();
+        let body = cx.update(|window, cx| {
+            window.open_dialog(cx, |dialog, _, _| dialog.title("Underlying"));
+            window.draw(cx).clear(cx);
+            open_stash_push_dialog_with_handler(
+                0,
+                3,
+                false,
+                true,
+                std::rc::Rc::new(move |message, selected_only, include_untracked, _, _| {
+                    calls_cb
+                        .borrow_mut()
+                        .push((message, selected_only, include_untracked));
+                }),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let focus = body.read(cx).message_input.focus_handle(cx);
+            assert!(focus.is_focused(window), "message input should auto-focus");
+        });
+
+        cx.simulate_input("WIP: auth");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert_eq!(
+            *calls.borrow(),
+            vec![(Some("WIP: auth".to_string()), false, true)],
+            "Enter must submit stash push exactly once"
+        );
+        cx.update(|window, cx| {
+            assert!(
+                window.has_active_dialog(cx),
+                "Enter must close only the stash push dialog and preserve the underlying dialog"
+            );
+            window.close_dialog(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn stash_branch_dialog_enter_submits_once_and_preserves_underlying_dialog(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| EmptyDialogHost);
+            gpui_component::Root::new(host, window, cx)
+        });
+        let calls: std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>> = std::rc::Rc::default();
+        let calls_cb = calls.clone();
+        let entry = sample_entry("stash@{3}", None, "WIP", Some("feat/my branch"));
+        let body = cx.update(|window, cx| {
+            window.open_dialog(cx, |dialog, _, _| dialog.title("Underlying"));
+            window.draw(cx).clear(cx);
+            open_stash_branch_dialog_with_handler(
+                entry,
+                std::rc::Rc::new(move |entry, name, _, _| {
+                    calls_cb.borrow_mut().push((entry.reference, name));
+                }),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let focus = body.read(cx).branch_input.focus_handle(cx);
+            assert!(focus.is_focused(window), "branch input should auto-focus");
+        });
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert_eq!(
+            *calls.borrow(),
+            vec![(
+                "stash@{3}".to_string(),
+                "stash/feat-my-branch-3".to_string()
+            )],
+            "Enter must submit stash branch creation exactly once"
+        );
+        cx.update(|window, cx| {
+            assert!(
+                window.has_active_dialog(cx),
+                "Enter must close only the stash branch dialog and preserve the underlying dialog"
+            );
+            window.close_dialog(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn stash_branch_dialog_enter_with_empty_name_keeps_dialog_open_and_sets_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| EmptyDialogHost);
+            gpui_component::Root::new(host, window, cx)
+        });
+        let calls: std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>> = std::rc::Rc::default();
+        let calls_cb = calls.clone();
+        let entry = sample_entry("stash@{0}", None, "WIP", None);
+        let body = cx.update(|window, cx| {
+            open_stash_branch_dialog_with_handler(
+                entry,
+                std::rc::Rc::new(move |entry, name, _, _| {
+                    calls_cb.borrow_mut().push((entry.reference, name));
+                }),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let branch_input = body.read(cx).branch_input.clone();
+            branch_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus(window, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert!(calls.borrow().is_empty());
+        cx.update(|window, cx| {
+            assert!(
+                body.read(cx).error.is_some(),
+                "empty branch name must surface validation error"
+            );
+            assert!(
+                window.has_active_dialog(cx),
+                "Enter with empty branch name must keep the dialog open"
+            );
+        });
     }
 }

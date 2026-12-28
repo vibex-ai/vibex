@@ -85272,83 +85272,8 @@ impl VibexWorkbench {
             return;
         };
 
-        struct AskpassResponder(
-            std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Option<String>>>>,
-        );
-        impl AskpassResponder {
-            fn reply(&self, value: Option<String>) {
-                if let Some(tx) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    let _ = tx.send(value);
-                }
-            }
-        }
-        impl Drop for AskpassResponder {
-            fn drop(&mut self) {
-                self.reply(None);
-            }
-        }
-
-        let prompt_text = request.prompt;
-        let destination_label = request.destination;
-        let responder = Arc::new(AskpassResponder(std::sync::Mutex::new(Some(
-            request.response,
-        ))));
         let _ = window_handle.update(cx, |_, window, cx| {
-            let secret_input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(locale::text(
-                        "Enter passphrase, password, or verification code",
-                        "输入私钥密码、登录密码或二步验证码",
-                        "輸入私鑰密碼、登入密碼或二步驗證碼",
-                    ))
-                    .masked(true)
-            });
-            let resp_for_submit = responder.clone();
-            let resp_for_cancel = responder.clone();
-            let title = format!(
-                "{} · {destination_label}",
-                locale::text("SSH Authentication", "SSH 身份验证", "SSH 身分驗證")
-            );
-            window.open_dialog(cx, move |dialog, _, _| {
-                let resp_cancel = resp_for_cancel.clone();
-                let resp_submit = resp_for_submit.clone();
-                let input_view = secret_input.clone();
-                let input_read = secret_input.clone();
-                dialog
-                    .title(title.clone())
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(div().text_sm().child(prompt_text.clone()))
-                            .child(Input::new(&input_view).mask_toggle()),
-                    )
-                    .footer(
-                        DialogFooter::new()
-                            .child(
-                                DialogClose::new().child(
-                                    Button::new("ssh-askpass-cancel")
-                                        .outline()
-                                        .label(locale::text("Cancel", "取消", "取消")),
-                                ),
-                            )
-                            .child(
-                                DialogAction::new().child(
-                                    Button::new("ssh-askpass-submit")
-                                        .primary()
-                                        .label(locale::text("Continue", "继续", "繼續")),
-                                ),
-                            ),
-                    )
-                    .on_ok(move |_, _, cx| {
-                        let value = input_read.read(cx).value().to_string();
-                        resp_submit.reply(Some(value));
-                        true
-                    })
-                    .on_cancel(move |_, _, _| {
-                        resp_cancel.reply(None);
-                        true
-                    })
-            });
+            open_ssh_askpass_dialog_in_window(request, window, cx);
         });
     }
 
@@ -130933,6 +130858,89 @@ fn observe_computer_panel_close(owner: WeakEntity<VibexWorkbench>, cx: &mut App)
             });
         });
     })
+}
+
+fn open_ssh_askpass_dialog_in_window(
+    request: crate::ssh_connection::command::SshAskpassRequest,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<InputState> {
+    struct AskpassResponder(std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Option<String>>>>);
+    impl AskpassResponder {
+        fn reply(&self, value: Option<String>) {
+            if let Some(tx) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = tx.send(value);
+            }
+        }
+    }
+    impl Drop for AskpassResponder {
+        fn drop(&mut self) {
+            self.reply(None);
+        }
+    }
+
+    let prompt_text = request.prompt;
+    let destination_label = request.destination;
+    let responder = Arc::new(AskpassResponder(std::sync::Mutex::new(Some(
+        request.response,
+    ))));
+    let secret_input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(locale::text(
+                "Enter passphrase, password, or verification code",
+                "输入私钥密码、登录密码或二步验证码",
+                "輸入私鑰密碼、登入密碼或二步驗證碼",
+            ))
+            .masked(true)
+    });
+    let resp_for_submit = responder.clone();
+    let resp_for_cancel = responder.clone();
+    let input_for_dialog = secret_input.clone();
+    let title = format!(
+        "{} · {destination_label}",
+        locale::text("SSH Authentication", "SSH 身份验证", "SSH 身分驗證")
+    );
+    window.open_dialog(cx, move |dialog, _, _| {
+        let resp_cancel = resp_for_cancel.clone();
+        let resp_submit = resp_for_submit.clone();
+        let input_view = input_for_dialog.clone();
+        let input_read = input_for_dialog.clone();
+        dialog
+            .title(title.clone())
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_sm().child(prompt_text.clone()))
+                    .child(Input::new(&input_view).mask_toggle()),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        DialogClose::new().child(
+                            Button::new("ssh-askpass-cancel")
+                                .outline()
+                                .label(locale::text("Cancel", "取消", "取消")),
+                        ),
+                    )
+                    .child(
+                        DialogAction::new().child(
+                            Button::new("ssh-askpass-submit")
+                                .primary()
+                                .label(locale::text("Continue", "继续", "繼續")),
+                        ),
+                    ),
+            )
+            .on_ok(move |_, _, cx| {
+                let value = input_read.read(cx).value().to_string();
+                resp_submit.reply(Some(value));
+                true
+            })
+            .on_cancel(move |_, _, _| {
+                resp_cancel.reply(None);
+                true
+            })
+    });
+    secret_input
 }
 
 fn localize_network_proxy_error(error: &str) -> String {
@@ -202532,5 +202540,99 @@ mod route_picker_tests {
             top_nav.contains("this.open_new_session_on_runtime(target_rt, window, cx);"),
             "sidebar New Session button must target the selected instance tab in Tabs view"
         );
+    }
+
+    struct AskpassTestHost;
+
+    impl Render for AskpassTestHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn ssh_askpass_dialog_enter_replies_once_and_preserves_underlying_dialog(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| AskpassTestHost);
+            gpui_component::Root::new(host, window, cx)
+        });
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let request = crate::ssh_connection::command::SshAskpassRequest {
+            prompt: "Password:".to_string(),
+            destination: "dev@host".to_string(),
+            response: tx,
+        };
+        let secret_input = cx.update(|window, cx| {
+            window.open_dialog(cx, |dialog, _, _| dialog.title("Underlying"));
+            window.draw(cx).clear(cx);
+            open_ssh_askpass_dialog_in_window(request, window, cx)
+        });
+        cx.update(|window, cx| {
+            secret_input.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.simulate_input("hunter2");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert_eq!(rx.try_recv(), Ok(Some("hunter2".to_string())));
+        cx.update(|window, cx| {
+            assert!(
+                window.has_active_dialog(cx),
+                "Enter must close only the askpass dialog and preserve the underlying dialog"
+            );
+            window.close_dialog(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "closing the sentinel dialog must leave no dialogs open"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn ssh_askpass_dialog_escape_replies_none_and_closes(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| AskpassTestHost);
+            gpui_component::Root::new(host, window, cx)
+        });
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let request = crate::ssh_connection::command::SshAskpassRequest {
+            prompt: "Password:".to_string(),
+            destination: "dev@host".to_string(),
+            response: tx,
+        };
+        let secret_input =
+            cx.update(|window, cx| open_ssh_askpass_dialog_in_window(request, window, cx));
+        cx.update(|window, cx| {
+            secret_input.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert_eq!(rx.try_recv(), Ok(None));
+        cx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "Escape must close the askpass dialog"
+            );
+        });
     }
 }
