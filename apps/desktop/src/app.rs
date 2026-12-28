@@ -88096,6 +88096,12 @@ impl VibexWorkbench {
             0
         };
         let tooltip = agent_updates::update_trigger_tooltip(version, app_visible, agent_actionable);
+        // Blue marks a waiting Vibex desktop upgrade; green marks agent-only updates.
+        let entry_color = if app_visible {
+            cx.theme().info
+        } else {
+            cx.theme().success
+        };
         let mut trigger = Button::new("open-update")
             .small()
             .ghost()
@@ -88116,27 +88122,22 @@ impl VibexWorkbench {
                     .child(
                         Icon::new(IconName::ArrowDown)
                             .size(px(16.0))
-                            .text_color(cx.theme().success),
+                            .text_color(entry_color),
                     )
                     .child(
                         div()
                             .text_xs()
                             .font_semibold()
-                            .text_color(cx.theme().success)
+                            .text_color(entry_color)
                             .child(count_label),
                     ),
             );
         } else {
-            trigger = trigger
-                .size(px(32.0))
-                .px_0()
-                // Green marks the entry as "an update is waiting", which is the only
-                // state this trigger is rendered in.
-                .child(
-                    Icon::new(IconName::ArrowDown)
-                        .size(px(18.0))
-                        .text_color(cx.theme().success),
-                );
+            trigger = trigger.size(px(32.0)).px_0().child(
+                Icon::new(IconName::ArrowDown)
+                    .size(px(18.0))
+                    .text_color(entry_color),
+            );
         }
         let trigger = trigger
             .on_click(cx.listener(|this, _, _, cx| {
