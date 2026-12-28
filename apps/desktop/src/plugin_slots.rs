@@ -368,6 +368,31 @@ fn read_validated_local_plugin_manifest(directory: &Path) -> Option<PluginManife
     Some(manifest)
 }
 
+/// Computes the desired `"visibility"` boolean for each mounted slot of a
+/// plugin. Actively shown slots are always visible. When none of a plugin's
+/// mounted slots is actively shown but the plugin currently displays a live
+/// status bar badge, one kept-alive mount (preferring `RightRail`) stays
+/// visible so background timers/tickers continue updating the composer footer.
+fn resolve_plugin_mount_visibility(
+    slots: &[(PluginSlotKey, PluginSlotKind, bool)],
+    has_active_status_badge: bool,
+) -> Vec<(PluginSlotKey, bool)> {
+    let any_active = slots.iter().any(|(_, _, active)| *active);
+    let badge_keeper = if !any_active && has_active_status_badge {
+        slots
+            .iter()
+            .find(|(_, kind, _)| *kind == PluginSlotKind::RightRail)
+            .or_else(|| slots.first())
+            .map(|(key, _, _)| key)
+    } else {
+        None
+    };
+    slots
+        .iter()
+        .map(|(key, _, active)| (key.clone(), *active || badge_keeper == Some(key)))
+        .collect()
+}
+
 impl PluginSlotManager {
     pub fn new(
         home_dir: Option<PathBuf>,
@@ -1120,6 +1145,61 @@ impl PluginSlotManager {
         )
     }
 
+    /// Returns whether `key` is currently shown in any primary plugin slot.
+    pub fn is_slot_actively_shown(&self, key: &PluginSlotKey) -> bool {
+        self.active_right_rail.as_ref() == Some(key)
+            || self.closing_right_rail.as_ref() == Some(key)
+            || self.active_workbench_tab.as_ref() == Some(key)
+            || self.active_bot_stage.as_ref() == Some(key)
+            || self.active_bot_inspector.as_ref() == Some(key)
+            || self.active_settings_page.as_ref() == Some(key)
+    }
+
+    /// Returns whether `plugin_id` currently owns a non-empty status bar badge
+    /// rendered in the composer footer.
+    pub fn has_active_status_badge(&self, plugin_id: &PluginId) -> bool {
+        self.status_badges
+            .get(plugin_id.as_str())
+            .is_some_and(|badge| !badge.trim().is_empty())
+    }
+
+    /// Synchronizes `"visibility"` (`"visible"` / `"hidden"`) across all
+    /// mounted views of `plugin_id`.
+    ///
+    /// Actively shown slots are always visible. When a plugin currently owns a
+    /// live status bar badge (`vibex.ui.setStatusBadge`) and none of its
+    /// mounted slots is open, one kept-alive mount (preferring `RightRail`)
+    /// remains `"visible"` so background timers/tickers keep updating the
+    /// composer footer until the badge is cleared.
+    pub fn reconcile_plugin_visibility(&self, plugin_id: &PluginId, cx: &mut App) {
+        let mut plugin_keys: Vec<PluginSlotKey> = self
+            .mounts
+            .keys()
+            .filter(|k| &k.plugin_id == plugin_id)
+            .cloned()
+            .collect();
+        if plugin_keys.is_empty() {
+            return;
+        }
+        plugin_keys.sort_by(|a, b| a.view_id.cmp(&b.view_id));
+
+        let slots: Vec<(PluginSlotKey, PluginSlotKind, bool)> = plugin_keys
+            .into_iter()
+            .filter_map(|key| {
+                let kind = self.mounts.get(&key)?.read(cx).slot;
+                let active = self.is_slot_actively_shown(&key);
+                Some((key, kind, active))
+            })
+            .collect();
+        let resolved =
+            resolve_plugin_mount_visibility(&slots, self.has_active_status_badge(plugin_id));
+        for (key, should_be_visible) in resolved {
+            if let Some(mount) = self.mounts.get(&key) {
+                mount.update(cx, |m, cx| m.set_visible(should_be_visible, cx));
+            }
+        }
+    }
+
     /// Moves the active right-rail plugin into a transient closing state so the
     /// docked slide-out collapse animation keeps painting the plugin's own
     /// surface instead of flashing native Files/Git panels while closing.
@@ -1131,29 +1211,27 @@ impl PluginSlotManager {
     }
 
     /// Finalizes a pending right-rail plugin collapse once the docked slide-out
-    /// animation completes (either pausing visibility or disposing the mount).
+    /// animation completes (either reconciling visibility or disposing the
+    /// mount).
     pub fn finish_right_rail_close(&mut self, cx: &mut App) {
         let dispose = self.closing_dispose_right_rail;
         self.closing_dispose_right_rail = false;
         if let Some(key) = self.closing_right_rail.take() {
             if dispose {
                 self.dispose_slot_mount(&key, cx);
-            } else if let Some(mount) = self.mounts.get(&key) {
-                mount.update(cx, |m, cx| m.set_visible(false, cx));
+            } else {
+                self.reconcile_plugin_visibility(&key.plugin_id, cx);
             }
         }
     }
 
-    /// Pauses visibility (`visibility: "hidden"`) on the currently active
-    /// right-rail plugin mount without destroying its state, and clears any
-    /// closing transition immediately (used when switching directly to another
-    /// native right-rail panel).
+    /// Deactivates the currently active right-rail plugin mount without
+    /// destroying its state, and clears any closing transition immediately
+    /// (used when switching directly to another native right-rail panel).
     pub fn deactivate_right_rail(&mut self, cx: &mut App) {
         self.finish_right_rail_close(cx);
-        if let Some(key) = self.active_right_rail.take()
-            && let Some(mount) = self.mounts.get(&key)
-        {
-            mount.update(cx, |m, cx| m.set_visible(false, cx));
+        if let Some(key) = self.active_right_rail.take() {
+            self.reconcile_plugin_visibility(&key.plugin_id, cx);
         }
     }
 
@@ -1201,6 +1279,7 @@ impl PluginSlotManager {
             self.host
                 .tool_bridge
                 .register_live_channel(&key.plugin_id, replacement.read(cx).host_channel());
+            self.reconcile_plugin_visibility(&key.plugin_id, cx);
         } else {
             self.host
                 .tool_bridge
@@ -1943,10 +2022,11 @@ impl PluginSlotManager {
                                             let _ = back_wb.update(cx, |this, cx| {
                                                 if let Some(active) =
                                                     this.plugin_slots.active_settings_page.take()
-                                                    && let Some(m) =
-                                                        this.plugin_slots.mounts.get(&active)
                                                 {
-                                                    m.update(cx, |m, cx| m.set_visible(false, cx));
+                                                    this.plugin_slots.reconcile_plugin_visibility(
+                                                        &active.plugin_id,
+                                                        cx,
+                                                    );
                                                 }
                                                 cx.notify();
                                             });
@@ -2467,14 +2547,20 @@ impl VibexWorkbench {
                     if !self.plugin_slots.open_workbench_tabs.contains(&key) {
                         self.plugin_slots.open_workbench_tabs.push(key.clone());
                     }
-                    if let Some(prev) = &self.plugin_slots.active_workbench_tab
-                        && prev != &key
-                        && let Some(prev_mount) = self.plugin_slots.mounts.get(prev)
+                    let prev = self.plugin_slots.active_workbench_tab.replace(key.clone());
+                    if let Some(prev_key) = prev.as_ref()
+                        && prev_key != &key
                     {
-                        prev_mount.update(cx, |m, cx| m.set_visible(false, cx));
+                        self.plugin_slots
+                            .reconcile_plugin_visibility(&prev_key.plugin_id, cx);
                     }
-                    self.plugin_slots.active_workbench_tab = Some(key);
-                    mount.update(cx, |m, cx| m.set_visible(true, cx));
+                    mount.update(cx, |m, cx| {
+                        if prev.as_ref() != Some(&key) {
+                            m.reveal(cx);
+                        } else {
+                            m.set_visible(true, cx);
+                        }
+                    });
                     self.leave_management_for_plugin_slot(cx);
                     cx.notify();
                 }
@@ -2488,8 +2574,20 @@ impl VibexWorkbench {
                     window,
                     cx,
                 ) {
-                    self.plugin_slots.active_bot_stage = Some(key);
-                    mount.update(cx, |m, cx| m.set_visible(true, cx));
+                    let prev = self.plugin_slots.active_bot_stage.replace(key.clone());
+                    if let Some(prev_key) = prev.as_ref()
+                        && prev_key != &key
+                    {
+                        self.plugin_slots
+                            .reconcile_plugin_visibility(&prev_key.plugin_id, cx);
+                    }
+                    mount.update(cx, |m, cx| {
+                        if prev.as_ref() != Some(&key) {
+                            m.reveal(cx);
+                        } else {
+                            m.set_visible(true, cx);
+                        }
+                    });
                     self.leave_management_for_plugin_slot(cx);
                     cx.notify();
                 }
@@ -2503,8 +2601,20 @@ impl VibexWorkbench {
                     window,
                     cx,
                 ) {
-                    self.plugin_slots.active_bot_inspector = Some(key);
-                    mount.update(cx, |m, cx| m.set_visible(true, cx));
+                    let prev = self.plugin_slots.active_bot_inspector.replace(key.clone());
+                    if let Some(prev_key) = prev.as_ref()
+                        && prev_key != &key
+                    {
+                        self.plugin_slots
+                            .reconcile_plugin_visibility(&prev_key.plugin_id, cx);
+                    }
+                    mount.update(cx, |m, cx| {
+                        if prev.as_ref() != Some(&key) {
+                            m.reveal(cx);
+                        } else {
+                            m.set_visible(true, cx);
+                        }
+                    });
                     self.leave_management_for_plugin_slot(cx);
                     cx.notify();
                 }
@@ -2519,8 +2629,20 @@ impl VibexWorkbench {
                         window,
                         cx,
                     ) {
-                        self.plugin_slots.active_settings_page = Some(key);
-                        mount.update(cx, |m, cx| m.set_visible(true, cx));
+                        let prev = self.plugin_slots.active_settings_page.replace(key.clone());
+                        if let Some(prev_key) = prev.as_ref()
+                            && prev_key != &key
+                        {
+                            self.plugin_slots
+                                .reconcile_plugin_visibility(&prev_key.plugin_id, cx);
+                        }
+                        mount.update(cx, |m, cx| {
+                            if prev.as_ref() != Some(&key) {
+                                m.reveal(cx);
+                            } else {
+                                m.set_visible(true, cx);
+                            }
+                        });
                         cx.notify();
                     }
                 } else {
@@ -2774,14 +2896,22 @@ impl VibexWorkbench {
             self.plugin_slots
                 .ensure_mount(&key, backend, tokio_handle, reduced_motion, window, cx)
         {
-            if let Some(prev) = &self.plugin_slots.active_right_rail
-                && prev != &key
-                && let Some(prev_mount) = self.plugin_slots.mounts.get(prev)
+            let was_open_on_key = self.plugin_slots.active_right_rail.as_ref() == Some(&key)
+                && self.plugin_right_rail_open();
+            let prev = self.plugin_slots.active_right_rail.replace(key.clone());
+            if let Some(prev_key) = prev.as_ref()
+                && prev_key != &key
             {
-                prev_mount.update(cx, |m, cx| m.set_visible(false, cx));
+                self.plugin_slots
+                    .reconcile_plugin_visibility(&prev_key.plugin_id, cx);
             }
-            self.plugin_slots.active_right_rail = Some(key);
-            mount.update(cx, |m, cx| m.set_visible(true, cx));
+            mount.update(cx, |m, cx| {
+                if !was_open_on_key {
+                    m.reveal(cx);
+                } else {
+                    m.set_visible(true, cx);
+                }
+            });
             self.open_right_rail_for_plugin(cx);
             self.leave_management_for_plugin_slot(cx);
             cx.notify();
@@ -2812,9 +2942,19 @@ impl VibexWorkbench {
             if !self.plugin_slots.open_workbench_tabs.contains(&key) {
                 self.plugin_slots.open_workbench_tabs.push(key.clone());
             }
-            self.plugin_slots.active_workbench_tab = Some(key);
+            let prev = self.plugin_slots.active_workbench_tab.replace(key.clone());
+            if let Some(prev_key) = prev.as_ref()
+                && prev_key != &key
+            {
+                self.plugin_slots
+                    .reconcile_plugin_visibility(&prev_key.plugin_id, cx);
+            }
             mount.update(cx, |m, cx| {
-                m.set_visible(true, cx);
+                if prev.as_ref() != Some(&key) {
+                    m.reveal(cx);
+                } else {
+                    m.set_visible(true, cx);
+                }
                 m.push_host_event(
                     "customEditor.fileOpened",
                     json!({
@@ -2834,15 +2974,21 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.touch_plugin_last_used_async(key.plugin_id.clone(), cx);
-        if let Some(prev) = &self.plugin_slots.active_workbench_tab
-            && prev != &key
-            && let Some(prev_mount) = self.plugin_slots.mounts.get(prev)
+        let prev = self.plugin_slots.active_workbench_tab.replace(key.clone());
+        if let Some(prev_key) = prev.as_ref()
+            && prev_key != &key
         {
-            prev_mount.update(cx, |m, cx| m.set_visible(false, cx));
+            self.plugin_slots
+                .reconcile_plugin_visibility(&prev_key.plugin_id, cx);
         }
-        self.plugin_slots.active_workbench_tab = Some(key.clone());
         if let Some(mount) = self.plugin_slots.mounts.get(&key) {
-            mount.update(cx, |m, cx| m.set_visible(true, cx));
+            mount.update(cx, |m, cx| {
+                if prev.as_ref() != Some(&key) {
+                    m.reveal(cx);
+                } else {
+                    m.set_visible(true, cx);
+                }
+            });
         }
         cx.notify();
     }
@@ -2875,8 +3021,9 @@ impl VibexWorkbench {
             if self.plugin_slots.active_right_rail.as_ref() == Some(key) {
                 self.plugin_slots.deactivate_right_rail(cx);
                 self.set_right_rail_panel_visible(false, cx);
-            } else if let Some(mount) = self.plugin_slots.mounts.get(key) {
-                mount.update(cx, |m, cx| m.set_visible(false, cx));
+            } else {
+                self.plugin_slots
+                    .reconcile_plugin_visibility(&key.plugin_id, cx);
             }
             cx.notify();
             return;
@@ -3835,6 +3982,7 @@ impl VibexWorkbench {
                 );
             }
             PluginUiHostAction::SetStatusBadge { plugin_id, text } => {
+                let had_badge = self.plugin_slots.has_active_status_badge(&plugin_id);
                 match text {
                     Some(badge) => {
                         self.plugin_slots
@@ -3844,6 +3992,11 @@ impl VibexWorkbench {
                     None => {
                         self.plugin_slots.status_badges.remove(plugin_id.as_str());
                     }
+                }
+                let has_badge = self.plugin_slots.has_active_status_badge(&plugin_id);
+                if had_badge != has_badge {
+                    self.plugin_slots
+                        .reconcile_plugin_visibility(&plugin_id, cx);
                 }
                 cx.notify();
             }
@@ -4992,6 +5145,89 @@ mod tests {
             !close_slot.contains("begin_right_rail_close(true)"),
             "closing a RightRail slot must not schedule disposal"
         );
+    }
+
+    #[test]
+    fn status_badge_keeper_preserves_visibility_when_panel_collapses() {
+        let pid = PluginId::parse("vibex-ai.focus-pomodoro").unwrap();
+        let rail_key = PluginSlotKey::new(pid.clone(), "focus-studio");
+        let tab_key = PluginSlotKey::new(pid.clone(), "focus-tab");
+
+        // Collapsed right-rail mount with an active status badge stays visible
+        // so JS timers (e.g. countdown badges) keep ticking after panel close.
+        assert_eq!(
+            resolve_plugin_mount_visibility(
+                &[(rail_key.clone(), PluginSlotKind::RightRail, false)],
+                true,
+            ),
+            vec![(rail_key.clone(), true)]
+        );
+
+        // Once the badge is cleared, the collapsed mount pauses to hidden.
+        assert_eq!(
+            resolve_plugin_mount_visibility(
+                &[(rail_key.clone(), PluginSlotKind::RightRail, false)],
+                false,
+            ),
+            vec![(rail_key.clone(), false)]
+        );
+
+        // When another slot of the same plugin is actively shown, inactive
+        // sibling mounts can pause even while a status badge is active.
+        assert_eq!(
+            resolve_plugin_mount_visibility(
+                &[
+                    (rail_key.clone(), PluginSlotKind::RightRail, false),
+                    (tab_key.clone(), PluginSlotKind::WorkbenchTab, true),
+                ],
+                true,
+            ),
+            vec![(rail_key.clone(), false), (tab_key.clone(), true)]
+        );
+
+        // When all mounts are inactive and a badge is active, prefer RightRail
+        // as the single background keeper so timers are not duplicated.
+        assert_eq!(
+            resolve_plugin_mount_visibility(
+                &[
+                    (tab_key.clone(), PluginSlotKind::WorkbenchTab, false),
+                    (rail_key.clone(), PluginSlotKind::RightRail, false),
+                ],
+                true,
+            ),
+            vec![(tab_key.clone(), false), (rail_key.clone(), true)]
+        );
+
+        // Without a RightRail mount, fall back to the first mounted slot.
+        assert_eq!(
+            resolve_plugin_mount_visibility(
+                &[(tab_key.clone(), PluginSlotKind::WorkbenchTab, false)],
+                true,
+            ),
+            vec![(tab_key.clone(), true)]
+        );
+
+        // Verify PluginSlotManager active/badge helpers stay consistent.
+        let (mut mgr, _, _) = PluginSlotManager::new(None);
+        assert!(!mgr.has_active_status_badge(&pid));
+        assert!(!mgr.is_slot_actively_shown(&rail_key));
+
+        mgr.active_right_rail = Some(rail_key.clone());
+        mgr.status_badges
+            .insert(pid.as_str().to_owned(), "24:59".to_owned());
+        assert!(mgr.has_active_status_badge(&pid));
+        assert!(mgr.is_slot_actively_shown(&rail_key));
+
+        mgr.begin_right_rail_close(false);
+        assert!(mgr.is_slot_actively_shown(&rail_key));
+
+        mgr.closing_right_rail = None;
+        assert!(!mgr.is_slot_actively_shown(&rail_key));
+        assert!(mgr.has_active_status_badge(&pid));
+
+        mgr.status_badges
+            .insert(pid.as_str().to_owned(), "   ".to_owned());
+        assert!(!mgr.has_active_status_badge(&pid));
     }
 
     struct EmptyDialogHost;

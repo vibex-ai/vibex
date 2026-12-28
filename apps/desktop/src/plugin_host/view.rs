@@ -346,7 +346,8 @@ impl PluginViewMount {
     }
 
     /// Updates visibility state (`"visible"` / `"hidden"`) so inactive slots
-    /// pause JS timers and shader animations without losing component state.
+    /// pause JS timers and shader animations without losing component state,
+    /// while slots actively backing a live status bar badge stay `"visible"`.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
             return;
@@ -357,6 +358,24 @@ impl PluginViewMount {
             json!(if visible { "visible" } else { "hidden" }),
         );
         cx.notify();
+    }
+
+    /// Ensures the mount is visible and re-notifies a running view when its
+    /// slot is explicitly reopened after staying `"visible"` in the background
+    /// (for example while updating a live status bar badge).
+    pub fn reveal(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            self.set_visible(true, cx);
+            return;
+        }
+        if matches!(self.state, PluginViewMountState::Running) {
+            let _ = self.host_channel.send("visibility", json!("visible"));
+        }
+    }
+
+    /// Returns whether this mount is currently marked visible to its plugin VM.
+    pub fn is_visible(&self) -> bool {
+        self.visible
     }
 
     /// Pushes a typed host event (`workspace.changed`, `theme.changed`, etc.)
