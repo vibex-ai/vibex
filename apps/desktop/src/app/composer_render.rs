@@ -5473,7 +5473,8 @@ impl VibexWorkbench {
         if !windowed {
             return estimated_markdown_body_height(visible_body, chars_per_line);
         }
-        self.timeline_body_windows
+        self.timeline_body
+            .windows
             .get(row.id.as_str())
             .filter(|(revision, window)| {
                 *revision == row.last_sequence && window.body_len == visible_body.len()
@@ -5495,7 +5496,7 @@ impl VibexWorkbench {
         body: &str,
         chars_per_line: usize,
     ) -> Rc<TimelineBodyWindow> {
-        if let Some((cached_revision, window)) = self.timeline_body_windows.get(row_id)
+        if let Some((cached_revision, window)) = self.timeline_body.windows.get(row_id)
             && *cached_revision == revision
             && window.body_len == body.len()
         {
@@ -5518,7 +5519,7 @@ impl VibexWorkbench {
             heights,
         });
         insert_bounded_timeline_projection(
-            &mut self.timeline_body_windows,
+            &mut self.timeline_body.windows,
             row_id.to_string(),
             revision,
             window.clone(),
@@ -5542,7 +5543,7 @@ impl VibexWorkbench {
         revision: i64,
         measurements: &[(usize, f32)],
     ) {
-        let Some((cached_revision, window)) = self.timeline_body_windows.get_mut(row_id) else {
+        let Some((cached_revision, window)) = self.timeline_body.windows.get_mut(row_id) else {
             return;
         };
         if *cached_revision != revision {
@@ -5601,7 +5602,7 @@ impl VibexWorkbench {
                 .update(cx, |this, cx| {
                     this.with_session_view_for_render(build_session_id.as_ref(), |this| {
                         let Some((cached_revision, window)) =
-                            this.timeline_body_windows.get(&build_row_id)
+                            this.timeline_body.windows.get(&build_row_id)
                         else {
                             return Empty.into_any_element();
                         };
@@ -5664,7 +5665,7 @@ impl VibexWorkbench {
                     _ => Some(&this.view),
                 };
                 let Some((cached_revision, window)) =
-                    view.and_then(|view| view.timeline_body_windows.get(&record_row_id))
+                    view.and_then(|view| view.timeline_body.windows.get(&record_row_id))
                 else {
                     return;
                 };

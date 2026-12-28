@@ -3918,12 +3918,14 @@ impl VibexWorkbench {
     /// are: state parked for a conversation that no longer exists can never be
     /// shown again.
     pub(in crate::app) fn forget_elicitation_forms(&mut self, session_ids: &BTreeSet<String>) {
-        self.elicitation_form_sessions
+        self.elicitation
+            .form_sessions
             .retain(|_, session_id| !session_ids.contains(session_id.as_str()));
-        let sessions = &self.elicitation_form_sessions;
-        self.elicitation_drafts
+        let sessions = &self.elicitation.form_sessions;
+        self.elicitation
+            .drafts
             .retain(|request_id, _| sessions.contains_key(request_id));
-        self.elicitation_inputs.retain(|key, _| {
+        self.elicitation.inputs.retain(|key, _| {
             key.split_once(':')
                 .is_some_and(|(request_id, _)| sessions.contains_key(request_id))
         });
@@ -3940,9 +3942,9 @@ impl VibexWorkbench {
     /// its request is settled (a resolution for it is visible in the borrowed
     /// timeline) or when its session is gone.
     pub(in crate::app) fn prune_elicitation_forms(&mut self, cx: &App) {
-        if self.elicitation_form_sessions.is_empty()
-            && self.elicitation_drafts.is_empty()
-            && self.elicitation_inputs.is_empty()
+        if self.elicitation.form_sessions.is_empty()
+            && self.elicitation.drafts.is_empty()
+            && self.elicitation.inputs.is_empty()
         {
             return;
         }
@@ -3961,14 +3963,16 @@ impl VibexWorkbench {
             .chain(self.delegated_sessions.keys().cloned())
             .chain(self.delegated_tree.keys().cloned())
             .collect::<BTreeSet<_>>();
-        self.elicitation_form_sessions
+        self.elicitation
+            .form_sessions
             .retain(|request_id, session_id| {
                 !settled.contains(request_id) && live_sessions.contains(session_id.as_str())
             });
-        let sessions = &self.elicitation_form_sessions;
-        self.elicitation_drafts
+        let sessions = &self.elicitation.form_sessions;
+        self.elicitation
+            .drafts
             .retain(|request_id, _| sessions.contains_key(request_id));
-        self.elicitation_inputs.retain(|key, _| {
+        self.elicitation.inputs.retain(|key, _| {
             key.split_once(':')
                 .is_some_and(|(request_id, _)| sessions.contains_key(request_id))
         });
@@ -3984,7 +3988,8 @@ impl VibexWorkbench {
     /// instead of the value the form was created with.
     pub(in crate::app) fn remember_elicitation_typing(&mut self, cx: &App) {
         let typing = self
-            .elicitation_inputs
+            .elicitation
+            .inputs
             .iter()
             .map(|(key, input)| (key.clone(), input.read(cx).value()))
             .collect::<Vec<_>>();
@@ -3992,7 +3997,7 @@ impl VibexWorkbench {
             let Some((request_id, field_id)) = key.split_once(':') else {
                 continue;
             };
-            let Some(draft) = self.elicitation_drafts.get_mut(request_id) else {
+            let Some(draft) = self.elicitation.drafts.get_mut(request_id) else {
                 continue;
             };
             if draft.text(field_id) != Some(value.as_ref()) {
@@ -4007,10 +4012,12 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.elicitation_form_sessions
+        self.elicitation
+            .form_sessions
             .entry(request.id.to_string())
             .or_insert_with(|| request.session_id.clone());
-        self.elicitation_drafts
+        self.elicitation
+            .drafts
             .entry(request.id.to_string())
             .or_insert_with(|| ElicitationFormDraft::from_request(request));
         for field in &request.fields {
@@ -4025,11 +4032,12 @@ impl VibexWorkbench {
                 continue;
             }
             let key = Self::elicitation_input_key(request.id.as_str(), &field.id);
-            if self.elicitation_inputs.contains_key(&key) {
+            if self.elicitation.inputs.contains_key(&key) {
                 continue;
             }
             let initial_value = self
-                .elicitation_drafts
+                .elicitation
+                .drafts
                 .get(request.id.as_str())
                 .and_then(|draft| draft.text(&field.id))
                 .unwrap_or_default()
@@ -4042,7 +4050,7 @@ impl VibexWorkbench {
                 }
                 input
             });
-            self.elicitation_inputs.insert(key, input);
+            self.elicitation.inputs.insert(key, input);
         }
     }
 
@@ -4068,13 +4076,15 @@ impl VibexWorkbench {
             .iter()
             .filter_map(|field| {
                 let key = Self::elicitation_input_key(request.id.as_str(), &field.id);
-                self.elicitation_inputs
+                self.elicitation
+                    .inputs
                     .get(&key)
                     .map(|input| (field.id.clone(), input.read(cx).value().to_string()))
             })
             .collect::<Vec<_>>();
         let draft = self
-            .elicitation_drafts
+            .elicitation
+            .drafts
             .entry(request_id.clone())
             .or_insert_with(|| ElicitationFormDraft::from_request(&request));
         for (field_id, value) in text_values {
@@ -4115,9 +4125,10 @@ impl VibexWorkbench {
                     }
                     match outcome {
                         Ok(Ok(_)) => {
-                            this.elicitation_drafts.remove(&request_id);
+                            this.elicitation.drafts.remove(&request_id);
                             let prefix = format!("{request_id}:");
-                            this.elicitation_inputs
+                            this.elicitation
+                                .inputs
                                 .retain(|key, _| !key.starts_with(&prefix));
                         }
                         Ok(Err(error)) => {

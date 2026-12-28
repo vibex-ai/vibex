@@ -505,34 +505,34 @@ impl VibexWorkbench {
             scrollable,
             self.timeline_follow.following_bottom,
             self.timeline_distance_to_bottom(),
-            self.timeline_bottom_control_visible,
+            self.timeline_bottom_control.visible,
         );
-        if self.timeline_bottom_control_visible == should_be_visible {
+        if self.timeline_bottom_control.visible == should_be_visible {
             if !should_be_visible
-                && self.timeline_bottom_control_mounted
+                && self.timeline_bottom_control.mounted
                 && self.ui_state.appearance.reduced_motion
             {
-                self.timeline_bottom_control_close_task = None;
-                self.timeline_bottom_control_mounted = false;
+                self.timeline_bottom_control.close_task = None;
+                self.timeline_bottom_control.mounted = false;
             }
             return;
         }
 
-        self.timeline_bottom_control_close_task = None;
-        self.timeline_bottom_control_visible = should_be_visible;
+        self.timeline_bottom_control.close_task = None;
+        self.timeline_bottom_control.visible = should_be_visible;
         if should_be_visible {
-            self.timeline_bottom_control_mounted = true;
+            self.timeline_bottom_control.mounted = true;
         } else if self.ui_state.appearance.reduced_motion {
-            self.timeline_bottom_control_mounted = false;
-        } else if self.timeline_bottom_control_mounted {
-            self.timeline_bottom_control_close_task = Some(cx.spawn(async move |entity, cx| {
+            self.timeline_bottom_control.mounted = false;
+        } else if self.timeline_bottom_control.mounted {
+            self.timeline_bottom_control.close_task = Some(cx.spawn(async move |entity, cx| {
                 cx.background_executor()
                     .timer(AGENT_TIMELINE_BOTTOM_CONTROL_TRANSITION_DURATION)
                     .await;
                 let _ = entity.update(cx, |this, cx| {
-                    this.timeline_bottom_control_close_task = None;
-                    if !this.timeline_bottom_control_visible {
-                        this.timeline_bottom_control_mounted = false;
+                    this.timeline_bottom_control.close_task = None;
+                    if !this.timeline_bottom_control.visible {
+                        this.timeline_bottom_control.mounted = false;
                         cx.notify();
                     }
                 });
@@ -1602,18 +1602,19 @@ impl VibexWorkbench {
     }
 
     pub(in crate::app) fn clear_suggestions(&mut self) {
-        self.suggestions.clear();
-        self.phrase_suggestions.clear();
-        self.delegation_suggestions.clear();
-        self.session_suggestions.clear();
-        self.suggestion_tab = ComposerSuggestionTab::default();
-        self.suggestion_selection.dismiss();
-        self.suggestion_delegation_action = ComposerDelegationAction::default();
-        self.suggestion_scroll.scroll_to_item(0);
-        self.suggestion_context = None;
+        self.composer_suggestions.entries.clear();
+        self.composer_suggestions.phrases.clear();
+        self.composer_suggestions.delegations.clear();
+        self.composer_suggestions.sessions.clear();
+        self.composer_suggestions.tab = ComposerSuggestionTab::default();
+        self.composer_suggestions.selection.dismiss();
+        self.composer_suggestions.delegation_action = ComposerDelegationAction::default();
+        self.composer_suggestions.scroll.scroll_to_item(0);
+        self.composer_suggestions.context = None;
         self.suggestion_dismissed = None;
-        self.suggestion_loading = false;
-        self.suggestion_request_serial = self.suggestion_request_serial.saturating_add(1);
+        self.composer_suggestions.loading = false;
+        self.composer_suggestions.request_serial =
+            self.composer_suggestions.request_serial.saturating_add(1);
     }
 
     /// The textarea a composer target writes into.
@@ -1668,7 +1669,8 @@ impl VibexWorkbench {
         });
         if composition_active {
             if self
-                .suggestion_context
+                .composer_suggestions
+                .context
                 .as_ref()
                 .is_some_and(|context| context.target == target)
             {
@@ -1702,7 +1704,8 @@ impl VibexWorkbench {
         ) {
             ComposerSuggestionRefresh::Clear => {
                 if self
-                    .suggestion_context
+                    .composer_suggestions
+                    .context
                     .as_ref()
                     .is_some_and(|context| context.target == target)
                 {
@@ -1729,7 +1732,8 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         if self
-            .suggestion_context
+            .composer_suggestions
+            .context
             .as_ref()
             .is_some_and(|context| context.target == target)
         {
@@ -1751,7 +1755,7 @@ impl VibexWorkbench {
         let (agent_id, provider_profile_id, session_id, workspace_id) = match target {
             ComposerTarget::Session => {
                 let Some(session) = self.selected_session().cloned() else {
-                    self.suggestion_loading = false;
+                    self.composer_suggestions.loading = false;
                     cx.notify();
                     return;
                 };
@@ -1799,41 +1803,43 @@ impl VibexWorkbench {
             request: request.clone(),
             character_range: trigger.character_range,
         };
-        if self.suggestion_context.as_ref() == Some(&context) {
+        if self.composer_suggestions.context.as_ref() == Some(&context) {
             return;
         }
         let preserve_rows = self
-            .suggestion_context
+            .composer_suggestions
+            .context
             .as_ref()
             .is_some_and(|current| composer_suggestion_collection_matches(current, &context));
 
-        self.suggestion_request_serial = self.suggestion_request_serial.saturating_add(1);
-        let request_serial = self.suggestion_request_serial;
+        self.composer_suggestions.request_serial =
+            self.composer_suggestions.request_serial.saturating_add(1);
+        let request_serial = self.composer_suggestions.request_serial;
         let request_session_id = self.view_session_id.clone();
-        self.suggestion_context = Some(context.clone());
+        self.composer_suggestions.context = Some(context.clone());
         if !preserve_rows {
             // A new trigger kind starts on its first tab: `/` opens on commands
             // and `@` on the workspace files. A query change keeps the rows and
             // the tab, so typing does not bounce the reader back to the first.
-            self.suggestions.clear();
-            self.phrase_suggestions.clear();
-            self.delegation_suggestions.clear();
-            self.session_suggestions.clear();
-            self.suggestion_tab = ComposerSuggestionTab::default();
-            self.suggestion_selection.dismiss();
-            self.suggestion_delegation_action = ComposerDelegationAction::default();
-            self.suggestion_scroll.scroll_to_item(0);
+            self.composer_suggestions.entries.clear();
+            self.composer_suggestions.phrases.clear();
+            self.composer_suggestions.delegations.clear();
+            self.composer_suggestions.sessions.clear();
+            self.composer_suggestions.tab = ComposerSuggestionTab::default();
+            self.composer_suggestions.selection.dismiss();
+            self.composer_suggestions.delegation_action = ComposerDelegationAction::default();
+            self.composer_suggestions.scroll.scroll_to_item(0);
         }
-        self.suggestion_loading = true;
+        self.composer_suggestions.loading = true;
 
         let Some(backend) = self.backend.clone() else {
-            self.suggestions.clear();
-            self.phrase_suggestions.clear();
-            self.delegation_suggestions.clear();
-            self.session_suggestions.clear();
-            self.suggestion_selection.dismiss();
-            self.suggestion_delegation_action = ComposerDelegationAction::default();
-            self.suggestion_loading = false;
+            self.composer_suggestions.entries.clear();
+            self.composer_suggestions.phrases.clear();
+            self.composer_suggestions.delegations.clear();
+            self.composer_suggestions.sessions.clear();
+            self.composer_suggestions.selection.dismiss();
+            self.composer_suggestions.delegation_action = ComposerDelegationAction::default();
+            self.composer_suggestions.loading = false;
             cx.notify();
             return;
         };
@@ -1906,7 +1912,7 @@ impl VibexWorkbench {
                                 })
                                 .collect();
                             if !instant_entries.is_empty() {
-                                self.suggestions = instant_entries;
+                                self.composer_suggestions.entries = instant_entries;
                                 self.reseat_suggestion_selection(false);
                             }
                         }
@@ -1933,11 +1939,11 @@ impl VibexWorkbench {
                             .take(COMPOSER_SUGGESTION_MAX_ROWS)
                             .cloned()
                             .collect();
-                        self.suggestions = filtered;
-                        self.suggestion_loading = false;
+                        self.composer_suggestions.entries = filtered;
+                        self.composer_suggestions.loading = false;
                         self.reseat_suggestion_selection(false);
-                        if let Some(index) = self.suggestion_selection.selected_index {
-                            self.suggestion_scroll.scroll_to_item(index);
+                        if let Some(index) = self.composer_suggestions.selection.selected_index {
+                            self.composer_suggestions.scroll.scroll_to_item(index);
                         }
                         cx.notify();
                         return;
@@ -1982,17 +1988,17 @@ impl VibexWorkbench {
                 })),
             }
         };
-        self.suggestion_task = Some(cx.spawn(
+        self.composer_suggestions.task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.outcome().await;
                 let _ = entity.update(cx, |this, cx| {
-                    if this.suggestion_request_serial != request_serial
-                        || this.suggestion_context.as_ref() != Some(&context)
+                    if this.composer_suggestions.request_serial != request_serial
+                        || this.composer_suggestions.context.as_ref() != Some(&context)
                         || this.view_session_id.as_ref() != request_session_id.as_ref()
                     {
                         return;
                     }
-                    this.suggestion_loading = false;
+                    this.composer_suggestions.loading = false;
                     let (entries, quick_phrases, delegation_entries, session_entries) =
                         match outcome {
                             Ok(discovery) => (
@@ -2014,8 +2020,8 @@ impl VibexWorkbench {
                             (std::time::Instant::now(), entries.clone()),
                         );
                     }
-                    this.suggestions = entries;
-                    this.phrase_suggestions = quick_phrases;
+                    this.composer_suggestions.entries = entries;
+                    this.composer_suggestions.phrases = quick_phrases;
                     let (delegation_entries, mut session_entries) =
                         split_mention_suggestions(delegation_entries, session_entries);
                     session_entries.retain(|entry| {
@@ -2025,13 +2031,13 @@ impl VibexWorkbench {
                     for entry in &session_entries {
                         this.remember_side_chat_parent_from_entry(entry);
                     }
-                    this.delegation_suggestions = delegation_entries;
-                    this.session_suggestions = session_entries;
+                    this.composer_suggestions.delegations = delegation_entries;
+                    this.composer_suggestions.sessions = session_entries;
                     // Keep the selected row where it was across a query update;
                     // the active tab decides which list supplies the count.
                     this.reseat_suggestion_selection(false);
-                    if let Some(index) = this.suggestion_selection.selected_index {
-                        this.suggestion_scroll.scroll_to_item(index);
+                    if let Some(index) = this.composer_suggestions.selection.selected_index {
+                        this.composer_suggestions.scroll.scroll_to_item(index);
                     }
                     cx.notify();
                 });
@@ -2188,7 +2194,8 @@ impl VibexWorkbench {
 
     /// Whether the suggestion popup currently owns the composer's arrow keys.
     pub(in crate::app) fn composer_suggestions_active(&self, target: ComposerTarget) -> bool {
-        self.suggestion_context
+        self.composer_suggestions
+            .context
             .as_ref()
             .is_some_and(|context| context.target == target)
     }
@@ -2202,7 +2209,8 @@ impl VibexWorkbench {
         &self,
         target: ComposerTarget,
     ) -> bool {
-        self.suggestion_context
+        self.composer_suggestions
+            .context
             .as_ref()
             .is_some_and(|context| context.target == target && self.suggestion_tabs().len() > 1)
     }
@@ -2210,7 +2218,8 @@ impl VibexWorkbench {
     /// The tabs the open popup offers, in header order.
     pub(in crate::app) fn suggestion_tabs(&self) -> &'static [ComposerSuggestionTab] {
         ComposerSuggestionTab::tabs(
-            self.suggestion_context
+            self.composer_suggestions
+                .context
                 .as_ref()
                 .and_then(|context| context.request.trigger),
         )
@@ -2220,8 +2229,8 @@ impl VibexWorkbench {
     /// leftover quick-phrase tab from an earlier `/` cannot leak into `@`.
     pub(in crate::app) fn active_suggestion_tab(&self) -> ComposerSuggestionTab {
         let tabs = self.suggestion_tabs();
-        if tabs.contains(&self.suggestion_tab) {
-            self.suggestion_tab
+        if tabs.contains(&self.composer_suggestions.tab) {
+            self.composer_suggestions.tab
         } else {
             tabs.first()
                 .copied()
@@ -2232,11 +2241,11 @@ impl VibexWorkbench {
     /// The rows the popup is showing right now.
     pub(in crate::app) fn visible_suggestions(&self) -> &[AgentCommandEntry] {
         self.active_suggestion_tab().rows(
-            &self.suggestions,
-            &self.phrase_suggestions,
-            &self.suggestions,
-            &self.delegation_suggestions,
-            &self.session_suggestions,
+            &self.composer_suggestions.entries,
+            &self.composer_suggestions.phrases,
+            &self.composer_suggestions.entries,
+            &self.composer_suggestions.delegations,
+            &self.composer_suggestions.sessions,
         )
     }
 
@@ -2246,13 +2255,13 @@ impl VibexWorkbench {
     /// first row instead of keeping an index from the other tab.
     pub(in crate::app) fn reseat_suggestion_selection(&mut self, reset: bool) {
         if reset {
-            self.suggestion_selection.dismiss();
-            self.suggestion_delegation_action = ComposerDelegationAction::default();
+            self.composer_suggestions.selection.dismiss();
+            self.composer_suggestions.delegation_action = ComposerDelegationAction::default();
         }
         let rows = self.visible_suggestions().len();
-        self.suggestion_selection.replace_items(rows);
+        self.composer_suggestions.selection.replace_items(rows);
         if reset {
-            self.suggestion_scroll.scroll_to_item(0);
+            self.composer_suggestions.scroll.scroll_to_item(0);
         }
     }
 
@@ -2276,7 +2285,7 @@ impl VibexWorkbench {
         if next == self.active_suggestion_tab() {
             return false;
         }
-        self.suggestion_tab = next;
+        self.composer_suggestions.tab = next;
         self.reseat_suggestion_selection(true);
         cx.notify();
         true
@@ -2284,7 +2293,7 @@ impl VibexWorkbench {
 
     /// Whether the selected row is a collaborator that can be delegated to.
     pub(in crate::app) fn selected_suggestion_is_agent(&self) -> bool {
-        let Some(index) = self.suggestion_selection.selected_index else {
+        let Some(index) = self.composer_suggestions.selection.selected_index else {
             return false;
         };
         self.visible_suggestions()
@@ -2311,10 +2320,10 @@ impl VibexWorkbench {
         {
             return false;
         }
-        let Some(next) = self.suggestion_delegation_action.moved(forward) else {
+        let Some(next) = self.composer_suggestions.delegation_action.moved(forward) else {
             return false;
         };
-        self.suggestion_delegation_action = next;
+        self.composer_suggestions.delegation_action = next;
         cx.notify();
         true
     }
@@ -2503,7 +2512,8 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         if self
-            .suggestion_context
+            .composer_suggestions
+            .context
             .as_ref()
             .is_none_or(|context| context.target != target)
             || self.input_for_composer_target(target).is_none_or(|input| {
@@ -2516,38 +2526,40 @@ impl VibexWorkbench {
         }
         match action {
             ComposerSuggestionAction::Previous => {
-                let before = self.suggestion_selection.selected_index;
-                self.suggestion_selection.select_previous();
-                if before != self.suggestion_selection.selected_index {
-                    self.suggestion_delegation_action = ComposerDelegationAction::default();
-                    if let Some(index) = self.suggestion_selection.selected_index {
-                        self.suggestion_scroll.scroll_to_item(index);
+                let before = self.composer_suggestions.selection.selected_index;
+                self.composer_suggestions.selection.select_previous();
+                if before != self.composer_suggestions.selection.selected_index {
+                    self.composer_suggestions.delegation_action =
+                        ComposerDelegationAction::default();
+                    if let Some(index) = self.composer_suggestions.selection.selected_index {
+                        self.composer_suggestions.scroll.scroll_to_item(index);
                     }
                 }
                 cx.stop_propagation();
                 cx.notify();
             }
             ComposerSuggestionAction::Next => {
-                let before = self.suggestion_selection.selected_index;
-                self.suggestion_selection.select_next();
-                if before != self.suggestion_selection.selected_index {
-                    self.suggestion_delegation_action = ComposerDelegationAction::default();
-                    if let Some(index) = self.suggestion_selection.selected_index {
-                        self.suggestion_scroll.scroll_to_item(index);
+                let before = self.composer_suggestions.selection.selected_index;
+                self.composer_suggestions.selection.select_next();
+                if before != self.composer_suggestions.selection.selected_index {
+                    self.composer_suggestions.delegation_action =
+                        ComposerDelegationAction::default();
+                    if let Some(index) = self.composer_suggestions.selection.selected_index {
+                        self.composer_suggestions.scroll.scroll_to_item(index);
                     }
                 }
                 cx.stop_propagation();
                 cx.notify();
             }
             ComposerSuggestionAction::Apply => {
-                if let Some(index) = self.suggestion_selection.selected_index
+                if let Some(index) = self.composer_suggestions.selection.selected_index
                     && let Some(entry) = self.visible_suggestions().get(index).cloned()
                 {
                     let choice = if target == ComposerTarget::Session
                         && self.active_suggestion_tab() == ComposerSuggestionTab::Delegation
                         && composer_suggestion_is_agent(&entry)
                     {
-                        self.suggestion_delegation_action
+                        self.composer_suggestions.delegation_action
                     } else {
                         ComposerDelegationAction::Reference
                     };
@@ -2559,13 +2571,12 @@ impl VibexWorkbench {
                 // Remember which token Escape closed before the context is
                 // dropped: `clear_suggestions` forgets the dismissal it is
                 // about to record, so read the start first and set it after.
-                let dismissed =
-                    self.suggestion_context
-                        .as_ref()
-                        .map(|context| ComposerSuggestionDismissal {
-                            target: context.target,
-                            start: context.character_range.start,
-                        });
+                let dismissed = self.composer_suggestions.context.as_ref().map(|context| {
+                    ComposerSuggestionDismissal {
+                        target: context.target,
+                        start: context.character_range.start,
+                    }
+                });
                 self.clear_suggestions();
                 self.suggestion_dismissed = dismissed;
                 cx.stop_propagation();
@@ -2581,14 +2592,15 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         if self
-            .suggestion_context
+            .composer_suggestions
+            .context
             .as_ref()
             .is_some_and(|context| context.target == target)
             && index < self.visible_suggestions().len()
-            && self.suggestion_selection.selected_index != Some(index)
+            && self.composer_suggestions.selection.selected_index != Some(index)
         {
-            self.suggestion_selection.selected_index = Some(index);
-            self.suggestion_delegation_action = ComposerDelegationAction::default();
+            self.composer_suggestions.selection.selected_index = Some(index);
+            self.composer_suggestions.delegation_action = ComposerDelegationAction::default();
             cx.notify();
         }
     }
@@ -4779,7 +4791,7 @@ impl VibexWorkbench {
             return;
         };
         let objective = active.goal.objective.clone();
-        self.composer_goal_editing = true;
+        self.composer_plan.goal_editing = true;
         self.composer_goal_edit_input.update(cx, |input, cx| {
             input.set_value(objective, window, cx);
             input.focus(window, cx);
@@ -4788,10 +4800,10 @@ impl VibexWorkbench {
     }
 
     pub(in crate::app) fn cancel_composer_goal_edit(&mut self, cx: &mut Context<Self>) {
-        if !self.composer_goal_editing {
+        if !self.composer_plan.goal_editing {
             return;
         }
-        self.composer_goal_editing = false;
+        self.composer_plan.goal_editing = false;
         cx.notify();
     }
 
@@ -4800,7 +4812,7 @@ impl VibexWorkbench {
     /// `set` re-objectives the goal on the neutral surface; adapters that spell
     /// it `edit` are honored when they advertise only that verb.
     pub(in crate::app) fn save_composer_goal_edit(&mut self, cx: &mut Context<Self>) {
-        if !self.composer_goal_editing {
+        if !self.composer_plan.goal_editing {
             return;
         }
         let objective = self
@@ -4813,7 +4825,7 @@ impl VibexWorkbench {
             return;
         }
         let Some(active) = current_active_goal(&self.timeline.items) else {
-            self.composer_goal_editing = false;
+            self.composer_plan.goal_editing = false;
             cx.notify();
             return;
         };
@@ -4824,7 +4836,7 @@ impl VibexWorkbench {
         } else {
             return;
         };
-        self.composer_goal_editing = false;
+        self.composer_plan.goal_editing = false;
         self.control_session_goal(action, Some(objective), cx);
     }
 

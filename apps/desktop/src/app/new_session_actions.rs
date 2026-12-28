@@ -1,5 +1,38 @@
 use super::*;
 
+type NewSessionCreationOutput = (
+    VibexSessionId,
+    bool,
+    Option<vibex_core::VibexError>,
+    Option<AgentSession>,
+);
+
+type NewSessionCreationTask = gpui::Task<
+    Result<Result<NewSessionCreationOutput, vibex_backend::BackendError>, tokio::task::JoinError>,
+>;
+
+struct NewSessionCreationRunnerParams {
+    backend: Option<BackendFacade>,
+    remote_disconnect_guard: Option<vibex_remote_client::RemoteDisconnectGuard>,
+    plugin_authoring: Option<PluginAuthoringDraft>,
+    plugin_authoring_submitted: bool,
+    selected_workspace: Option<WorkspaceRecord>,
+    origin_workspace: Option<WorkspaceRecord>,
+    worktree_mutation: Option<MutationRequest<vibex_core::GitWorktreeCreateRequest>>,
+    selection: SessionRuntimeSelection,
+    session_tools: SessionToolSettings,
+    deferred_creation: bool,
+    has_initial_message: bool,
+    text: String,
+    attachments: Vec<MessageAttachment>,
+    mentions: Vec<VibexUseMention>,
+    command_invocation: Option<ComposerCommandInvocation>,
+    submission_message_idempotency_key: Option<String>,
+    optimistic_session_id: VibexSessionId,
+    created_tx: mpsc::UnboundedSender<NewSessionCreateSignal>,
+    initial_turn_interrupt_rx: watch::Receiver<bool>,
+}
+
 impl VibexWorkbench {
     /// Opens the new-session page on the project or Worktree `folder_id`
     /// belongs to, and remembers the folder so the session the page creates is
@@ -1383,7 +1416,7 @@ impl VibexWorkbench {
         let deferred_creation = scheduled_at_ms.is_some() || command_invocation.is_none();
         let optimistic_submitted_at_ms = unix_timestamp_ms();
         let optimistic_session_id = VibexSessionId::new();
-        let (initial_turn_interrupt_tx, mut initial_turn_interrupt_rx) = watch::channel(false);
+        let (initial_turn_interrupt_tx, initial_turn_interrupt_rx) = watch::channel(false);
         let optimistic_workspace = selected_workspace
             .as_ref()
             .or(origin_workspace.as_ref())
@@ -1540,7 +1573,446 @@ impl VibexWorkbench {
             self.begin_live_theme_authoring(optimistic_session_id.clone(), authoring);
         }
         let (created_tx, mut created_rx) = mpsc::unbounded_channel();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+        let runner = Self::spawn_new_session_creation_runner(
+            NewSessionCreationRunnerParams {
+                backend,
+                remote_disconnect_guard,
+                plugin_authoring,
+                plugin_authoring_submitted,
+                selected_workspace,
+                origin_workspace,
+                worktree_mutation,
+                selection,
+                session_tools,
+                deferred_creation,
+                has_initial_message,
+                text,
+                attachments,
+                mentions,
+                command_invocation,
+                submission_message_idempotency_key,
+                optimistic_session_id,
+                created_tx,
+                initial_turn_interrupt_rx,
+            },
+            cx,
+        );
+        let mut initial_turn_generation = self.session_turn_generation(&pending_session_id);
+        cx.spawn_in(window, async move |entity: WeakEntity<Self>, cx| {
+            let mut created_session_id = None;
+            let mut turn_generation = None;
+            let mut initial_turn_interrupt_settled = false;
+            while let Some(signal) = created_rx.recv().await {
+                match signal {
+                    NewSessionCreateSignal::PluginAuthoringReady {
+                        plugin_id,
+                        directory,
+                    } => {
+                        let _ = entity.update_in(cx, |this, _window, cx| {
+                            if this.authority_generation != authority_generation {
+                                return;
+                            }
+                            this.on_live_theme_authoring_scaffold_ready(
+                                &pending_session_id,
+                                plugin_id,
+                                directory,
+                                cx,
+                            );
+                        });
+                    }
+                    NewSessionCreateSignal::WorkspaceReady(workspace) => {
+                        let _ = entity.update_in(cx, |this, _window, cx| {
+                            if this.authority_generation != authority_generation {
+                                return;
+                            }
+                            this.new_session_workspace
+                                .mark_workspace_ready(workspace.clone());
+                            this.update_pending_new_session_workspace(&workspace);
+                            if let Some(project) =
+                                this.new_session_workspace.project_id.as_ref().and_then(
+                                    |project_id| {
+                                        this.workspaces
+                                            .iter()
+                                            .find(|(project, _)| project.id == *project_id)
+                                            .map(|(project, _)| project.clone())
+                                    },
+                                )
+                            {
+                                this.workspaces
+                                    .retain(|(_, current)| current.id != workspace.id);
+                                this.workspaces.push((project, workspace.clone()));
+                            }
+                            this.activate_workspace(workspace, cx);
+                            this.reconcile_sidebar_state();
+                            this.refresh_workspace_contexts(cx);
+                            cx.notify();
+                        });
+                    }
+                    NewSessionCreateSignal::SessionReady(
+                        session,
+                        workspaces,
+                        has_initial_message,
+                    ) => {
+                        let update = entity.update_in(cx, |this, window, cx| {
+                            if this.authority_generation != authority_generation {
+                                return None;
+                            }
+                            if let Some(workspaces) = workspaces {
+                                this.workspaces = workspaces;
+                            }
+                            if plugin_authoring_submitted {
+                                this.management_view.update(cx, |management, cx| {
+                                    management
+                                        .notify_plugin_authored(!plugin_authoring_is_theme, cx);
+                                });
+                            }
+                            let session_id = session.id.clone();
+                            if this
+                                .pending_new_session
+                                .as_ref()
+                                .is_some_and(|pending| pending.session_id == session_id)
+                            {
+                                this.pending_new_session = None;
+                            }
+                            this.upsert_session_snapshot(session);
+                            this.sync_unsynced_remote_composer_queue_messages(cx);
+                            this.flush_pending_remote_new_session_filings(
+                                &pending_session_id,
+                                &session_id,
+                                cx,
+                            );
+                            let initial_turn_interrupted = this
+                                .pending_initial_turn_interrupts
+                                .get(session_id.as_str())
+                                .is_some_and(|interrupt| *interrupt.borrow());
+                            let session_turn_generation =
+                                if has_initial_message && !initial_turn_interrupted {
+                                    this.set_session_turn_pending(&session_id, true);
+                                    this.begin_session_turn_generation(&session_id)
+                                } else {
+                                    this.session_turn_generation(&session_id)
+                                };
+                            this.reconcile_sidebar_state();
+                            this.publish_sidebar_invalidation();
+                            let created_session_id = session_id.clone();
+                            // The conversation opened the moment the draft was
+                            // submitted, so this acknowledgment only has to
+                            // reconcile a page the reader is still on. Someone
+                            // who navigated away — the New Session home keeps
+                            // this session selected on purpose — has already
+                            // chosen where to look, and a creation finishing in
+                            // the background must not take that page back.
+                            let still_watching = new_session_acknowledgment_may_navigate(
+                                this.session_generation == generation,
+                                this.selected_session_id.as_ref(),
+                                &session_id,
+                                this.new_session_open,
+                                &this.ui_state.workbench.active_tab,
+                            );
+                            let turn_generation = if still_watching {
+                                this.new_session_workspace
+                                    .mark_stage(if has_initial_message {
+                                        NewSessionSubmissionStage::SendingPrompt
+                                    } else {
+                                        NewSessionSubmissionStage::StartingAgent
+                                    });
+                                this.select_session_with_history(session_id.clone(), false, cx);
+                                if has_initial_message {
+                                    this.rebuild_timeline_sizes();
+                                    Some(this.session_generation)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            // A user may have already opened and started a fresh draft while
+                            // this request was in flight. Do not erase that draft when the
+                            // earlier creation becomes authoritative.
+                            if !this.new_session_open {
+                                this.clear_submitted_new_session_draft(window, cx);
+                            }
+                            this.refresh_workspace_contexts(cx);
+                            cx.notify();
+                            Some((created_session_id, turn_generation, session_turn_generation))
+                        });
+                        if let Ok(Some((session_id, generation, session_turn_generation))) = update
+                        {
+                            created_session_id = Some(session_id);
+                            turn_generation = generation;
+                            initial_turn_generation = session_turn_generation;
+                        }
+                    }
+                    NewSessionCreateSignal::InitialTurnInterruptSettled(session_id) => {
+                        initial_turn_interrupt_settled = true;
+                        let _ = entity.update_in(cx, |this, _window, cx| {
+                            this.pending_initial_turn_interrupts
+                                .remove(session_id.as_str());
+                            if this
+                                .pending_initial_turn_interrupt_locks
+                                .remove(session_id.as_str())
+                            {
+                                this.release_initial_turn_interrupt_lock(true);
+                            }
+                            if this.session_turn_generation(&session_id) == initial_turn_generation
+                            {
+                                this.set_session_turn_pending(&session_id, false);
+                            }
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+            let outcome = runner.await;
+            let _ = entity.update_in(cx, |this, window, cx| {
+                let cleanup_session_id = created_session_id.as_ref().unwrap_or(&pending_session_id);
+                let _ = this
+                    .pending_initial_turn_interrupts
+                    .remove(cleanup_session_id.as_str());
+                let held_initial_turn_interrupt_lock = this
+                    .pending_initial_turn_interrupt_locks
+                    .remove(cleanup_session_id.as_str());
+                this.release_initial_turn_interrupt_lock(held_initial_turn_interrupt_lock);
+                let turn_is_current =
+                    this.session_turn_generation(cleanup_session_id) == initial_turn_generation;
+                if has_initial_message && !initial_turn_interrupt_settled && turn_is_current {
+                    let session_id = cleanup_session_id;
+                    this.set_session_turn_pending(session_id, false);
+                }
+                if this.authority_generation != authority_generation {
+                    if this.ui_state.sidebar.active_authority() != authority {
+                        match outcome {
+                            Ok(Ok((
+                                session_id,
+                                initial_message_sent,
+                                initial_message_error,
+                                _,
+                            ))) => {
+                                if (initial_message_sent || initial_message_error.is_some())
+                                    && let Some(key) = initial_optimistic_submit_key.as_deref()
+                                {
+                                    this.settle_parked_optimistic_submission(
+                                        &authority,
+                                        &session_id,
+                                        key,
+                                    );
+                                }
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                if created_session_id.is_none() {
+                                    this.discard_parked_optimistic_session(
+                                        &authority,
+                                        cleanup_session_id,
+                                    );
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    match outcome {
+                        Ok(Ok((
+                            session_id,
+                            initial_message_sent,
+                            initial_message_error,
+                            refreshed_session,
+                        ))) => {
+                            if initial_message_sent
+                                && initial_message_error.is_none()
+                                && let Some(key) = initial_optimistic_submit_key.as_deref()
+                            {
+                                this.mark_optimistic_user_message_settled(&session_id, key);
+                            }
+                            let no_newer_turn_dispatched =
+                                this.session_turn_generation(&session_id) == 0;
+                            if has_initial_message
+                                && !initial_turn_interrupt_settled
+                                && no_newer_turn_dispatched
+                            {
+                                this.set_session_turn_pending(&session_id, false);
+                            }
+                            if let Some(session) = refreshed_session {
+                                this.upsert_session_snapshot(session);
+                                this.reconcile_sidebar_state();
+                                this.publish_sidebar_invalidation();
+                            }
+                            if initial_message_sent
+                                && this.selected_session_id.as_ref() == Some(&session_id)
+                            {
+                                this.refresh_selected_agent_timeline(cx);
+                            }
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            if created_session_id.is_none() {
+                                this.discard_optimistic_user_messages(cleanup_session_id);
+                                this.pending_new_session_titles
+                                    .remove(cleanup_session_id.as_str());
+                            }
+                            if this.session_turn_generation(cleanup_session_id) == 0 {
+                                this.set_session_turn_pending(cleanup_session_id, false);
+                            }
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                match outcome {
+                    Ok(Ok((
+                        session_id,
+                        initial_message_sent,
+                        initial_message_error,
+                        refreshed_session,
+                    ))) => {
+                        if initial_message_sent
+                            && initial_message_error.is_none()
+                            && let Some(key) = initial_optimistic_submit_key.as_deref()
+                        {
+                            this.mark_optimistic_user_message_settled(&session_id, key);
+                        }
+                        if !turn_is_current {
+                            this.reconcile_sidebar_state();
+                            this.publish_sidebar_invalidation();
+                            this.refresh_workspace_contexts(cx);
+                            cx.notify();
+                            return;
+                        }
+                        let initial_message_completed = initial_message_sent
+                            && initial_message_error.is_none()
+                            && !session_is_active_after_send(refreshed_session.as_ref());
+                        let initial_turn_failed =
+                            send_failure_ended_a_turn(None, refreshed_session.as_ref());
+                        if let Some(session) = refreshed_session {
+                            this.upsert_session_snapshot(session);
+                        }
+                        this.sync_auto_continue_for_session(&session_id, cx);
+                        if initial_message_sent
+                            && (turn_generation.is_some_and(|turn_generation| {
+                                agent_turn_completion_is_active(
+                                    this.session_generation,
+                                    turn_generation,
+                                    this.selected_session_id.as_ref(),
+                                    &session_id,
+                                )
+                            }) || this.selected_session_id.as_ref() == Some(&session_id))
+                        {
+                            this.refresh_selected_agent_timeline(cx);
+                        }
+                        if let Some(error) = initial_message_error
+                            && let Some(note) = initial_message_failure_note(&error)
+                        {
+                            // The reader may have left this session already, so
+                            // the card reports it either way. A message that
+                            // never became a turn left no other record, which is
+                            // why that card waits to be dismissed.
+                            this.queue_agent_failure_hint(&session_id, note, initial_turn_failed);
+                        }
+                        this.reconcile_sidebar_state();
+                        this.publish_sidebar_invalidation();
+                        this.refresh_workspace_contexts(cx);
+                        // The steering intent is not this completion's answer
+                        // either: a send-now's explicit bypass is spent by the
+                        // settled queue re-evaluation, never by whatever
+                        // submission happened to finish next.
+                        let interrupted = this
+                            .composer_queue_interrupted_session_ids
+                            .remove(session_id.as_str());
+                        if initial_message_completed {
+                            this.on_live_theme_authoring_turn_completed(&session_id, cx);
+                        }
+                        if initial_message_completed || interrupted {
+                            this.maybe_dispatch_next_composer_queue_message(
+                                Some(&session_id),
+                                if initial_message_completed {
+                                    ComposerQueueDispatchBehavior::AfterCompletion
+                                } else {
+                                    ComposerQueueDispatchBehavior::Automatic
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                        // A failed or cancelled initial turn only skips this
+                        // dispatch: the queue stays armed (never paused) and is
+                        // re-evaluated once a later turn completes normally.
+                    }
+                    Ok(Err(error)) => {
+                        if created_session_id.is_some() {
+                            this.runtime_note_error = Some(format!(
+                                "Session created; runtime initialization failed: {}",
+                                error
+                            ));
+                            this.reconcile_sidebar_state();
+                            this.refresh_workspace_contexts(cx);
+                        } else {
+                            this.on_live_theme_authoring_submit_failed(&pending_session_id);
+                            this.fail_pending_new_session(
+                                &pending_session_id,
+                                generation,
+                                draft.clone(),
+                                NewSessionFailure {
+                                    code: error.code.clone(),
+                                    message: format!("{}: {}", error.code, error.message),
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        if created_session_id.is_some() {
+                            this.runtime_note_error = Some(format!(
+                                "Session created; runtime initialization failed: {}",
+                                error
+                            ));
+                            this.reconcile_sidebar_state();
+                            this.refresh_workspace_contexts(cx);
+                        } else {
+                            this.on_live_theme_authoring_submit_failed(&pending_session_id);
+                            this.fail_pending_new_session(
+                                &pending_session_id,
+                                generation,
+                                draft,
+                                NewSessionFailure {
+                                    code: "new_session_task_failed".to_string(),
+                                    message: format!("session creation failed: {error}"),
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn spawn_new_session_creation_runner(
+        params: NewSessionCreationRunnerParams,
+        cx: &Context<Self>,
+    ) -> NewSessionCreationTask {
+        let NewSessionCreationRunnerParams {
+            backend,
+            remote_disconnect_guard,
+            plugin_authoring,
+            plugin_authoring_submitted,
+            selected_workspace,
+            origin_workspace,
+            worktree_mutation,
+            selection,
+            session_tools,
+            deferred_creation,
+            has_initial_message,
+            text,
+            attachments,
+            mentions,
+            command_invocation,
+            submission_message_idempotency_key,
+            optimistic_session_id,
+            created_tx,
+            mut initial_turn_interrupt_rx,
+        } = params;
+        gpui_tokio::Tokio::spawn(cx, async move {
             let _remote_disconnect_guard = remote_disconnect_guard;
             // Every step of new-session creation is an authority operation, so
             // the flow drives the same facade a paired remote runtime fills.
@@ -1987,395 +2459,7 @@ impl VibexWorkbench {
                 initial_message_error,
                 refreshed_session,
             ))
-        });
-        let mut initial_turn_generation = self.session_turn_generation(&pending_session_id);
-        cx.spawn_in(window, async move |entity: WeakEntity<Self>, cx| {
-            let mut created_session_id = None;
-            let mut turn_generation = None;
-            let mut initial_turn_interrupt_settled = false;
-            while let Some(signal) = created_rx.recv().await {
-                match signal {
-                    NewSessionCreateSignal::PluginAuthoringReady {
-                        plugin_id,
-                        directory,
-                    } => {
-                        let _ = entity.update_in(cx, |this, _window, cx| {
-                            if this.authority_generation != authority_generation {
-                                return;
-                            }
-                            this.on_live_theme_authoring_scaffold_ready(
-                                &pending_session_id,
-                                plugin_id,
-                                directory,
-                                cx,
-                            );
-                        });
-                    }
-                    NewSessionCreateSignal::WorkspaceReady(workspace) => {
-                        let _ = entity.update_in(cx, |this, _window, cx| {
-                            if this.authority_generation != authority_generation {
-                                return;
-                            }
-                            this.new_session_workspace
-                                .mark_workspace_ready(workspace.clone());
-                            this.update_pending_new_session_workspace(&workspace);
-                            if let Some(project) =
-                                this.new_session_workspace.project_id.as_ref().and_then(
-                                    |project_id| {
-                                        this.workspaces
-                                            .iter()
-                                            .find(|(project, _)| project.id == *project_id)
-                                            .map(|(project, _)| project.clone())
-                                    },
-                                )
-                            {
-                                this.workspaces
-                                    .retain(|(_, current)| current.id != workspace.id);
-                                this.workspaces.push((project, workspace.clone()));
-                            }
-                            this.activate_workspace(workspace, cx);
-                            this.reconcile_sidebar_state();
-                            this.refresh_workspace_contexts(cx);
-                            cx.notify();
-                        });
-                    }
-                    NewSessionCreateSignal::SessionReady(
-                        session,
-                        workspaces,
-                        has_initial_message,
-                    ) => {
-                        let update = entity.update_in(cx, |this, window, cx| {
-                            if this.authority_generation != authority_generation {
-                                return None;
-                            }
-                            if let Some(workspaces) = workspaces {
-                                this.workspaces = workspaces;
-                            }
-                            if plugin_authoring_submitted {
-                                this.management_view.update(cx, |management, cx| {
-                                    management
-                                        .notify_plugin_authored(!plugin_authoring_is_theme, cx);
-                                });
-                            }
-                            let session_id = session.id.clone();
-                            if this
-                                .pending_new_session
-                                .as_ref()
-                                .is_some_and(|pending| pending.session_id == session_id)
-                            {
-                                this.pending_new_session = None;
-                            }
-                            this.upsert_session_snapshot(session);
-                            this.sync_unsynced_remote_composer_queue_messages(cx);
-                            this.flush_pending_remote_new_session_filings(
-                                &pending_session_id,
-                                &session_id,
-                                cx,
-                            );
-                            let initial_turn_interrupted = this
-                                .pending_initial_turn_interrupts
-                                .get(session_id.as_str())
-                                .is_some_and(|interrupt| *interrupt.borrow());
-                            let session_turn_generation =
-                                if has_initial_message && !initial_turn_interrupted {
-                                    this.set_session_turn_pending(&session_id, true);
-                                    this.begin_session_turn_generation(&session_id)
-                                } else {
-                                    this.session_turn_generation(&session_id)
-                                };
-                            this.reconcile_sidebar_state();
-                            this.publish_sidebar_invalidation();
-                            let created_session_id = session_id.clone();
-                            // The conversation opened the moment the draft was
-                            // submitted, so this acknowledgment only has to
-                            // reconcile a page the reader is still on. Someone
-                            // who navigated away — the New Session home keeps
-                            // this session selected on purpose — has already
-                            // chosen where to look, and a creation finishing in
-                            // the background must not take that page back.
-                            let still_watching = new_session_acknowledgment_may_navigate(
-                                this.session_generation == generation,
-                                this.selected_session_id.as_ref(),
-                                &session_id,
-                                this.new_session_open,
-                                &this.ui_state.workbench.active_tab,
-                            );
-                            let turn_generation = if still_watching {
-                                this.new_session_workspace
-                                    .mark_stage(if has_initial_message {
-                                        NewSessionSubmissionStage::SendingPrompt
-                                    } else {
-                                        NewSessionSubmissionStage::StartingAgent
-                                    });
-                                this.select_session_with_history(session_id.clone(), false, cx);
-                                if has_initial_message {
-                                    this.rebuild_timeline_sizes();
-                                    Some(this.session_generation)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-                            // A user may have already opened and started a fresh draft while
-                            // this request was in flight. Do not erase that draft when the
-                            // earlier creation becomes authoritative.
-                            if !this.new_session_open {
-                                this.clear_submitted_new_session_draft(window, cx);
-                            }
-                            this.refresh_workspace_contexts(cx);
-                            cx.notify();
-                            Some((created_session_id, turn_generation, session_turn_generation))
-                        });
-                        if let Ok(Some((session_id, generation, session_turn_generation))) = update
-                        {
-                            created_session_id = Some(session_id);
-                            turn_generation = generation;
-                            initial_turn_generation = session_turn_generation;
-                        }
-                    }
-                    NewSessionCreateSignal::InitialTurnInterruptSettled(session_id) => {
-                        initial_turn_interrupt_settled = true;
-                        let _ = entity.update_in(cx, |this, _window, cx| {
-                            this.pending_initial_turn_interrupts
-                                .remove(session_id.as_str());
-                            if this
-                                .pending_initial_turn_interrupt_locks
-                                .remove(session_id.as_str())
-                            {
-                                this.release_initial_turn_interrupt_lock(true);
-                            }
-                            if this.session_turn_generation(&session_id) == initial_turn_generation
-                            {
-                                this.set_session_turn_pending(&session_id, false);
-                            }
-                            cx.notify();
-                        });
-                    }
-                }
-            }
-            let outcome = runner.await;
-            let _ = entity.update_in(cx, |this, window, cx| {
-                let cleanup_session_id = created_session_id.as_ref().unwrap_or(&pending_session_id);
-                let _ = this
-                    .pending_initial_turn_interrupts
-                    .remove(cleanup_session_id.as_str());
-                let held_initial_turn_interrupt_lock = this
-                    .pending_initial_turn_interrupt_locks
-                    .remove(cleanup_session_id.as_str());
-                this.release_initial_turn_interrupt_lock(held_initial_turn_interrupt_lock);
-                let turn_is_current =
-                    this.session_turn_generation(cleanup_session_id) == initial_turn_generation;
-                if has_initial_message && !initial_turn_interrupt_settled && turn_is_current {
-                    let session_id = cleanup_session_id;
-                    this.set_session_turn_pending(session_id, false);
-                }
-                if this.authority_generation != authority_generation {
-                    if this.ui_state.sidebar.active_authority() != authority {
-                        match outcome {
-                            Ok(Ok((
-                                session_id,
-                                initial_message_sent,
-                                initial_message_error,
-                                _,
-                            ))) => {
-                                if (initial_message_sent || initial_message_error.is_some())
-                                    && let Some(key) = initial_optimistic_submit_key.as_deref()
-                                {
-                                    this.settle_parked_optimistic_submission(
-                                        &authority,
-                                        &session_id,
-                                        key,
-                                    );
-                                }
-                            }
-                            Ok(Err(_)) | Err(_) => {
-                                if created_session_id.is_none() {
-                                    this.discard_parked_optimistic_session(
-                                        &authority,
-                                        cleanup_session_id,
-                                    );
-                                }
-                            }
-                        }
-                        return;
-                    }
-                    match outcome {
-                        Ok(Ok((
-                            session_id,
-                            initial_message_sent,
-                            initial_message_error,
-                            refreshed_session,
-                        ))) => {
-                            if initial_message_sent
-                                && initial_message_error.is_none()
-                                && let Some(key) = initial_optimistic_submit_key.as_deref()
-                            {
-                                this.mark_optimistic_user_message_settled(&session_id, key);
-                            }
-                            let no_newer_turn_dispatched =
-                                this.session_turn_generation(&session_id) == 0;
-                            if has_initial_message
-                                && !initial_turn_interrupt_settled
-                                && no_newer_turn_dispatched
-                            {
-                                this.set_session_turn_pending(&session_id, false);
-                            }
-                            if let Some(session) = refreshed_session {
-                                this.upsert_session_snapshot(session);
-                                this.reconcile_sidebar_state();
-                                this.publish_sidebar_invalidation();
-                            }
-                            if initial_message_sent
-                                && this.selected_session_id.as_ref() == Some(&session_id)
-                            {
-                                this.refresh_selected_agent_timeline(cx);
-                            }
-                        }
-                        Ok(Err(_)) | Err(_) => {
-                            if created_session_id.is_none() {
-                                this.discard_optimistic_user_messages(cleanup_session_id);
-                                this.pending_new_session_titles
-                                    .remove(cleanup_session_id.as_str());
-                            }
-                            if this.session_turn_generation(cleanup_session_id) == 0 {
-                                this.set_session_turn_pending(cleanup_session_id, false);
-                            }
-                        }
-                    }
-                    cx.notify();
-                    return;
-                }
-                match outcome {
-                    Ok(Ok((
-                        session_id,
-                        initial_message_sent,
-                        initial_message_error,
-                        refreshed_session,
-                    ))) => {
-                        if initial_message_sent
-                            && initial_message_error.is_none()
-                            && let Some(key) = initial_optimistic_submit_key.as_deref()
-                        {
-                            this.mark_optimistic_user_message_settled(&session_id, key);
-                        }
-                        if !turn_is_current {
-                            this.reconcile_sidebar_state();
-                            this.publish_sidebar_invalidation();
-                            this.refresh_workspace_contexts(cx);
-                            cx.notify();
-                            return;
-                        }
-                        let initial_message_completed = initial_message_sent
-                            && initial_message_error.is_none()
-                            && !session_is_active_after_send(refreshed_session.as_ref());
-                        let initial_turn_failed =
-                            send_failure_ended_a_turn(None, refreshed_session.as_ref());
-                        if let Some(session) = refreshed_session {
-                            this.upsert_session_snapshot(session);
-                        }
-                        this.sync_auto_continue_for_session(&session_id, cx);
-                        if initial_message_sent
-                            && (turn_generation.is_some_and(|turn_generation| {
-                                agent_turn_completion_is_active(
-                                    this.session_generation,
-                                    turn_generation,
-                                    this.selected_session_id.as_ref(),
-                                    &session_id,
-                                )
-                            }) || this.selected_session_id.as_ref() == Some(&session_id))
-                        {
-                            this.refresh_selected_agent_timeline(cx);
-                        }
-                        if let Some(error) = initial_message_error
-                            && let Some(note) = initial_message_failure_note(&error)
-                        {
-                            // The reader may have left this session already, so
-                            // the card reports it either way. A message that
-                            // never became a turn left no other record, which is
-                            // why that card waits to be dismissed.
-                            this.queue_agent_failure_hint(&session_id, note, initial_turn_failed);
-                        }
-                        this.reconcile_sidebar_state();
-                        this.publish_sidebar_invalidation();
-                        this.refresh_workspace_contexts(cx);
-                        // The steering intent is not this completion's answer
-                        // either: a send-now's explicit bypass is spent by the
-                        // settled queue re-evaluation, never by whatever
-                        // submission happened to finish next.
-                        let interrupted = this
-                            .composer_queue_interrupted_session_ids
-                            .remove(session_id.as_str());
-                        if initial_message_completed {
-                            this.on_live_theme_authoring_turn_completed(&session_id, cx);
-                        }
-                        if initial_message_completed || interrupted {
-                            this.maybe_dispatch_next_composer_queue_message(
-                                Some(&session_id),
-                                if initial_message_completed {
-                                    ComposerQueueDispatchBehavior::AfterCompletion
-                                } else {
-                                    ComposerQueueDispatchBehavior::Automatic
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                        // A failed or cancelled initial turn only skips this
-                        // dispatch: the queue stays armed (never paused) and is
-                        // re-evaluated once a later turn completes normally.
-                    }
-                    Ok(Err(error)) => {
-                        if created_session_id.is_some() {
-                            this.runtime_note_error = Some(format!(
-                                "Session created; runtime initialization failed: {}",
-                                error
-                            ));
-                            this.reconcile_sidebar_state();
-                            this.refresh_workspace_contexts(cx);
-                        } else {
-                            this.on_live_theme_authoring_submit_failed(&pending_session_id);
-                            this.fail_pending_new_session(
-                                &pending_session_id,
-                                generation,
-                                draft.clone(),
-                                NewSessionFailure {
-                                    code: error.code.clone(),
-                                    message: format!("{}: {}", error.code, error.message),
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        if created_session_id.is_some() {
-                            this.runtime_note_error = Some(format!(
-                                "Session created; runtime initialization failed: {}",
-                                error
-                            ));
-                            this.reconcile_sidebar_state();
-                            this.refresh_workspace_contexts(cx);
-                        } else {
-                            this.on_live_theme_authoring_submit_failed(&pending_session_id);
-                            this.fail_pending_new_session(
-                                &pending_session_id,
-                                generation,
-                                draft,
-                                NewSessionFailure {
-                                    code: "new_session_task_failed".to_string(),
-                                    message: format!("session creation failed: {error}"),
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                    }
-                }
-                cx.notify();
-            });
         })
-        .detach();
     }
 
     pub(in crate::app) fn clear_runtime_provider_keyboard_selection(&mut self) {

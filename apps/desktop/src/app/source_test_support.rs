@@ -7,49 +7,57 @@ use std::sync::OnceLock;
 pub(crate) fn app_source() -> &'static str {
     static SOURCE: OnceLock<String> = OnceLock::new();
     SOURCE.get_or_init(|| {
-        let raw = concat!(
-            include_str!("../app.rs"),
-            "\n",
+        let app_root = include_str!("../app.rs");
+        let (app_header, sv_and_wb) = app_root
+            .split_once("pub struct SessionView {")
+            .expect("app.rs contains SessionView");
+        let (sv_body, wb_body) = sv_and_wb
+            .split_once("pub struct VibexWorkbench {")
+            .expect("app.rs contains VibexWorkbench");
+        let timeline_model = include_str!("timeline_model.rs");
+        let (tm_before, tm_impl_sv) = timeline_model
+            .split_once("\nimpl SessionView {")
+            .expect("timeline_model.rs contains impl SessionView");
+        let pane_and_workbench = include_str!("pane_and_workbench_types.rs");
+        let (pwt_before, pwt_impl_wb) = pane_and_workbench
+            .split_once("\nimpl VibexWorkbench {")
+            .expect("pane_and_workbench_types.rs contains impl VibexWorkbench");
+
+        let mut combined = String::with_capacity(app_root.len() + 6 * 1024 * 1024);
+        for part in [
+            app_header,
             include_str!("types_and_constants.rs"),
-            "\n",
-            include_str!("timeline_model.rs"),
-            "\n",
+            tm_before,
+            "pub struct SessionView {",
+            sv_body,
+            "\nimpl SessionView {",
+            tm_impl_sv,
             include_str!("timeline_layout.rs"),
-            "\n",
-            include_str!("pane_and_workbench_types.rs"),
-            "\n",
+            pwt_before,
+            "pub struct VibexWorkbench {",
+            wb_body,
+            "\nimpl VibexWorkbench {",
+            pwt_impl_wb,
             include_str!("workbench_init.rs"),
-            "\n",
             include_str!("sidebar_org.rs"),
-            "\n",
             include_str!("remote_provisioning.rs"),
-            "\n",
             include_str!("remote_events_and_catalog.rs"),
-            "\n",
             include_str!("delegation_and_stall.rs"),
-            "\n",
             include_str!("timeline_surface_state.rs"),
-            "\n",
             include_str!("composer_actions.rs"),
-            "\n",
             include_str!("new_session_actions.rs"),
-            "\n",
             include_str!("session_archive_and_theme.rs"),
-            "\n",
             include_str!("sidebar_render.rs"),
-            "\n",
             include_str!("new_session_render.rs"),
-            "\n",
             include_str!("composer_render.rs"),
-            "\n",
             include_str!("timeline_render.rs"),
-            "\n",
             include_str!("session_terminal.rs"),
-            "\n",
             include_str!("helpers_layout_composer.rs"),
-            "\n",
             include_str!("foundation_settings.rs"),
-        );
-        raw.replace("pub(in crate::app) ", "")
+        ] {
+            combined.push_str(part);
+            combined.push('\n');
+        }
+        combined.replace("pub(in crate::app) ", "")
     })
 }

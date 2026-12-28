@@ -1880,7 +1880,7 @@ impl FoundationSettings {
             ) {
                 let mut next = this.effective_agent_update_settings();
                 next.auto_check_enabled = enabled;
-                this.remote_agent_update_settings = Some(next);
+                this.agent_update.remote_settings = Some(next);
             } else {
                 this.ui_state
                     .desktop_behavior
@@ -1905,7 +1905,7 @@ impl FoundationSettings {
             ) {
                 let mut next = this.effective_agent_update_settings();
                 next.check_interval = interval;
-                this.remote_agent_update_settings = Some(next);
+                this.agent_update.remote_settings = Some(next);
             } else {
                 this.ui_state.desktop_behavior.agent_updates.check_interval = interval;
                 this.queue_ui_state();
@@ -1927,7 +1927,7 @@ impl FoundationSettings {
             ) {
                 let mut next = this.effective_agent_update_settings();
                 next.show_update_prompts = enabled;
-                this.remote_agent_update_settings = Some(next);
+                this.agent_update.remote_settings = Some(next);
             } else {
                 this.ui_state
                     .desktop_behavior
@@ -1953,7 +1953,7 @@ impl FoundationSettings {
             ) {
                 let mut next = this.effective_agent_update_settings();
                 next.notify_os_enabled = enabled;
-                this.remote_agent_update_settings = Some(next);
+                this.agent_update.remote_settings = Some(next);
             } else {
                 this.ui_state
                     .desktop_behavior
@@ -1978,7 +1978,7 @@ impl FoundationSettings {
             ) {
                 let mut next = this.effective_agent_update_settings();
                 next.auto_update_mode = mode;
-                this.remote_agent_update_settings = Some(next);
+                this.agent_update.remote_settings = Some(next);
             } else {
                 this.ui_state
                     .desktop_behavior
@@ -4323,7 +4323,7 @@ impl FoundationSettings {
                 let update_snapshot = wb.update_snapshot.clone();
                 let agent_update_snapshot = (
                     wb.agent_updates_available(),
-                    wb.agent_update_snapshot.clone(),
+                    wb.agent_update.snapshot.clone(),
                     wb.active_remote_authority_label(),
                     wb.build_settings_instance_switcher_snapshot(),
                 );
@@ -5429,20 +5429,7 @@ impl FoundationSettings {
                 self.restore_archived_group(id, cx);
             }
             SettingsCommand::DeleteArchivedSession(id) => {
-                let Some(sid) = archived_session_id(id) else {
-                    return;
-                };
-                if self
-                    .archived_preview
-                    .as_ref()
-                    .is_some_and(|p| p.session.id == sid)
-                {
-                    self.archived_preview = None;
-                }
-                let _ = self
-                    .workbench
-                    .update(cx, |wb, cx| wb.delete_session(sid, cx));
-                cx.notify();
+                self.handle_nsh_delete_archived_session(id, cx);
             }
             SettingsCommand::DeleteArchivedFolder(id) => {
                 let _ = self
@@ -5580,31 +5567,7 @@ impl FoundationSettings {
 
             // Computer
             SettingsCommand::SetComputerEnabled(enabled) => {
-                let driver_gate = self
-                    .workbench
-                    .read_with(cx, |wb, _| {
-                        let status = wb.computer_status();
-                        let computer = wb.computer_settings();
-                        computer_readiness(
-                            wb.computer_runtime.is_some(),
-                            &status.driver,
-                            status.availability.as_ref(),
-                            computer.enabled,
-                        )
-                        .installs_driver()
-                    })
-                    .unwrap_or(false);
-                if enabled && driver_gate {
-                    self.notify_settings_operation(
-                        SettingsOperationNotice::info(computer_driver_gate_tip()),
-                        cx,
-                    );
-                } else {
-                    let _ = self
-                        .workbench
-                        .update(cx, |wb, cx| wb.set_computer_enabled(enabled, cx));
-                }
-                cx.notify();
+                self.handle_nsh_set_computer_enabled(enabled, cx);
             }
             SettingsCommand::SetComputerVirtualDesktop(enabled) => {
                 let _ = self
@@ -5752,20 +5715,7 @@ impl FoundationSettings {
 
             // Speech
             SettingsCommand::SetSpeechEnabled(enabled) => {
-                let _ = self.workbench.update(cx, |wb, cx| {
-                    wb.ui_state.speech.enabled = enabled;
-                    if enabled
-                        && wb.ui_state.speech.stt_source
-                            == vibex_desktop_model::SpeechSttSource::Off
-                    {
-                        wb.ui_state.speech.stt_source =
-                            vibex_desktop_model::SpeechSttSource::Builtin;
-                    }
-                    wb.ui_state.speech.normalize();
-                    wb.queue_ui_state();
-                    cx.notify();
-                });
-                cx.notify();
+                self.handle_nsh_set_speech_enabled(enabled, cx);
             }
             SettingsCommand::SetSpeechSttSource(source) => {
                 let _ = self.workbench.update(cx, |wb, cx| {
@@ -6198,26 +6148,7 @@ impl FoundationSettings {
                 self.clear_storage_data(StorageCleanupKind::Terminals, cx);
             }
             SettingsCommand::OpenDataDirectory => {
-                let home = self
-                    .workbench
-                    .read_with(cx, |wb, _| {
-                        wb.local_authority()
-                            .map(|runtime| runtime.config().home_dir.clone())
-                    })
-                    .ok()
-                    .flatten();
-                if let Some(path) = home {
-                    let _ = reveal_path_in_file_manager(&path);
-                } else {
-                    self.notify_settings_operation(
-                        SettingsOperationNotice::info(locale::text(
-                            "The data directory lives on the remote host.",
-                            "当前连接的是远程实例，数据目录位于远端主机上。",
-                            "目前連線的是遠端執行階段，資料目錄位於遠端主機上。",
-                        )),
-                        cx,
-                    );
-                }
+                self.handle_nsh_open_data_directory(cx);
             }
             SettingsCommand::ImportRcData => {
                 let _ = self.workbench.update(cx, |wb, cx| wb.begin_rc_import(cx));
@@ -6250,50 +6181,7 @@ impl FoundationSettings {
 
             // About
             SettingsCommand::AboutTriggerUpdateAction => {
-                let state = self
-                    .workbench
-                    .read_with(cx, |wb, _| wb.update_snapshot.state.clone())
-                    .ok();
-                if let Some(state) = state {
-                    match state {
-                        UpdateState::Idle => {
-                            let _ = self
-                                .workbench
-                                .update(cx, |wb, cx| wb.request_update_check(cx));
-                        }
-                        UpdateState::Available { .. } => {
-                            let _ = self
-                                .workbench
-                                .update(cx, |wb, cx| wb.request_update_download(cx));
-                        }
-                        UpdateState::Staged { .. } => {
-                            let _ = self
-                                .workbench
-                                .update(cx, |wb, cx| wb.request_update_install(cx));
-                        }
-                        UpdateState::RestartRequired { .. } => {
-                            let _ = self
-                                .workbench
-                                .update(cx, |wb, cx| wb.restart_after_update(cx));
-                        }
-                        UpdateState::Unsupported { release, .. } => {
-                            let _ = open_external_url(release.notes_url.as_str());
-                        }
-                        UpdateState::Error { failure, release }
-                            if failure.code != "app_update_verification_key_unavailable" =>
-                        {
-                            let retry_download = release.is_some();
-                            let _ = self.workbench.update(cx, |wb, cx| {
-                                if retry_download {
-                                    wb.request_update_download(cx);
-                                } else {
-                                    wb.request_update_check(cx);
-                                }
-                            });
-                        }
-                        _ => {}
-                    }
-                }
+                self.handle_nsh_about_update_action(cx);
             }
             SettingsCommand::SetUpdateChannel(pref) => {
                 self.set_update_channel(pref, cx);
@@ -6321,6 +6209,135 @@ impl FoundationSettings {
             }
             SettingsCommand::CheckAgentUpdatesNow => {
                 self.check_agent_updates_now(cx);
+            }
+        }
+    }
+
+    fn handle_nsh_delete_archived_session(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(sid) = archived_session_id(id) else {
+            return;
+        };
+        if self
+            .archived_preview
+            .as_ref()
+            .is_some_and(|p| p.session.id == sid)
+        {
+            self.archived_preview = None;
+        }
+        let _ = self
+            .workbench
+            .update(cx, |wb, cx| wb.delete_session(sid, cx));
+        cx.notify();
+    }
+
+    fn handle_nsh_set_computer_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let driver_gate = self
+            .workbench
+            .read_with(cx, |wb, _| {
+                let status = wb.computer_status();
+                let computer = wb.computer_settings();
+                computer_readiness(
+                    wb.computer_runtime.is_some(),
+                    &status.driver,
+                    status.availability.as_ref(),
+                    computer.enabled,
+                )
+                .installs_driver()
+            })
+            .unwrap_or(false);
+        if enabled && driver_gate {
+            self.notify_settings_operation(
+                SettingsOperationNotice::info(computer_driver_gate_tip()),
+                cx,
+            );
+        } else {
+            let _ = self
+                .workbench
+                .update(cx, |wb, cx| wb.set_computer_enabled(enabled, cx));
+        }
+        cx.notify();
+    }
+
+    fn handle_nsh_set_speech_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let _ = self.workbench.update(cx, |wb, cx| {
+            wb.ui_state.speech.enabled = enabled;
+            if enabled && wb.ui_state.speech.stt_source == vibex_desktop_model::SpeechSttSource::Off
+            {
+                wb.ui_state.speech.stt_source = vibex_desktop_model::SpeechSttSource::Builtin;
+            }
+            wb.ui_state.speech.normalize();
+            wb.queue_ui_state();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn handle_nsh_open_data_directory(&mut self, cx: &mut Context<Self>) {
+        let home = self
+            .workbench
+            .read_with(cx, |wb, _| {
+                wb.local_authority()
+                    .map(|runtime| runtime.config().home_dir.clone())
+            })
+            .ok()
+            .flatten();
+        if let Some(path) = home {
+            let _ = reveal_path_in_file_manager(&path);
+        } else {
+            self.notify_settings_operation(
+                SettingsOperationNotice::info(locale::text(
+                    "The data directory lives on the remote host.",
+                    "当前连接的是远程实例，数据目录位于远端主机上。",
+                    "目前連線的是遠端執行階段，資料目錄位於遠端主機上。",
+                )),
+                cx,
+            );
+        }
+    }
+
+    fn handle_nsh_about_update_action(&mut self, cx: &mut Context<Self>) {
+        let state = self
+            .workbench
+            .read_with(cx, |wb, _| wb.update_snapshot.state.clone())
+            .ok();
+        if let Some(state) = state {
+            match state {
+                UpdateState::Idle => {
+                    let _ = self
+                        .workbench
+                        .update(cx, |wb, cx| wb.request_update_check(cx));
+                }
+                UpdateState::Available { .. } => {
+                    let _ = self
+                        .workbench
+                        .update(cx, |wb, cx| wb.request_update_download(cx));
+                }
+                UpdateState::Staged { .. } => {
+                    let _ = self
+                        .workbench
+                        .update(cx, |wb, cx| wb.request_update_install(cx));
+                }
+                UpdateState::RestartRequired { .. } => {
+                    let _ = self
+                        .workbench
+                        .update(cx, |wb, cx| wb.restart_after_update(cx));
+                }
+                UpdateState::Unsupported { release, .. } => {
+                    let _ = open_external_url(release.notes_url.as_str());
+                }
+                UpdateState::Error { failure, release }
+                    if failure.code != "app_update_verification_key_unavailable" =>
+                {
+                    let retry_download = release.is_some();
+                    let _ = self.workbench.update(cx, |wb, cx| {
+                        if retry_download {
+                            wb.request_update_download(cx);
+                        } else {
+                            wb.request_update_check(cx);
+                        }
+                    });
+                }
+                _ => {}
             }
         }
     }
@@ -6884,7 +6901,8 @@ impl Render for VibexWorkbench {
         };
         let suggestion_target = (!opaque_cover_active)
             .then(|| {
-                self.suggestion_context
+                self.composer_suggestions
+                    .context
                     .as_ref()
                     .map(|context| (None, context.target))
                     .or_else(|| {
@@ -6895,7 +6913,8 @@ impl Render for VibexWorkbench {
                                     let context = self
                                         .session_views
                                         .get(&sid)?
-                                        .suggestion_context
+                                        .composer_suggestions
+                                        .context
                                         .as_ref()?;
                                     let parsed = VibexSessionId::parse(sid).ok()?;
                                     Some((Some(parsed), context.target))

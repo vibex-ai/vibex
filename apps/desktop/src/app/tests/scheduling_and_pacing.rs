@@ -7483,12 +7483,14 @@ fn elicitation_forms_outlive_the_session_view_that_painted_them(cx: &mut TestApp
         );
         workbench.ensure_elicitation_form(&request, window, cx);
         workbench
-            .elicitation_drafts
+            .elicitation
+            .drafts
             .get_mut(request.id.as_str())
             .expect("draft")
             .select_option("approach", "global");
         let notes = workbench
-            .elicitation_inputs
+            .elicitation
+            .inputs
             .get(&notes_key)
             .cloned()
             .expect("text field input");
@@ -7503,7 +7505,8 @@ fn elicitation_forms_outlive_the_session_view_that_painted_them(cx: &mut TestApp
             .replace_authoritative(other_session_id.clone(), std::iter::empty::<TimelineItem>());
         workbench.prune_elicitation_forms(cx);
         let draft = workbench
-            .elicitation_drafts
+            .elicitation
+            .drafts
             .get(request.id.as_str())
             .expect("a pending form survives the view that painted it");
         assert_eq!(draft.text("approach"), Some("global"));
@@ -7512,7 +7515,7 @@ fn elicitation_forms_outlive_the_session_view_that_painted_them(cx: &mut TestApp
             Some("the rail stays compact"),
             "typing is mirrored into the draft that outlives the textarea"
         );
-        assert!(workbench.elicitation_inputs.contains_key(&notes_key));
+        assert!(workbench.elicitation.inputs.contains_key(&notes_key));
 
         // A resolution seen in the request's own timeline settles it.
         workbench.timeline.replace_authoritative(
@@ -7542,16 +7545,18 @@ fn elicitation_forms_outlive_the_session_view_that_painted_them(cx: &mut TestApp
         workbench.prune_elicitation_forms(cx);
         assert!(
             !workbench
-                .elicitation_drafts
+                .elicitation
+                .drafts
                 .contains_key(request.id.as_str())
         );
-        assert!(!workbench.elicitation_inputs.contains_key(&notes_key));
+        assert!(!workbench.elicitation.inputs.contains_key(&notes_key));
 
         // A form of a session that has gone away goes with it.
         workbench.ensure_elicitation_form(&request, window, cx);
         assert!(
             workbench
-                .elicitation_drafts
+                .elicitation
+                .drafts
                 .contains_key(request.id.as_str())
         );
         workbench
@@ -7560,7 +7565,8 @@ fn elicitation_forms_outlive_the_session_view_that_painted_them(cx: &mut TestApp
         workbench.prune_elicitation_forms(cx);
         assert!(
             !workbench
-                .elicitation_drafts
+                .elicitation
+                .drafts
                 .contains_key(request.id.as_str())
         );
     });

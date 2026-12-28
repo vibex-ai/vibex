@@ -2343,8 +2343,8 @@ fn user_message_edit_is_inline_and_scoped_to_its_session_row() {
         .expect("inline message edit input setup should remain inspectable");
     assert!(input_setup.contains(".submit_on_enter(true)"));
     let subscriptions = source
-        .split_once("        let mut agent_subscriptions =")
-        .and_then(|(_, tail)| tail.split_once("\n        let parent ="))
+        .split_once("    fn register_workbench_input_subscriptions(")
+        .and_then(|(_, tail)| tail.split_once("\n    fn register_workbench_panel_subscriptions("))
         .map(|(body, _)| body)
         .expect("input subscriptions should remain inspectable");
     assert!(subscriptions.contains("InputEvent::PressEnter { shift: false, .. }"));

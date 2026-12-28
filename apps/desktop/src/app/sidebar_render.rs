@@ -1,5 +1,37 @@
 use super::*;
 
+struct SidebarSessionContextMenuSpec {
+    workbench: WeakEntity<VibexWorkbench>,
+    runtime_id: String,
+    session_id: VibexSessionId,
+    fork_session_id: VibexSessionId,
+    is_focal: bool,
+    editable: bool,
+    strings: &'static Strings,
+    resolved_locale: locale::ResolvedLocale,
+    open_in_split_available: bool,
+    session_group_membership: Option<String>,
+    session_group_candidates: Vec<(String, String)>,
+    selection_group_creation: Option<(String, String, Vec<String>)>,
+    batch_session_ids: Option<Vec<String>>,
+    batch_session_count: usize,
+    batch_group_candidates: Vec<(String, String)>,
+    batch_has_group_members: bool,
+    mutation_pending: bool,
+    session_deletion_pending: bool,
+    archive_pending: bool,
+    fork_disabled: bool,
+    auto_continue_enabled: bool,
+    auto_continue_paused: bool,
+    auto_continue_label: String,
+    resume_auto_continue_label: String,
+    fork_label: String,
+    context_clone_label: String,
+    archive_label: String,
+    delete_label: String,
+    pin_label: &'static str,
+}
+
 impl VibexWorkbench {
     pub(in crate::app) fn finish_sidebar_top_nav_drag(
         &mut self,
@@ -480,9 +512,9 @@ impl VibexWorkbench {
                         .child(div().flex_1())
                         .when(
                             self.agent_update_surfaces_enabled()
-                                && self.agent_update_snapshot.actionable_count() > 0,
+                                && self.agent_update.snapshot.actionable_count() > 0,
                             |btn| {
-                                let count = self.agent_update_snapshot.actionable_count();
+                                let count = self.agent_update.snapshot.actionable_count();
                                 btn.child(
                                     div()
                                         .px_1p5()
@@ -9601,7 +9633,6 @@ impl VibexWorkbench {
                 == Some(SidebarContextMenuTarget::Session(session_id_string.clone()));
         // The menu offers the click path for group membership, so joining and
         // leaving do not depend on discovering the drag gesture.
-        let menu_session_id_string = session_id_string.clone();
         // "Open in split" puts this row beside the session being read, so it
         // needs one to split beside, that session must not be this row, and a
         // split in front must have room for another pane.
@@ -9760,15 +9791,6 @@ impl VibexWorkbench {
         let rename_rt_id = runtime_id.clone();
         let archive_session_id = session.id.clone();
         let archive_rt_id = runtime_id.clone();
-        let context_entity = workbench.clone();
-        let context_rt_id = runtime_id.clone();
-        let context_menu_session_id = session_id_string.clone();
-        let context_auto_continue_id = session.id.clone();
-        let context_pin_id = session.id.clone();
-        let context_rename_id = session.id.clone();
-        let context_fork_id = session.id.clone();
-        let context_archive_id = session.id.clone();
-        let context_delete_id = session.id.clone();
         // Every value below describes the rows the menu would act on: the whole
         // shift/ctrl selection when the right click landed inside one, and this
         // row alone otherwise. A batch reads its own state, so a check mark, a
@@ -10374,525 +10396,43 @@ impl VibexWorkbench {
                             }
                         }
                     }))
-                    .context_menu(move |menu, window, cx| {
-                        let menu_entity = cx.entity();
-                        Self::bind_sidebar_context_menu_target_for_runtime(
-                            &menu_entity,
-                            context_rt_id.clone(),
-                            SidebarContextMenuTarget::Session(context_menu_session_id.clone()),
-                            &context_entity,
-                            window,
-                            cx,
-                        );
-                        let _ = context_entity.update(cx, |this, cx| {
-                            this.begin_sidebar_menu_hover(cx)
-                        });
-                        Self::hold_sidebar_hover_preview_for_menu(
-                            &menu_entity,
-                            &context_entity,
-                            window,
-                            cx,
-                        );
-                        let batch_ids = batch_session_ids.clone();
-                        let batch_count = batch_session_count;
-                        let auto_continue_entity = context_entity.clone();
-                        let auto_continue_rt_id = context_rt_id.clone();
-                        let auto_continue_id = context_auto_continue_id.clone();
-                        let auto_continue_targets = batch_ids.clone();
-                        let resume_auto_continue_entity = context_entity.clone();
-                        let resume_auto_continue_id = context_auto_continue_id.clone();
-                        let resume_auto_continue_targets = batch_ids.clone();
-                        let clone_entity = context_entity.clone();
-                        let clone_single_id = context_pin_id.clone();
-                        let clone_batch_targets = batch_ids.clone();
-                        let (has_clone_targets, clone_disabled) = if is_focal {
-                            context_entity
-                                .upgrade()
-                                .map(|this| {
-                                    this.read_with(cx, |this, _| {
-                                        let has = this.has_clone_target_instances();
-                                        let valid = match clone_batch_targets.as_ref() {
-                                            Some(ids) => {
-                                                this.batch_selection_is_single_project(ids)
-                                            }
-                                            None => this
-                                                .registered_session(clone_single_id.as_str())
-                                                .is_some_and(|s| !s.is_terminal()),
-                                        };
-                                        (has, !valid)
-                                    })
-                                })
-                                .unwrap_or((false, true))
-                        } else {
-                            (false, true)
+                    .context_menu({
+                        let context_auto_continue_id = session.id.clone();
+                        let context_fork_id = session.id.clone();
+                        let menu_spec = SidebarSessionContextMenuSpec {
+                            workbench: workbench.clone(),
+                            runtime_id: runtime_id.clone(),
+                            session_id: context_auto_continue_id,
+                            fork_session_id: context_fork_id,
+                            is_focal,
+                            editable,
+                            strings,
+                            resolved_locale,
+                            open_in_split_available,
+                            session_group_membership,
+                            session_group_candidates,
+                            selection_group_creation,
+                            batch_session_ids,
+                            batch_session_count,
+                            batch_group_candidates,
+                            batch_has_group_members,
+                            mutation_pending,
+                            session_deletion_pending,
+                            archive_pending,
+                            fork_disabled,
+                            auto_continue_enabled,
+                            auto_continue_paused,
+                            auto_continue_label,
+                            resume_auto_continue_label,
+                            fork_label,
+                            context_clone_label,
+                            archive_label,
+                            delete_label,
+                            pin_label,
                         };
-                        let clone_label = context_clone_label.clone();
-                        let pin_entity = context_entity.clone();
-                        let pin_menu_rt_id = context_rt_id.clone();
-                        let pin_id = context_pin_id.clone();
-                        let pin_targets = batch_ids.clone();
-                        let rename_entity = context_entity.clone();
-                        let rename_menu_rt_id = context_rt_id.clone();
-                        let rename_id = context_rename_id.clone();
-                        let fork_entity = context_entity.clone();
-                        let fork_id = context_fork_id.clone();
-                        let fork_targets = batch_ids.clone();
-                        let archive_entity = context_entity.clone();
-                        let archive_menu_rt_id = context_rt_id.clone();
-                        let archive_id = context_archive_id.clone();
-                        let archive_targets = batch_ids.clone();
-                        let delete_entity = context_entity.clone();
-                        let delete_menu_rt_id = context_rt_id.clone();
-                        let delete_id = context_delete_id.clone();
-                        let delete_targets = batch_ids.clone();
-                        let mut menu = menu.item(
-                            PopupMenuItem::new(auto_continue_label.clone())
-                                .checked(auto_continue_enabled)
-                                .disabled(!editable)
-                                .on_click(move |_, _, cx| {
-                                    let _ = auto_continue_entity.update(cx, |this, cx| {
-                                        if is_focal {
-                                            match auto_continue_targets.clone() {
-                                                Some(session_ids) => this
-                                                    .set_auto_continue_enabled_for_sessions(
-                                                        &session_ids,
-                                                        !auto_continue_enabled,
-                                                        cx,
-                                                    ),
-                                                None => this.set_auto_continue_enabled(
-                                                    auto_continue_id.clone(),
-                                                    !auto_continue_enabled,
-                                                    cx,
-                                                ),
-                                            }
-                                        } else {
-                                            this.set_auto_continue_enabled_for_runtime(
-                                                &auto_continue_rt_id,
-                                                auto_continue_id.clone(),
-                                                !auto_continue_enabled,
-                                                cx,
-                                            );
-                                        }
-                                    });
-                                }),
-                        );
-                        if is_focal && auto_continue_paused {
-                            menu = menu.item(
-                                PopupMenuItem::new(resume_auto_continue_label.clone())
-                                    .on_click(move |_, _, cx| {
-                                        let _ = resume_auto_continue_entity.update(cx, |this, cx| {
-                                            match resume_auto_continue_targets.clone() {
-                                                Some(session_ids) => this
-                                                    .resume_auto_continue_for_sessions(
-                                                        &session_ids,
-                                                        cx,
-                                                    ),
-                                                None => this.resume_auto_continue(
-                                                    &resume_auto_continue_id,
-                                                    cx,
-                                                ),
-                                            }
-                                        });
-                                    }),
-                            );
+                        move |menu, window, cx| {
+                            Self::build_sidebar_session_context_menu(&menu_spec, menu, window, cx)
                         }
-                        if is_focal && batch_ids.is_some() {
-                            // Every command below covers the whole selection, so
-                            // the membership items speak for all of it too.
-                            let create_entity = context_entity.clone();
-                            menu = menu.separator().item(
-                                PopupMenuItem::new(sidebar_group_creation_menu_label(
-                                    resolved_locale,
-                                    batch_count,
-                                ))
-                                .icon(sidebar_icon("icons/vibex/layers.svg"))
-                                // A group holds one Worktree, so a selection
-                                // spanning Worktrees has no group to become.
-                                .disabled(selection_group_creation.is_none())
-                                .on_click(move |_, window, cx| {
-                                    let _ = create_entity.update(cx, |this, cx| {
-                                        this.create_session_group_from_move_selection(window, cx)
-                                    });
-                                }),
-                            );
-                            if batch_has_group_members {
-                                let leave_entity = context_entity.clone();
-                                let leave_targets = batch_ids.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(locale::text(
-                                        "Remove from session group",
-                                        "移出会话组",
-                                        "移出會話組",
-                                    ))
-                                    .icon(sidebar_icon("icons/vibex/layers.svg"))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = leave_entity.update(cx, |this, cx| {
-                                            if let Some(session_ids) = leave_targets.clone() {
-                                                this.remove_sessions_from_groups_from_menu(
-                                                    &session_ids,
-                                                    cx,
-                                                );
-                                            }
-                                        });
-                                    }),
-                                );
-                            }
-                            if !batch_group_candidates.is_empty() {
-                                // The candidate groups live in a submenu, the
-                                // same shape the single-row menu uses, and every
-                                // selected session joins the chosen one.
-                                let candidates = batch_group_candidates.clone();
-                                let submenu_entity = context_entity.clone();
-                                let submenu_targets = batch_ids.clone();
-                                menu = menu.submenu_with_icon(
-                                    Some(sidebar_icon("icons/vibex/layers.svg")),
-                                    locale::text(
-                                        "Add to session group",
-                                        "加入会话组",
-                                        "加入會話組",
-                                    ),
-                                    window,
-                                    cx,
-                                    move |mut submenu, _window, _cx| {
-                                        for (candidate_id, candidate_name) in candidates.clone() {
-                                            let join_entity = submenu_entity.clone();
-                                            let join_targets = submenu_targets.clone();
-                                            submenu = submenu.item(
-                                                PopupMenuItem::new(candidate_name)
-                                                    .icon(sidebar_icon("icons/vibex/layers.svg"))
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ = join_entity.update(cx, |this, cx| {
-                                                            if let Some(session_ids) =
-                                                                join_targets.clone()
-                                                            {
-                                                                this.add_sessions_to_group_from_menu(
-                                                                    &candidate_id,
-                                                                    &session_ids,
-                                                                    cx,
-                                                                );
-                                                            }
-                                                        });
-                                                    }),
-                                            );
-                                        }
-                                        submenu
-                                    },
-                                );
-                            }
-                        } else if let Some(membership) = session_group_membership.clone() {
-                            let leave_entity = context_entity.clone();
-                            let leave_rt_id = context_rt_id.clone();
-                            let leave_group_id = membership.clone();
-                            let leave_session_id = menu_session_id_string.clone();
-                            menu = menu.separator().item(
-                                PopupMenuItem::new(locale::text(
-                                    "Remove from session group",
-                                    "移出会话组",
-                                    "移出會話組",
-                                ))
-                                .icon(sidebar_icon("icons/vibex/layers.svg"))
-                                .disabled(!editable)
-                                .on_click(move |_, _, cx| {
-                                    let _ = leave_entity.update(cx, |this, cx| {
-                                        if is_focal {
-                                            this.remove_session_from_group_from_menu(
-                                                &leave_group_id,
-                                                &leave_session_id,
-                                                cx,
-                                            )
-                                        } else {
-                                            this.remove_sessions_from_groups_for_runtime(
-                                                &leave_rt_id,
-                                                std::slice::from_ref(&leave_session_id),
-                                                cx,
-                                            )
-                                        }
-                                    });
-                                }),
-                            );
-                        } else if !session_group_candidates.is_empty() && editable {
-                            // The candidate groups live in a submenu, the same
-                            // shape the file row uses for its advanced
-                            // properties, so the menu stays short and the
-                            // choices are one hover away.
-                            let candidates = session_group_candidates.clone();
-                            let submenu_entity = context_entity.clone();
-                            let submenu_rt_id = context_rt_id.clone();
-                            let submenu_session_id = menu_session_id_string.clone();
-                            menu = menu.separator().submenu_with_icon(
-                                Some(sidebar_icon("icons/vibex/layers.svg")),
-                                locale::text("Add to session group", "加入会话组", "加入會話組"),
-                                window,
-                                cx,
-                                move |mut submenu, _window, _cx| {
-                                    for (candidate_id, candidate_name) in candidates.clone() {
-                                        let join_entity = submenu_entity.clone();
-                                        let join_rt_id = submenu_rt_id.clone();
-                                        let join_session_id = submenu_session_id.clone();
-                                        submenu = submenu.item(
-                                            PopupMenuItem::new(candidate_name)
-                                                .icon(sidebar_icon("icons/vibex/layers.svg"))
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = join_entity.update(cx, |this, cx| {
-                                                        if is_focal {
-                                                            this.add_session_to_group_from_menu(
-                                                                &candidate_id,
-                                                                &join_session_id,
-                                                                cx,
-                                                            )
-                                                        } else {
-                                                            this.add_sessions_to_group_for_runtime(
-                                                                &join_rt_id,
-                                                                &candidate_id,
-                                                                std::slice::from_ref(
-                                                                    &join_session_id,
-                                                                ),
-                                                                cx,
-                                                            )
-                                                        }
-                                                    });
-                                                }),
-                                        );
-                                    }
-                                    submenu
-                                },
-                            );
-                        }
-                        if is_focal && batch_ids.is_none() {
-                            // An ad-hoc split is local and asks nothing of the
-                            // row's group or project, so every single row can
-                            // open in one beside the session being read.
-                            let split_session_id = menu_session_id_string.clone();
-                            let split_entity = context_entity.clone();
-                            menu = menu.separator().submenu_with_icon(
-                                Some(sidebar_icon("icons/vibex/columns-2.svg")),
-                                locale::text("Open in split", "在分屏中打开", "在分割中開啟"),
-                                window,
-                                cx,
-                                move |submenu, _window, _cx| {
-                                    let right_entity = split_entity.clone();
-                                    let right_session_id = split_session_id.clone();
-                                    let down_entity = split_entity.clone();
-                                    let down_session_id = split_session_id.clone();
-                                    submenu
-                                        .item(
-                                            PopupMenuItem::new(locale::text(
-                                                "Split right",
-                                                "向右分屏",
-                                                "向右分割",
-                                            ))
-                                            .icon(sidebar_icon("icons/vibex/chevrons-right.svg"))
-                                            .disabled(!open_in_split_available)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = right_entity.update(cx, |this, cx| {
-                                                    this.open_in_split(
-                                                        &right_session_id,
-                                                        vibex_desktop_model::SplitDirection::Horizontal,
-                                                        cx,
-                                                    )
-                                                });
-                                            }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(locale::text(
-                                                "Split down",
-                                                "向下分屏",
-                                                "向下分割",
-                                            ))
-                                            .icon(sidebar_icon("icons/vibex/chevrons-down-up.svg"))
-                                            .disabled(!open_in_split_available)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = down_entity.update(cx, |this, cx| {
-                                                    this.open_in_split(
-                                                        &down_session_id,
-                                                        vibex_desktop_model::SplitDirection::Vertical,
-                                                        cx,
-                                                    )
-                                                });
-                                            }),
-                                        )
-                                },
-                            );
-                        }
-                        if is_focal && has_clone_targets {
-                            menu = menu.separator().item(
-                                PopupMenuItem::new(clone_label)
-                                    .icon(sidebar_icon("icons/vibex/monitor.svg"))
-                                    .disabled(clone_disabled)
-                                    .on_click(move |_, window, cx| {
-                                        let ids: Vec<VibexSessionId> = clone_batch_targets
-                                            .as_ref()
-                                            .map(|raw_ids| {
-                                                raw_ids
-                                                    .iter()
-                                                    .filter_map(|id| {
-                                                        VibexSessionId::parse(id.as_str()).ok()
-                                                    })
-                                                    .collect()
-                                            })
-                                            .unwrap_or_else(|| vec![clone_single_id.clone()]);
-                                        let _ = clone_entity.update(cx, |this, cx| {
-                                            this.open_session_clone_dialog(
-                                                session_clone::CloneSourceRequest::Sessions(ids),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                            );
-                        }
-                        if is_focal
-                            && batch_ids.is_none()
-                            && let Ok(bot_session_id) =
-                                VibexSessionId::parse(context_menu_session_id.as_str())
-                        {
-                            menu = Self::append_bot_session_handover_menu_items(
-                                menu,
-                                bot_session_id,
-                                context_entity.clone(),
-                                window,
-                                cx,
-                            );
-                        }
-                        menu = menu.separator().item(
-                            PopupMenuItem::new(pin_label)
-                                .icon(sidebar_icon("icons/vibex/pin.svg"))
-                                .disabled(!editable)
-                                .on_click(move |_, _, cx| {
-                                    let _ = pin_entity.update(cx, |this, cx| {
-                                        if is_focal {
-                                            match pin_targets.clone() {
-                                                Some(session_ids) => {
-                                                    let pinned =
-                                                        session_ids.iter().all(|session_id| {
-                                                            this.sidebar_state
-                                                                .pinned_ids
-                                                                .contains(session_id)
-                                                        });
-                                                    this.set_sessions_pinned(
-                                                        &session_ids,
-                                                        !pinned,
-                                                        cx,
-                                                    );
-                                                }
-                                                None => this.toggle_session_pin(&pin_id, cx),
-                                            }
-                                        } else {
-                                            this.toggle_session_pin_for_runtime(
-                                                &pin_menu_rt_id,
-                                                &pin_id,
-                                                cx,
-                                            );
-                                        }
-                                    });
-                                }),
-                        );
-                        if batch_ids.is_none() {
-                            // Renaming one row out of a selection would leave the
-                            // other rows behind, so the item is only offered for
-                            // a single session.
-                            menu = menu.item(
-                                PopupMenuItem::new(strings.sidebar_rename)
-                                    .icon(sidebar_icon("icons/vibex/pencil.svg"))
-                                    .disabled(!editable || mutation_pending)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = rename_entity.update(cx, |this, cx| {
-                                            if is_focal {
-                                                this.begin_sidebar_rename(
-                                                    rename_id.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            } else {
-                                                this.begin_sidebar_rename_for_runtime(
-                                                    rename_menu_rt_id.clone(),
-                                                    rename_id.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            }
-                                        });
-                                    }),
-                            );
-                        }
-                        if is_focal {
-                            menu = menu.item(
-                                PopupMenuItem::new(fork_label.clone())
-                                    .icon(sidebar_icon("icons/vibex/git-branch.svg"))
-                                    .disabled(fork_disabled)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = fork_entity.update(cx, |this, cx| {
-                                            match fork_targets.clone() {
-                                                Some(session_ids) => this.fork_sessions_at(
-                                                    &session_ids,
-                                                    window,
-                                                    cx,
-                                                ),
-                                                None => this.fork_session_at(
-                                                    fork_id.clone(),
-                                                    ForkAgentSessionRequest::AT_TIP,
-                                                    window,
-                                                    cx,
-                                                ),
-                                            }
-                                        });
-                                    }),
-                            );
-                        }
-                        menu.item(
-                            PopupMenuItem::new(archive_label.clone())
-                                .icon(sidebar_icon("icons/vibex/package.svg"))
-                                .disabled(!editable || archive_pending)
-                                .on_click(move |_, _, cx| {
-                                    let _ = archive_entity.update(cx, |this, cx| {
-                                        if is_focal {
-                                            match archive_targets.clone() {
-                                                Some(session_ids) => {
-                                                    this.archive_sessions(session_ids, cx)
-                                                }
-                                                None => this
-                                                    .archive_session(archive_id.clone(), cx),
-                                            }
-                                        } else {
-                                            this.archive_session_for_runtime(
-                                                &archive_menu_rt_id,
-                                                archive_id.clone(),
-                                                cx,
-                                            )
-                                        }
-                                    });
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new(delete_label.clone())
-                                .icon(sidebar_icon("icons/vibex/trash-2.svg"))
-                                .disabled(!editable || session_deletion_pending)
-                                .on_click(move |_, window, cx| {
-                                    let _ = delete_entity.update(cx, |this, cx| {
-                                        if is_focal {
-                                            match delete_targets.clone() {
-                                                Some(session_ids) => this.confirm_delete_sessions(
-                                                    session_ids,
-                                                    window,
-                                                    cx,
-                                                ),
-                                                None => this.confirm_delete_session(
-                                                    delete_id.clone(),
-                                                    window,
-                                                    cx,
-                                                ),
-                                            }
-                                        } else {
-                                            this.confirm_delete_session_for_runtime(
-                                                delete_menu_rt_id.clone(),
-                                                delete_id.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        }
-                                    });
-                                }),
-                        )
                     })
                     .when(batch_mode, |this| this.pl(px(28.0)).pr_2())
                     .when(!batch_mode, |this| this.pr_2())
@@ -11144,6 +10684,499 @@ impl VibexWorkbench {
         } else {
             row.into_any_element()
         }
+    }
+
+    fn build_sidebar_session_context_menu(
+        spec: &SidebarSessionContextMenuSpec,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let context_entity = spec.workbench.clone();
+        let context_rt_id = spec.runtime_id.clone();
+        let context_menu_session_id = spec.session_id.as_str().to_string();
+        let menu_session_id_string = context_menu_session_id.clone();
+        let context_auto_continue_id = spec.session_id.clone();
+        let context_pin_id = spec.session_id.clone();
+        let context_rename_id = spec.session_id.clone();
+        let context_fork_id = spec.fork_session_id.clone();
+        let context_archive_id = spec.session_id.clone();
+        let context_delete_id = spec.session_id.clone();
+        let is_focal = spec.is_focal;
+        let editable = spec.editable;
+        let strings = spec.strings;
+        let resolved_locale = spec.resolved_locale;
+        let open_in_split_available = spec.open_in_split_available;
+        let session_group_membership = spec.session_group_membership.clone();
+        let session_group_candidates = spec.session_group_candidates.clone();
+        let selection_group_creation = spec.selection_group_creation.clone();
+        let batch_session_ids = spec.batch_session_ids.clone();
+        let batch_session_count = spec.batch_session_count;
+        let batch_group_candidates = spec.batch_group_candidates.clone();
+        let batch_has_group_members = spec.batch_has_group_members;
+        let mutation_pending = spec.mutation_pending;
+        let session_deletion_pending = spec.session_deletion_pending;
+        let archive_pending = spec.archive_pending;
+        let fork_disabled = spec.fork_disabled;
+        let auto_continue_enabled = spec.auto_continue_enabled;
+        let auto_continue_paused = spec.auto_continue_paused;
+        let auto_continue_label = spec.auto_continue_label.clone();
+        let resume_auto_continue_label = spec.resume_auto_continue_label.clone();
+        let fork_label = spec.fork_label.clone();
+        let context_clone_label = spec.context_clone_label.clone();
+        let archive_label = spec.archive_label.clone();
+        let delete_label = spec.delete_label.clone();
+        let pin_label = spec.pin_label;
+        let menu_entity = cx.entity();
+        Self::bind_sidebar_context_menu_target_for_runtime(
+            &menu_entity,
+            context_rt_id.clone(),
+            SidebarContextMenuTarget::Session(context_menu_session_id.clone()),
+            &context_entity,
+            window,
+            cx,
+        );
+        let _ = context_entity.update(cx, |this, cx| this.begin_sidebar_menu_hover(cx));
+        Self::hold_sidebar_hover_preview_for_menu(&menu_entity, &context_entity, window, cx);
+        let batch_ids = batch_session_ids.clone();
+        let batch_count = batch_session_count;
+        let auto_continue_entity = context_entity.clone();
+        let auto_continue_rt_id = context_rt_id.clone();
+        let auto_continue_id = context_auto_continue_id.clone();
+        let auto_continue_targets = batch_ids.clone();
+        let resume_auto_continue_entity = context_entity.clone();
+        let resume_auto_continue_id = context_auto_continue_id.clone();
+        let resume_auto_continue_targets = batch_ids.clone();
+        let clone_entity = context_entity.clone();
+        let clone_single_id = context_pin_id.clone();
+        let clone_batch_targets = batch_ids.clone();
+        let (has_clone_targets, clone_disabled) = if is_focal {
+            context_entity
+                .upgrade()
+                .map(|this| {
+                    this.read_with(cx, |this, _| {
+                        let has = this.has_clone_target_instances();
+                        let valid = match clone_batch_targets.as_ref() {
+                            Some(ids) => this.batch_selection_is_single_project(ids),
+                            None => this
+                                .registered_session(clone_single_id.as_str())
+                                .is_some_and(|s| !s.is_terminal()),
+                        };
+                        (has, !valid)
+                    })
+                })
+                .unwrap_or((false, true))
+        } else {
+            (false, true)
+        };
+        let clone_label = context_clone_label.clone();
+        let pin_entity = context_entity.clone();
+        let pin_menu_rt_id = context_rt_id.clone();
+        let pin_id = context_pin_id.clone();
+        let pin_targets = batch_ids.clone();
+        let rename_entity = context_entity.clone();
+        let rename_menu_rt_id = context_rt_id.clone();
+        let rename_id = context_rename_id.clone();
+        let fork_entity = context_entity.clone();
+        let fork_id = context_fork_id.clone();
+        let fork_targets = batch_ids.clone();
+        let archive_entity = context_entity.clone();
+        let archive_menu_rt_id = context_rt_id.clone();
+        let archive_id = context_archive_id.clone();
+        let archive_targets = batch_ids.clone();
+        let delete_entity = context_entity.clone();
+        let delete_menu_rt_id = context_rt_id.clone();
+        let delete_id = context_delete_id.clone();
+        let delete_targets = batch_ids.clone();
+        let mut menu = menu.item(
+            PopupMenuItem::new(auto_continue_label.clone())
+                .checked(auto_continue_enabled)
+                .disabled(!editable)
+                .on_click(move |_, _, cx| {
+                    let _ = auto_continue_entity.update(cx, |this, cx| {
+                        if is_focal {
+                            match auto_continue_targets.clone() {
+                                Some(session_ids) => this.set_auto_continue_enabled_for_sessions(
+                                    &session_ids,
+                                    !auto_continue_enabled,
+                                    cx,
+                                ),
+                                None => this.set_auto_continue_enabled(
+                                    auto_continue_id.clone(),
+                                    !auto_continue_enabled,
+                                    cx,
+                                ),
+                            }
+                        } else {
+                            this.set_auto_continue_enabled_for_runtime(
+                                &auto_continue_rt_id,
+                                auto_continue_id.clone(),
+                                !auto_continue_enabled,
+                                cx,
+                            );
+                        }
+                    });
+                }),
+        );
+        if is_focal && auto_continue_paused {
+            menu = menu.item(
+                PopupMenuItem::new(resume_auto_continue_label.clone()).on_click(move |_, _, cx| {
+                    let _ = resume_auto_continue_entity.update(cx, |this, cx| {
+                        match resume_auto_continue_targets.clone() {
+                            Some(session_ids) => {
+                                this.resume_auto_continue_for_sessions(&session_ids, cx)
+                            }
+                            None => this.resume_auto_continue(&resume_auto_continue_id, cx),
+                        }
+                    });
+                }),
+            );
+        }
+        if is_focal && batch_ids.is_some() {
+            // Every command below covers the whole selection, so
+            // the membership items speak for all of it too.
+            let create_entity = context_entity.clone();
+            menu = menu.separator().item(
+                PopupMenuItem::new(sidebar_group_creation_menu_label(
+                    resolved_locale,
+                    batch_count,
+                ))
+                .icon(sidebar_icon("icons/vibex/layers.svg"))
+                // A group holds one Worktree, so a selection
+                // spanning Worktrees has no group to become.
+                .disabled(selection_group_creation.is_none())
+                .on_click(move |_, window, cx| {
+                    let _ = create_entity.update(cx, |this, cx| {
+                        this.create_session_group_from_move_selection(window, cx)
+                    });
+                }),
+            );
+            if batch_has_group_members {
+                let leave_entity = context_entity.clone();
+                let leave_targets = batch_ids.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale::text(
+                        "Remove from session group",
+                        "移出会话组",
+                        "移出會話組",
+                    ))
+                    .icon(sidebar_icon("icons/vibex/layers.svg"))
+                    .on_click(move |_, _, cx| {
+                        let _ = leave_entity.update(cx, |this, cx| {
+                            if let Some(session_ids) = leave_targets.clone() {
+                                this.remove_sessions_from_groups_from_menu(&session_ids, cx);
+                            }
+                        });
+                    }),
+                );
+            }
+            if !batch_group_candidates.is_empty() {
+                // The candidate groups live in a submenu, the
+                // same shape the single-row menu uses, and every
+                // selected session joins the chosen one.
+                let candidates = batch_group_candidates.clone();
+                let submenu_entity = context_entity.clone();
+                let submenu_targets = batch_ids.clone();
+                menu = menu.submenu_with_icon(
+                    Some(sidebar_icon("icons/vibex/layers.svg")),
+                    locale::text("Add to session group", "加入会话组", "加入會話組"),
+                    window,
+                    cx,
+                    move |mut submenu, _window, _cx| {
+                        for (candidate_id, candidate_name) in candidates.clone() {
+                            let join_entity = submenu_entity.clone();
+                            let join_targets = submenu_targets.clone();
+                            submenu = submenu.item(
+                                PopupMenuItem::new(candidate_name)
+                                    .icon(sidebar_icon("icons/vibex/layers.svg"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = join_entity.update(cx, |this, cx| {
+                                            if let Some(session_ids) = join_targets.clone() {
+                                                this.add_sessions_to_group_from_menu(
+                                                    &candidate_id,
+                                                    &session_ids,
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    }),
+                            );
+                        }
+                        submenu
+                    },
+                );
+            }
+        } else if let Some(membership) = session_group_membership.clone() {
+            let leave_entity = context_entity.clone();
+            let leave_rt_id = context_rt_id.clone();
+            let leave_group_id = membership.clone();
+            let leave_session_id = menu_session_id_string.clone();
+            menu = menu.separator().item(
+                PopupMenuItem::new(locale::text(
+                    "Remove from session group",
+                    "移出会话组",
+                    "移出會話組",
+                ))
+                .icon(sidebar_icon("icons/vibex/layers.svg"))
+                .disabled(!editable)
+                .on_click(move |_, _, cx| {
+                    let _ = leave_entity.update(cx, |this, cx| {
+                        if is_focal {
+                            this.remove_session_from_group_from_menu(
+                                &leave_group_id,
+                                &leave_session_id,
+                                cx,
+                            )
+                        } else {
+                            this.remove_sessions_from_groups_for_runtime(
+                                &leave_rt_id,
+                                std::slice::from_ref(&leave_session_id),
+                                cx,
+                            )
+                        }
+                    });
+                }),
+            );
+        } else if !session_group_candidates.is_empty() && editable {
+            // The candidate groups live in a submenu, the same
+            // shape the file row uses for its advanced
+            // properties, so the menu stays short and the
+            // choices are one hover away.
+            let candidates = session_group_candidates.clone();
+            let submenu_entity = context_entity.clone();
+            let submenu_rt_id = context_rt_id.clone();
+            let submenu_session_id = menu_session_id_string.clone();
+            menu = menu.separator().submenu_with_icon(
+                Some(sidebar_icon("icons/vibex/layers.svg")),
+                locale::text("Add to session group", "加入会话组", "加入會話組"),
+                window,
+                cx,
+                move |mut submenu, _window, _cx| {
+                    for (candidate_id, candidate_name) in candidates.clone() {
+                        let join_entity = submenu_entity.clone();
+                        let join_rt_id = submenu_rt_id.clone();
+                        let join_session_id = submenu_session_id.clone();
+                        submenu = submenu.item(
+                            PopupMenuItem::new(candidate_name)
+                                .icon(sidebar_icon("icons/vibex/layers.svg"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = join_entity.update(cx, |this, cx| {
+                                        if is_focal {
+                                            this.add_session_to_group_from_menu(
+                                                &candidate_id,
+                                                &join_session_id,
+                                                cx,
+                                            )
+                                        } else {
+                                            this.add_sessions_to_group_for_runtime(
+                                                &join_rt_id,
+                                                &candidate_id,
+                                                std::slice::from_ref(&join_session_id),
+                                                cx,
+                                            )
+                                        }
+                                    });
+                                }),
+                        );
+                    }
+                    submenu
+                },
+            );
+        }
+        if is_focal && batch_ids.is_none() {
+            // An ad-hoc split is local and asks nothing of the
+            // row's group or project, so every single row can
+            // open in one beside the session being read.
+            let split_session_id = menu_session_id_string.clone();
+            let split_entity = context_entity.clone();
+            menu = menu.separator().submenu_with_icon(
+                Some(sidebar_icon("icons/vibex/columns-2.svg")),
+                locale::text("Open in split", "在分屏中打开", "在分割中開啟"),
+                window,
+                cx,
+                move |submenu, _window, _cx| {
+                    let right_entity = split_entity.clone();
+                    let right_session_id = split_session_id.clone();
+                    let down_entity = split_entity.clone();
+                    let down_session_id = split_session_id.clone();
+                    submenu
+                        .item(
+                            PopupMenuItem::new(locale::text("Split right", "向右分屏", "向右分割"))
+                                .icon(sidebar_icon("icons/vibex/chevrons-right.svg"))
+                                .disabled(!open_in_split_available)
+                                .on_click(move |_, _, cx| {
+                                    let _ = right_entity.update(cx, |this, cx| {
+                                        this.open_in_split(
+                                            &right_session_id,
+                                            vibex_desktop_model::SplitDirection::Horizontal,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(locale::text("Split down", "向下分屏", "向下分割"))
+                                .icon(sidebar_icon("icons/vibex/chevrons-down-up.svg"))
+                                .disabled(!open_in_split_available)
+                                .on_click(move |_, _, cx| {
+                                    let _ = down_entity.update(cx, |this, cx| {
+                                        this.open_in_split(
+                                            &down_session_id,
+                                            vibex_desktop_model::SplitDirection::Vertical,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                },
+            );
+        }
+        if is_focal && has_clone_targets {
+            menu = menu.separator().item(
+                PopupMenuItem::new(clone_label)
+                    .icon(sidebar_icon("icons/vibex/monitor.svg"))
+                    .disabled(clone_disabled)
+                    .on_click(move |_, window, cx| {
+                        let ids: Vec<VibexSessionId> = clone_batch_targets
+                            .as_ref()
+                            .map(|raw_ids| {
+                                raw_ids
+                                    .iter()
+                                    .filter_map(|id| VibexSessionId::parse(id.as_str()).ok())
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| vec![clone_single_id.clone()]);
+                        let _ = clone_entity.update(cx, |this, cx| {
+                            this.open_session_clone_dialog(
+                                session_clone::CloneSourceRequest::Sessions(ids),
+                                window,
+                                cx,
+                            )
+                        });
+                    }),
+            );
+        }
+        if is_focal
+            && batch_ids.is_none()
+            && let Ok(bot_session_id) = VibexSessionId::parse(context_menu_session_id.as_str())
+        {
+            menu = Self::append_bot_session_handover_menu_items(
+                menu,
+                bot_session_id,
+                context_entity.clone(),
+                window,
+                cx,
+            );
+        }
+        menu = menu.separator().item(
+            PopupMenuItem::new(pin_label)
+                .icon(sidebar_icon("icons/vibex/pin.svg"))
+                .disabled(!editable)
+                .on_click(move |_, _, cx| {
+                    let _ = pin_entity.update(cx, |this, cx| {
+                        if is_focal {
+                            match pin_targets.clone() {
+                                Some(session_ids) => {
+                                    let pinned = session_ids.iter().all(|session_id| {
+                                        this.sidebar_state.pinned_ids.contains(session_id)
+                                    });
+                                    this.set_sessions_pinned(&session_ids, !pinned, cx);
+                                }
+                                None => this.toggle_session_pin(&pin_id, cx),
+                            }
+                        } else {
+                            this.toggle_session_pin_for_runtime(&pin_menu_rt_id, &pin_id, cx);
+                        }
+                    });
+                }),
+        );
+        if batch_ids.is_none() {
+            // Renaming one row out of a selection would leave the
+            // other rows behind, so the item is only offered for
+            // a single session.
+            menu = menu.item(
+                PopupMenuItem::new(strings.sidebar_rename)
+                    .icon(sidebar_icon("icons/vibex/pencil.svg"))
+                    .disabled(!editable || mutation_pending)
+                    .on_click(move |_, window, cx| {
+                        let _ = rename_entity.update(cx, |this, cx| {
+                            if is_focal {
+                                this.begin_sidebar_rename(rename_id.clone(), window, cx)
+                            } else {
+                                this.begin_sidebar_rename_for_runtime(
+                                    rename_menu_rt_id.clone(),
+                                    rename_id.clone(),
+                                    window,
+                                    cx,
+                                )
+                            }
+                        });
+                    }),
+            );
+        }
+        if is_focal {
+            menu = menu.item(
+                PopupMenuItem::new(fork_label.clone())
+                    .icon(sidebar_icon("icons/vibex/git-branch.svg"))
+                    .disabled(fork_disabled)
+                    .on_click(move |_, window, cx| {
+                        let _ = fork_entity.update(cx, |this, cx| match fork_targets.clone() {
+                            Some(session_ids) => this.fork_sessions_at(&session_ids, window, cx),
+                            None => this.fork_session_at(
+                                fork_id.clone(),
+                                ForkAgentSessionRequest::AT_TIP,
+                                window,
+                                cx,
+                            ),
+                        });
+                    }),
+            );
+        }
+        menu.item(
+            PopupMenuItem::new(archive_label.clone())
+                .icon(sidebar_icon("icons/vibex/package.svg"))
+                .disabled(!editable || archive_pending)
+                .on_click(move |_, _, cx| {
+                    let _ = archive_entity.update(cx, |this, cx| {
+                        if is_focal {
+                            match archive_targets.clone() {
+                                Some(session_ids) => this.archive_sessions(session_ids, cx),
+                                None => this.archive_session(archive_id.clone(), cx),
+                            }
+                        } else {
+                            this.archive_session_for_runtime(
+                                &archive_menu_rt_id,
+                                archive_id.clone(),
+                                cx,
+                            )
+                        }
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(delete_label.clone())
+                .icon(sidebar_icon("icons/vibex/trash-2.svg"))
+                .disabled(!editable || session_deletion_pending)
+                .on_click(move |_, window, cx| {
+                    let _ = delete_entity.update(cx, |this, cx| {
+                        if is_focal {
+                            match delete_targets.clone() {
+                                Some(session_ids) => {
+                                    this.confirm_delete_sessions(session_ids, window, cx)
+                                }
+                                None => this.confirm_delete_session(delete_id.clone(), window, cx),
+                            }
+                        } else {
+                            this.confirm_delete_session_for_runtime(
+                                delete_menu_rt_id.clone(),
+                                delete_id.clone(),
+                                window,
+                                cx,
+                            )
+                        }
+                    });
+                }),
+        )
     }
 
     pub(in crate::app) fn render_mirrored_sidebar_bot_session_badge(

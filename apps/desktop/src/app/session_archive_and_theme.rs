@@ -3543,7 +3543,7 @@ impl VibexWorkbench {
             && (self.new_session_open
                 || (!self.child_agent_panel_active
                     && !self.computer_panel_active
-                    && !self.phone_panel_active))
+                    && !self.phone_panel.active))
             && self.plugin_slots.active_right_rail.is_none()
             && current_mode == mode
         {
@@ -3586,7 +3586,7 @@ impl VibexWorkbench {
         if (!self.new_session_open
             && (self.child_agent_panel_active
                 || self.computer_panel_active
-                || self.phone_panel_active))
+                || self.phone_panel.active))
             || self.plugin_slots.active_right_rail.is_some()
         {
             return requested_open;
@@ -3635,8 +3635,8 @@ impl VibexWorkbench {
             return plugin_panel;
         }
         if !self.new_session_open
-            && self.phone_panel_active
-            && let Some(surface) = self.phone_panel_embedded.clone()
+            && self.phone_panel.active
+            && let Some(surface) = self.phone_panel.embedded.clone()
         {
             return surface
                 .cached(StyleRefinement::default().size_full())
@@ -3808,7 +3808,7 @@ impl VibexWorkbench {
                             panel_open
                                 && !self.child_agent_panel_active
                                 && !self.computer_panel_active
-                                && !self.phone_panel_active
+                                && !self.phone_panel.active
                                 && self.plugin_slots.active_right_rail.is_none()
                                 && active_mode == RightRailMode::Files,
                         )
@@ -3826,7 +3826,7 @@ impl VibexWorkbench {
                                 panel_open
                                     && !self.child_agent_panel_active
                                     && !self.computer_panel_active
-                                    && !self.phone_panel_active
+                                    && !self.phone_panel.active
                                     && self.plugin_slots.active_right_rail.is_none()
                                     && active_mode == RightRailMode::Git,
                             )
@@ -3937,7 +3937,7 @@ impl VibexWorkbench {
                             "activity-phone",
                             RightRailActivity::Phone.icon(),
                         )
-                        .tooltip(if panel_open && self.phone_panel_active {
+                        .tooltip(if panel_open && self.phone_panel.active {
                             locale::text(
                                 "Collapse phone preview",
                                 "收起手机控制预览",
@@ -3946,7 +3946,7 @@ impl VibexWorkbench {
                         } else {
                             locale::text("Phone preview", "手机控制预览", "手機控制預覽")
                         })
-                        .selected(panel_open && self.phone_panel_active)
+                        .selected(panel_open && self.phone_panel.active)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_phone_rail_panel(cx)))
                         .into_any_element(),
                     };
@@ -10000,7 +10000,7 @@ impl VibexWorkbench {
         let app_visible =
             self.update_surfaces_enabled() && self.update_snapshot.state.should_show_update_entry();
         let agent_actionable = if self.agent_update_surfaces_enabled() {
-            self.agent_update_snapshot.actionable_count()
+            self.agent_update.snapshot.actionable_count()
         } else {
             0
         };
@@ -10387,7 +10387,7 @@ impl VibexWorkbench {
         let app_visible =
             self.update_surfaces_enabled() && self.update_snapshot.state.should_show_update_entry();
         let agent_visible =
-            self.agent_update_surfaces_enabled() && self.agent_update_snapshot.should_show_entry();
+            self.agent_update_surfaces_enabled() && self.agent_update.snapshot.should_show_entry();
 
         let mut body = v_flex().w_full().min_w_0().gap_3();
         if app_visible && let Some(release) = release.as_ref() {
@@ -10436,7 +10436,7 @@ impl VibexWorkbench {
         if agent_visible {
             let weak_workbench = cx.weak_entity();
             body = body.child(agent_updates::render_managed_agent_updates_section(
-                &self.agent_update_snapshot,
+                &self.agent_update.snapshot,
                 move |action, _window, cx| {
                     let _ = weak_workbench.update(cx, |this, cx| {
                         this.handle_agent_update_panel_action(action, cx);
@@ -10504,7 +10504,7 @@ impl VibexWorkbench {
         }
 
         let refresh_busy =
-            matches!(state, UpdateState::Checking) || self.agent_update_snapshot.checking;
+            matches!(state, UpdateState::Checking) || self.agent_update.snapshot.checking;
         let can_refresh = self.local_authority().is_some()
             || (self.runtime.is_some()
                 && matches!(

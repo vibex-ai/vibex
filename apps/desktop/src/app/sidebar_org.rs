@@ -3397,7 +3397,7 @@ impl VibexWorkbench {
                 }
             }
         });
-        self.agent_update_status_task = Some(cx.spawn(
+        self.agent_update.status_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 while let Some(snapshot) = agent_signal_rx.recv().await {
                     if entity
@@ -3549,22 +3549,22 @@ impl VibexWorkbench {
         snapshot: AgentUpdateSummarySnapshot,
         cx: &mut Context<Self>,
     ) {
-        if snapshot.seq < self.agent_update_snapshot.seq {
+        if snapshot.seq < self.agent_update.snapshot.seq {
             return;
         }
         let pending_notice = snapshot
             .last_notice
             .clone()
-            .filter(|notice| notice.notice_seq > self.agent_update_last_handled_notice_seq);
+            .filter(|notice| notice.notice_seq > self.agent_update.last_handled_notice_seq);
         let should_refresh_management = self.local_authority().is_some()
             && agent_updates::snapshot_mutated_installations(
-                &self.agent_update_snapshot,
+                &self.agent_update.snapshot,
                 &snapshot,
             );
         if let Some(notice) = pending_notice.as_ref() {
-            self.agent_update_last_handled_notice_seq = notice.notice_seq;
+            self.agent_update.last_handled_notice_seq = notice.notice_seq;
         }
-        self.agent_update_snapshot = snapshot.clone();
+        self.agent_update.snapshot = snapshot.clone();
         self.sync_update_panel(cx);
         if should_refresh_management {
             self.load_agent_overview(cx);
@@ -3703,7 +3703,7 @@ impl VibexWorkbench {
     ) -> vibex_core::AgentUpdateSettings {
         if self
             .remote_supports_management_op(vibex_backend::BackendOperation::ManagementAgentUpdates)
-            && let Some(remote) = self.remote_agent_update_settings.as_ref()
+            && let Some(remote) = self.agent_update.remote_settings.as_ref()
         {
             return remote.clone();
         }
@@ -3736,17 +3736,17 @@ impl VibexWorkbench {
             let settings = management.agent_update_settings().await;
             (snapshot, settings)
         });
-        self.remote_agent_update_sync_task = Some(cx.spawn(
+        self.agent_update.remote_sync_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    this.remote_agent_update_sync_task = None;
+                    this.agent_update.remote_sync_task = None;
                     if this.authority_generation != authority_generation {
                         return;
                     }
                     if let Ok((snapshot_res, settings_res)) = outcome {
                         if let Ok(settings) = settings_res {
-                            this.remote_agent_update_settings = Some(settings.clone());
+                            this.agent_update.remote_settings = Some(settings.clone());
                             this.management_view.update(cx, |management, cx| {
                                 management.set_agent_update_settings(settings, cx);
                             });
@@ -3840,17 +3840,17 @@ impl VibexWorkbench {
                     .set_agent_update_settings(MutationRequest::new(payload))
                     .await
             });
-            self.remote_agent_update_sync_task = Some(cx.spawn(
+            self.agent_update.remote_sync_task = Some(cx.spawn(
                 async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                     let outcome = runner.await;
                     let _ = entity.update(cx, |this, cx| {
-                        this.remote_agent_update_sync_task = None;
+                        this.agent_update.remote_sync_task = None;
                         if this.authority_generation != authority_generation {
                             return;
                         }
                         match outcome {
                             Ok(Ok(saved)) => {
-                                this.remote_agent_update_settings = Some(saved);
+                                this.agent_update.remote_settings = Some(saved);
                                 this.refresh_remote_agent_updates(cx);
                             }
                             Ok(Err(error)) => {
@@ -3878,8 +3878,8 @@ impl VibexWorkbench {
 
     pub(in crate::app) fn agent_update_entry_visible(&self) -> bool {
         self.agent_update_surfaces_enabled()
-            && (self.agent_update_snapshot.actionable_count() > 0
-                || (self.update_panel_open && self.agent_update_snapshot.should_show_entry()))
+            && (self.agent_update.snapshot.actionable_count() > 0
+                || (self.update_panel_open && self.agent_update.snapshot.should_show_entry()))
     }
 
     pub(in crate::app) fn request_agent_update_check(&mut self, cx: &mut Context<Self>) {
@@ -3931,7 +3931,7 @@ impl VibexWorkbench {
         if can_check_app {
             self.request_update_check(cx);
         }
-        if self.agent_updates_available() && !self.agent_update_snapshot.checking {
+        if self.agent_updates_available() && !self.agent_update.snapshot.checking {
             self.request_agent_update_check(cx);
         }
     }
@@ -3992,7 +3992,7 @@ impl VibexWorkbench {
             AgentUpdatePanelAction::SkipVersion { agent_id, version } => {
                 let mut next_settings = self.effective_agent_update_settings();
                 next_settings.ignore_version(agent_id.as_str(), version.clone());
-                self.remote_agent_update_settings = Some(next_settings);
+                self.agent_update.remote_settings = Some(next_settings);
                 let runner = gpui_tokio::Tokio::spawn(cx, async move {
                     management
                         .skip_agent_version(MutationRequest::new((agent_id, version)))
@@ -4049,11 +4049,11 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         let authority_generation = self.authority_generation;
-        self.agent_update_action_task = Some(cx.spawn(
+        self.agent_update.action_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    this.agent_update_action_task = None;
+                    this.agent_update.action_task = None;
                     if this.authority_generation != authority_generation {
                         return;
                     }
@@ -4432,13 +4432,13 @@ impl VibexWorkbench {
     /// stage so switching modes, stepping back, or closing the popover never
     /// leaves two editors stacked or a stale scan running.
     pub(in crate::app) fn clear_runtime_detail_modes(&mut self) {
-        self.runtime_edit_pending = None;
-        self.runtime_edit_advanced_expanded = false;
-        self.runtime_edit_error = None;
-        self.runtime_edit_homes.clear();
-        self.runtime_edit_homes_error = None;
-        self.runtime_edit_homes_scanning = false;
-        self.runtime_edit_homes_task = None;
+        self.runtime_edit.pending = None;
+        self.runtime_edit.advanced_expanded = false;
+        self.runtime_edit.error = None;
+        self.runtime_edit.homes.clear();
+        self.runtime_edit.homes_error = None;
+        self.runtime_edit.homes_scanning = false;
+        self.runtime_edit.homes_task = None;
     }
 
     /// Starts the instance switcher popover's exit motion and unmounts it once
@@ -4517,7 +4517,7 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.runtime_edit_pending.is_some() {
+        if self.runtime_edit.pending.is_some() {
             self.clear_runtime_detail_modes();
             cx.notify();
         } else if self.runtime_manager_stage != RuntimeManagerStage::List {
@@ -4537,13 +4537,13 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.clear_runtime_detail_modes();
-        self.runtime_edit_pending = Some(profile.id.clone());
-        self.runtime_edit_advanced_expanded =
+        self.runtime_edit.pending = Some(profile.id.clone());
+        self.runtime_edit.advanced_expanded =
             profile.ssh_client_path.is_some() || profile.ssh_config_path.is_some();
         let values = [
-            (&self.runtime_edit_name_input, profile.display_name.clone()),
+            (&self.runtime_edit.name_input, profile.display_name.clone()),
             (
-                &self.runtime_edit_client_input,
+                &self.runtime_edit.client_input,
                 profile
                     .ssh_client_path
                     .as_ref()
@@ -4551,7 +4551,7 @@ impl VibexWorkbench {
                     .unwrap_or_default(),
             ),
             (
-                &self.runtime_edit_config_input,
+                &self.runtime_edit.config_input,
                 profile
                     .ssh_config_path
                     .as_ref()
@@ -4559,11 +4559,11 @@ impl VibexWorkbench {
                     .unwrap_or_default(),
             ),
             (
-                &self.runtime_edit_local_port_input,
+                &self.runtime_edit.local_port_input,
                 profile.local_tunnel_port.to_string(),
             ),
             (
-                &self.runtime_edit_home_input,
+                &self.runtime_edit.home_input,
                 profile.runtime_home.clone().unwrap_or_default(),
             ),
         ];
@@ -4571,9 +4571,11 @@ impl VibexWorkbench {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
         let workspace_roots = profile.workspace_roots.join("\n");
-        self.runtime_edit_workspaces_input
+        self.runtime_edit
+            .workspaces_input
             .update(cx, |input, cx| input.set_value(workspace_roots, window, cx));
-        self.runtime_edit_name_input
+        self.runtime_edit
+            .name_input
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
@@ -4594,12 +4596,12 @@ impl VibexWorkbench {
         self.close_runtime_manager(cx);
         self.open_ssh_profile_edit(profile, window, cx);
 
-        let name = self.runtime_edit_name_input.clone();
-        let client = self.runtime_edit_client_input.clone();
-        let config = self.runtime_edit_config_input.clone();
-        let workspaces = self.runtime_edit_workspaces_input.clone();
-        let local_port = self.runtime_edit_local_port_input.clone();
-        let home = self.runtime_edit_home_input.clone();
+        let name = self.runtime_edit.name_input.clone();
+        let client = self.runtime_edit.client_input.clone();
+        let config = self.runtime_edit.config_input.clone();
+        let workspaces = self.runtime_edit.workspaces_input.clone();
+        let local_port = self.runtime_edit.local_port_input.clone();
+        let home = self.runtime_edit.home_input.clone();
         let endpoint = ssh_profile_endpoint_label(profile, None);
         let managed_home = format!("{}/home", profile.remote_install_root.trim_end_matches('/'));
         let is_bound = profile.registered_runtime_id.is_some();
@@ -4616,11 +4618,11 @@ impl VibexWorkbench {
             let (error, homes, scanning, homes_error, advanced_expanded) = workbench
                 .read_with(cx, |this, _| {
                     (
-                        this.runtime_edit_error.clone(),
-                        this.runtime_edit_homes.clone(),
-                        this.runtime_edit_homes_scanning,
-                        this.runtime_edit_homes_error.clone(),
-                        this.runtime_edit_advanced_expanded,
+                        this.runtime_edit.error.clone(),
+                        this.runtime_edit.homes.clone(),
+                        this.runtime_edit.homes_scanning,
+                        this.runtime_edit.homes_error.clone(),
+                        this.runtime_edit.advanced_expanded,
                     )
                 })
                 .unwrap_or((None, Vec::new(), false, None, false));
@@ -4978,7 +4980,7 @@ impl VibexWorkbench {
                 )
                 .on_click(move |_, window, cx| {
                     let _ = workbench_for_toggle.update(cx, |this, cx| {
-                        this.runtime_edit_advanced_expanded = !this.runtime_edit_advanced_expanded;
+                        this.runtime_edit.advanced_expanded = !this.runtime_edit.advanced_expanded;
                         cx.notify();
                     });
                     window.refresh();
@@ -5165,7 +5167,7 @@ impl VibexWorkbench {
                     let saved = workbench_for_save
                         .update(cx, |workbench, cx| {
                             workbench.save_ssh_profile_edit(cx);
-                            workbench.runtime_edit_pending.is_none()
+                            workbench.runtime_edit.pending.is_none()
                         })
                         .unwrap_or(false);
                     if saved
@@ -5196,14 +5198,14 @@ impl VibexWorkbench {
     /// candidates the dialog renders. Its failure stays in the dialog body: the
     /// reader asked a question about this host and is still looking at it.
     pub(in crate::app) fn scan_ssh_profile_homes(&mut self, cx: &mut Context<Self>) {
-        if self.runtime_edit_homes_scanning {
+        if self.runtime_edit.homes_scanning {
             return;
         }
-        let Some(profile_id) = self.runtime_edit_pending.clone() else {
+        let Some(profile_id) = self.runtime_edit.pending.clone() else {
             return;
         };
         if self.config.is_none() {
-            self.runtime_edit_homes_error = Some(
+            self.runtime_edit.homes_error = Some(
                 locale::text(
                     "The runtime configuration is unavailable.",
                     "运行时配置不可用。",
@@ -5221,12 +5223,12 @@ impl VibexWorkbench {
             .find(|profile| profile.id == profile_id)
             .cloned()
         else {
-            self.runtime_edit_homes_error = Some("the SSH profile was not found".to_string());
+            self.runtime_edit.homes_error = Some("the SSH profile was not found".to_string());
             cx.notify();
             return;
         };
-        self.runtime_edit_homes_scanning = true;
-        self.runtime_edit_homes_error = None;
+        self.runtime_edit.homes_scanning = true;
+        self.runtime_edit.homes_error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let program = profile
                 .ssh_client_path
@@ -5243,19 +5245,19 @@ impl VibexWorkbench {
             crate::ssh_connection::homes::scan(&command, &profile.remote_install_root)
                 .map_err(|error| error.to_string())
         });
-        self.runtime_edit_homes_task = Some(cx.spawn(
+        self.runtime_edit.homes_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let result = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    this.runtime_edit_homes_scanning = false;
+                    this.runtime_edit.homes_scanning = false;
                     match result {
                         Ok(Ok(homes)) => {
-                            this.runtime_edit_homes = homes;
-                            this.runtime_edit_homes_error = None;
+                            this.runtime_edit.homes = homes;
+                            this.runtime_edit.homes_error = None;
                         }
-                        Ok(Err(error)) => this.runtime_edit_homes_error = Some(error),
+                        Ok(Err(error)) => this.runtime_edit.homes_error = Some(error),
                         Err(_) => {
-                            this.runtime_edit_homes_error =
+                            this.runtime_edit.homes_error =
                                 Some("the data directory scan stopped unexpectedly".to_string());
                         }
                     }
@@ -5267,45 +5269,49 @@ impl VibexWorkbench {
     }
 
     pub(in crate::app) fn save_ssh_profile_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(profile_id) = self.runtime_edit_pending.clone() else {
+        let Some(profile_id) = self.runtime_edit.pending.clone() else {
             return;
         };
         let Some(config) = self.config.as_ref() else {
-            self.runtime_edit_error = Some("the runtime configuration is unavailable".to_string());
+            self.runtime_edit.error = Some("the runtime configuration is unavailable".to_string());
             cx.notify();
             return;
         };
         let store = SshProfileStore::at_home(&config.home_dir);
         let Ok(mut profiles) = store.load() else {
-            self.runtime_edit_error = Some("the SSH profile store could not be read".to_string());
+            self.runtime_edit.error = Some("the SSH profile store could not be read".to_string());
             cx.notify();
             return;
         };
         let Some(profile) = profiles.iter_mut().find(|profile| profile.id == profile_id) else {
-            self.runtime_edit_error = Some("the SSH profile was not found".to_string());
+            self.runtime_edit.error = Some("the SSH profile was not found".to_string());
             cx.notify();
             return;
         };
         let display_name = self
-            .runtime_edit_name_input
+            .runtime_edit
+            .name_input
             .read(cx)
             .value()
             .trim()
             .to_string();
         let client = self
-            .runtime_edit_client_input
+            .runtime_edit
+            .client_input
             .read(cx)
             .value()
             .trim()
             .to_string();
         let config_path = self
-            .runtime_edit_config_input
+            .runtime_edit
+            .config_input
             .read(cx)
             .value()
             .trim()
             .to_string();
         let workspaces = self
-            .runtime_edit_workspaces_input
+            .runtime_edit
+            .workspaces_input
             .read(cx)
             .value()
             .lines()
@@ -5314,21 +5320,23 @@ impl VibexWorkbench {
             .map(str::to_string)
             .collect::<Vec<_>>();
         let port = self
-            .runtime_edit_local_port_input
+            .runtime_edit
+            .local_port_input
             .read(cx)
             .value()
             .trim()
             .parse::<u16>()
             .unwrap_or(0);
         let runtime_home = self
-            .runtime_edit_home_input
+            .runtime_edit
+            .home_input
             .read(cx)
             .value()
             .trim()
             .to_string();
         let runtime_home = (!runtime_home.is_empty()).then_some(runtime_home);
         if display_name.is_empty() {
-            self.runtime_edit_error = Some(
+            self.runtime_edit.error = Some(
                 locale::text(
                     "Display name cannot be empty.",
                     "显示名称不能为空。",
@@ -5340,7 +5348,7 @@ impl VibexWorkbench {
             return;
         }
         if workspaces.is_empty() {
-            self.runtime_edit_error = Some(
+            self.runtime_edit.error = Some(
                 locale::text(
                     "At least one workspace root is required.",
                     "请至少填写一个工作区根目录。",
@@ -5352,7 +5360,7 @@ impl VibexWorkbench {
             return;
         }
         if port == 0 {
-            self.runtime_edit_error = Some(
+            self.runtime_edit.error = Some(
                 locale::text(
                     "Enter a valid local tunnel port between 1 and 65535.",
                     "请输入 1 到 65535 之间的有效本地隧道端口。",
@@ -5364,7 +5372,7 @@ impl VibexWorkbench {
             return;
         }
         if port != profile.local_tunnel_port && profile.registered_runtime_id.is_some() {
-            self.runtime_edit_error = Some(
+            self.runtime_edit.error = Some(
                 locale::text(
                     "The local tunnel port cannot change while this connection is paired; remove and re-add it.",
                     "当前连接已配对运行时，本地隧道端口不可修改；如需变更请移除后重新添加。",
@@ -5400,7 +5408,7 @@ impl VibexWorkbench {
             profile.home_conflict_policy = RemoteHomeConflictPolicy::Ask;
         }
         if let Err(error) = profile.validate() {
-            self.runtime_edit_error = Some(format!("{}: {}", error.code, error.message));
+            self.runtime_edit.error = Some(format!("{}: {}", error.code, error.message));
             cx.notify();
             return;
         }
@@ -5443,7 +5451,7 @@ impl VibexWorkbench {
         let active = profile.registered_runtime_id.as_deref()
             == Some(self.runtime_registry.active_runtime_id());
         if let Err(error) = store.save(&profiles) {
-            self.runtime_edit_error = Some(format!("{}: {}", error.code, error.message));
+            self.runtime_edit.error = Some(format!("{}: {}", error.code, error.message));
             cx.notify();
             return;
         }
@@ -5486,8 +5494,8 @@ impl VibexWorkbench {
             }
             cx.notify();
         });
-        self.runtime_edit_pending = None;
-        self.runtime_edit_error = None;
+        self.runtime_edit.pending = None;
+        self.runtime_edit.error = None;
         if should_auto_reconnect {
             let next_state = pending_reconnect_state.unwrap_or_else(|| {
                 self.ssh_data_dir_reconnects

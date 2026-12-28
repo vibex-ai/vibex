@@ -482,7 +482,7 @@ impl VibexWorkbench {
             && !favorites_view
             && self.agent_update_surfaces_enabled()
         {
-            agent_updates::model_picker_update_item(&self.agent_update_snapshot, agent_id).cloned()
+            agent_updates::model_picker_update_item(&self.agent_update.snapshot, agent_id).cloned()
         } else {
             None
         };
@@ -1731,328 +1731,16 @@ impl VibexWorkbench {
         // The authority that runs the Agent hands out the root a project-less
         // session runs in, so a backend that cannot resolve one leaves the
         // temporary row disabled and says why.
-        let temporary_session_supported = self.backend.as_ref().is_some_and(|backend| {
-            backend
-                .capabilities()
-                .workspace
-                .supports(BackendOperation::WorkspaceTemporarySessionRoot)
-        });
-        let temporary_session_hint = if temporary_session_supported {
-            strings.new_session_temporary_hint
-        } else {
-            strings.new_session_temporary_unavailable
-        };
-        let workspace_label = active_project_id
-            .as_ref()
-            .and_then(|project_id| {
-                self.workspaces
-                    .iter()
-                    .find(|(project, workspace)| {
-                        project.id == *project_id && !self.is_bot_home_workspace_record(workspace)
-                    })
-                    .map(|(project, _)| self.sidebar_project_display_name(project))
-                    .or_else(|| {
-                        self.sidebar_mirrors
-                            .get(self.runtime_registry.active_runtime_id())
-                            .and_then(|mirror| {
-                                mirror
-                                    .projects
-                                    .iter()
-                                    .find(|project| project.id == *project_id)
-                            })
-                            .map(|project| {
-                                let record = ProjectRecord {
-                                    id: project.id.clone(),
-                                    name: project.name.clone(),
-                                    root_path: project.root_path.clone(),
-                                    created_at_ms: 0,
-                                    updated_at_ms: 0,
-                                };
-                                self.sidebar_project_display_name(&record)
-                            })
-                    })
-            })
-            .unwrap_or_else(|| strings.new_session_working_in.to_string());
-        let project_query = self
-            .new_session_project_search
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
-        let project_groups = self.sidebar_workspace_groups(&project_query);
-        let project_rows = project_groups
-            .iter()
-            .map(|projection| {
-                let project_name = self.sidebar_project_display_name(&projection.project);
-                let project_id = projection.project.id.clone();
-                let project_id_string = project_id.as_str().to_string();
-                let selected = active_project_id.as_ref() == Some(&project_id);
-                button_with_aria_label(
-                    Button::new(format!("new-session-project-{project_id_string}"))
-                        .small()
-                        .ghost()
-                        .w_full()
-                        .h(px(28.0))
-                        .px_2()
-                        .selected(selected)
-                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                        .text_color(popover_foreground)
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .justify_start()
-                                .gap_2()
-                                .text_xs()
-                                .font_normal()
-                                .child(Icon::new(IconName::Folder).size(px(14.0)))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(project_name.clone()),
-                                ),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_new_session_target(
-                                NewSessionOpenTarget::Project(project_id.clone()),
-                                window,
-                                cx,
-                            );
-                            this.new_session_project_search
-                                .update(cx, |input, cx| input.set_value("", window, cx));
-                            this.set_new_session_project_menu_open(false, window, cx);
-                            this.new_session_input
-                                .update(cx, |input, cx| input.focus(window, cx));
-                        })),
-                    project_name,
-                )
-                .into_any_element()
-            })
-            .collect::<Vec<_>>();
-        let project_row_count = project_rows.len();
-        let project_results = v_flex()
-            .min_h_0()
-            .flex_1()
-            .overflow_y_scrollbar()
-            .scroll_gutter()
-            .when(project_rows.is_empty(), |this| {
-                this.child(
-                    div()
-                        .px_2()
-                        .py_2()
-                        .text_xs()
-                        .text_color(muted_foreground)
-                        .child(strings.new_session_no_projects),
-                )
-            })
-            .when(!project_rows.is_empty(), |this| this.children(project_rows));
-        let project_menu_open = self.new_session_project_menu_open;
-        let project_menu_placement = composer_runtime_menu_placement(
-            self.new_session_project_trigger_bounds,
-            self.last_visibility.layout.viewport_height as f32,
-            new_session_project_menu_height(project_row_count),
-            NEW_SESSION_PROJECT_MENU_MAX_HEIGHT,
+        let workspace_button = self.render_new_session_project_menu(
+            active_project_id.as_ref(),
+            strings,
+            border_color,
+            muted_color,
+            muted_foreground,
+            popover_color,
+            popover_foreground,
+            cx,
         );
-        let project_menu_panel = v_flex()
-            .id("new-session-project-menu-content")
-            .track_focus(&self.new_session_project_menu_focus)
-            .w(px(256.0))
-            .min_w_0()
-            .h(px(project_menu_placement.height))
-            .min_h_0()
-            .overflow_x_hidden()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .rounded(px(8.0))
-            .bg(popover_color)
-            .text_color(popover_foreground)
-            .shadow(vec![
-                gpui::BoxShadow::new(px(0.0), px(0.0), popover_foreground.opacity(0.10))
-                    .spread_radius(px(1.0)),
-                gpui::BoxShadow::new(px(0.0), px(4.0), gpui::hsla(0.0, 0.0, 0.0, 0.10))
-                    .blur_radius(px(6.0))
-                    .spread_radius(px(-1.0)),
-                gpui::BoxShadow::new(px(0.0), px(2.0), gpui::hsla(0.0, 0.0, 0.0, 0.10))
-                    .blur_radius(px(4.0))
-                    .spread_radius(px(-2.0)),
-            ])
-            .p_2()
-            .child(
-                div()
-                    .px_2()
-                    .py(px(6.0))
-                    .text_xs()
-                    .text_color(muted_foreground)
-                    .child(strings.new_session_project_label),
-            )
-            .child(
-                Input::new(&self.new_session_project_search)
-                    .small()
-                    .mb_1()
-                    .h(px(32.0))
-                    .bg(muted_color.opacity(0.60))
-                    .prefix(
-                        Icon::new(IconName::Search)
-                            .small()
-                            .text_color(muted_foreground),
-                    ),
-            )
-            .child(project_results)
-            // The answer for a session that belongs to no checkout. It is
-            // fixed under the list rather than inside it — a search that
-            // matches no project still has to leave the way out visible — and
-            // it borrows the project row's geometry so the two read as one
-            // set of answers.
-            .child(button_with_aria_label(
-                Button::new("new-session-temporary-session")
-                    .small()
-                    .ghost()
-                    .w_full()
-                    .h(px(28.0))
-                    .px_2()
-                    .selected(active_project_id.is_none())
-                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                    .text_color(popover_foreground)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .justify_start()
-                            .gap_2()
-                            .text_xs()
-                            .font_normal()
-                            .child(sidebar_icon("icons/vibex/box.svg").size(px(14.0)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(strings.new_session_working_in),
-                            ),
-                    )
-                    .tooltip(temporary_session_hint)
-                    .disabled(self.agent_action_pending || !temporary_session_supported)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.choose_temporary_new_session(window, cx);
-                        this.new_session_project_search
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        this.set_new_session_project_menu_open(false, window, cx);
-                        this.new_session_input
-                            .update(cx, |input, cx| input.focus(window, cx));
-                    })),
-                strings.new_session_working_in,
-            ))
-            .child(
-                div()
-                    .mx(px(-4.0))
-                    .my_1()
-                    .h(px(1.0))
-                    .bg(border_color.opacity(0.50)),
-            )
-            .child(button_with_aria_label(
-                Button::new("new-session-choose-project-directory")
-                    .small()
-                    .ghost()
-                    .w_full()
-                    .h(px(28.0))
-                    .px_2()
-                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                    .text_color(popover_foreground)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_start()
-                            .gap_2()
-                            .text_xs()
-                            .font_normal()
-                            .child(Icon::new(IconName::Plus).size(px(14.0)))
-                            .child(strings.new_session_choose_project),
-                    )
-                    .disabled(self.agent_action_pending || self.sidebar_picker_task.is_some())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.choose_project_for_new_session(window, cx)
-                    })),
-                strings.new_session_choose_project,
-            ));
-        let project_menu_content = if self.ui_state.appearance.reduced_motion {
-            if project_menu_open {
-                project_menu_panel.into_any_element()
-            } else {
-                project_menu_panel.opacity(0.0).into_any_element()
-            }
-        } else if project_menu_open {
-            Transition::new(NEW_SESSION_PROJECT_MENU_TRANSITION_DURATION)
-                .ease(motion::MENU_IN.curve.easing())
-                .slide_y(px(-8.0), px(0.0))
-                .fade(0.0, 1.0)
-                .apply(project_menu_panel, "new-session-project-menu-open")
-                .into_any_element()
-        } else {
-            Transition::new(NEW_SESSION_PROJECT_MENU_TRANSITION_DURATION)
-                .ease(motion::MENU_OUT.curve.easing())
-                .fade(1.0, 0.0)
-                .apply(
-                    project_menu_panel.shadow_none(),
-                    "new-session-project-menu-close",
-                )
-                .into_any_element()
-        };
-        let project_trigger_bounds_entity = cx.weak_entity();
-        let workspace_trigger_content = h_flex()
-            .h_full()
-            .min_w_0()
-            .gap(px(6.0))
-            .text_xs()
-            .font_medium()
-            .on_prepaint(move |bounds, _, cx| {
-                let _ = project_trigger_bounds_entity.update(cx, |this, cx| {
-                    if this.new_session_project_trigger_bounds != Some(bounds) {
-                        this.new_session_project_trigger_bounds = Some(bounds);
-                        if this.new_session_project_menu_open {
-                            cx.notify();
-                        }
-                    }
-                });
-            })
-            .child(Icon::new(IconName::Folder).size(px(16.0)))
-            .child(
-                div()
-                    .max_w(px(176.0))
-                    .min_w_0()
-                    .truncate()
-                    .child(workspace_label),
-            )
-            .child(Icon::new(IconName::ChevronDown).size(px(14.0)));
-        let workspace_trigger = Button::new("new-session-workspace-menu")
-            .small()
-            .ghost()
-            .h(px(32.0))
-            .px(px(6.0))
-            .selected(project_menu_open)
-            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-            .tooltip(strings.new_session_project_label)
-            .text_color(muted_foreground)
-            .when(!project_menu_open, |this| this.bg(cx.theme().transparent))
-            .when(project_menu_open, |this| {
-                this.bg(muted_color).text_color(popover_foreground)
-            })
-            .child(workspace_trigger_content)
-            .disabled(self.agent_action_pending);
-        let workspace_button = Popover::new("new-session-project-menu")
-            .appearance(false)
-            .anchor(project_menu_placement.anchor)
-            .open(self.new_session_project_menu_mounted)
-            .on_open_change(cx.listener(|this, open, window, cx| {
-                this.set_new_session_project_menu_open(*open, window, cx)
-            }))
-            .trigger(workspace_trigger)
-            .child(project_menu_content)
-            // 0.7.0 measures the trigger gap with `offset`; the anchor alone
-            // picks the side. The legacy `top`/`bottom` inset would add to it.
-            .offset(px(project_menu_placement.trigger_offset))
-            .into_any_element();
-
         let can_create_worktree = self.backend.as_ref().is_some_and(|backend| {
             backend
                 .capabilities()
@@ -2161,215 +1849,14 @@ impl VibexWorkbench {
                 }
             });
         }
-        // The filing control speaks for where the draft will be filed. Its
-        // choices belong to the draft's project, so a project switch reloads
-        // them, and a project without folders or groups simply offers none —
-        // which is what hides the control entirely.
-        let folder_choices = self.new_session_folder_choices();
-        let folder_choice_targets = folder_choices
-            .iter()
-            .map(|choice| choice.target.clone())
-            .collect::<Vec<_>>();
-        // A folder or group row's new-chat action pre-selects a destination the
-        // project may already have offered, so the remembered answer is read
-        // from the draft rather than cached: the trigger simply shows what the
-        // draft will be filed under.
-        let active_filing_target = self
-            .new_session_group_id
-            .clone()
-            .map(NewSessionFilingTarget::Group)
-            .or_else(|| {
-                self.new_session_folder_id
-                    .clone()
-                    .map(NewSessionFilingTarget::Folder)
-            })
-            .filter(|target| folder_choice_targets.contains(target));
-        let folder_has_choices = !folder_choice_targets.is_empty();
-        // The remembered destination can name one the draft's project does not
-        // offer — the reader switched projects while a row-started draft was
-        // open. Filing nowhere is the honest answer, and the trigger already
-        // reads as the project root for it.
-        let folder_trigger_label = active_filing_target
-            .as_ref()
-            .and_then(|target| {
-                folder_choices
-                    .iter()
-                    .find(|choice| &choice.target == target)
-            })
-            .map(|choice| choice.label.clone())
-            .unwrap_or_else(|| {
-                locale::text("Project root", "项目根目录", "專案根目錄").to_string()
-            });
-        // A group wears the layers glyph the sidebar's group rows and menus
-        // use, so the two kinds of destination never read as one.
-        let folder_trigger_icon = if active_filing_target
-            .as_ref()
-            .is_some_and(NewSessionFilingTarget::is_group)
-        {
-            sidebar_icon("icons/vibex/layers.svg").size(px(14.0))
-        } else {
-            Icon::new(IconName::Folder).size(px(14.0))
-        };
-        // The trigger is a ghost button like the project and location triggers
-        // beside it: this row answers "where does this session run and where is
-        // it filed", and three bordered selects there read as three forms. The
-        // icon, label and chevron order is the same one those two use.
-        let folder_trigger = Button::new("new-session-folder-menu")
-            .xsmall()
-            .ghost()
-            .h(px(32.0))
-            .px_2()
-            .selected(self.new_session_folder_menu_open)
-            .text_color(muted_foreground)
-            .tooltip(locale::text(
-                "Folder or group this session is filed under",
-                "会话所属文件夹或会话组",
-                "會話所屬資料夾或會話組",
-            ))
-            .child(
-                h_flex()
-                    .gap(px(6.0))
-                    // The project trigger leads with the same folder glyph and
-                    // chevron, so the two triggers read as one column of
-                    // "where" answers rather than two unrelated menus.
-                    .child(folder_trigger_icon)
-                    .child(
-                        div()
-                            .max_w(px(140.0))
-                            .min_w_0()
-                            .truncate()
-                            .child(folder_trigger_label),
-                    )
-                    .child(Icon::new(IconName::ChevronDown).size(px(13.0))),
-            )
-            .disabled(self.agent_action_pending);
-        let folder_rows = folder_choices
-            .iter()
-            .map(|choice| {
-                let selected = active_filing_target.as_ref() == Some(&choice.target);
-                let target = choice.target.clone();
-                let target_id = target.id().to_string();
-                let row_icon = if target.is_group() {
-                    sidebar_icon("icons/vibex/layers.svg").size(px(14.0))
-                } else {
-                    Icon::new(IconName::Folder).size(px(14.0))
-                };
-                Button::new(format!("new-session-folder-{target_id}"))
-                    .small()
-                    .ghost()
-                    .w_full()
-                    .h(px(32.0))
-                    .px_2()
-                    .selected(selected)
-                    .rounded(gpui_component::button::ButtonRounded::Size(px(7.0)))
-                    .text_color(popover_foreground)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .gap_2()
-                                    // A nested folder is indented by its depth,
-                                    // so the menu reads as the tree the sidebar
-                                    // draws rather than a flat list of names.
-                                    .pl(px(choice.depth as f32 * 12.0))
-                                    .child(row_icon)
-                                    .child(div().min_w_0().truncate().child(choice.label.clone())),
-                            )
-                            .when(selected, |this| {
-                                this.child(Icon::new(IconName::Check).size(px(14.0)))
-                            }),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        match target.clone() {
-                            NewSessionFilingTarget::Folder(folder_id) => {
-                                this.set_new_session_folder(Some(folder_id), cx);
-                            }
-                            NewSessionFilingTarget::Group(group_id) => {
-                                this.set_new_session_group(Some(group_id), cx);
-                            }
-                        }
-                        this.new_session_folder_menu_open = false;
-                        this.new_session_input
-                            .update(cx, |input, cx| input.focus(window, cx));
-                    }))
-                    .into_any_element()
-            })
-            .collect::<Vec<_>>();
-        // Filing at the project root is a real answer — it is what a draft gets
-        // when the reader never picks a destination — so it is offered as its
-        // own row instead of being reachable only by clearing a selection.
-        let folder_root_row = {
-            let selected = active_filing_target.is_none();
-            Button::new("new-session-folder-root")
-                .small()
-                .ghost()
-                .w_full()
-                .h(px(32.0))
-                .px_2()
-                .selected(selected)
-                .rounded(gpui_component::button::ButtonRounded::Size(px(7.0)))
-                .text_color(popover_foreground)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .gap_2()
-                                .child(Icon::new(IconName::Folder).size(px(14.0)))
-                                .child(div().min_w_0().truncate().child(locale::text(
-                                    "Project root",
-                                    "项目根目录",
-                                    "專案根目錄",
-                                ))),
-                        )
-                        .when(selected, |this| {
-                            this.child(Icon::new(IconName::Check).size(px(14.0)))
-                        }),
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.set_new_session_folder(None, cx);
-                    this.set_new_session_group(None, cx);
-                    this.new_session_folder_menu_open = false;
-                    this.new_session_input
-                        .update(cx, |input, cx| input.focus(window, cx));
-                }))
-                .into_any_element()
-        };
-        let folder_panel = v_flex()
-            .w(px(260.0))
-            .min_w_0()
-            .max_h(window.viewport_size().height - px(16.0))
-            .overflow_y_scrollbar()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(border_color)
-            .bg(popover_color)
-            .p_2()
-            .scroll_gutter()
-            .text_color(popover_foreground)
-            .shadow_lg()
-            .child(folder_root_row)
-            .children(folder_rows);
-        let folder_control = folder_has_choices.then(|| {
-            Popover::new("new-session-folder-menu")
-                .appearance(false)
-                .anchor(Anchor::TopLeft)
-                .open(self.new_session_folder_menu_open)
-                .on_open_change(cx.listener(|this, open, _, cx| {
-                    this.new_session_folder_menu_open = *open;
-                    cx.notify();
-                }))
-                .trigger(folder_trigger)
-                .child(folder_panel)
-                .into_any_element()
-        });
+        let folder_control = self.render_new_session_folder_control(
+            border_color,
+            muted_foreground,
+            popover_color,
+            popover_foreground,
+            window,
+            cx,
+        );
         let base_ref_button = div()
             .flex_none()
             .max_w(px(208.0))
@@ -2396,166 +1883,15 @@ impl VibexWorkbench {
             )
             .into_any_element();
 
-        let custom_path = self.new_session_workspace.worktree_path.trim();
-        let custom_path_invalid = self.new_session_workspace.path_touched
-            && (custom_path.is_empty()
-                || custom_path.len() > 4_096
-                || custom_path.chars().any(char::is_control)
-                || !custom_worktree_path_is_absolute(custom_path));
-        let worktree_name = self.new_session_workspace.worktree_name.trim();
-        let worktree_name_invalid = worktree_name.is_empty()
-            || worktree_name.len() > 128
-            || worktree_name.chars().any(char::is_control);
-        let default_worktree = active_project_id.as_ref().is_some_and(|project_id| {
-            self.ui_state
-                .sidebar
-                .project_location_preferences
-                .get(project_id.as_str())
-                == Some(&NewSessionLocation::NewWorktree)
-        });
-        let branch_preview = self.new_session_workspace.branch_name();
-        let path_preview = self.new_session_workspace.worktree_path.clone();
-        let settings_disabled = self.agent_action_pending
-            || self
-                .new_session_workspace
-                .submission
-                .created_workspace
-                .is_some();
-        let settings_panel_width =
-            (f32::from(window.viewport_size().width) - 24.0).clamp(280.0, 360.0);
-        let settings_panel = v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_3()
-            .px_2()
-            .pt_3()
-            .pb_2()
-            .text_color(popover_foreground)
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().text_sm().font_semibold().child(locale::text(
-                        "Worktree settings",
-                        "Worktree 设置",
-                        "Worktree 設定",
-                    )))
-                    .child(
-                        Button::new("new-session-worktree-restore-auto")
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .icon(IconName::Undo)
-                            .tooltip(locale::text(
-                                "Restore automatic values",
-                                "恢复自动值",
-                                "還原自動值",
-                            ))
-                            .disabled(settings_disabled)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.restore_new_session_worktree_auto_values(window, cx)
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_foreground)
-                            .child(locale::text(
-                                "Worktree name",
-                                "Worktree 名称",
-                                "Worktree 名稱",
-                            )),
-                    )
-                    .child(
-                        Input::new(&self.new_session_worktree_name_input)
-                            .small()
-                            .h(px(32.0))
-                            .border_color(if worktree_name_invalid {
-                                cx.theme().danger
-                            } else {
-                                input_color
-                            })
-                            .disabled(settings_disabled),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(muted_foreground)
-                            .child(format!(
-                                "{}: {branch_preview}",
-                                locale::text("Branch", "分支", "分支")
-                            )),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_foreground)
-                            .child(locale::text("Path", "路径", "路徑")),
-                    )
-                    .child(
-                        Input::new(&self.new_session_worktree_path_input)
-                            .small()
-                            .h(px(32.0))
-                            .border_color(if custom_path_invalid {
-                                cx.theme().danger
-                            } else {
-                                input_color
-                            })
-                            .disabled(settings_disabled),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(if custom_path_invalid {
-                                cx.theme().danger
-                            } else {
-                                muted_foreground
-                            })
-                            .child(if custom_path_invalid {
-                                locale::text(
-                                    "Choose an absolute path",
-                                    "请选择绝对路径",
-                                    "請選擇絕對路徑",
-                                )
-                                .to_string()
-                            } else {
-                                path_preview
-                            }),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(div().min_w_0().text_xs().child(locale::text(
-                        "Default to a new Worktree for this Project",
-                        "此项目默认新建 Worktree",
-                        "此專案預設新增 Worktree",
-                    )))
-                    .child(
-                        Switch::new("new-session-default-worktree")
-                            .small()
-                            .checked(default_worktree)
-                            .disabled(settings_disabled || !worktree_ready)
-                            .on_click(cx.listener(|this, enabled, _, cx| {
-                                this.set_new_session_default_worktree(*enabled, cx)
-                            })),
-                    ),
+        let (settings_panel, settings_panel_width, custom_path_invalid, worktree_name_invalid) =
+            self.render_new_session_worktree_settings_panel(
+                active_project_id.as_ref(),
+                worktree_ready,
+                input_color,
+                muted_foreground,
+                popover_foreground,
+                window,
+                cx,
             );
         let workspace_rows =
             workspace_options
@@ -2736,224 +2072,15 @@ impl VibexWorkbench {
             .trigger(mode_trigger)
             .child(mode_panel)
             .into_any_element();
-        let instance_control = (!self.runtime_registry.runtimes.is_empty()).then(|| {
-            let active_or_pending_id = self
-                .runtime_switch_pending
-                .as_deref()
-                .unwrap_or_else(|| self.runtime_registry.active_runtime_id())
-                .to_string();
-            let switching = self.runtime_switch_pending.is_some();
-            let active_instance_label = self.runtime_display_label(&active_or_pending_id);
-            let active_is_remote = active_or_pending_id != LOCAL_RUNTIME_ID;
-            let active_os_kind = if active_is_remote {
-                self.remote_runtime_os_kind(&active_or_pending_id)
-            } else {
-                self.local_runtime_os_kind()
-            };
-            let active_has_conflict = active_is_remote
-                && self
-                    .runtime_pool
-                    .pending_home_conflict(&active_or_pending_id)
-                    .is_some();
-            let active_online = self.is_runtime_online(&active_or_pending_id);
-            let active_dot_color = if active_has_conflict {
-                cx.theme().warning
-            } else if active_online {
-                cx.theme().success
-            } else {
-                cx.theme().muted_foreground.opacity(0.45)
-            };
-            let active_host_icon = Icon::default()
-                .path(runtime_os_icon_path(active_os_kind, !active_is_remote))
-                .size(px(14.0));
-            let instance_menu_open = self.new_session_instance_menu_open;
-            let instance_trigger = Button::new("new-session-instance-menu")
-                .small()
-                .ghost()
-                .h(px(32.0))
-                .px(px(6.0))
-                .selected(instance_menu_open)
-                .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                .tooltip(locale::text("Target instance", "目标实例", "目標執行個體"))
-                .text_color(muted_foreground)
-                .when(!instance_menu_open, |this| this.bg(cx.theme().transparent))
-                .when(instance_menu_open, |this| {
-                    this.bg(muted_color).text_color(popover_foreground)
-                })
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(if switching {
-                            Spinner::new().xsmall().into_any_element()
-                        } else {
-                            div()
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(active_dot_color)
-                                .flex_none()
-                                .into_any_element()
-                        })
-                        .child(active_host_icon)
-                        .child(
-                            div()
-                                .max_w(px(148.0))
-                                .min_w_0()
-                                .truncate()
-                                .child(active_instance_label),
-                        )
-                        .child(Icon::new(IconName::ChevronDown).size(px(14.0))),
-                )
-                .disabled(self.agent_action_pending || switching);
-
-            let mut instance_entries = Vec::with_capacity(1 + self.runtime_registry.runtimes.len());
-            instance_entries.push((
-                LOCAL_RUNTIME_ID.to_string(),
-                self.local_runtime_label(),
-                false,
-                self.local_runtime_os_kind(),
-                false,
-                false,
-                self.is_runtime_online(LOCAL_RUNTIME_ID),
-                false,
-            ));
-            for rt in &self.runtime_registry.runtimes {
-                let os_kind = self.remote_runtime_os_kind(&rt.id);
-                let is_wsl = self.wsl_runtime_labels.contains_key(&rt.id);
-                let is_ssh = self.ssh_profile_for_runtime(&rt.id).is_some();
-                let online = self.is_runtime_online(&rt.id);
-                let has_conflict = self.runtime_pool.pending_home_conflict(&rt.id).is_some();
-                instance_entries.push((
-                    rt.id.clone(),
-                    rt.display_label(),
-                    true,
-                    os_kind,
-                    is_wsl,
-                    is_ssh,
-                    online,
-                    has_conflict,
-                ));
-            }
-            let instance_rows = instance_entries
-                .into_iter()
-                .map(
-                    |(rt_id, label, is_remote, os_kind, is_wsl, is_ssh, online, has_conflict)| {
-                        let selected = active_or_pending_id == rt_id;
-                        let target_id = rt_id.clone();
-                        let dot_color = if has_conflict {
-                            cx.theme().warning
-                        } else if online {
-                            cx.theme().success
-                        } else {
-                            cx.theme().muted_foreground.opacity(0.45)
-                        };
-                        let row_icon = Icon::default()
-                            .path(runtime_os_icon_path(os_kind, !is_remote))
-                            .size(px(14.0));
-                        let tag = if has_conflict {
-                            locale::text("Action needed", "待处理", "待處理")
-                        } else if !online {
-                            locale::text("Offline", "离线", "離線")
-                        } else if !is_remote {
-                            locale::text("Local", "本机", "本機")
-                        } else if is_wsl {
-                            "WSL"
-                        } else if is_ssh {
-                            "SSH"
-                        } else {
-                            locale::text("Remote", "远程", "遠端")
-                        };
-                        Button::new(format!("new-session-instance-{rt_id}"))
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .h(px(32.0))
-                            .px_2()
-                            .selected(selected)
-                            .rounded(gpui_component::button::ButtonRounded::Size(px(7.0)))
-                            .text_color(popover_foreground)
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .min_w_0()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(row_icon)
-                                            .child(div().min_w_0().truncate().child(label)),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .flex_none()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .size(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(dot_color)
-                                                    .flex_none(),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted_foreground)
-                                                    .child(tag),
-                                            )
-                                            .when(selected, |this| {
-                                                this.child(
-                                                    Icon::new(IconName::Check).size(px(14.0)),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.new_session_instance_menu_open = false;
-                                let already_active = this.runtime_registry.active_runtime_id()
-                                    == target_id.as_str()
-                                    && (target_id == LOCAL_RUNTIME_ID
-                                        || this.remote_client.is_some());
-                                if !already_active {
-                                    this.open_new_session_on_runtime(target_id.clone(), window, cx);
-                                }
-                                this.new_session_input
-                                    .update(cx, |input, cx| input.focus(window, cx));
-                                cx.notify();
-                            }))
-                            .into_any_element()
-                    },
-                )
-                .collect::<Vec<_>>();
-            let instance_panel = v_flex()
-                .w(px(260.0))
-                .min_w_0()
-                .max_h(window.viewport_size().height - px(16.0))
-                .overflow_y_scrollbar()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(border_color)
-                .bg(popover_color)
-                .p_2()
-                .scroll_gutter()
-                .text_color(popover_foreground)
-                .shadow_lg()
-                .children(instance_rows);
-            Popover::new("new-session-instance-popover")
-                .appearance(false)
-                .anchor(Anchor::TopLeft)
-                .open(self.new_session_instance_menu_open)
-                .on_open_change(cx.listener(|this, open, _, cx| {
-                    this.new_session_instance_menu_open = *open;
-                    cx.notify();
-                }))
-                .trigger(instance_trigger)
-                .child(instance_panel)
-                .into_any_element()
-        });
+        let instance_control = self.render_new_session_instance_control(
+            border_color,
+            muted_color,
+            muted_foreground,
+            popover_color,
+            popover_foreground,
+            window,
+            cx,
+        );
         let plugin_target_dir_control = plugin_authoring.as_ref().map(|draft| {
             let short_label = short_plugin_target_dir_label(&draft.target_dir_display);
             let tooltip = if draft.reuse_existing_dir {
@@ -3747,6 +2874,975 @@ impl VibexWorkbench {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_new_session_project_menu(
+        &mut self,
+        active_project_id: Option<&ProjectId>,
+        strings: &'static Strings,
+        border_color: Hsla,
+        muted_color: Hsla,
+        muted_foreground: Hsla,
+        popover_color: Hsla,
+        popover_foreground: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active_project_id = active_project_id.cloned();
+        let temporary_session_supported = self.backend.as_ref().is_some_and(|backend| {
+            backend
+                .capabilities()
+                .workspace
+                .supports(BackendOperation::WorkspaceTemporarySessionRoot)
+        });
+        let temporary_session_hint = if temporary_session_supported {
+            strings.new_session_temporary_hint
+        } else {
+            strings.new_session_temporary_unavailable
+        };
+        let workspace_label = active_project_id
+            .as_ref()
+            .and_then(|project_id| {
+                self.workspaces
+                    .iter()
+                    .find(|(project, workspace)| {
+                        project.id == *project_id && !self.is_bot_home_workspace_record(workspace)
+                    })
+                    .map(|(project, _)| self.sidebar_project_display_name(project))
+                    .or_else(|| {
+                        self.sidebar_mirrors
+                            .get(self.runtime_registry.active_runtime_id())
+                            .and_then(|mirror| {
+                                mirror
+                                    .projects
+                                    .iter()
+                                    .find(|project| project.id == *project_id)
+                            })
+                            .map(|project| {
+                                let record = ProjectRecord {
+                                    id: project.id.clone(),
+                                    name: project.name.clone(),
+                                    root_path: project.root_path.clone(),
+                                    created_at_ms: 0,
+                                    updated_at_ms: 0,
+                                };
+                                self.sidebar_project_display_name(&record)
+                            })
+                    })
+            })
+            .unwrap_or_else(|| strings.new_session_working_in.to_string());
+        let project_query = self
+            .new_session_project_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let project_groups = self.sidebar_workspace_groups(&project_query);
+        let project_rows = project_groups
+            .iter()
+            .map(|projection| {
+                let project_name = self.sidebar_project_display_name(&projection.project);
+                let project_id = projection.project.id.clone();
+                let project_id_string = project_id.as_str().to_string();
+                let selected = active_project_id.as_ref() == Some(&project_id);
+                button_with_aria_label(
+                    Button::new(format!("new-session-project-{project_id_string}"))
+                        .small()
+                        .ghost()
+                        .w_full()
+                        .h(px(28.0))
+                        .px_2()
+                        .selected(selected)
+                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                        .text_color(popover_foreground)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .justify_start()
+                                .gap_2()
+                                .text_xs()
+                                .font_normal()
+                                .child(Icon::new(IconName::Folder).size(px(14.0)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(project_name.clone()),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_new_session_target(
+                                NewSessionOpenTarget::Project(project_id.clone()),
+                                window,
+                                cx,
+                            );
+                            this.new_session_project_search
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            this.set_new_session_project_menu_open(false, window, cx);
+                            this.new_session_input
+                                .update(cx, |input, cx| input.focus(window, cx));
+                        })),
+                    project_name,
+                )
+                .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        let project_row_count = project_rows.len();
+        let project_results = v_flex()
+            .min_h_0()
+            .flex_1()
+            .overflow_y_scrollbar()
+            .scroll_gutter()
+            .when(project_rows.is_empty(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .text_xs()
+                        .text_color(muted_foreground)
+                        .child(strings.new_session_no_projects),
+                )
+            })
+            .when(!project_rows.is_empty(), |this| this.children(project_rows));
+        let project_menu_open = self.new_session_project_menu_open;
+        let project_menu_placement = composer_runtime_menu_placement(
+            self.new_session_project_trigger_bounds,
+            self.last_visibility.layout.viewport_height as f32,
+            new_session_project_menu_height(project_row_count),
+            NEW_SESSION_PROJECT_MENU_MAX_HEIGHT,
+        );
+        let project_menu_panel = v_flex()
+            .id("new-session-project-menu-content")
+            .track_focus(&self.new_session_project_menu_focus)
+            .w(px(256.0))
+            .min_w_0()
+            .h(px(project_menu_placement.height))
+            .min_h_0()
+            .overflow_x_hidden()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .rounded(px(8.0))
+            .bg(popover_color)
+            .text_color(popover_foreground)
+            .shadow(vec![
+                gpui::BoxShadow::new(px(0.0), px(0.0), popover_foreground.opacity(0.10))
+                    .spread_radius(px(1.0)),
+                gpui::BoxShadow::new(px(0.0), px(4.0), gpui::hsla(0.0, 0.0, 0.0, 0.10))
+                    .blur_radius(px(6.0))
+                    .spread_radius(px(-1.0)),
+                gpui::BoxShadow::new(px(0.0), px(2.0), gpui::hsla(0.0, 0.0, 0.0, 0.10))
+                    .blur_radius(px(4.0))
+                    .spread_radius(px(-2.0)),
+            ])
+            .p_2()
+            .child(
+                div()
+                    .px_2()
+                    .py(px(6.0))
+                    .text_xs()
+                    .text_color(muted_foreground)
+                    .child(strings.new_session_project_label),
+            )
+            .child(
+                Input::new(&self.new_session_project_search)
+                    .small()
+                    .mb_1()
+                    .h(px(32.0))
+                    .bg(muted_color.opacity(0.60))
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .small()
+                            .text_color(muted_foreground),
+                    ),
+            )
+            .child(project_results)
+            // The answer for a session that belongs to no checkout. It is
+            // fixed under the list rather than inside it — a search that
+            // matches no project still has to leave the way out visible — and
+            // it borrows the project row's geometry so the two read as one
+            // set of answers.
+            .child(button_with_aria_label(
+                Button::new("new-session-temporary-session")
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .h(px(28.0))
+                    .px_2()
+                    .selected(active_project_id.is_none())
+                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                    .text_color(popover_foreground)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .justify_start()
+                            .gap_2()
+                            .text_xs()
+                            .font_normal()
+                            .child(sidebar_icon("icons/vibex/box.svg").size(px(14.0)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(strings.new_session_working_in),
+                            ),
+                    )
+                    .tooltip(temporary_session_hint)
+                    .disabled(self.agent_action_pending || !temporary_session_supported)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.choose_temporary_new_session(window, cx);
+                        this.new_session_project_search
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        this.set_new_session_project_menu_open(false, window, cx);
+                        this.new_session_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                    })),
+                strings.new_session_working_in,
+            ))
+            .child(
+                div()
+                    .mx(px(-4.0))
+                    .my_1()
+                    .h(px(1.0))
+                    .bg(border_color.opacity(0.50)),
+            )
+            .child(button_with_aria_label(
+                Button::new("new-session-choose-project-directory")
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                    .text_color(popover_foreground)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_start()
+                            .gap_2()
+                            .text_xs()
+                            .font_normal()
+                            .child(Icon::new(IconName::Plus).size(px(14.0)))
+                            .child(strings.new_session_choose_project),
+                    )
+                    .disabled(self.agent_action_pending || self.sidebar_picker_task.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.choose_project_for_new_session(window, cx)
+                    })),
+                strings.new_session_choose_project,
+            ));
+        let project_menu_content = if self.ui_state.appearance.reduced_motion {
+            if project_menu_open {
+                project_menu_panel.into_any_element()
+            } else {
+                project_menu_panel.opacity(0.0).into_any_element()
+            }
+        } else if project_menu_open {
+            Transition::new(NEW_SESSION_PROJECT_MENU_TRANSITION_DURATION)
+                .ease(motion::MENU_IN.curve.easing())
+                .slide_y(px(-8.0), px(0.0))
+                .fade(0.0, 1.0)
+                .apply(project_menu_panel, "new-session-project-menu-open")
+                .into_any_element()
+        } else {
+            Transition::new(NEW_SESSION_PROJECT_MENU_TRANSITION_DURATION)
+                .ease(motion::MENU_OUT.curve.easing())
+                .fade(1.0, 0.0)
+                .apply(
+                    project_menu_panel.shadow_none(),
+                    "new-session-project-menu-close",
+                )
+                .into_any_element()
+        };
+        let project_trigger_bounds_entity = cx.weak_entity();
+        let workspace_trigger_content = h_flex()
+            .h_full()
+            .min_w_0()
+            .gap(px(6.0))
+            .text_xs()
+            .font_medium()
+            .on_prepaint(move |bounds, _, cx| {
+                let _ = project_trigger_bounds_entity.update(cx, |this, cx| {
+                    if this.new_session_project_trigger_bounds != Some(bounds) {
+                        this.new_session_project_trigger_bounds = Some(bounds);
+                        if this.new_session_project_menu_open {
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .child(Icon::new(IconName::Folder).size(px(16.0)))
+            .child(
+                div()
+                    .max_w(px(176.0))
+                    .min_w_0()
+                    .truncate()
+                    .child(workspace_label),
+            )
+            .child(Icon::new(IconName::ChevronDown).size(px(14.0)));
+        let workspace_trigger = Button::new("new-session-workspace-menu")
+            .small()
+            .ghost()
+            .h(px(32.0))
+            .px(px(6.0))
+            .selected(project_menu_open)
+            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+            .tooltip(strings.new_session_project_label)
+            .text_color(muted_foreground)
+            .when(!project_menu_open, |this| this.bg(cx.theme().transparent))
+            .when(project_menu_open, |this| {
+                this.bg(muted_color).text_color(popover_foreground)
+            })
+            .child(workspace_trigger_content)
+            .disabled(self.agent_action_pending);
+        Popover::new("new-session-project-menu")
+            .appearance(false)
+            .anchor(project_menu_placement.anchor)
+            .open(self.new_session_project_menu_mounted)
+            .on_open_change(cx.listener(|this, open, window, cx| {
+                this.set_new_session_project_menu_open(*open, window, cx)
+            }))
+            .trigger(workspace_trigger)
+            .child(project_menu_content)
+            // 0.7.0 measures the trigger gap with `offset`; the anchor alone
+            // picks the side. The legacy `top`/`bottom` inset would add to it.
+            .offset(px(project_menu_placement.trigger_offset))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_new_session_folder_control(
+        &self,
+        border_color: Hsla,
+        muted_foreground: Hsla,
+        popover_color: Hsla,
+        popover_foreground: Hsla,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        // The filing control speaks for where the draft will be filed. Its
+        // choices belong to the draft's project, so a project switch reloads
+        // them, and a project without folders or groups simply offers none —
+        // which is what hides the control entirely.
+        let folder_choices = self.new_session_folder_choices();
+        let folder_choice_targets = folder_choices
+            .iter()
+            .map(|choice| choice.target.clone())
+            .collect::<Vec<_>>();
+        // A folder or group row's new-chat action pre-selects a destination the
+        // project may already have offered, so the remembered answer is read
+        // from the draft rather than cached: the trigger simply shows what the
+        // draft will be filed under.
+        let active_filing_target = self
+            .new_session_group_id
+            .clone()
+            .map(NewSessionFilingTarget::Group)
+            .or_else(|| {
+                self.new_session_folder_id
+                    .clone()
+                    .map(NewSessionFilingTarget::Folder)
+            })
+            .filter(|target| folder_choice_targets.contains(target));
+        let folder_has_choices = !folder_choice_targets.is_empty();
+        // The remembered destination can name one the draft's project does not
+        // offer — the reader switched projects while a row-started draft was
+        // open. Filing nowhere is the honest answer, and the trigger already
+        // reads as the project root for it.
+        let folder_trigger_label = active_filing_target
+            .as_ref()
+            .and_then(|target| {
+                folder_choices
+                    .iter()
+                    .find(|choice| &choice.target == target)
+            })
+            .map(|choice| choice.label.clone())
+            .unwrap_or_else(|| {
+                locale::text("Project root", "项目根目录", "專案根目錄").to_string()
+            });
+        // A group wears the layers glyph the sidebar's group rows and menus
+        // use, so the two kinds of destination never read as one.
+        let folder_trigger_icon = if active_filing_target
+            .as_ref()
+            .is_some_and(NewSessionFilingTarget::is_group)
+        {
+            sidebar_icon("icons/vibex/layers.svg").size(px(14.0))
+        } else {
+            Icon::new(IconName::Folder).size(px(14.0))
+        };
+        // The trigger is a ghost button like the project and location triggers
+        // beside it: this row answers "where does this session run and where is
+        // it filed", and three bordered selects there read as three forms. The
+        // icon, label and chevron order is the same one those two use.
+        let folder_trigger = Button::new("new-session-folder-menu")
+            .xsmall()
+            .ghost()
+            .h(px(32.0))
+            .px_2()
+            .selected(self.new_session_folder_menu_open)
+            .text_color(muted_foreground)
+            .tooltip(locale::text(
+                "Folder or group this session is filed under",
+                "会话所属文件夹或会话组",
+                "會話所屬資料夾或會話組",
+            ))
+            .child(
+                h_flex()
+                    .gap(px(6.0))
+                    // The project trigger leads with the same folder glyph and
+                    // chevron, so the two triggers read as one column of
+                    // "where" answers rather than two unrelated menus.
+                    .child(folder_trigger_icon)
+                    .child(
+                        div()
+                            .max_w(px(140.0))
+                            .min_w_0()
+                            .truncate()
+                            .child(folder_trigger_label),
+                    )
+                    .child(Icon::new(IconName::ChevronDown).size(px(13.0))),
+            )
+            .disabled(self.agent_action_pending);
+        let folder_rows = folder_choices
+            .iter()
+            .map(|choice| {
+                let selected = active_filing_target.as_ref() == Some(&choice.target);
+                let target = choice.target.clone();
+                let target_id = target.id().to_string();
+                let row_icon = if target.is_group() {
+                    sidebar_icon("icons/vibex/layers.svg").size(px(14.0))
+                } else {
+                    Icon::new(IconName::Folder).size(px(14.0))
+                };
+                Button::new(format!("new-session-folder-{target_id}"))
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .h(px(32.0))
+                    .px_2()
+                    .selected(selected)
+                    .rounded(gpui_component::button::ButtonRounded::Size(px(7.0)))
+                    .text_color(popover_foreground)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_2()
+                                    // A nested folder is indented by its depth,
+                                    // so the menu reads as the tree the sidebar
+                                    // draws rather than a flat list of names.
+                                    .pl(px(choice.depth as f32 * 12.0))
+                                    .child(row_icon)
+                                    .child(div().min_w_0().truncate().child(choice.label.clone())),
+                            )
+                            .when(selected, |this| {
+                                this.child(Icon::new(IconName::Check).size(px(14.0)))
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        match target.clone() {
+                            NewSessionFilingTarget::Folder(folder_id) => {
+                                this.set_new_session_folder(Some(folder_id), cx);
+                            }
+                            NewSessionFilingTarget::Group(group_id) => {
+                                this.set_new_session_group(Some(group_id), cx);
+                            }
+                        }
+                        this.new_session_folder_menu_open = false;
+                        this.new_session_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                    }))
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        // Filing at the project root is a real answer — it is what a draft gets
+        // when the reader never picks a destination — so it is offered as its
+        // own row instead of being reachable only by clearing a selection.
+        let folder_root_row = {
+            let selected = active_filing_target.is_none();
+            Button::new("new-session-folder-root")
+                .small()
+                .ghost()
+                .w_full()
+                .h(px(32.0))
+                .px_2()
+                .selected(selected)
+                .rounded(gpui_component::button::ButtonRounded::Size(px(7.0)))
+                .text_color(popover_foreground)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .gap_2()
+                                .child(Icon::new(IconName::Folder).size(px(14.0)))
+                                .child(div().min_w_0().truncate().child(locale::text(
+                                    "Project root",
+                                    "项目根目录",
+                                    "專案根目錄",
+                                ))),
+                        )
+                        .when(selected, |this| {
+                            this.child(Icon::new(IconName::Check).size(px(14.0)))
+                        }),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.set_new_session_folder(None, cx);
+                    this.set_new_session_group(None, cx);
+                    this.new_session_folder_menu_open = false;
+                    this.new_session_input
+                        .update(cx, |input, cx| input.focus(window, cx));
+                }))
+                .into_any_element()
+        };
+        let folder_panel = v_flex()
+            .w(px(260.0))
+            .min_w_0()
+            .max_h(window.viewport_size().height - px(16.0))
+            .overflow_y_scrollbar()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(border_color)
+            .bg(popover_color)
+            .p_2()
+            .scroll_gutter()
+            .text_color(popover_foreground)
+            .shadow_lg()
+            .child(folder_root_row)
+            .children(folder_rows);
+        folder_has_choices.then(|| {
+            Popover::new("new-session-folder-menu")
+                .appearance(false)
+                .anchor(Anchor::TopLeft)
+                .open(self.new_session_folder_menu_open)
+                .on_open_change(cx.listener(|this, open, _, cx| {
+                    this.new_session_folder_menu_open = *open;
+                    cx.notify();
+                }))
+                .trigger(folder_trigger)
+                .child(folder_panel)
+                .into_any_element()
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_new_session_worktree_settings_panel(
+        &self,
+        active_project_id: Option<&ProjectId>,
+        worktree_ready: bool,
+        input_color: Hsla,
+        muted_foreground: Hsla,
+        popover_foreground: Hsla,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> (Div, f32, bool, bool) {
+        let active_project_id = active_project_id.cloned();
+        let custom_path = self.new_session_workspace.worktree_path.trim();
+        let custom_path_invalid = self.new_session_workspace.path_touched
+            && (custom_path.is_empty()
+                || custom_path.len() > 4_096
+                || custom_path.chars().any(char::is_control)
+                || !custom_worktree_path_is_absolute(custom_path));
+        let worktree_name = self.new_session_workspace.worktree_name.trim();
+        let worktree_name_invalid = worktree_name.is_empty()
+            || worktree_name.len() > 128
+            || worktree_name.chars().any(char::is_control);
+        let default_worktree = active_project_id.as_ref().is_some_and(|project_id| {
+            self.ui_state
+                .sidebar
+                .project_location_preferences
+                .get(project_id.as_str())
+                == Some(&NewSessionLocation::NewWorktree)
+        });
+        let branch_preview = self.new_session_workspace.branch_name();
+        let path_preview = self.new_session_workspace.worktree_path.clone();
+        let settings_disabled = self.agent_action_pending
+            || self
+                .new_session_workspace
+                .submission
+                .created_workspace
+                .is_some();
+        let settings_panel_width =
+            (f32::from(window.viewport_size().width) - 24.0).clamp(280.0, 360.0);
+        let settings_panel = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .px_2()
+            .pt_3()
+            .pb_2()
+            .text_color(popover_foreground)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().child(locale::text(
+                        "Worktree settings",
+                        "Worktree 设置",
+                        "Worktree 設定",
+                    )))
+                    .child(
+                        Button::new("new-session-worktree-restore-auto")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .icon(IconName::Undo)
+                            .tooltip(locale::text(
+                                "Restore automatic values",
+                                "恢复自动值",
+                                "還原自動值",
+                            ))
+                            .disabled(settings_disabled)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.restore_new_session_worktree_auto_values(window, cx)
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_foreground)
+                            .child(locale::text(
+                                "Worktree name",
+                                "Worktree 名称",
+                                "Worktree 名稱",
+                            )),
+                    )
+                    .child(
+                        Input::new(&self.new_session_worktree_name_input)
+                            .small()
+                            .h(px(32.0))
+                            .border_color(if worktree_name_invalid {
+                                cx.theme().danger
+                            } else {
+                                input_color
+                            })
+                            .disabled(settings_disabled),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted_foreground)
+                            .child(format!(
+                                "{}: {branch_preview}",
+                                locale::text("Branch", "分支", "分支")
+                            )),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_foreground)
+                            .child(locale::text("Path", "路径", "路徑")),
+                    )
+                    .child(
+                        Input::new(&self.new_session_worktree_path_input)
+                            .small()
+                            .h(px(32.0))
+                            .border_color(if custom_path_invalid {
+                                cx.theme().danger
+                            } else {
+                                input_color
+                            })
+                            .disabled(settings_disabled),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(if custom_path_invalid {
+                                cx.theme().danger
+                            } else {
+                                muted_foreground
+                            })
+                            .child(if custom_path_invalid {
+                                locale::text(
+                                    "Choose an absolute path",
+                                    "请选择绝对路径",
+                                    "請選擇絕對路徑",
+                                )
+                                .to_string()
+                            } else {
+                                path_preview
+                            }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().min_w_0().text_xs().child(locale::text(
+                        "Default to a new Worktree for this Project",
+                        "此项目默认新建 Worktree",
+                        "此專案預設新增 Worktree",
+                    )))
+                    .child(
+                        Switch::new("new-session-default-worktree")
+                            .small()
+                            .checked(default_worktree)
+                            .disabled(settings_disabled || !worktree_ready)
+                            .on_click(cx.listener(|this, enabled, _, cx| {
+                                this.set_new_session_default_worktree(*enabled, cx)
+                            })),
+                    ),
+            );
+        (
+            settings_panel,
+            settings_panel_width,
+            custom_path_invalid,
+            worktree_name_invalid,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_new_session_instance_control(
+        &self,
+        border_color: Hsla,
+        muted_color: Hsla,
+        muted_foreground: Hsla,
+        popover_color: Hsla,
+        popover_foreground: Hsla,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        (!self.runtime_registry.runtimes.is_empty()).then(|| {
+            let active_or_pending_id = self
+                .runtime_switch_pending
+                .as_deref()
+                .unwrap_or_else(|| self.runtime_registry.active_runtime_id())
+                .to_string();
+            let switching = self.runtime_switch_pending.is_some();
+            let active_instance_label = self.runtime_display_label(&active_or_pending_id);
+            let active_is_remote = active_or_pending_id != LOCAL_RUNTIME_ID;
+            let active_os_kind = if active_is_remote {
+                self.remote_runtime_os_kind(&active_or_pending_id)
+            } else {
+                self.local_runtime_os_kind()
+            };
+            let active_has_conflict = active_is_remote
+                && self
+                    .runtime_pool
+                    .pending_home_conflict(&active_or_pending_id)
+                    .is_some();
+            let active_online = self.is_runtime_online(&active_or_pending_id);
+            let active_dot_color = if active_has_conflict {
+                cx.theme().warning
+            } else if active_online {
+                cx.theme().success
+            } else {
+                cx.theme().muted_foreground.opacity(0.45)
+            };
+            let active_host_icon = Icon::default()
+                .path(runtime_os_icon_path(active_os_kind, !active_is_remote))
+                .size(px(14.0));
+            let instance_menu_open = self.new_session_instance_menu_open;
+            let instance_trigger = Button::new("new-session-instance-menu")
+                .small()
+                .ghost()
+                .h(px(32.0))
+                .px(px(6.0))
+                .selected(instance_menu_open)
+                .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                .tooltip(locale::text("Target instance", "目标实例", "目標執行個體"))
+                .text_color(muted_foreground)
+                .when(!instance_menu_open, |this| this.bg(cx.theme().transparent))
+                .when(instance_menu_open, |this| {
+                    this.bg(muted_color).text_color(popover_foreground)
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(if switching {
+                            Spinner::new().xsmall().into_any_element()
+                        } else {
+                            div()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(active_dot_color)
+                                .flex_none()
+                                .into_any_element()
+                        })
+                        .child(active_host_icon)
+                        .child(
+                            div()
+                                .max_w(px(148.0))
+                                .min_w_0()
+                                .truncate()
+                                .child(active_instance_label),
+                        )
+                        .child(Icon::new(IconName::ChevronDown).size(px(14.0))),
+                )
+                .disabled(self.agent_action_pending || switching);
+
+            let mut instance_entries = Vec::with_capacity(1 + self.runtime_registry.runtimes.len());
+            instance_entries.push((
+                LOCAL_RUNTIME_ID.to_string(),
+                self.local_runtime_label(),
+                false,
+                self.local_runtime_os_kind(),
+                false,
+                false,
+                self.is_runtime_online(LOCAL_RUNTIME_ID),
+                false,
+            ));
+            for rt in &self.runtime_registry.runtimes {
+                let os_kind = self.remote_runtime_os_kind(&rt.id);
+                let is_wsl = self.wsl_runtime_labels.contains_key(&rt.id);
+                let is_ssh = self.ssh_profile_for_runtime(&rt.id).is_some();
+                let online = self.is_runtime_online(&rt.id);
+                let has_conflict = self.runtime_pool.pending_home_conflict(&rt.id).is_some();
+                instance_entries.push((
+                    rt.id.clone(),
+                    rt.display_label(),
+                    true,
+                    os_kind,
+                    is_wsl,
+                    is_ssh,
+                    online,
+                    has_conflict,
+                ));
+            }
+            let instance_rows = instance_entries
+                .into_iter()
+                .map(
+                    |(rt_id, label, is_remote, os_kind, is_wsl, is_ssh, online, has_conflict)| {
+                        let selected = active_or_pending_id == rt_id;
+                        let target_id = rt_id.clone();
+                        let dot_color = if has_conflict {
+                            cx.theme().warning
+                        } else if online {
+                            cx.theme().success
+                        } else {
+                            cx.theme().muted_foreground.opacity(0.45)
+                        };
+                        let row_icon = Icon::default()
+                            .path(runtime_os_icon_path(os_kind, !is_remote))
+                            .size(px(14.0));
+                        let tag = if has_conflict {
+                            locale::text("Action needed", "待处理", "待處理")
+                        } else if !online {
+                            locale::text("Offline", "离线", "離線")
+                        } else if !is_remote {
+                            locale::text("Local", "本机", "本機")
+                        } else if is_wsl {
+                            "WSL"
+                        } else if is_ssh {
+                            "SSH"
+                        } else {
+                            locale::text("Remote", "远程", "遠端")
+                        };
+                        Button::new(format!("new-session-instance-{rt_id}"))
+                            .small()
+                            .ghost()
+                            .w_full()
+                            .h(px(32.0))
+                            .px_2()
+                            .selected(selected)
+                            .rounded(gpui_component::button::ButtonRounded::Size(px(7.0)))
+                            .text_color(popover_foreground)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(row_icon)
+                                            .child(div().min_w_0().truncate().child(label)),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(dot_color)
+                                                    .flex_none(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted_foreground)
+                                                    .child(tag),
+                                            )
+                                            .when(selected, |this| {
+                                                this.child(
+                                                    Icon::new(IconName::Check).size(px(14.0)),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.new_session_instance_menu_open = false;
+                                let already_active = this.runtime_registry.active_runtime_id()
+                                    == target_id.as_str()
+                                    && (target_id == LOCAL_RUNTIME_ID
+                                        || this.remote_client.is_some());
+                                if !already_active {
+                                    this.open_new_session_on_runtime(target_id.clone(), window, cx);
+                                }
+                                this.new_session_input
+                                    .update(cx, |input, cx| input.focus(window, cx));
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    },
+                )
+                .collect::<Vec<_>>();
+            let instance_panel = v_flex()
+                .w(px(260.0))
+                .min_w_0()
+                .max_h(window.viewport_size().height - px(16.0))
+                .overflow_y_scrollbar()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(border_color)
+                .bg(popover_color)
+                .p_2()
+                .scroll_gutter()
+                .text_color(popover_foreground)
+                .shadow_lg()
+                .children(instance_rows);
+            Popover::new("new-session-instance-popover")
+                .appearance(false)
+                .anchor(Anchor::TopLeft)
+                .open(self.new_session_instance_menu_open)
+                .on_open_change(cx.listener(|this, open, _, cx| {
+                    this.new_session_instance_menu_open = *open;
+                    cx.notify();
+                }))
+                .trigger(instance_trigger)
+                .child(instance_panel)
+                .into_any_element()
+        })
+    }
+
     pub(in crate::app) fn show_turn_preview_rail(&mut self, cx: &mut Context<Self>) {
         if !self.turn_preview_rail_visible {
             self.turn_preview_rail_visible = true;
@@ -4250,9 +4346,9 @@ impl VibexWorkbench {
             self.composer_expanded
         };
         let bottom_control =
-            (self.timeline_bottom_control_mounted && !composer_fullscreen).then(|| {
+            (self.timeline_bottom_control.mounted && !composer_fullscreen).then(|| {
                 TimelineBottomControlSnapshot {
-                    visible: self.timeline_bottom_control_visible,
+                    visible: self.timeline_bottom_control.visible,
                     unread_count: self.timeline_follow.unread_count,
                     locale: self.resolved_locale(),
                     reduced_motion: self.ui_state.appearance.reduced_motion,
@@ -4873,8 +4969,8 @@ impl VibexWorkbench {
             self.timeline_scroll.max_offset_for_scrollbar().y > px(0.0),
             cx,
         );
-        let timeline_bottom_control_visible = self.timeline_bottom_control_visible;
-        let timeline_bottom_control_mounted = self.timeline_bottom_control_mounted;
+        let timeline_bottom_control_visible = self.timeline_bottom_control.visible;
+        let timeline_bottom_control_mounted = self.timeline_bottom_control.mounted;
         // The rail is the pane's reading lane, not the conversation viewport's.
         // Every composer extension (plan, queue, goal) resizes the viewport
         // from below, and a rail anchored to it slid a tick up under the

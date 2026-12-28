@@ -1793,7 +1793,7 @@ fn composer_plan_growth_leaves_the_turn_preview_rail_its_lane(cx: &mut TestAppCo
         let items = workbench.timeline.items.clone();
         let plan = current_agent_plan(&items).expect("the plan item should project");
         let identity = composer_plan_identity(&session_id, &plan, &items);
-        workbench.composer_plan_expanded = Some(identity);
+        workbench.composer_plan.expanded = Some(identity);
         cx.notify();
     });
     draw(cx);
@@ -3259,7 +3259,7 @@ fn a_body_cut_is_memoized_by_the_row_revision(cx: &mut TestAppContext) {
     // A sentinel under the same revision is what the next call answers with,
     // which is what proves the frame path does not rescan the body.
     workbench.update(cx, |workbench, _| {
-        workbench.timeline_body_folds.insert(
+        workbench.timeline_body.folds.insert(
             "row".to_string(),
             (
                 7,
@@ -3414,7 +3414,8 @@ fn a_long_settled_body_is_drawn_as_its_head_until_the_reader_opens_it(cx: &mut T
     // was cut from the head: the row still draws the allowance, not the body.
     let (folded_table, whole_surface) = workbench.read_with(cx, |workbench, _| {
         let table = workbench
-            .timeline_body_windows
+            .timeline_body
+            .windows
             .get(&row_id)
             .map(|(_, window)| {
                 (
@@ -3646,7 +3647,8 @@ fn a_settled_body_between_the_allowances_is_read_as_chunks(cx: &mut TestAppConte
             row.id.clone(),
             folded_body_parts(&row.body).1,
             workbench
-                .timeline_body_windows
+                .timeline_body
+                .windows
                 .get(&row.id)
                 .map(|(_, window)| (window.body_len, window.chunks.len())),
             workbench
@@ -3842,7 +3844,8 @@ fn a_revealed_long_body_lays_out_only_the_chunks_the_screen_shows(cx: &mut TestA
     let (chunk_count, laid_out, laid_out_bytes, row_height, full_estimate) =
         workbench.read_with(cx, |workbench, _| {
             let (_, window) = workbench
-                .timeline_body_windows
+                .timeline_body
+                .windows
                 .get(&row_id)
                 .expect("the opened body has a chunk table");
             let prefix = format!("markdown-chunk:{row_id}:");
@@ -3894,7 +3897,7 @@ fn a_revealed_long_body_lays_out_only_the_chunks_the_screen_shows(cx: &mut TestA
     // Scrolling the transcript builds the chunks the screen reaches, and only
     // those: the body has no scroll of its own.
     let (total_height, last_index) = workbench.read_with(cx, |workbench, _| {
-        let (_, window) = workbench.timeline_body_windows.get(&row_id).unwrap();
+        let (_, window) = workbench.timeline_body.windows.get(&row_id).unwrap();
         (
             f32::from(window.total_height()),
             window.chunks.len().saturating_sub(1),
@@ -6753,7 +6756,7 @@ fn wheel_scroll_idle_notify_reaches_timeline_view_and_updates_bottom_control(
             workbench.timeline_scroll.max_offset_for_scrollbar().y > px(0.0),
             "fixture must be scrollable"
         );
-        assert!(!workbench.timeline_bottom_control_visible);
+        assert!(!workbench.timeline_bottom_control.visible);
         workbench.timeline_scroll.viewport_bounds()
     });
     let timeline_view = workbench
@@ -6795,7 +6798,7 @@ fn wheel_scroll_idle_notify_reaches_timeline_view_and_updates_bottom_control(
     });
 
     assert!(
-        workbench.read_with(cx, |workbench, _| workbench.timeline_bottom_control_visible),
+        workbench.read_with(cx, |workbench, _| workbench.timeline_bottom_control.visible),
         "scroll-to-bottom control should become visible after upward wheel scroll"
     );
     assert!(
@@ -7935,8 +7938,8 @@ fn settled_turns_elapsed_clock_and_scrolled_up_passthrough_stay_isolated(cx: &mu
     // on its passthrough shell without falling back to `workbench.update(cx)`.
     workbench.update(cx, |w, cx| {
         w.timeline_follow.set_following_bottom(false);
-        w.timeline_bottom_control_mounted = true;
-        w.timeline_bottom_control_visible = true;
+        w.timeline_bottom_control.mounted = true;
+        w.timeline_bottom_control.visible = true;
         cx.notify();
     });
     for _ in 0..3 {

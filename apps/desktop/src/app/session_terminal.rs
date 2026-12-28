@@ -1561,7 +1561,8 @@ impl VibexWorkbench {
             self.user_message_thumbnail_cache
                 .revision()
                 .hash(&mut hasher);
-            self.timeline_body_reveal
+            self.timeline_body
+                .reveal
                 .get(&user_row.id)
                 .copied()
                 .hash(&mut hasher);
@@ -1624,7 +1625,8 @@ impl VibexWorkbench {
             conclusion.last_sequence.hash(&mut hasher);
             conclusion.body.len().hash(&mut hasher);
             conclusion.failed.hash(&mut hasher);
-            self.timeline_body_reveal
+            self.timeline_body
+                .reveal
                 .get(&conclusion.id)
                 .copied()
                 .hash(&mut hasher);
@@ -1711,11 +1713,11 @@ impl VibexWorkbench {
         // demand. Collapsed process rows are not mounted and must not poison
         // settled-turn retention.
         if turn.conclusion_row.as_ref().is_some_and(|row| {
-            self.timeline_body_windows.contains_key(&row.id)
+            self.timeline_body.windows.contains_key(&row.id)
                 || self.timeline_body_windowed(&row.body)
         }) || (process_expanded
             && turn.process_rows.iter().any(|row| {
-                self.timeline_body_windows.contains_key(&row.id)
+                self.timeline_body.windows.contains_key(&row.id)
                     || self.timeline_body_windowed(&row.body)
             }))
         {
@@ -1917,7 +1919,8 @@ impl VibexWorkbench {
             user_row.failed.hash(&mut hasher);
             self.is_user_message_expanded(&user_row.id)
                 .hash(&mut hasher);
-            self.timeline_body_reveal
+            self.timeline_body
+                .reveal
                 .get(&user_row.id)
                 .copied()
                 .hash(&mut hasher);
@@ -1971,7 +1974,8 @@ impl VibexWorkbench {
             conclusion.last_sequence.hash(&mut hasher);
             conclusion.body.len().hash(&mut hasher);
             conclusion.failed.hash(&mut hasher);
-            self.timeline_body_reveal
+            self.timeline_body
+                .reveal
                 .get(&conclusion.id)
                 .copied()
                 .hash(&mut hasher);

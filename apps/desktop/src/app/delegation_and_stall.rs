@@ -8134,7 +8134,7 @@ impl VibexWorkbench {
         self.child_agent_expanded_delegations.clear();
         self.child_agent_tabs.clear();
         self.child_agent_active_tab = None;
-        if self.child_agent_panel_active || self.computer_panel_active || self.phone_panel_active {
+        if self.child_agent_panel_active || self.computer_panel_active || self.phone_panel.active {
             self.child_agent_panel_active = false;
             self.computer_panel_active = false;
             self.drop_embedded_phone_panel(true);
@@ -8201,7 +8201,7 @@ impl VibexWorkbench {
         }
         if navigation_changed {
             // The inline goal editor belongs to the session it was opened on.
-            self.composer_goal_editing = false;
+            self.composer_plan.goal_editing = false;
             // So does the schedule popover: its target is a session id, and
             // carrying the open flag across would open the next session's clock.
             self.message_schedule_open = None;
@@ -8323,9 +8323,9 @@ impl VibexWorkbench {
         self.timeline_scroll_to_latest_pending = false;
         self.timeline_scroll_anchor_pending = false;
         self.timeline_scroll_wheel_idle_task = None;
-        self.timeline_bottom_control_visible = false;
-        self.timeline_bottom_control_mounted = false;
-        self.timeline_bottom_control_close_task = None;
+        self.timeline_bottom_control.visible = false;
+        self.timeline_bottom_control.mounted = false;
+        self.timeline_bottom_control.close_task = None;
         self.timeline_duration_tick_task = None;
         self.timeline_scrollbar_interaction_active = false;
         self.composer_terminals.clear();
@@ -8360,7 +8360,8 @@ impl VibexWorkbench {
             self.clear_suggestions();
         } else {
             match self
-                .suggestion_context
+                .composer_suggestions
+                .context
                 .as_ref()
                 .map(|context| context.target)
             {
@@ -9985,7 +9986,7 @@ impl VibexWorkbench {
         let before_turns_len = self.conversation_turns_cache.len();
         let before_summary = self.conversation_turns_summary;
         let before_unread = self.timeline_follow.unread_count;
-        let before_bottom_visible = self.timeline_bottom_control_visible;
+        let before_bottom_visible = self.timeline_bottom_control.visible;
         let before_max_offset_positive =
             self.timeline_scroll.max_offset_for_scrollbar().y > px(0.0);
         let before_phase = self
@@ -11675,8 +11676,8 @@ impl VibexWorkbench {
         // from the estimator because the lengths no longer match.
         self.timeline_row_sizes = Rc::new(Vec::new());
         self.timeline_markdown_sources.clear();
-        self.timeline_body_folds.clear();
-        self.timeline_body_windows.clear();
+        self.timeline_body.folds.clear();
+        self.timeline_body.windows.clear();
         self.markdown_text_states.clear();
         self.timeline_reasoning_summaries.clear();
         self.timeline_tool_card_projections.clear();

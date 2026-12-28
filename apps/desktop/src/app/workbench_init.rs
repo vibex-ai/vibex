@@ -142,50 +142,7 @@ impl VibexWorkbench {
         let sidebar_rename_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(initial_strings.sidebar_rename_placeholder)
         });
-        let runtime_edit_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(locale::text(
-                "Display name",
-                "显示名称",
-                "顯示名稱",
-            ))
-        });
-        let runtime_edit_client_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(locale::text(
-                "ssh client path (optional)",
-                "ssh 客户端路径（可选）",
-                "ssh 用戶端路徑（可選）",
-            ))
-        });
-        let runtime_edit_config_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(locale::text(
-                "ssh config path (optional)",
-                "ssh 配置路径（可选）",
-                "ssh 設定路徑（可選）",
-            ))
-        });
-        let runtime_edit_workspaces_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(2, 4)
-                .placeholder(locale::text(
-                    "Workspace roots, one per line",
-                    "工作区根目录，每行一个",
-                    "工作區根目錄，每行一個",
-                ))
-        });
-        let runtime_edit_local_port_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(locale::text(
-                "Local tunnel port",
-                "本地隧道端口",
-                "本機通道連接埠",
-            ))
-        });
-        let runtime_edit_home_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(locale::text(
-                "Runtime data directory (empty = independent)",
-                "运行时数据目录（留空为独立数据）",
-                "執行階段資料目錄（留空為獨立資料）",
-            ))
-        });
+        let runtime_edit = Self::init_runtime_edit_state(window, cx);
         // The registry is read once at boot: it names every runtime the manager
         // renders and decides whether the first connection is local or remote.
         let runtime_registry_store = config
@@ -281,199 +238,6 @@ impl VibexWorkbench {
             .selected_session_id
             .as_deref()
             .and_then(|id| VibexSessionId::parse(id).ok());
-        let mut agent_subscriptions = vec![
-            cx.observe(&home_arena, |_, _, cx| cx.notify()),
-            // The composer's lane draws itself: every pose it takes repaints the
-            // lane's own view, which is what keeps a running turn from
-            // rebuilding this page thirty times a second. Only the surface the
-            // page mounts — the strip, or the veil a duel draws over the page —
-            // makes the page rebuild.
-            cx.subscribe(
-                &session_companion,
-                |_, _, _: &crate::arena::SurfaceChanged, cx| cx.notify(),
-            ),
-            // A won encounter unlocks its guardian's companion effect for good:
-            // the victory is recorded the moment the duel ends, whether it was
-            // fought on the home page or over a session.
-            cx.subscribe(
-                &home_arena,
-                |this, _, event: &crate::arena::Awakened, cx| {
-                    this.unlock_companion(event.key, event.clear_ms, cx)
-                },
-            ),
-            cx.subscribe(
-                &session_companion,
-                |this, _, event: &crate::arena::Awakened, cx| {
-                    this.unlock_companion(event.key, event.clear_ms, cx)
-                },
-            ),
-            cx.subscribe_in(
-                &conversation_find,
-                window,
-                |this, _, event, _, cx| match event {
-                    InputEvent::Change => {
-                        this.conversation_find_active_index = 0;
-                        this.conversation_find_query = normalized_session_search_query(
-                            this.conversation_find.read(cx).value().as_ref(),
-                        );
-                        this.reveal_active_conversation_find_match(cx);
-                    }
-                    InputEvent::PressEnter { shift: false, .. } => {
-                        this.select_next_conversation_find_match(1, cx)
-                    }
-                    InputEvent::PressEnter { shift: true, .. } => {
-                        this.select_next_conversation_find_match(-1, cx)
-                    }
-                    InputEvent::Focus | InputEvent::Blur => {}
-                },
-            ),
-            cx.subscribe_in(
-                &user_message_edit_input,
-                window,
-                |this, _, event, window, cx| match event {
-                    InputEvent::PressEnter { shift: false, .. } => {
-                        this.submit_inline_user_message_edit(window, cx)
-                    }
-                    InputEvent::Change
-                    | InputEvent::Focus
-                    | InputEvent::Blur
-                    | InputEvent::PressEnter { shift: true, .. } => cx.notify(),
-                },
-            ),
-            cx.subscribe_in(
-                &composer_queue_edit_input,
-                window,
-                |this, _, event, _, cx| match event {
-                    InputEvent::PressEnter { shift: false, .. } => {
-                        this.save_composer_queue_edit(cx)
-                    }
-                    InputEvent::Change
-                    | InputEvent::Focus
-                    | InputEvent::Blur
-                    | InputEvent::PressEnter { shift: true, .. } => cx.notify(),
-                },
-            ),
-            cx.subscribe_in(
-                &composer_goal_edit_input,
-                window,
-                |this, _, event, _, cx| match event {
-                    InputEvent::PressEnter { shift: false, .. } => this.save_composer_goal_edit(cx),
-                    InputEvent::Change
-                    | InputEvent::Focus
-                    | InputEvent::Blur
-                    | InputEvent::PressEnter { shift: true, .. } => cx.notify(),
-                },
-            ),
-            cx.subscribe(&new_session_project_search, |_, _, _: &InputEvent, cx| {
-                cx.notify()
-            }),
-            cx.subscribe(
-                &new_session_base_ref_select,
-                |this, _, event: &SelectEvent<Vec<NewSessionBaseRefChoice>>, cx| {
-                    let SelectEvent::Confirm(base_ref) = event;
-                    if let Some(base_ref) = base_ref {
-                        this.set_new_session_base_ref(base_ref.clone(), cx);
-                    }
-                },
-            ),
-            cx.subscribe(
-                &new_session_runtime_search,
-                |this, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        this.clear_runtime_provider_keyboard_selection();
-                    }
-                    cx.notify()
-                },
-            ),
-            cx.subscribe(
-                &composer_runtime_search,
-                |this, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        this.clear_runtime_provider_keyboard_selection();
-                    }
-                    cx.notify()
-                },
-            ),
-            cx.subscribe_in(
-                &sidebar_rename_input,
-                window,
-                |this, _, event, _, cx| match event {
-                    InputEvent::PressEnter { shift: false, .. } => this.commit_sidebar_rename(cx),
-                    InputEvent::Blur => this.finish_sidebar_rename_on_blur(cx),
-                    InputEvent::Change
-                    | InputEvent::Focus
-                    | InputEvent::PressEnter { shift: true, .. } => {}
-                },
-            ),
-            cx.subscribe(&image_editor_text_input, |_, _, _: &InputEvent, cx| {
-                cx.notify()
-            }),
-            cx.subscribe_in(
-                &new_session_input,
-                window,
-                |this, _, event, window, cx| match event {
-                    InputEvent::PressEnter { secondary, shift } if !shift => {
-                        let command_enter =
-                            this.ui_state.composer.message_send_key == MessageSendKey::CommandEnter;
-                        if command_enter && !*secondary {
-                            this.new_session_input
-                                .update(cx, |input, cx| input.replace("\n", window, cx));
-                            this.sync_inline_composer_attachments(true, cx);
-                        } else if !command_enter || *secondary {
-                            this.handle_new_session_enter(window, cx)
-                        }
-                    }
-                    InputEvent::Change => {
-                        this.sync_inline_composer_attachments(true, cx);
-                        this.new_session_rephrase_draft_edited(cx);
-                        this.sync_composer_command_entry(ComposerTarget::NewSession, cx);
-                        this.refresh_new_session_worktree_suggestions(window, cx);
-                        this.refresh_suggestions(ComposerTarget::NewSession, window, cx);
-                    }
-                    InputEvent::Focus => {
-                        this.refresh_active_suggestions(ComposerTarget::NewSession, cx)
-                    }
-                    InputEvent::PressEnter { shift: true, .. } | InputEvent::Blur => cx.notify(),
-                    InputEvent::PressEnter { shift: false, .. } => {}
-                },
-            ),
-            cx.subscribe(
-                &new_session_worktree_name_input,
-                |this, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change)
-                        && !this.new_session_worktree_input_syncing
-                    {
-                        let value = this
-                            .new_session_worktree_name_input
-                            .read(cx)
-                            .value()
-                            .to_string();
-                        if value != this.new_session_workspace.worktree_name {
-                            this.new_session_workspace.set_worktree_name(value);
-                        }
-                    }
-                    cx.notify();
-                },
-            ),
-            cx.subscribe(
-                &new_session_worktree_path_input,
-                |this, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change)
-                        && !this.new_session_worktree_input_syncing
-                    {
-                        let value = this
-                            .new_session_worktree_path_input
-                            .read(cx)
-                            .value()
-                            .to_string();
-                        if value != this.new_session_workspace.worktree_path {
-                            this.new_session_workspace.set_worktree_path(value);
-                        }
-                    }
-                    cx.notify();
-                },
-            ),
-        ];
         let parent = cx.weak_entity();
         let restored_workspace_id = ui_state.workbench.selected_workspace_id.clone();
         let restored_preview = ui_state.preview.layout.clone();
@@ -539,312 +303,6 @@ impl VibexWorkbench {
             hub.set_default_tab(initial_repo_hub_default_tab, cx);
             hub
         });
-        agent_subscriptions.push(cx.observe_in(
-            &code_workbench,
-            window,
-            |this, workbench, _, cx| {
-                let next_count = workbench.read(cx).git_pending_commit_count();
-                if this.git_pending_commit_count == next_count {
-                    return;
-                }
-                this.git_pending_commit_count = next_count;
-                cx.notify();
-            },
-        ));
-        agent_subscriptions.push(cx.subscribe_in(
-            &code_workbench,
-            window,
-            |this, _, event: &CodeWorkbenchEvent, window, cx| match event {
-                CodeWorkbenchEvent::LayoutChanged { fullscreen } => {
-                    if this.preview_fullscreen_active != *fullscreen {
-                        this.preview_fullscreen_active = *fullscreen;
-                        // The panel is docked on both sides of the flip: full
-                        // screen widens its slot over the workbench column, so
-                        // the seam travels right-to-left on the way out and
-                        // left-to-right on the way back in.
-                        this.preview_fullscreen_sweep = true;
-                        cx.notify();
-                    }
-                }
-                // The HD toggle lives in the panel, but the preference is the
-                // settings': the write is queued here so a restart keeps it.
-                CodeWorkbenchEvent::BrowserCaptureQualityChanged(quality) => {
-                    this.set_browser_capture_quality(*quality, cx);
-                }
-                CodeWorkbenchEvent::InlineUiSurfaceReady => {
-                    cx.notify();
-                }
-                CodeWorkbenchEvent::InlineUiSurfaceResized {
-                    surface_id,
-                    height_px,
-                } => {
-                    let prev = this
-                        .ui_surface_measured_heights
-                        .insert(surface_id.clone(), *height_px);
-                    if prev != Some(*height_px) {
-                        this.invalidate_ui_surface_turn_measurement(surface_id);
-                        cx.notify();
-                    }
-                }
-                CodeWorkbenchEvent::InlineUiSurfacesReclaimed(surface_ids) => {
-                    let mut changed = false;
-                    for surface_id in surface_ids {
-                        if this.ui_surface_inline_activated.remove(surface_id) {
-                            this.invalidate_ui_surface_turn_measurement(surface_id);
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        this.rebuild_timeline_sizes();
-                    }
-                    cx.notify();
-                }
-                CodeWorkbenchEvent::InsertComposerReference { text, focus } => {
-                    this.insert_composer_text_reference(text.clone(), *focus, window, cx);
-                }
-                CodeWorkbenchEvent::SendDiffReviewToAgent {
-                    workspace_id,
-                    prompt,
-                    auto_send,
-                } => {
-                    this.send_diff_review_to_agent(
-                        workspace_id.clone(),
-                        prompt.clone(),
-                        *auto_send,
-                        window,
-                        cx,
-                    );
-                }
-                CodeWorkbenchEvent::FocusWorkspaceSearchRequested => {
-                    this.open_right_rail_mode(RightRailMode::Files, cx);
-                }
-                CodeWorkbenchEvent::OpenRightRailRequested(mode) => {
-                    this.open_right_rail_mode(*mode, cx);
-                }
-                CodeWorkbenchEvent::OpenCommandPaletteRequested => {
-                    this.open_command_palette(window, cx);
-                }
-                CodeWorkbenchEvent::OpenNewSessionWithPrompt {
-                    workspace_id,
-                    prompt,
-                } => {
-                    this.open_new_session_with_prompt(
-                        workspace_id.clone(),
-                        prompt.clone(),
-                        window,
-                        cx,
-                    );
-                }
-                CodeWorkbenchEvent::OpenForgeHub {
-                    workspace_id,
-                    pr_number,
-                    open_create_pr,
-                    target_tab,
-                } => {
-                    this.open_forge_hub(workspace_id.clone(), *pr_number, *open_create_pr, cx);
-                    if let Some(tab) = *target_tab {
-                        let resolved = workspace_id
-                            .clone()
-                            .or_else(|| this.resolve_session_forge_workspace_id());
-                        this.forge_hub_view.update(cx, |hub, cx| {
-                            hub.activate_tab(resolved, tab, cx);
-                        });
-                    }
-                }
-                CodeWorkbenchEvent::OpenSideChatRequested { pane_id } => {
-                    if !this.new_session_open {
-                        this.open_side_chat_for_selected(None, pane_id.clone(), window, cx);
-                    }
-                }
-                CodeWorkbenchEvent::DeleteSideChatRequested { session_id } => {
-                    this.confirm_or_delete_side_chat(session_id, window, cx);
-                }
-                CodeWorkbenchEvent::FileSaved { workspace_id, path } => {
-                    this.dispatch_plugin_hook_event(
-                        "file.saved",
-                        serde_json::json!({
-                            "workspaceId": workspace_id.as_str(),
-                            "path": path,
-                        }),
-                        window,
-                        cx,
-                    );
-                }
-                CodeWorkbenchEvent::OpenPluginCustomEditor {
-                    workspace_id,
-                    plugin_id,
-                    editor_id,
-                    path,
-                } => {
-                    this.open_custom_editor_for_file(
-                        plugin_id.clone(),
-                        editor_id.clone(),
-                        workspace_id.clone(),
-                        path.clone(),
-                        window,
-                        cx,
-                    );
-                }
-                CodeWorkbenchEvent::RunPluginFileMenuCommand {
-                    workspace_id,
-                    plugin_id,
-                    command_id,
-                    path,
-                    is_directory,
-                } => {
-                    this.dispatch_plugin_command(
-                        plugin_id,
-                        command_id,
-                        serde_json::json!({
-                            "workspaceId": workspace_id.as_str(),
-                            "path": path,
-                            "isDirectory": is_directory,
-                        }),
-                        window,
-                        cx,
-                    );
-                }
-                CodeWorkbenchEvent::OpenRemoteInExternalTool {
-                    tool_id,
-                    relative_path,
-                } => {
-                    this.handle_open_remote_in_external_tool(
-                        tool_id.clone(),
-                        relative_path.clone(),
-                        cx,
-                    );
-                }
-                CodeWorkbenchEvent::OpenRemoteLocalhostUrl { url } => {
-                    this.open_remote_localhost_forwarded_url(url.clone(), window, cx);
-                }
-            },
-        ));
-        agent_subscriptions.push(cx.subscribe(
-            &management_view,
-            |this, _, event: &ManagementEvent, cx| match event {
-                ManagementEvent::AgentRegistryChanged => this.load_agent_overview(cx),
-                ManagementEvent::AgentToolToggled {
-                    agent_id,
-                    tool,
-                    enabled,
-                } => this.set_agent_tool_enabled(agent_id.clone(), *tool, *enabled, cx),
-                ManagementEvent::OpenComputerSettings => {}
-                ManagementEvent::OpenPluginView { .. } => {}
-                ManagementEvent::PluginsCatalogChanged => {
-                    if this.management_matches_active_authority() {
-                        this.refresh_plugin_slots(cx);
-                    }
-                }
-                ManagementEvent::PluginSettingsChanged { plugin_id } => {
-                    if this.management_matches_active_authority() {
-                        this.plugin_slots
-                            .notify_plugin_settings_changed(plugin_id, cx);
-                    }
-                }
-                ManagementEvent::ThemeAppearanceChanged
-                | ManagementEvent::ApplyPluginTheme { .. }
-                | ManagementEvent::StartPluginAuthoringMode(_) => {}
-                ManagementEvent::RouteGroupOrderChanged {
-                    agent_id,
-                    ordered_route_ids,
-                } => {
-                    for (index, route_id) in ordered_route_ids.iter().enumerate() {
-                        this.ui_state.composer.route_group_order.insert(
-                            format!("{agent_id}:{route_id}"),
-                            i64::try_from(index).expect("route group order index fits in i64"),
-                        );
-                    }
-                    this.queue_ui_state();
-                    cx.notify();
-                }
-                ManagementEvent::RouteGroupRecommendationsDismissed => {
-                    if !this.ui_state.route_group_recommendations_dismissed {
-                        this.ui_state.route_group_recommendations_dismissed = true;
-                        this.flush_ui_state_now();
-                    }
-                }
-                ManagementEvent::AgentUpdatePolicyChanged { agent_id, policy } => {
-                    match policy.clone() {
-                        Some(policy) => {
-                            this.ui_state
-                                .desktop_behavior
-                                .agent_updates
-                                .agent_overrides
-                                .insert(agent_id.clone(), policy);
-                        }
-                        None => {
-                            this.ui_state
-                                .desktop_behavior
-                                .agent_updates
-                                .agent_overrides
-                                .remove(agent_id);
-                        }
-                    }
-                    this.sync_agent_update_settings(cx);
-                    if let Some(runtime) = this.runtime.as_ref()
-                        && let Ok(parsed_id) = AgentId::parse(agent_id)
-                    {
-                        runtime.agent_updates().reconcile_agent(&parsed_id);
-                    }
-                    this.sync_update_panel(cx);
-                    this.queue_ui_state();
-                    cx.notify();
-                }
-            },
-        ));
-        agent_subscriptions.push(cx.subscribe_in(
-            &management_view,
-            window,
-            |this, _, event: &ManagementEvent, window, cx| match event {
-                ManagementEvent::OpenComputerSettings => {
-                    this.open_computer_settings(window, cx);
-                }
-                ManagementEvent::OpenPluginView { plugin_id, view_id } => {
-                    this.open_plugin_view_by_id(plugin_id, view_id, window, cx);
-                }
-                ManagementEvent::PluginSettingsChanged { .. } => {}
-                ManagementEvent::PluginsCatalogChanged
-                | ManagementEvent::ThemeAppearanceChanged => {
-                    if matches!(event, ManagementEvent::ThemeAppearanceChanged)
-                        && this.management_view.read(cx).has_active_theme_preview()
-                    {
-                        this.mark_live_theme_authoring_user_override();
-                    }
-                    this.sync_workbench_window_backdrop(window, cx);
-                    this.settings_view.update(cx, |settings, cx| {
-                        settings.reload_theme_palette_cards(cx);
-                    });
-                    cx.notify();
-                }
-                ManagementEvent::ApplyPluginTheme { light_id, dark_id } => {
-                    this.settings_view.update(cx, |settings, cx| {
-                        settings.reload_theme_palette_cards(cx);
-                    });
-                    match (light_id.as_deref(), dark_id.as_deref()) {
-                        (Some(light), Some(dark)) => {
-                            this.set_theme_pair(light, dark, window, cx);
-                        }
-                        (Some(light), None) => {
-                            this.set_theme_variant(GpuiThemeMode::Light, light, window, cx);
-                        }
-                        (None, Some(dark)) => {
-                            this.set_theme_variant(GpuiThemeMode::Dark, dark, window, cx);
-                        }
-                        (None, None) => {
-                            this.sync_workbench_window_backdrop(window, cx);
-                            cx.notify();
-                        }
-                    }
-                    this.settings_view.update(cx, |settings, cx| {
-                        settings.notify_settings_changed(cx);
-                    });
-                }
-                ManagementEvent::StartPluginAuthoringMode(draft) => {
-                    this.open_new_session_for_plugin_authoring(draft.clone(), window, cx);
-                }
-                _ => {}
-            },
-        ));
         let (plugin_slots, mut plugin_ui_rx, mut plugin_watch_rx) =
             crate::plugin_slots::PluginSlotManager::new(None);
         let plugin_diagnostics_registry = plugin_slots.diagnostics();
@@ -880,101 +338,6 @@ impl VibexWorkbench {
                 cx,
             );
         });
-        agent_subscriptions.push(cx.observe_in(
-            &management_view,
-            window,
-            |this, management, _, cx| {
-                let next_in_flight = management.read(cx).is_loading();
-                if this.management_refresh_in_flight == next_in_flight {
-                    return;
-                }
-                this.management_refresh_in_flight = next_in_flight;
-                cx.notify();
-            },
-        ));
-        agent_subscriptions.push(cx.observe_in(&usage_view, window, |this, usage, _, cx| {
-            let next_in_flight = usage.read(cx).is_loading();
-            if this.usage_refresh_in_flight == next_in_flight {
-                return;
-            }
-            this.usage_refresh_in_flight = next_in_flight;
-            cx.notify();
-        }));
-        agent_subscriptions.push(cx.observe_in(&forge_hub_view, window, |this, hub, _, cx| {
-            let next_in_flight = hub.read(cx).is_loading();
-            if this.forge_refresh_in_flight == next_in_flight {
-                return;
-            }
-            this.forge_refresh_in_flight = next_in_flight;
-            cx.notify();
-        }));
-        agent_subscriptions.push(cx.subscribe_in(
-            &forge_hub_view,
-            window,
-            |this, _, event: &crate::forge_hub::ForgeHubEvent, window, cx| match event {
-                crate::forge_hub::ForgeHubEvent::StartSessionWithPrompt {
-                    workspace_id,
-                    prompt,
-                } => {
-                    this.open_new_session_with_prompt(
-                        Some(workspace_id.clone()),
-                        prompt.clone(),
-                        window,
-                        cx,
-                    );
-                }
-                crate::forge_hub::ForgeHubEvent::OpenSession { session_id } => {
-                    this.focus_session_from_notification(session_id.as_str(), cx);
-                }
-                crate::forge_hub::ForgeHubEvent::InsertComposerSnippet { text } => {
-                    this.insert_composer_text_reference(text.clone(), true, window, cx);
-                }
-                crate::forge_hub::ForgeHubEvent::OpenExternalUrl { url } => {
-                    cx.open_url(url);
-                }
-                crate::forge_hub::ForgeHubEvent::StatusToast { message, is_error } => {
-                    let msg = message.clone();
-                    let kind = if *is_error {
-                        NotificationType::Error
-                    } else {
-                        NotificationType::Success
-                    };
-                    window.defer(cx, move |window, cx| {
-                        if Theme::global(cx).notification.placement != Anchor::TopCenter {
-                            Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
-                        }
-                        hint_layer::push(window, hint_notification(kind, msg).autohide(true), cx);
-                    });
-                }
-                crate::forge_hub::ForgeHubEvent::WorkspaceSelected { workspace_id } => {
-                    if this.config_bound_runtime_id.as_deref().is_none()
-                        || this.config_bound_runtime_id.as_deref() == Some(LOCAL_RUNTIME_ID)
-                        || this.workspaces.iter().any(|(_, ws)| ws.id == *workspace_id)
-                    {
-                        this.ui_state.workbench.repo_hub_workspace_id =
-                            Some(workspace_id.as_str().to_string());
-                        this.queue_ui_state();
-                    }
-                }
-                crate::forge_hub::ForgeHubEvent::RequestOpenProjectFolder => {
-                    this.open_project_directory_picker_for_forge_hub(window, cx);
-                }
-            },
-        ));
-        let selection_workbench = cx.weak_entity();
-        let selection_window = window.window_handle();
-        agent_subscriptions.push(TextSelection::observe_touch_selection(
-            window,
-            cx,
-            move |cx| {
-                let weak = selection_workbench.clone();
-                let _ = cx.update_window(selection_window, |_, window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.on_window_text_selection_changed(window, cx);
-                    });
-                });
-            },
-        ));
         let sidebar_state = SidebarState {
             row_order: ui_state.sidebar.session_order.clone(),
             pinned_ids: ui_state.sidebar.pinned_session_ids.clone(),
@@ -1101,20 +464,14 @@ impl VibexWorkbench {
             computer_panel_open_task: None,
             computer_panel_embedded: None,
             computer_panel_active: false,
-            phone_panel_window: None,
-            phone_panel_open_task: None,
-            phone_panel_embedded: None,
+            phone_panel: PhonePanelState::default(),
             remote_relay_server_allows_live_preview: None,
-            phone_panel_embedded_device_id: None,
-            phone_panel_active: false,
             bot_live_pill_window: None,
             bot_live_pill_open_task: None,
             bot_live_overlay_window: None,
             bot_live_overlay_open_task: None,
             speech_state: speech_host::DesktopSpeechState::default(),
-            phone_panel_device_id: None,
             computer_panel_open_mode: None,
-            phone_panel_open_mode: None,
             _computer_panel_closed_subscription: Some(computer_panel_closed_subscription),
             backend: None,
             shared_workflow: None,
@@ -1154,20 +511,13 @@ impl VibexWorkbench {
             update_auto_download_version: None,
             update_status_task: None,
             update_action_task: None,
-            agent_update_snapshot: AgentUpdateSummarySnapshot::default(),
-            agent_update_status_task: None,
-            agent_update_action_task: None,
-            remote_agent_update_settings: None,
-            remote_agent_update_sync_task: None,
+            agent_update: AgentUpdateUiState::default(),
             remote_network_proxy: None,
             remote_network_proxy_task: None,
             plugin_advisory_task: None,
-            agent_update_last_handled_notice_seq: 0,
             update_panel_dismissed_by_mouse_down_out_at: None,
             rc_import_task: None,
-            elicitation_form_sessions: BTreeMap::new(),
-            elicitation_inputs: BTreeMap::new(),
-            elicitation_drafts: BTreeMap::new(),
+            elicitation: ElicitationFormState::default(),
             ui_surface_inputs: BTreeMap::new(),
             ui_surface_forms: BTreeMap::new(),
             ui_surface_selection_handles: BTreeMap::new(),
@@ -1200,12 +550,7 @@ impl VibexWorkbench {
             ssh_provisioning_preparing_task: None,
             ssh_provisioning_starting: false,
             ssh_provisioning_pending: VecDeque::new(),
-            ssh_upgrade_task: None,
-            ssh_upgrade_running: false,
-            ssh_upgrade_error: None,
-            ssh_uninstall_task: None,
-            ssh_uninstall_running: false,
-            ssh_uninstall_error: None,
+            ssh_maintenance: SshMaintenanceState::default(),
             wsl_task: None,
             wsl_port_check_task: None,
             wsl_error: None,
@@ -1267,19 +612,7 @@ impl VibexWorkbench {
             runtime_manager_stage: RuntimeManagerStage::List,
             runtime_manager_target: None,
             runtime_manager_nsh: None,
-            runtime_edit_pending: None,
-            runtime_edit_advanced_expanded: false,
-            runtime_edit_name_input,
-            runtime_edit_client_input,
-            runtime_edit_config_input,
-            runtime_edit_workspaces_input,
-            runtime_edit_local_port_input,
-            runtime_edit_error: None,
-            runtime_edit_home_input,
-            runtime_edit_homes: Vec::new(),
-            runtime_edit_homes_scanning: false,
-            runtime_edit_homes_error: None,
-            runtime_edit_homes_task: None,
+            runtime_edit,
             runtime_switch_pending: None,
             ssh_restore_fallback: None,
             remote_pairing_pending: false,
@@ -1712,9 +1045,704 @@ impl VibexWorkbench {
             appearance_subscription: None,
             window_activation_subscription: None,
             quit_subscription: None,
-            _agent_subscriptions: agent_subscriptions,
+            _agent_subscriptions: Vec::new(),
             bot_shell: initial_bot_shell,
         };
+        this.register_workbench_input_subscriptions(window, cx);
+        this.register_workbench_panel_subscriptions(window, cx);
+        this.start_workbench_background_tasks(remote_image_fetch_rx, window, cx);
+        this
+    }
+
+    fn init_runtime_edit_state(window: &mut Window, cx: &mut Context<Self>) -> RuntimeEditState {
+        let runtime_edit_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale::text(
+                "Display name",
+                "显示名称",
+                "顯示名稱",
+            ))
+        });
+        let runtime_edit_client_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale::text(
+                "ssh client path (optional)",
+                "ssh 客户端路径（可选）",
+                "ssh 用戶端路徑（可選）",
+            ))
+        });
+        let runtime_edit_config_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale::text(
+                "ssh config path (optional)",
+                "ssh 配置路径（可选）",
+                "ssh 設定路徑（可選）",
+            ))
+        });
+        let runtime_edit_workspaces_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 4)
+                .placeholder(locale::text(
+                    "Workspace roots, one per line",
+                    "工作区根目录，每行一个",
+                    "工作區根目錄，每行一個",
+                ))
+        });
+        let runtime_edit_local_port_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale::text(
+                "Local tunnel port",
+                "本地隧道端口",
+                "本機通道連接埠",
+            ))
+        });
+        let runtime_edit_home_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale::text(
+                "Runtime data directory (empty = independent)",
+                "运行时数据目录（留空为独立数据）",
+                "執行階段資料目錄（留空為獨立資料）",
+            ))
+        });
+        RuntimeEditState {
+            pending: None,
+            advanced_expanded: false,
+            name_input: runtime_edit_name_input,
+            client_input: runtime_edit_client_input,
+            config_input: runtime_edit_config_input,
+            workspaces_input: runtime_edit_workspaces_input,
+            local_port_input: runtime_edit_local_port_input,
+            error: None,
+            home_input: runtime_edit_home_input,
+            homes: Vec::new(),
+            homes_scanning: false,
+            homes_error: None,
+            homes_task: None,
+        }
+    }
+
+    fn register_workbench_input_subscriptions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new_session_input = self.new_session_input.clone();
+        let agent_subscriptions = vec![
+            cx.observe(&self.home_arena, |_, _, cx| cx.notify()),
+            // The composer's lane draws itself: every pose it takes repaints the
+            // lane's own view, which is what keeps a running turn from
+            // rebuilding this page thirty times a second. Only the surface the
+            // page mounts — the strip, or the veil a duel draws over the page —
+            // makes the page rebuild.
+            cx.subscribe(
+                &self.session_companion,
+                |_, _, _: &crate::arena::SurfaceChanged, cx| cx.notify(),
+            ),
+            // A won encounter unlocks its guardian's companion effect for good:
+            // the victory is recorded the moment the duel ends, whether it was
+            // fought on the home page or over a session.
+            cx.subscribe(
+                &self.home_arena,
+                |this, _, event: &crate::arena::Awakened, cx| {
+                    this.unlock_companion(event.key, event.clear_ms, cx)
+                },
+            ),
+            cx.subscribe(
+                &self.session_companion,
+                |this, _, event: &crate::arena::Awakened, cx| {
+                    this.unlock_companion(event.key, event.clear_ms, cx)
+                },
+            ),
+            cx.subscribe_in(
+                &self.conversation_find,
+                window,
+                |this, _, event, _, cx| match event {
+                    InputEvent::Change => {
+                        this.conversation_find_active_index = 0;
+                        this.conversation_find_query = normalized_session_search_query(
+                            this.conversation_find.read(cx).value().as_ref(),
+                        );
+                        this.reveal_active_conversation_find_match(cx);
+                    }
+                    InputEvent::PressEnter { shift: false, .. } => {
+                        this.select_next_conversation_find_match(1, cx)
+                    }
+                    InputEvent::PressEnter { shift: true, .. } => {
+                        this.select_next_conversation_find_match(-1, cx)
+                    }
+                    InputEvent::Focus | InputEvent::Blur => {}
+                },
+            ),
+            cx.subscribe_in(
+                &self.user_message_edit_input,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::PressEnter { shift: false, .. } => {
+                        this.submit_inline_user_message_edit(window, cx)
+                    }
+                    InputEvent::Change
+                    | InputEvent::Focus
+                    | InputEvent::Blur
+                    | InputEvent::PressEnter { shift: true, .. } => cx.notify(),
+                },
+            ),
+            cx.subscribe_in(
+                &self.composer_queue_edit_input,
+                window,
+                |this, _, event, _, cx| match event {
+                    InputEvent::PressEnter { shift: false, .. } => {
+                        this.save_composer_queue_edit(cx)
+                    }
+                    InputEvent::Change
+                    | InputEvent::Focus
+                    | InputEvent::Blur
+                    | InputEvent::PressEnter { shift: true, .. } => cx.notify(),
+                },
+            ),
+            cx.subscribe_in(
+                &self.composer_goal_edit_input,
+                window,
+                |this, _, event, _, cx| match event {
+                    InputEvent::PressEnter { shift: false, .. } => this.save_composer_goal_edit(cx),
+                    InputEvent::Change
+                    | InputEvent::Focus
+                    | InputEvent::Blur
+                    | InputEvent::PressEnter { shift: true, .. } => cx.notify(),
+                },
+            ),
+            cx.subscribe(
+                &self.new_session_project_search,
+                |_, _, _: &InputEvent, cx| cx.notify(),
+            ),
+            cx.subscribe(
+                &self.new_session_base_ref_select,
+                |this, _, event: &SelectEvent<Vec<NewSessionBaseRefChoice>>, cx| {
+                    let SelectEvent::Confirm(base_ref) = event;
+                    if let Some(base_ref) = base_ref {
+                        this.set_new_session_base_ref(base_ref.clone(), cx);
+                    }
+                },
+            ),
+            cx.subscribe(
+                &self.new_session_runtime_search,
+                |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.clear_runtime_provider_keyboard_selection();
+                    }
+                    cx.notify()
+                },
+            ),
+            cx.subscribe(
+                &self.composer_runtime_search,
+                |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.clear_runtime_provider_keyboard_selection();
+                    }
+                    cx.notify()
+                },
+            ),
+            cx.subscribe_in(
+                &self.sidebar_rename_input,
+                window,
+                |this, _, event, _, cx| match event {
+                    InputEvent::PressEnter { shift: false, .. } => this.commit_sidebar_rename(cx),
+                    InputEvent::Blur => this.finish_sidebar_rename_on_blur(cx),
+                    InputEvent::Change
+                    | InputEvent::Focus
+                    | InputEvent::PressEnter { shift: true, .. } => {}
+                },
+            ),
+            cx.subscribe(&self.image_editor_text_input, |_, _, _: &InputEvent, cx| {
+                cx.notify()
+            }),
+            cx.subscribe_in(
+                &new_session_input,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::PressEnter { secondary, shift } if !shift => {
+                        let command_enter =
+                            this.ui_state.composer.message_send_key == MessageSendKey::CommandEnter;
+                        if command_enter && !*secondary {
+                            this.new_session_input
+                                .update(cx, |input, cx| input.replace("\n", window, cx));
+                            this.sync_inline_composer_attachments(true, cx);
+                        } else if !command_enter || *secondary {
+                            this.handle_new_session_enter(window, cx)
+                        }
+                    }
+                    InputEvent::Change => {
+                        this.sync_inline_composer_attachments(true, cx);
+                        this.new_session_rephrase_draft_edited(cx);
+                        this.sync_composer_command_entry(ComposerTarget::NewSession, cx);
+                        this.refresh_new_session_worktree_suggestions(window, cx);
+                        this.refresh_suggestions(ComposerTarget::NewSession, window, cx);
+                    }
+                    InputEvent::Focus => {
+                        this.refresh_active_suggestions(ComposerTarget::NewSession, cx)
+                    }
+                    InputEvent::PressEnter { shift: true, .. } | InputEvent::Blur => cx.notify(),
+                    InputEvent::PressEnter { shift: false, .. } => {}
+                },
+            ),
+            cx.subscribe(
+                &self.new_session_worktree_name_input,
+                |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && !this.new_session_worktree_input_syncing
+                    {
+                        let value = this
+                            .new_session_worktree_name_input
+                            .read(cx)
+                            .value()
+                            .to_string();
+                        if value != this.new_session_workspace.worktree_name {
+                            this.new_session_workspace.set_worktree_name(value);
+                        }
+                    }
+                    cx.notify();
+                },
+            ),
+            cx.subscribe(
+                &self.new_session_worktree_path_input,
+                |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && !this.new_session_worktree_input_syncing
+                    {
+                        let value = this
+                            .new_session_worktree_path_input
+                            .read(cx)
+                            .value()
+                            .to_string();
+                        if value != this.new_session_workspace.worktree_path {
+                            this.new_session_workspace.set_worktree_path(value);
+                        }
+                    }
+                    cx.notify();
+                },
+            ),
+        ];
+        self._agent_subscriptions.extend(agent_subscriptions);
+    }
+
+    fn register_workbench_panel_subscriptions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._agent_subscriptions.push(cx.observe_in(
+            &self.code_workbench,
+            window,
+            |this, workbench, _, cx| {
+                let next_count = workbench.read(cx).git_pending_commit_count();
+                if this.git_pending_commit_count == next_count {
+                    return;
+                }
+                this.git_pending_commit_count = next_count;
+                cx.notify();
+            },
+        ));
+        self._agent_subscriptions.push(cx.subscribe_in(
+            &self.code_workbench,
+            window,
+            |this, _, event: &CodeWorkbenchEvent, window, cx| match event {
+                CodeWorkbenchEvent::LayoutChanged { fullscreen } => {
+                    if this.preview_fullscreen_active != *fullscreen {
+                        this.preview_fullscreen_active = *fullscreen;
+                        // The panel is docked on both sides of the flip: full
+                        // screen widens its slot over the workbench column, so
+                        // the seam travels right-to-left on the way out and
+                        // left-to-right on the way back in.
+                        this.preview_fullscreen_sweep = true;
+                        cx.notify();
+                    }
+                }
+                // The HD toggle lives in the panel, but the preference is the
+                // settings': the write is queued here so a restart keeps it.
+                CodeWorkbenchEvent::BrowserCaptureQualityChanged(quality) => {
+                    this.set_browser_capture_quality(*quality, cx);
+                }
+                CodeWorkbenchEvent::InlineUiSurfaceReady => {
+                    cx.notify();
+                }
+                CodeWorkbenchEvent::InlineUiSurfaceResized {
+                    surface_id,
+                    height_px,
+                } => {
+                    let prev = this
+                        .ui_surface_measured_heights
+                        .insert(surface_id.clone(), *height_px);
+                    if prev != Some(*height_px) {
+                        this.invalidate_ui_surface_turn_measurement(surface_id);
+                        cx.notify();
+                    }
+                }
+                CodeWorkbenchEvent::InlineUiSurfacesReclaimed(surface_ids) => {
+                    let mut changed = false;
+                    for surface_id in surface_ids {
+                        if this.ui_surface_inline_activated.remove(surface_id) {
+                            this.invalidate_ui_surface_turn_measurement(surface_id);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        this.rebuild_timeline_sizes();
+                    }
+                    cx.notify();
+                }
+                CodeWorkbenchEvent::InsertComposerReference { text, focus } => {
+                    this.insert_composer_text_reference(text.clone(), *focus, window, cx);
+                }
+                CodeWorkbenchEvent::SendDiffReviewToAgent {
+                    workspace_id,
+                    prompt,
+                    auto_send,
+                } => {
+                    this.send_diff_review_to_agent(
+                        workspace_id.clone(),
+                        prompt.clone(),
+                        *auto_send,
+                        window,
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::FocusWorkspaceSearchRequested => {
+                    this.open_right_rail_mode(RightRailMode::Files, cx);
+                }
+                CodeWorkbenchEvent::OpenRightRailRequested(mode) => {
+                    this.open_right_rail_mode(*mode, cx);
+                }
+                CodeWorkbenchEvent::OpenCommandPaletteRequested => {
+                    this.open_command_palette(window, cx);
+                }
+                CodeWorkbenchEvent::OpenNewSessionWithPrompt {
+                    workspace_id,
+                    prompt,
+                } => {
+                    this.open_new_session_with_prompt(
+                        workspace_id.clone(),
+                        prompt.clone(),
+                        window,
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::OpenForgeHub {
+                    workspace_id,
+                    pr_number,
+                    open_create_pr,
+                    target_tab,
+                } => {
+                    this.open_forge_hub(workspace_id.clone(), *pr_number, *open_create_pr, cx);
+                    if let Some(tab) = *target_tab {
+                        let resolved = workspace_id
+                            .clone()
+                            .or_else(|| this.resolve_session_forge_workspace_id());
+                        this.forge_hub_view.update(cx, |hub, cx| {
+                            hub.activate_tab(resolved, tab, cx);
+                        });
+                    }
+                }
+                CodeWorkbenchEvent::OpenSideChatRequested { pane_id } => {
+                    if !this.new_session_open {
+                        this.open_side_chat_for_selected(None, pane_id.clone(), window, cx);
+                    }
+                }
+                CodeWorkbenchEvent::DeleteSideChatRequested { session_id } => {
+                    this.confirm_or_delete_side_chat(session_id, window, cx);
+                }
+                CodeWorkbenchEvent::FileSaved { workspace_id, path } => {
+                    this.dispatch_plugin_hook_event(
+                        "file.saved",
+                        serde_json::json!({
+                            "workspaceId": workspace_id.as_str(),
+                            "path": path,
+                        }),
+                        window,
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::OpenPluginCustomEditor {
+                    workspace_id,
+                    plugin_id,
+                    editor_id,
+                    path,
+                } => {
+                    this.open_custom_editor_for_file(
+                        plugin_id.clone(),
+                        editor_id.clone(),
+                        workspace_id.clone(),
+                        path.clone(),
+                        window,
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::RunPluginFileMenuCommand {
+                    workspace_id,
+                    plugin_id,
+                    command_id,
+                    path,
+                    is_directory,
+                } => {
+                    this.dispatch_plugin_command(
+                        plugin_id,
+                        command_id,
+                        serde_json::json!({
+                            "workspaceId": workspace_id.as_str(),
+                            "path": path,
+                            "isDirectory": is_directory,
+                        }),
+                        window,
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::OpenRemoteInExternalTool {
+                    tool_id,
+                    relative_path,
+                } => {
+                    this.handle_open_remote_in_external_tool(
+                        tool_id.clone(),
+                        relative_path.clone(),
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::OpenRemoteLocalhostUrl { url } => {
+                    this.open_remote_localhost_forwarded_url(url.clone(), window, cx);
+                }
+            },
+        ));
+        self._agent_subscriptions.push(cx.subscribe(
+            &self.management_view,
+            |this, _, event: &ManagementEvent, cx| match event {
+                ManagementEvent::AgentRegistryChanged => this.load_agent_overview(cx),
+                ManagementEvent::AgentToolToggled {
+                    agent_id,
+                    tool,
+                    enabled,
+                } => this.set_agent_tool_enabled(agent_id.clone(), *tool, *enabled, cx),
+                ManagementEvent::OpenComputerSettings => {}
+                ManagementEvent::OpenPluginView { .. } => {}
+                ManagementEvent::PluginsCatalogChanged => {
+                    if this.management_matches_active_authority() {
+                        this.refresh_plugin_slots(cx);
+                    }
+                }
+                ManagementEvent::PluginSettingsChanged { plugin_id } => {
+                    if this.management_matches_active_authority() {
+                        this.plugin_slots
+                            .notify_plugin_settings_changed(plugin_id, cx);
+                    }
+                }
+                ManagementEvent::ThemeAppearanceChanged
+                | ManagementEvent::ApplyPluginTheme { .. }
+                | ManagementEvent::StartPluginAuthoringMode(_) => {}
+                ManagementEvent::RouteGroupOrderChanged {
+                    agent_id,
+                    ordered_route_ids,
+                } => {
+                    for (index, route_id) in ordered_route_ids.iter().enumerate() {
+                        this.ui_state.composer.route_group_order.insert(
+                            format!("{agent_id}:{route_id}"),
+                            i64::try_from(index).expect("route group order index fits in i64"),
+                        );
+                    }
+                    this.queue_ui_state();
+                    cx.notify();
+                }
+                ManagementEvent::RouteGroupRecommendationsDismissed => {
+                    if !this.ui_state.route_group_recommendations_dismissed {
+                        this.ui_state.route_group_recommendations_dismissed = true;
+                        this.flush_ui_state_now();
+                    }
+                }
+                ManagementEvent::AgentUpdatePolicyChanged { agent_id, policy } => {
+                    match policy.clone() {
+                        Some(policy) => {
+                            this.ui_state
+                                .desktop_behavior
+                                .agent_updates
+                                .agent_overrides
+                                .insert(agent_id.clone(), policy);
+                        }
+                        None => {
+                            this.ui_state
+                                .desktop_behavior
+                                .agent_updates
+                                .agent_overrides
+                                .remove(agent_id);
+                        }
+                    }
+                    this.sync_agent_update_settings(cx);
+                    if let Some(runtime) = this.runtime.as_ref()
+                        && let Ok(parsed_id) = AgentId::parse(agent_id)
+                    {
+                        runtime.agent_updates().reconcile_agent(&parsed_id);
+                    }
+                    this.sync_update_panel(cx);
+                    this.queue_ui_state();
+                    cx.notify();
+                }
+            },
+        ));
+        self._agent_subscriptions.push(cx.subscribe_in(
+            &self.management_view,
+            window,
+            |this, _, event: &ManagementEvent, window, cx| match event {
+                ManagementEvent::OpenComputerSettings => {
+                    this.open_computer_settings(window, cx);
+                }
+                ManagementEvent::OpenPluginView { plugin_id, view_id } => {
+                    this.open_plugin_view_by_id(plugin_id, view_id, window, cx);
+                }
+                ManagementEvent::PluginSettingsChanged { .. } => {}
+                ManagementEvent::PluginsCatalogChanged
+                | ManagementEvent::ThemeAppearanceChanged => {
+                    if matches!(event, ManagementEvent::ThemeAppearanceChanged)
+                        && this.management_view.read(cx).has_active_theme_preview()
+                    {
+                        this.mark_live_theme_authoring_user_override();
+                    }
+                    this.sync_workbench_window_backdrop(window, cx);
+                    this.settings_view.update(cx, |settings, cx| {
+                        settings.reload_theme_palette_cards(cx);
+                    });
+                    cx.notify();
+                }
+                ManagementEvent::ApplyPluginTheme { light_id, dark_id } => {
+                    this.settings_view.update(cx, |settings, cx| {
+                        settings.reload_theme_palette_cards(cx);
+                    });
+                    match (light_id.as_deref(), dark_id.as_deref()) {
+                        (Some(light), Some(dark)) => {
+                            this.set_theme_pair(light, dark, window, cx);
+                        }
+                        (Some(light), None) => {
+                            this.set_theme_variant(GpuiThemeMode::Light, light, window, cx);
+                        }
+                        (None, Some(dark)) => {
+                            this.set_theme_variant(GpuiThemeMode::Dark, dark, window, cx);
+                        }
+                        (None, None) => {
+                            this.sync_workbench_window_backdrop(window, cx);
+                            cx.notify();
+                        }
+                    }
+                    this.settings_view.update(cx, |settings, cx| {
+                        settings.notify_settings_changed(cx);
+                    });
+                }
+                ManagementEvent::StartPluginAuthoringMode(draft) => {
+                    this.open_new_session_for_plugin_authoring(draft.clone(), window, cx);
+                }
+                _ => {}
+            },
+        ));
+        self._agent_subscriptions.push(cx.observe_in(
+            &self.management_view,
+            window,
+            |this, management, _, cx| {
+                let next_in_flight = management.read(cx).is_loading();
+                if this.management_refresh_in_flight == next_in_flight {
+                    return;
+                }
+                this.management_refresh_in_flight = next_in_flight;
+                cx.notify();
+            },
+        ));
+        self._agent_subscriptions.push(cx.observe_in(
+            &self.usage_view,
+            window,
+            |this, usage, _, cx| {
+                let next_in_flight = usage.read(cx).is_loading();
+                if this.usage_refresh_in_flight == next_in_flight {
+                    return;
+                }
+                this.usage_refresh_in_flight = next_in_flight;
+                cx.notify();
+            },
+        ));
+        self._agent_subscriptions.push(cx.observe_in(
+            &self.forge_hub_view,
+            window,
+            |this, hub, _, cx| {
+                let next_in_flight = hub.read(cx).is_loading();
+                if this.forge_refresh_in_flight == next_in_flight {
+                    return;
+                }
+                this.forge_refresh_in_flight = next_in_flight;
+                cx.notify();
+            },
+        ));
+        self._agent_subscriptions.push(cx.subscribe_in(
+            &self.forge_hub_view,
+            window,
+            |this, _, event: &crate::forge_hub::ForgeHubEvent, window, cx| match event {
+                crate::forge_hub::ForgeHubEvent::StartSessionWithPrompt {
+                    workspace_id,
+                    prompt,
+                } => {
+                    this.open_new_session_with_prompt(
+                        Some(workspace_id.clone()),
+                        prompt.clone(),
+                        window,
+                        cx,
+                    );
+                }
+                crate::forge_hub::ForgeHubEvent::OpenSession { session_id } => {
+                    this.focus_session_from_notification(session_id.as_str(), cx);
+                }
+                crate::forge_hub::ForgeHubEvent::InsertComposerSnippet { text } => {
+                    this.insert_composer_text_reference(text.clone(), true, window, cx);
+                }
+                crate::forge_hub::ForgeHubEvent::OpenExternalUrl { url } => {
+                    cx.open_url(url);
+                }
+                crate::forge_hub::ForgeHubEvent::StatusToast { message, is_error } => {
+                    let msg = message.clone();
+                    let kind = if *is_error {
+                        NotificationType::Error
+                    } else {
+                        NotificationType::Success
+                    };
+                    window.defer(cx, move |window, cx| {
+                        if Theme::global(cx).notification.placement != Anchor::TopCenter {
+                            Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+                        }
+                        hint_layer::push(window, hint_notification(kind, msg).autohide(true), cx);
+                    });
+                }
+                crate::forge_hub::ForgeHubEvent::WorkspaceSelected { workspace_id } => {
+                    if this.config_bound_runtime_id.as_deref().is_none()
+                        || this.config_bound_runtime_id.as_deref() == Some(LOCAL_RUNTIME_ID)
+                        || this.workspaces.iter().any(|(_, ws)| ws.id == *workspace_id)
+                    {
+                        this.ui_state.workbench.repo_hub_workspace_id =
+                            Some(workspace_id.as_str().to_string());
+                        this.queue_ui_state();
+                    }
+                }
+                crate::forge_hub::ForgeHubEvent::RequestOpenProjectFolder => {
+                    this.open_project_directory_picker_for_forge_hub(window, cx);
+                }
+            },
+        ));
+        let selection_workbench = cx.weak_entity();
+        let selection_window = window.window_handle();
+        self._agent_subscriptions
+            .push(TextSelection::observe_touch_selection(
+                window,
+                cx,
+                move |cx| {
+                    let weak = selection_workbench.clone();
+                    let _ = cx.update_window(selection_window, |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.on_window_text_selection_changed(window, cx);
+                        });
+                    });
+                },
+            ));
+    }
+
+    fn start_workbench_background_tasks(
+        &mut self,
+        remote_image_fetch_rx: mpsc::UnboundedReceiver<(vibex_core::WorkspaceId, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = self;
         this.schedule_startup_loading_indicator(cx);
         this.start_sidebar_auto_archive_schedule(cx);
         this.start_remote_image_fetcher(remote_image_fetch_rx, cx);
@@ -1805,7 +1833,6 @@ impl VibexWorkbench {
         }
         this.sync_onboarding_welcome_carousel(cx);
         this.refresh_plugin_slots(cx);
-        this
     }
 
     pub(crate) fn ui_state(&self) -> &DesktopUiStateV1 {
@@ -2748,12 +2775,12 @@ impl VibexWorkbench {
             self.bot_live_overlay_window = None;
             cx.notify();
         }
-        if self.phone_panel_window.map(|handle| handle.window_id()) == Some(window_id) {
+        if self.phone_panel.window.map(|handle| handle.window_id()) == Some(window_id) {
             // Closing the panel is what stops the stream: the device must not
             // keep encoding frames for a picture nobody is looking at.
-            self.phone_panel_window = None;
-            self.phone_panel_open_mode = None;
-            if let Some(device_id) = self.phone_panel_device_id.take()
+            self.phone_panel.window = None;
+            self.phone_panel.open_mode = None;
+            if let Some(device_id) = self.phone_panel.device_id.take()
                 && let Some(runtime) = self.local_authority()
             {
                 let phone = runtime.phone();
@@ -2838,9 +2865,9 @@ impl VibexWorkbench {
     }
 
     pub(in crate::app) fn drop_embedded_phone_panel(&mut self, stop_stream: bool) {
-        self.phone_panel_active = false;
-        self.phone_panel_embedded = None;
-        if let Some(device_id) = self.phone_panel_embedded_device_id.take()
+        self.phone_panel.active = false;
+        self.phone_panel.embedded = None;
+        if let Some(device_id) = self.phone_panel.embedded_device_id.take()
             && stop_stream
         {
             self.stop_phone_stream_background(device_id);
@@ -2883,10 +2910,10 @@ impl VibexWorkbench {
         // `phone_panel_device_id` before removing the window when keeping the
         // same device so `on_window_closed` does not stop the stream we hand
         // over to the embedded surface.
-        self.phone_panel_open_task = None;
-        let previous_window = self.phone_panel_window.take();
-        let previous_device = self.phone_panel_device_id.take();
-        self.phone_panel_open_mode = None;
+        self.phone_panel.open_task = None;
+        let previous_window = self.phone_panel.window.take();
+        let previous_device = self.phone_panel.device_id.take();
+        self.phone_panel.open_mode = None;
         if let Some(prev_id) = previous_device
             && prev_id != device_id
         {
@@ -2897,12 +2924,14 @@ impl VibexWorkbench {
         }
 
         let reuse = self
-            .phone_panel_embedded
+            .phone_panel
+            .embedded
             .as_ref()
             .is_some_and(|surface| surface.read(cx).device_id() == device_id);
         if !reuse {
             let stop_old = self
-                .phone_panel_embedded_device_id
+                .phone_panel
+                .embedded_device_id
                 .as_deref()
                 .is_some_and(|existing| existing != device_id);
             self.drop_embedded_phone_panel(stop_old);
@@ -2948,10 +2977,10 @@ impl VibexWorkbench {
                         workbench.detach_phone_panel_to(*next_mode, cx);
                     }
                     crate::phone_surface::PhoneSurfaceEvent::Closed => {
-                        workbench.phone_panel_embedded = None;
-                        workbench.phone_panel_embedded_device_id = None;
-                        if workbench.phone_panel_active {
-                            workbench.phone_panel_active = false;
+                        workbench.phone_panel.embedded = None;
+                        workbench.phone_panel.embedded_device_id = None;
+                        if workbench.phone_panel.active {
+                            workbench.phone_panel.active = false;
                             workbench.close_right_rail(cx);
                         } else {
                             cx.notify();
@@ -2960,14 +2989,14 @@ impl VibexWorkbench {
                 },
             )
             .detach();
-            self.phone_panel_embedded = Some(surface);
-            self.phone_panel_embedded_device_id = Some(device_id);
+            self.phone_panel.embedded = Some(surface);
+            self.phone_panel.embedded_device_id = Some(device_id);
         }
 
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
         self.plugin_slots.deactivate_right_rail(cx);
-        self.phone_panel_active = true;
+        self.phone_panel.active = true;
         let visibility_changed = !self.ui_state.workbench.right_rail_visible;
         self.ui_state.workbench.right_rail_visible = true;
         if !self.right_rail_docks_when_open(cx) {
@@ -2992,13 +3021,14 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         let device_id = self
-            .phone_panel_embedded
+            .phone_panel
+            .embedded
             .take()
             .map(|surface| surface.read(cx).device_id().to_string())
-            .or_else(|| self.phone_panel_embedded_device_id.take());
-        self.phone_panel_embedded_device_id = None;
-        if self.phone_panel_active {
-            self.phone_panel_active = false;
+            .or_else(|| self.phone_panel.embedded_device_id.take());
+        self.phone_panel.embedded_device_id = None;
+        if self.phone_panel.active {
+            self.phone_panel.active = false;
             self.close_right_rail(cx);
         }
         if let Some(device_id) = device_id {
@@ -3007,7 +3037,7 @@ impl VibexWorkbench {
     }
 
     pub(in crate::app) fn toggle_phone_rail_panel(&mut self, cx: &mut Context<Self>) {
-        if self.right_rail_panel_open() && self.phone_panel_active {
+        if self.right_rail_panel_open() && self.phone_panel.active {
             self.close_right_rail(cx);
         } else if let Some(device_id) = self.selected_session_phone_device_id() {
             self.dock_phone_panel(device_id, cx);
@@ -3042,19 +3072,20 @@ impl VibexWorkbench {
             }
             return;
         }
-        if self.phone_panel_embedded.is_some() {
+        if self.phone_panel.embedded.is_some() {
             let stop_old = self
-                .phone_panel_embedded_device_id
+                .phone_panel
+                .embedded_device_id
                 .as_deref()
                 .is_some_and(|existing| existing != device_id);
-            let was_active = self.phone_panel_active;
+            let was_active = self.phone_panel.active;
             self.drop_embedded_phone_panel(stop_old);
             if was_active {
                 self.close_right_rail(cx);
             }
         }
-        if let Some(handle) = self.phone_panel_window {
-            let same_device = self.phone_panel_device_id.as_deref() == Some(device_id.as_str());
+        if let Some(handle) = self.phone_panel.window {
+            let same_device = self.phone_panel.device_id.as_deref() == Some(device_id.as_str());
             if same_device && !replace_open {
                 if handle
                     .update(cx, |_, window, _| window.activate_window())
@@ -3063,16 +3094,16 @@ impl VibexWorkbench {
                     return;
                 }
                 // Stale handle (window already closed): clear it and open fresh.
-                self.phone_panel_window = None;
-                self.phone_panel_device_id = None;
-                self.phone_panel_open_mode = None;
+                self.phone_panel.window = None;
+                self.phone_panel.device_id = None;
+                self.phone_panel.open_mode = None;
             } else {
                 // Switching shell or switching to a different phone: drop the
                 // old window first. Only stop the remote stream when changing
                 // devices so toggling between PiP and full window stays fluid.
-                let previous_handle = self.phone_panel_window.take();
-                let previous_device = self.phone_panel_device_id.take();
-                self.phone_panel_open_mode = None;
+                let previous_handle = self.phone_panel.window.take();
+                let previous_device = self.phone_panel.device_id.take();
+                self.phone_panel.open_mode = None;
                 if !same_device && let Some(prev_id) = previous_device {
                     self.stop_phone_stream_background(prev_id);
                 }
@@ -3150,7 +3181,7 @@ impl VibexWorkbench {
         let workbench = cx.weak_entity();
         let device_for_panel = device_id.clone();
         let device_for_events = device_id.clone();
-        self.phone_panel_open_task = None;
+        self.phone_panel.open_task = None;
         let open_window = cx.open_window(options, move |window, cx| {
             theme::apply_appearance(&appearance, backdrop, Some(window), cx);
             let surface = cx.new(|cx| {
@@ -3172,13 +3203,13 @@ impl VibexWorkbench {
                     match event {
                         crate::phone_surface::PhoneSurfaceEvent::Closed => {
                             let _ = workbench.update(cx, |workbench, cx| {
-                                workbench.phone_panel_open_task = None;
-                                if let Some(handle) = workbench.phone_panel_window.take() {
+                                workbench.phone_panel.open_task = None;
+                                if let Some(handle) = workbench.phone_panel.window.take() {
                                     let _ =
                                         handle.update(cx, |_, window, _| window.remove_window());
                                 }
-                                workbench.phone_panel_device_id = None;
-                                workbench.phone_panel_open_mode = None;
+                                workbench.phone_panel.device_id = None;
+                                workbench.phone_panel.open_mode = None;
                                 cx.notify();
                             });
                         }
@@ -3186,7 +3217,7 @@ impl VibexWorkbench {
                             let next_mode = *next_mode;
                             let device_id = device_for_events.clone();
                             let _ = workbench.update(cx, |workbench, cx| {
-                                if workbench.phone_panel_open_mode != Some(next_mode) {
+                                if workbench.phone_panel.open_mode != Some(next_mode) {
                                     workbench.open_phone_panel_in(device_id, next_mode, true, cx);
                                 }
                             });
@@ -3204,19 +3235,19 @@ impl VibexWorkbench {
             .detach();
             cx.new(|cx| gpui_component::Root::new(surface, window, cx))
         });
-        self.phone_panel_open_task = Some(cx.spawn(async move |this, cx| {
+        self.phone_panel.open_task = Some(cx.spawn(async move |this, cx| {
             let opened = open_window.await;
             let _ = this.update(cx, |this, cx| {
-                this.phone_panel_open_task = None;
+                this.phone_panel.open_task = None;
                 match opened {
                     Ok(handle) => {
-                        this.phone_panel_window = Some(handle.into());
-                        this.phone_panel_device_id = Some(device_id);
-                        this.phone_panel_open_mode = Some(mode);
+                        this.phone_panel.window = Some(handle.into());
+                        this.phone_panel.device_id = Some(device_id);
+                        this.phone_panel.open_mode = Some(mode);
                         cx.notify();
                     }
                     Err(error) => {
-                        this.phone_panel_open_mode = None;
+                        this.phone_panel.open_mode = None;
                         let _ = error;
                     }
                 }

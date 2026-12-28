@@ -381,6 +381,9 @@ mod types_and_constants;
 #[allow(unused_imports)]
 pub(in crate::app) use types_and_constants::*;
 pub(crate) use types_and_constants::{TITLE_BAR_HEIGHT, clear_stale_remote_timeout_agent_error};
+mod state_groups;
+#[allow(unused_imports)]
+pub(in crate::app) use state_groups::*;
 mod timeline_model;
 pub(crate) use timeline_model::remote_error_into_vibex;
 #[allow(unused_imports)]
@@ -523,9 +526,7 @@ pub struct SessionView {
     timeline_scroll_anchor_pending: bool,
     timeline_list_padding_top_px: f32,
     timeline_scroll_wheel_idle_task: Option<Task<()>>,
-    timeline_bottom_control_visible: bool,
-    timeline_bottom_control_mounted: bool,
-    timeline_bottom_control_close_task: Option<Task<()>>,
+    timeline_bottom_control: TimelineBottomControlState,
     timeline_duration_tick_task: Option<Task<()>>,
     timeline_scrollbar_interaction_active: bool,
     /// How far the next render should nudge the transcript to reveal a row.
@@ -706,20 +707,7 @@ pub struct SessionView {
     content_width: SessionContentWidthMode,
     collapsed_timeline_rows: BTreeSet<String>,
     reasoning_expansion: BTreeMap<String, bool>,
-    /// Rows whose settled body the reader asked to see whole.
-    ///
-    /// A long settled body is drawn as its head; this is the per-row override,
-    /// kept for the view's life like every other disclosure the reader made.
-    timeline_body_reveal: BTreeMap<String, bool>,
-    /// Where a visible settled body is cut for the folded shape, by revision.
-    ///
-    /// The cut scans the body's head — a few kilobytes at most — but a body on
-    /// screen asks for it every frame, so the row's revision is what keeps that
-    /// scan off the frame path.
-    timeline_body_folds: BTreeMap<String, (i64, TimelineBodyFold)>,
-    /// Where each windowed body's chunks are and how tall the window found
-    /// them, by row revision.
-    timeline_body_windows: BTreeMap<String, (i64, Rc<TimelineBodyWindow>)>,
+    timeline_body: TimelineBodyFoldState,
     timeline_process_expansion: BTreeMap<String, bool>,
     timeline_command_expansion: BTreeMap<String, bool>,
     timeline_file_changes_expansion: BTreeMap<String, bool>,
@@ -727,41 +715,10 @@ pub struct SessionView {
     composer_attachments: Vec<InlineComposerAttachment>,
     composer_attachment_serial: u64,
     composer_command_entry: Option<AgentCommandEntry>,
-    suggestions: Vec<AgentCommandEntry>,
-    /// Reusable Prompts offered by the `/` popup's quick-phrase tab.
-    ///
-    /// Both lists arrive from one discovery request, so switching tabs stays
-    /// local and behaves the same against a paired authority as against the
-    /// native one.
-    phrase_suggestions: Vec<AgentCommandEntry>,
-    /// Collaborators offered by the `@` popup's delegation tab, fetched beside
-    /// the workspace files of `suggestions`.
-    delegation_suggestions: Vec<AgentCommandEntry>,
-    /// Conversations offered by the `@` popup's conversation tab.
-    ///
-    /// A conversation is context a task may point at, not a delegation target,
-    /// so it has its own list and its own tab instead of sharing the
-    /// collaborator rows.
-    session_suggestions: Vec<AgentCommandEntry>,
-    /// The Agent whose provider/model choice the delegation tab is editing.
-    ///
-    /// While this is set the popup shows that Agent's available
-    /// configurations instead of the collaborator list; choosing one writes
-    /// the row's explicit delegation selection.
-    /// The rows of the open delegation configuration picker.
-    suggestion_tab: ComposerSuggestionTab,
-    suggestion_selection: ComposerSuggestionSelection,
-    /// Which half of the selected delegation row owns Enter.
-    suggestion_delegation_action: ComposerDelegationAction,
-    /// Scrolls the popup's rows so a keyboard selection past the viewport
-    /// stays visible; the list can hold more than the ten-row window.
-    suggestion_scroll: ScrollHandle,
-    suggestion_context: Option<ComposerSuggestionContext>,
+    composer_suggestions: ComposerSuggestionState,
     /// The trigger the reader closed with Escape, which keeps caret movement
     /// and further typing inside that same token from reopening the popup.
     suggestion_dismissed: Option<ComposerSuggestionDismissal>,
-    suggestion_loading: bool,
-    suggestion_request_serial: u64,
     composer_history: ComposerHistoryState,
     composer_expanded: bool,
     composer_run_tray_collapsed: bool,
@@ -781,9 +738,7 @@ pub struct SessionView {
     composer_applied_placeholder: SharedString,
     /// Predicted input timeline item ids dismissed via Escape in this session.
     dismissed_predicted_inputs: BTreeSet<String>,
-    composer_goal_editing: bool,
-    composer_plan_expanded: Option<ComposerPlanIdentity>,
-    dismissed_composer_plans: BTreeSet<ComposerPlanIdentity>,
+    composer_plan: ComposerPlanState,
     attachment_image_preview: Option<AttachmentImagePreviewState>,
     /// Bounded LRU cache of compact off-UI-thread downscaled `RenderImage`
     /// thumbnails for this session's 64x64 user message attachment tiles.
@@ -829,7 +784,6 @@ pub struct SessionView {
     composer_terminal_drop_target: Option<ComposerTerminalDropTarget>,
     composer_terminal_surfaces: BTreeMap<String, Entity<TerminalSurface>>,
     active_composer_terminal_surface_id: Option<String>,
-    suggestion_task: Option<Task<()>>,
     /// Owns this view's keystrokes, IME state and draft, so a pane cannot
     /// type into another session's composer.
     composer_subscription: Option<Subscription>,
@@ -942,19 +896,8 @@ pub struct VibexWorkbench {
     computer_panel_embedded: Option<Entity<crate::computer_surface::ComputerSurface>>,
     /// Whether the right rail is currently showing the embedded computer preview.
     computer_panel_active: bool,
-    /// The live phone preview window, when one is on screen. A panel owns the
-    /// only reason to stream, so this handle is also the stream's lifetime.
-    phone_panel_window: Option<AnyWindowHandle>,
-    /// In-flight async window creation for the phone preview panel.
-    phone_panel_open_task: Option<Task<()>>,
-    /// Embedded phone live preview surface hosted inside the right rail.
-    phone_panel_embedded: Option<Entity<crate::phone_surface::PhoneSurface>>,
+    phone_panel: PhonePanelState,
     remote_relay_server_allows_live_preview: Option<bool>,
-    /// Device id currently streamed by `phone_panel_embedded`, so hiding or
-    /// switching sessions can cleanly stop the stream even without a `Context`.
-    phone_panel_embedded_device_id: Option<String>,
-    /// Whether the right rail is currently showing the embedded phone preview.
-    phone_panel_active: bool,
     /// Frameless always-on-top Floating Bot Companion Pill window.
     pub(super) bot_live_pill_window:
         Option<gpui::WindowHandle<crate::bot_live_pill::BotLivePillSurface>>,
@@ -966,7 +909,6 @@ pub struct VibexWorkbench {
     pub(super) bot_live_overlay_open_task: Option<Task<()>>,
     /// Reactive mirror of the local runtime's global Speech-to-Text service.
     speech_state: speech_host::DesktopSpeechState,
-    phone_panel_device_id: Option<String>,
     /// The shell the open panel is actually in.
     ///
     /// The saved preference and the open shell differ on purpose: the automatic
@@ -975,7 +917,6 @@ pub struct VibexWorkbench {
     /// The shell toggle reads this, not the preference, or choosing the shell
     /// the preference already names would do nothing.
     computer_panel_open_mode: Option<ComputerPanelMode>,
-    phone_panel_open_mode: Option<ComputerPanelMode>,
     /// The subscription that notices the panel window going away, so the
     /// workbench's handle is dropped with it.
     _computer_panel_closed_subscription: Option<Subscription>,
@@ -1057,36 +998,17 @@ pub struct VibexWorkbench {
     update_auto_download_version: Option<String>,
     update_status_task: Option<Task<()>>,
     update_action_task: Option<Task<()>>,
-    agent_update_snapshot: AgentUpdateSummarySnapshot,
-    agent_update_status_task: Option<Task<()>>,
-    agent_update_action_task: Option<Task<()>>,
-    remote_agent_update_settings: Option<vibex_core::AgentUpdateSettings>,
-    remote_agent_update_sync_task: Option<Task<()>>,
+    agent_update: AgentUpdateUiState,
     remote_network_proxy: Option<NetworkProxyUiState>,
     remote_network_proxy_task: Option<Task<()>>,
     plugin_advisory_task: Option<Task<()>>,
-    agent_update_last_handled_notice_seq: u64,
     /// Timestamp when clicking outside the title-bar update panel just closed
     /// it, preventing a click directly on the trigger arrow from closing on
     /// mouse-down and immediately reopening on mouse-up.
     update_panel_dismissed_by_mouse_down_out_at: Option<Instant>,
     /// The staged RC-data import that the settings page requested.
     rc_import_task: Option<Task<()>>,
-    /// The session whose Agent raised each elicitation request, keyed by
-    /// request id.
-    ///
-    /// A form belongs to the session that asked the question, not to the view
-    /// that happened to paint it, so pruning needs to be able to tell "this
-    /// session is gone" from "this session is simply not on screen".
-    elicitation_form_sessions: BTreeMap<String, VibexSessionId>,
-    /// Live text fields of the elicitation forms, keyed by
-    /// [`Self::elicitation_input_key`].
-    ///
-    /// The textarea is the only copy of what the user has typed, so the entity
-    /// is owned here — outside every [`SessionView`] — and a form keeps its
-    /// entity until its request is settled or its session goes away.
-    elicitation_inputs: BTreeMap<String, Entity<InputState>>,
-    elicitation_drafts: BTreeMap<String, ElicitationFormDraft>,
+    elicitation: ElicitationFormState,
     ui_surface_inputs: BTreeMap<String, ui_surface_card::UiSurfaceInputEntity>,
     ui_surface_forms: BTreeMap<String, vibex_ui::UiSurfaceFormState>,
     ui_surface_selection_handles: BTreeMap<String, ui_surface_card::UiSurfaceSelectionHandles>,
@@ -1167,14 +1089,7 @@ pub struct VibexWorkbench {
     /// A set with an order: a host added twice is provisioned once, and the
     /// host added first is provisioned first.
     ssh_provisioning_pending: VecDeque<String>,
-    #[allow(dead_code)]
-    ssh_upgrade_task: Option<Task<()>>,
-    ssh_upgrade_running: bool,
-    ssh_upgrade_error: Option<String>,
-    #[allow(dead_code)]
-    ssh_uninstall_task: Option<Task<()>>,
-    ssh_uninstall_running: bool,
-    ssh_uninstall_error: Option<String>,
+    ssh_maintenance: SshMaintenanceState,
     #[allow(dead_code)]
     wsl_task: Option<Task<()>>,
     /// The port preflight that runs before a WSL deployment starts.
@@ -1304,21 +1219,7 @@ pub struct VibexWorkbench {
     runtime_manager_target: Option<String>,
     /// Active NSH host for the topbar runtime manager popover.
     runtime_manager_nsh: Option<crate::topbar_nsh::RuntimeManagerNshHost>,
-    runtime_edit_pending: Option<String>,
-    runtime_edit_advanced_expanded: bool,
-    runtime_edit_name_input: Entity<InputState>,
-    runtime_edit_client_input: Entity<InputState>,
-    runtime_edit_config_input: Entity<InputState>,
-    runtime_edit_workspaces_input: Entity<TextareaState>,
-    runtime_edit_local_port_input: Entity<InputState>,
-    runtime_edit_error: Option<String>,
-    /// The data directory the remote runtime opens, typed or adopted from the
-    /// scan. Empty means the managed `{install_root}/home`.
-    runtime_edit_home_input: Entity<InputState>,
-    runtime_edit_homes: Vec<crate::ssh_connection::homes::RemoteRuntimeHome>,
-    runtime_edit_homes_scanning: bool,
-    runtime_edit_homes_error: Option<String>,
-    runtime_edit_homes_task: Option<Task<()>>,
+    runtime_edit: RuntimeEditState,
     /// The runtime id a switch is connecting to; blocks a second switch.
     runtime_switch_pending: Option<String>,
     /// One-shot fallback to rebuild an SSH tunnel if connecting through a

@@ -450,8 +450,8 @@ impl VibexWorkbench {
         profile_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.ssh_upgrade_running
-            || self.ssh_uninstall_running
+        if self.ssh_maintenance.upgrade_running
+            || self.ssh_maintenance.uninstall_running
             || self.ssh_provisioning.is_some()
             || self.ssh_provisioning_resolving.is_some()
         {
@@ -464,7 +464,7 @@ impl VibexWorkbench {
                 "執行階段設定無法使用。",
             )
             .to_string();
-            self.ssh_upgrade_error = Some(error.clone());
+            self.ssh_maintenance.upgrade_error = Some(error.clone());
             self.runtime_note_error = Some(error.clone());
             self.queue_settings_operation_notice(SettingsOperationNotice::error(error), cx);
             cx.notify();
@@ -473,7 +473,7 @@ impl VibexWorkbench {
         let app_update = match self.app_update_service(&config) {
             Ok(service) => service,
             Err(error) => {
-                self.ssh_upgrade_error = Some(error.clone());
+                self.ssh_maintenance.upgrade_error = Some(error.clone());
                 self.runtime_note_error = Some(error.clone());
                 self.queue_settings_operation_notice(SettingsOperationNotice::error(error), cx);
                 cx.notify();
@@ -493,15 +493,15 @@ impl VibexWorkbench {
                 "找不到對應的 SSH 連線設定。",
             )
             .to_string();
-            self.ssh_upgrade_error = Some(error.clone());
+            self.ssh_maintenance.upgrade_error = Some(error.clone());
             self.runtime_note_error = Some(error.clone());
             self.queue_settings_operation_notice(SettingsOperationNotice::error(error), cx);
             cx.notify();
             return;
         };
         let home = config.home_dir.clone();
-        self.ssh_upgrade_running = true;
-        self.ssh_upgrade_error = None;
+        self.ssh_maintenance.upgrade_running = true;
+        self.ssh_maintenance.upgrade_error = None;
         self.runtime_note = Some(
             locale::text(
                 "Upgrading SSH runtime…",
@@ -582,15 +582,15 @@ impl VibexWorkbench {
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
             Ok::<(String, String), String>((profile.id, target))
         });
-        self.ssh_upgrade_task = Some(cx.spawn(
+        self.ssh_maintenance.upgrade_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let result = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    this.ssh_upgrade_running = false;
+                    this.ssh_maintenance.upgrade_running = false;
                     this.set_connections_ssh_operation(None, cx);
                     match result {
                         Ok(Ok((profile_id, version))) => {
-                            this.ssh_upgrade_error = None;
+                            this.ssh_maintenance.upgrade_error = None;
                             this.update_profile_runtime_version(&profile_id, &version);
                             this.settings_view.update(cx, |settings, cx| {
                                 settings.reload_connections_profiles();
@@ -613,7 +613,7 @@ impl VibexWorkbench {
                             this.reconnect_after_ssh_upgrade(&profile_id, cx);
                         }
                         Ok(Err(error)) => {
-                            this.ssh_upgrade_error = Some(error.clone());
+                            this.ssh_maintenance.upgrade_error = Some(error.clone());
                             this.runtime_note_error = Some(error.clone());
                             this.queue_settings_operation_notice(
                                 SettingsOperationNotice::error(error),
@@ -628,7 +628,7 @@ impl VibexWorkbench {
                                 "SSH 升級任務意外中止。",
                             )
                             .to_string();
-                            this.ssh_upgrade_error = Some(error.clone());
+                            this.ssh_maintenance.upgrade_error = Some(error.clone());
                             this.runtime_note_error = Some(error.clone());
                             this.queue_settings_operation_notice(
                                 SettingsOperationNotice::error(error),
@@ -701,8 +701,8 @@ impl VibexWorkbench {
         remove_home: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.ssh_uninstall_running
-            || self.ssh_upgrade_running
+        if self.ssh_maintenance.uninstall_running
+            || self.ssh_maintenance.upgrade_running
             || self.ssh_provisioning.is_some()
             || self.ssh_provisioning_resolving.is_some()
         {
@@ -721,7 +721,7 @@ impl VibexWorkbench {
                 "找不到對應的 SSH 連線設定。",
             )
             .to_string();
-            self.ssh_uninstall_error = Some(error.clone());
+            self.ssh_maintenance.uninstall_error = Some(error.clone());
             self.runtime_note_error = Some(error.clone());
             self.queue_settings_operation_notice(SettingsOperationNotice::error(error), cx);
             cx.notify();
@@ -740,7 +740,7 @@ impl VibexWorkbench {
             Ok(command) => command.with_managed_control_master(),
             Err(error) => {
                 let message = format!("{}: {}", error.code, error.message);
-                self.ssh_uninstall_error = Some(message.clone());
+                self.ssh_maintenance.uninstall_error = Some(message.clone());
                 self.runtime_note_error = Some(message.clone());
                 self.queue_settings_operation_notice(SettingsOperationNotice::error(message), cx);
                 cx.notify();
@@ -760,7 +760,7 @@ impl VibexWorkbench {
             Ok(launch) => launch,
             Err(error) => {
                 let message = format!("{}: {}", error.code, error.message);
-                self.ssh_uninstall_error = Some(message.clone());
+                self.ssh_maintenance.uninstall_error = Some(message.clone());
                 self.runtime_note_error = Some(message.clone());
                 self.queue_settings_operation_notice(SettingsOperationNotice::error(message), cx);
                 cx.notify();
@@ -773,8 +773,8 @@ impl VibexWorkbench {
         let runtime_id = profile.registered_runtime_id.clone();
         let profile_for_teardown = profile.clone();
         let profile_id = profile.id;
-        self.ssh_uninstall_running = true;
-        self.ssh_uninstall_error = None;
+        self.ssh_maintenance.uninstall_running = true;
+        self.ssh_maintenance.uninstall_error = None;
         self.runtime_note = Some(
             locale::text(
                 "Uninstalling SSH runtime…",
@@ -803,11 +803,11 @@ impl VibexWorkbench {
             .await
             .map_err(|error| format!("ssh_uninstall_task_failed: {error}"))?
         });
-        self.ssh_uninstall_task = Some(cx.spawn(
+        self.ssh_maintenance.uninstall_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let result = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    this.ssh_uninstall_running = false;
+                    this.ssh_maintenance.uninstall_running = false;
                     this.set_connections_ssh_operation(None, cx);
                     match result {
                         Ok(Ok(outcome)) => {
@@ -870,7 +870,7 @@ impl VibexWorkbench {
                             );
                         }
                         Ok(Err(error)) => {
-                            this.ssh_uninstall_error = Some(error.clone());
+                            this.ssh_maintenance.uninstall_error = Some(error.clone());
                             this.runtime_note_error = Some(error.clone());
                             this.queue_settings_operation_notice(
                                 SettingsOperationNotice::error(error),
@@ -884,7 +884,7 @@ impl VibexWorkbench {
                                 "SSH 解除安裝任務意外中止。",
                             )
                             .to_string();
-                            this.ssh_uninstall_error = Some(error.clone());
+                            this.ssh_maintenance.uninstall_error = Some(error.clone());
                             this.runtime_note_error = Some(error.clone());
                             this.queue_settings_operation_notice(
                                 SettingsOperationNotice::error(error),
@@ -4604,15 +4604,15 @@ impl VibexWorkbench {
         self.agent_load_task = None;
         self.agent_projection_task = None;
         self.update_status_task = None;
-        self.agent_update_status_task = None;
-        self.agent_update_action_task = None;
-        self.remote_agent_update_settings = None;
-        self.remote_agent_update_sync_task = None;
+        self.agent_update.status_task = None;
+        self.agent_update.action_task = None;
+        self.agent_update.remote_settings = None;
+        self.agent_update.remote_sync_task = None;
         self.remote_network_proxy = None;
         self.remote_network_proxy_task = None;
         self.plugin_advisory_task = None;
-        self.agent_update_snapshot = AgentUpdateSummarySnapshot::default();
-        self.agent_update_last_handled_notice_seq = 0;
+        self.agent_update.snapshot = AgentUpdateSummarySnapshot::default();
+        self.agent_update.last_handled_notice_seq = 0;
         self.sync_update_panel(cx);
         self.event_task = None;
         // The sidebar bridge stays attached: it answers the embedded runtime's
@@ -5355,7 +5355,7 @@ impl VibexWorkbench {
         self.computer_tokio = None;
         self.session_active_controls.clear();
         self.computer_panel_open_task = None;
-        self.phone_panel_open_task = None;
+        self.phone_panel.open_task = None;
         self.bot_live_pill_open_task = None;
         if let Some(handle) = self.bot_live_pill_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -5370,7 +5370,7 @@ impl VibexWorkbench {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         self.computer_panel_open_mode = None;
-        self.phone_panel_open_mode = None;
+        self.phone_panel.open_mode = None;
         self.computer_panel_embedded = None;
         self.computer_panel_active = false;
         self.drop_embedded_phone_panel(true);
@@ -7434,10 +7434,14 @@ impl VibexWorkbench {
             missing_capabilities,
             last_connected,
             last_error,
-            ssh_upgrade_running: is_ssh && self.ssh_upgrade_running,
-            ssh_upgrade_error: is_ssh.then(|| self.ssh_upgrade_error.clone()).flatten(),
-            ssh_uninstall_running: is_ssh && self.ssh_uninstall_running,
-            ssh_uninstall_error: is_ssh.then(|| self.ssh_uninstall_error.clone()).flatten(),
+            ssh_upgrade_running: is_ssh && self.ssh_maintenance.upgrade_running,
+            ssh_upgrade_error: is_ssh
+                .then(|| self.ssh_maintenance.upgrade_error.clone())
+                .flatten(),
+            ssh_uninstall_running: is_ssh && self.ssh_maintenance.uninstall_running,
+            ssh_uninstall_error: is_ssh
+                .then(|| self.ssh_maintenance.uninstall_error.clone())
+                .flatten(),
             home_conflict_policy,
             ssh_upgrade_policy,
             macos_lifecycle,
@@ -7638,7 +7642,7 @@ impl VibexWorkbench {
                 }
             }
             RuntimeManagerCommand::DismissSshUpgradeError => {
-                self.ssh_upgrade_error = None;
+                self.ssh_maintenance.upgrade_error = None;
                 cx.notify();
             }
             RuntimeManagerCommand::ConfirmUninstallSsh {
@@ -7650,7 +7654,7 @@ impl VibexWorkbench {
                 }
             }
             RuntimeManagerCommand::DismissSshUninstallError => {
-                self.ssh_uninstall_error = None;
+                self.ssh_maintenance.uninstall_error = None;
                 cx.notify();
             }
             RuntimeManagerCommand::ReconnectRuntime(runtime_id) => {

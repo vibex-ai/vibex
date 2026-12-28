@@ -1445,7 +1445,7 @@ fn probe_expanded_scroll(cx: &mut TestAppContext) {
             .collect();
         for row in rows {
             if open_bodies {
-                workbench.timeline_body_reveal.insert(row.clone(), true);
+                workbench.timeline_body.reveal.insert(row.clone(), true);
             }
             if open_tools {
                 workbench.timeline_command_expansion.insert(row, true);

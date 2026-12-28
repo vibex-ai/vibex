@@ -1529,13 +1529,14 @@ impl VibexWorkbench {
                 .collect::<Vec<_>>()
         };
         for row in rows {
-            self.timeline_body_reveal.insert(row, true);
+            self.timeline_body.reveal.insert(row, true);
         }
     }
 
     /// Whether the reader asked for a row's whole body.
     pub(in crate::app) fn timeline_row_body_revealed(&self, row_id: &str) -> bool {
-        self.timeline_body_reveal
+        self.timeline_body
+            .reveal
             .get(row_id)
             .copied()
             .unwrap_or(false)
@@ -1597,7 +1598,7 @@ impl VibexWorkbench {
         body: &str,
         revealed: bool,
     ) -> usize {
-        if let Some((cached_revision, fold)) = self.timeline_body_folds.get(row_id)
+        if let Some((cached_revision, fold)) = self.timeline_body.folds.get(row_id)
             && *cached_revision == revision
             && fold.revealed == revealed
         {
@@ -1605,7 +1606,7 @@ impl VibexWorkbench {
         }
         let cut = folded_body_parts(body).0.len();
         insert_bounded_timeline_projection(
-            &mut self.timeline_body_folds,
+            &mut self.timeline_body.folds,
             row_id.to_string(),
             revision,
             TimelineBodyFold { revealed, cut },
@@ -1728,7 +1729,7 @@ impl VibexWorkbench {
         self.timeline_smooth_scroll.cancel();
         self.capture_timeline_scroll_anchor();
         let revealed = self.timeline_row_body_revealed(&row_id);
-        self.timeline_body_reveal.insert(row_id, !revealed);
+        self.timeline_body.reveal.insert(row_id, !revealed);
         if let Some(turn_id) = turn_id {
             self.invalidate_timeline_turn_measurement(&turn_id);
         }
@@ -7303,7 +7304,8 @@ impl VibexWorkbench {
                 let mut choices = Vec::with_capacity(options.len());
                 for (index, option) in options.iter().enumerate() {
                     let selected = self
-                        .elicitation_drafts
+                        .elicitation
+                        .drafts
                         .get(request_id)
                         .and_then(|draft| draft.text(&field.id))
                         .is_some_and(|value| value == option.value);
@@ -7318,7 +7320,7 @@ impl VibexWorkbench {
                     .label(option.title.clone())
                     .disabled(self.agent_action_pending)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(draft) = this.elicitation_drafts.get_mut(&draft_id) {
+                        if let Some(draft) = this.elicitation.drafts.get_mut(&draft_id) {
                             draft.select_option(field_id.clone(), value.clone());
                             cx.notify();
                         }
@@ -7357,14 +7359,16 @@ impl VibexWorkbench {
             | ElicitationFieldKind::Number { .. }
             | ElicitationFieldKind::Integer { .. } => {
                 let key = Self::elicitation_input_key(request_id, &field.id);
-                self.elicitation_inputs
+                self.elicitation
+                    .inputs
                     .get(&key)
                     .map(|input| Input::new(input).w_full().into_any_element())
                     .unwrap_or_else(|| div().into_any_element())
             }
             ElicitationFieldKind::Boolean { default } => {
                 let checked = self
-                    .elicitation_drafts
+                    .elicitation
+                    .drafts
                     .get(request_id)
                     .and_then(|draft| draft.boolean(&field.id))
                     .or(*default)
@@ -7378,7 +7382,7 @@ impl VibexWorkbench {
                 .checked(checked)
                 .disabled(self.agent_action_pending)
                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                    if let Some(draft) = this.elicitation_drafts.get_mut(&draft_id) {
+                    if let Some(draft) = this.elicitation.drafts.get_mut(&draft_id) {
                         draft.set_boolean(field_id.clone(), *checked);
                         cx.notify();
                     }
@@ -7389,7 +7393,8 @@ impl VibexWorkbench {
                 let mut choices = Vec::with_capacity(options.len());
                 for (index, option) in options.iter().enumerate() {
                     let selected = self
-                        .elicitation_drafts
+                        .elicitation
+                        .drafts
                         .get(request_id)
                         .is_some_and(|draft| draft.multi_selected(&field.id, &option.value));
                     let draft_id = request_id.to_string();
@@ -7403,7 +7408,7 @@ impl VibexWorkbench {
                     .label(option.title.clone())
                     .disabled(self.agent_action_pending)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(draft) = this.elicitation_drafts.get_mut(&draft_id) {
+                        if let Some(draft) = this.elicitation.drafts.get_mut(&draft_id) {
                             draft.toggle_multi_option(field_id.clone(), value.clone());
                             cx.notify();
                         }
@@ -8480,7 +8485,8 @@ impl VibexWorkbench {
             return Empty.into_any_element();
         }
         let Some(context) = self
-            .suggestion_context
+            .composer_suggestions
+            .context
             .as_ref()
             .filter(|context| context.target == target)
             .cloned()
@@ -8585,7 +8591,7 @@ impl VibexWorkbench {
             .cloned()
             .enumerate()
             .map(|(index, entry)| {
-                let selected = self.suggestion_selection.selected_index == Some(index);
+                let selected = self.composer_suggestions.selection.selected_index == Some(index);
                 let selected_entry = entry.clone();
                 let hover_session_id = suggestion_session_id.clone();
                 let click_session_id = suggestion_session_id.clone();
@@ -8607,13 +8613,13 @@ impl VibexWorkbench {
                             target,
                             &entry,
                             selected,
-                            self.suggestion_delegation_action,
+                            self.composer_suggestions.delegation_action,
                             cx,
                         ))
                         .into_any_element()
                 });
                 let body_choice = if agent_row && selected {
-                    self.suggestion_delegation_action
+                    self.composer_suggestions.delegation_action
                 } else {
                     ComposerDelegationAction::Reference
                 };
@@ -8717,7 +8723,7 @@ impl VibexWorkbench {
                 .query
                 .as_deref()
                 .is_none_or(|query| query.trim().is_empty());
-            let message = if self.suggestion_loading {
+            let message = if self.composer_suggestions.loading {
                 locale::text("Loading...", "加载中...", "載入中...")
             } else if active_tab == ComposerSuggestionTab::Phrases && query_is_empty {
                 locale::text("No quick phrases yet", "还没有快捷短语", "還沒有快捷短語")
@@ -8744,7 +8750,7 @@ impl VibexWorkbench {
         });
         let scroll_content = composer_suggestion_scroll(
             format!("composer-command-menu-scroll:{}", target.id()),
-            &self.suggestion_scroll,
+            &self.composer_suggestions.scroll,
             list_height,
             rows,
             empty_state,
@@ -8898,7 +8904,7 @@ impl VibexWorkbench {
         if !self.composer_suggestion_tabs_available(target) || self.active_suggestion_tab() == tab {
             return;
         }
-        self.suggestion_tab = tab;
+        self.composer_suggestions.tab = tab;
         self.reseat_suggestion_selection(true);
         cx.notify();
     }
@@ -9171,7 +9177,7 @@ impl VibexWorkbench {
         ) && actions.contains(&GoalAction::Resume);
         let show_clear = !phase.is_terminal() && actions.contains(&GoalAction::Clear);
 
-        if self.composer_goal_editing {
+        if self.composer_plan.goal_editing {
             return Some(
                 h_flex()
                     .id("composer-goal-editor")
@@ -9377,7 +9383,7 @@ impl VibexWorkbench {
         let session_id = self.view_session_id.as_ref()?;
         let plan = current_agent_plan(&self.timeline.items)?;
         let identity = composer_plan_identity(session_id, &plan, &self.timeline.items);
-        if self.dismissed_composer_plans.contains(&identity) {
+        if self.composer_plan.dismissed.contains(&identity) {
             return None;
         }
 
@@ -9412,7 +9418,7 @@ impl VibexWorkbench {
         let tooltip_plan = plan.clone();
         let tooltip_title = SharedString::from(plan_title.clone());
         let tooltip_completed_label = SharedString::from(completed_label.clone());
-        let expanded = self.composer_plan_expanded.as_ref() == Some(&identity);
+        let expanded = self.composer_plan.expanded.as_ref() == Some(&identity);
         let toggle_identity = identity.clone();
         let button_identity = identity.clone();
         let dismiss_identity = identity.clone();
@@ -9446,10 +9452,10 @@ impl VibexWorkbench {
                 let plan_session_id = Some(session_id.clone());
                 move |this, _, _, cx| {
                     this.with_session_view_for_render(plan_session_id.as_ref(), |this| {
-                        if this.composer_plan_expanded.as_ref() == Some(&toggle_identity) {
-                            this.composer_plan_expanded = None;
+                        if this.composer_plan.expanded.as_ref() == Some(&toggle_identity) {
+                            this.composer_plan.expanded = None;
                         } else {
-                            this.composer_plan_expanded = Some(toggle_identity.clone());
+                            this.composer_plan.expanded = Some(toggle_identity.clone());
                         }
                     });
                     cx.notify();
@@ -9511,10 +9517,10 @@ impl VibexWorkbench {
                         move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.with_session_view_for_render(plan_session_id.as_ref(), |this| {
-                                if this.composer_plan_expanded.as_ref() == Some(&button_identity) {
-                                    this.composer_plan_expanded = None;
+                                if this.composer_plan.expanded.as_ref() == Some(&button_identity) {
+                                    this.composer_plan.expanded = None;
                                 } else {
-                                    this.composer_plan_expanded = Some(button_identity.clone());
+                                    this.composer_plan.expanded = Some(button_identity.clone());
                                 }
                             });
                             cx.notify();
@@ -9534,10 +9540,11 @@ impl VibexWorkbench {
                         move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.with_session_view_for_render(plan_session_id.as_ref(), |this| {
-                                this.dismissed_composer_plans
+                                this.composer_plan
+                                    .dismissed
                                     .insert(dismiss_identity.clone());
-                                if this.composer_plan_expanded.as_ref() == Some(&dismiss_identity) {
-                                    this.composer_plan_expanded = None;
+                                if this.composer_plan.expanded.as_ref() == Some(&dismiss_identity) {
+                                    this.composer_plan.expanded = None;
                                 }
                             });
                             cx.notify();
@@ -10813,74 +10820,13 @@ impl VibexWorkbench {
         };
         let input_geometry_entity = cx.weak_entity();
         let surface_geometry_entity = cx.weak_entity();
-        let (runtime_controls_cascade, runtime_controls_other) =
-            if let Some((desired, catalog, projection)) = runtime_projection {
-                // The reasoning levels, conversation modes and feature
-                // toggles live in the cascade's own docked options column
-                // (see `render_composer_runtime_options`): one panel owns the
-                // whole run configuration, and the composer's bar carries one
-                // run-configuration control instead of a row of chips.
-                let cascade = self.render_composer_runtime_cascade(
-                    desired.clone(),
-                    catalog,
-                    projection.clone(),
-                    compact_runtime_controls,
-                    cx,
-                );
-                (cascade, Vec::<AnyElement>::new())
-            } else if session_uninitialized && !compact_runtime_controls {
-                // Imported sessions have no runtime selection yet. Offer the
-                // session's Agent for first activation instead of hiding the
-                // controls entirely.
-                let enable_label = locale::text(
-                    "Enable this Agent to start using it",
-                    "启用此 Agent 后即可开始使用",
-                    "啟用此 Agent 後即可開始使用",
-                );
-                let cascade = Button::new("composer-runtime-initialize")
-                    .xsmall()
-                    .ghost()
-                    .h(px(32.0))
-                    .px_2()
-                    .tooltip(enable_label)
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .child(
-                                Icon::new(IconName::Info).size(px(14.0)).text_color(
-                                    theme::semantic_color("warning", cx.theme().is_dark()),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().foreground.opacity(0.72))
-                                    .child(enable_label),
-                            ),
-                    )
-                    .on_click(cx.listener({
-                        let init_session_id = self.view_session_id.clone();
-                        move |this, _, _, cx| {
-                            this.with_session_view_for_render(init_session_id.as_ref(), |this| {
-                                if let Some(selection) = this.view_runtime_selection() {
-                                    this.initialize_uninitialized_session_runtime(selection, cx);
-                                }
-                                if let Some(agent_id) = init_session_id
-                                    .as_ref()
-                                    .or(this.selected_session_id.as_ref())
-                                    .and_then(|session_id| this.session_agent_id(session_id))
-                                {
-                                    this.open_agent_auth_management(agent_id, cx);
-                                }
-                            });
-                            cx.notify();
-                        }
-                    }))
-                    .into_any_element();
-                (cascade, Vec::new())
-            } else {
-                (Empty.into_any_element(), Vec::new())
-            };
+        let (runtime_controls_cascade, runtime_controls_other) = self
+            .render_composer_runtime_controls(
+                runtime_projection,
+                session_uninitialized,
+                compact_runtime_controls,
+                cx,
+            );
         // The cascade seats on exactly one of the two layouts, so the branch
         // that mounts it takes it out of the slot.
         let mut runtime_controls_cascade = Some(runtime_controls_cascade);
@@ -10893,100 +10839,16 @@ impl VibexWorkbench {
             32.0
         };
         let action_session_id = self.view_session_id.clone();
-        let primary_action = if session_running {
-            let stop_session_id = action_session_id.clone();
-            Button::new("interrupt-agent")
-                .danger()
-                .compact()
-                .size(px(primary_action_size))
-                .rounded(px(primary_action_size / 2.0))
-                .child(
-                    div()
-                        .size(px(10.0))
-                        .rounded(px(2.0))
-                        .bg(cx.theme().button_danger_foreground),
-                )
-                .tooltip(locale::text(
-                    "Stop current response",
-                    "停止当前回复",
-                    "停止目前回覆",
-                ))
-                .disabled(self.agent_action_pending || !enabled)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.with_session_view_for_render(stop_session_id.as_ref(), |this| {
-                        this.interrupt_session(window, cx)
-                    })
-                }))
-                .into_any_element()
-        } else {
-            // The send disc is the one saturated control on the surface, and
-            // the kit's disabled wash paints it at a tenth of the accent, which
-            // on a dark page leaves a flat grey hole where the reader expects
-            // the button. So the disc keeps its own fill — quiet until there is
-            // something to send, bright once there is — while the button stays
-            // disabled exactly as before: the press is what is gated, not the
-            // picture.
-            let send_ready = can_send && enabled && !self.agent_action_pending;
-            let send_fill = if send_ready {
-                cx.theme().foreground
-            } else {
-                motion::mix(cx.theme().foreground, composer_background, 0.62)
-            };
-            let send_ink = if send_ready {
-                cx.theme().background
-            } else {
-                cx.theme().foreground.opacity(0.5)
-            };
-            let send_loading = self.agent_action_pending || live_turn_pending;
-            Button::new("send-agent-message")
-                // The variant owns the hover and active washes as well as the
-                // rest fill: a direct `.hover(...)` on a Button collides with
-                // the kit's own hover slot and panics.
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(send_fill)
-                        .foreground(send_ink)
-                        .hover(motion::mix(send_fill, cx.theme().background, 0.12))
-                        .active(motion::mix(send_fill, cx.theme().background, 0.2)),
-                )
-                .compact()
-                .size(px(primary_action_size))
-                .rounded(px(primary_action_size / 2.0))
-                .bg(send_fill)
-                // The arrow is a child at a fixed size rather than the button's
-                // icon: the kit draws an icon at three quarters of its button,
-                // and a 24px arrow inside a 32px disc filled the circle edge to
-                // edge instead of sitting in it. A pending send drops the arrow
-                // and lets the button mount its own spinner in that place, so
-                // the disc never shows two marks at once.
-                .when(!send_loading, |button| {
-                    button.child(
-                        crate::plugin_theme_visuals::themed_icon(
-                            "composer_send",
-                            cx.theme().is_dark(),
-                            || Icon::new(IconName::ArrowUp),
-                        )
-                        .size(px(16.0))
-                        .text_color(send_ink),
-                    )
-                })
-                .tooltip(if self.composer_message_schedule().is_some() {
-                    locale::text("Schedule message", "定时发送", "定時傳送")
-                } else {
-                    locale::text("Send message", "发送消息", "傳送訊息")
-                })
-                .loading(send_loading)
-                .disabled(!can_send || !enabled)
-                .on_click(cx.listener({
-                    let send_session_id = action_session_id.clone();
-                    move |this, _, window, cx| {
-                        this.with_session_view_for_render(send_session_id.as_ref(), |this| {
-                            this.submit_composer(window, cx)
-                        })
-                    }
-                }))
-                .into_any_element()
-        };
+        let primary_action = self.render_composer_primary_action(
+            action_session_id.clone(),
+            primary_action_size,
+            session_running,
+            can_send,
+            enabled,
+            live_turn_pending,
+            composer_background,
+            cx,
+        );
         // The send/stop action seats on exactly one of the two layouts — the
         // slim bar's own row or the full box's control row — so the branch
         // that mounts it takes it out of the slot.
@@ -11159,105 +11021,16 @@ impl VibexWorkbench {
                 )
             })
             .when(continuation_available, |this| {
-                this.child(
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .when_some(content_max_width, |this, max_width| {
-                            this.max_w(px(max_width))
-                        })
-                        .min_h(px(42.0))
-                        .items_center()
-                        .gap_2()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(cx.theme().danger.opacity(0.45))
-                        .bg(cx.theme().danger.opacity(0.06))
-                        .px_3()
-                        .py_2()
-                        .child(
-                            Icon::new(IconName::TriangleAlert)
-                                .small()
-                                .text_color(cx.theme().danger),
-                        )
-                        .child(
-                            div()
-                                .min_w(px(180.0))
-                                .flex_1()
-                                .text_xs()
-                                .child(locale::text(
-                                    "The previous Agent turn did not finish normally. Continue in this session.",
-                                    "上一次 Agent 执行未正常结束，请在此会话中继续。",
-                                    "上一次 Agent 執行未正常結束，請在此會話中繼續。",
-                                )),
-                        )
-                        .when_some(auto_continue_toggle_session_id, |this, session_id| {
-                            let toggle_session_id = session_id.clone();
-                            this.child(
-                                h_flex()
-                                    .flex_none()
-                                    .gap_2()
-                                    .child(
-                                        Switch::new("auto-continue-agent")
-                                            .small()
-                                            .checked(auto_continue_enabled)
-                                            .label(locale::text(
-                                                "Auto continue",
-                                                "自动继续",
-                                                "自動繼續",
-                                            ))
-                                            .tooltip(locale::text(
-                                                "Automatically continue unfinished turns",
-                                                "自动继续未正常结束的回合",
-                                                "自動繼續未正常結束的回合",
-                                            ))
-                                            .on_click(cx.listener(move |this, enabled, _, cx| {
-                                                this.set_auto_continue_enabled(
-                                                    toggle_session_id.clone(),
-                                                    *enabled,
-                                                    cx,
-                                                )
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("continue-agent")
-                                            .small()
-                                            .primary()
-                                            .when(auto_continue_remaining.is_some(), |button| {
-                                                button.icon(IconName::Pause)
-                                            })
-                                            .label(continue_button_label)
-                                            .tooltip(if auto_continue_remaining.is_some() {
-                                                locale::text(
-                                                    "Pause this automatic continuation",
-                                                    "暂停本次自动继续",
-                                                    "暫停本次自動繼續",
-                                                )
-                                            } else {
-                                                locale::text(
-                                                    "Continue this session",
-                                                    "继续此会话",
-                                                    "繼續此會話",
-                                                )
-                                            })
-                                            .disabled(
-                                                auto_continue_remaining.is_none()
-                                                    && (self.agent_action_pending
-                                                        || live_turn_pending),
-                                            )
-                                            .on_click(cx.listener({
-                                                let continue_session_id = action_session_id.clone();
-                                                move |this, _, _, cx| {
-                                                    this.with_session_view_for_render(
-                                                        continue_session_id.as_ref(),
-                                                        |this| this.activate_continue_button(cx),
-                                                    )
-                                                }
-                                            })),
-                                    ),
-                            )
-                        }),
-                )
+                this.child(self.render_composer_continuation_bar(
+                    content_max_width,
+                    auto_continue_toggle_session_id,
+                    auto_continue_enabled,
+                    auto_continue_remaining,
+                    continue_button_label,
+                    live_turn_pending,
+                    action_session_id.clone(),
+                    cx,
+                ))
             })
             .when_some(self.render_submission_statuses(cx), |this, statuses| {
                 this.child(
@@ -12316,5 +12089,307 @@ impl VibexWorkbench {
                     ))
             })
             .into_any_element()
+    }
+
+    fn render_composer_runtime_controls(
+        &mut self,
+        runtime_projection: Option<(
+            SessionRuntimeSelection,
+            Rc<SessionRuntimeOptionCatalog>,
+            Rc<RuntimeCascadeProjection>,
+        )>,
+        session_uninitialized: bool,
+        compact_runtime_controls: bool,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, Vec<AnyElement>) {
+        let (runtime_controls_cascade, runtime_controls_other) =
+            if let Some((desired, catalog, projection)) = runtime_projection {
+                // The reasoning levels, conversation modes and feature
+                // toggles live in the cascade's own docked options column
+                // (see `render_composer_runtime_options`): one panel owns the
+                // whole run configuration, and the composer's bar carries one
+                // run-configuration control instead of a row of chips.
+                let cascade = self.render_composer_runtime_cascade(
+                    desired.clone(),
+                    catalog,
+                    projection.clone(),
+                    compact_runtime_controls,
+                    cx,
+                );
+                (cascade, Vec::<AnyElement>::new())
+            } else if session_uninitialized && !compact_runtime_controls {
+                // Imported sessions have no runtime selection yet. Offer the
+                // session's Agent for first activation instead of hiding the
+                // controls entirely.
+                let enable_label = locale::text(
+                    "Enable this Agent to start using it",
+                    "启用此 Agent 后即可开始使用",
+                    "啟用此 Agent 後即可開始使用",
+                );
+                let cascade = Button::new("composer-runtime-initialize")
+                    .xsmall()
+                    .ghost()
+                    .h(px(32.0))
+                    .px_2()
+                    .tooltip(enable_label)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::Info).size(px(14.0)).text_color(
+                                    theme::semantic_color("warning", cx.theme().is_dark()),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground.opacity(0.72))
+                                    .child(enable_label),
+                            ),
+                    )
+                    .on_click(cx.listener({
+                        let init_session_id = self.view_session_id.clone();
+                        move |this, _, _, cx| {
+                            this.with_session_view_for_render(init_session_id.as_ref(), |this| {
+                                if let Some(selection) = this.view_runtime_selection() {
+                                    this.initialize_uninitialized_session_runtime(selection, cx);
+                                }
+                                if let Some(agent_id) = init_session_id
+                                    .as_ref()
+                                    .or(this.selected_session_id.as_ref())
+                                    .and_then(|session_id| this.session_agent_id(session_id))
+                                {
+                                    this.open_agent_auth_management(agent_id, cx);
+                                }
+                            });
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element();
+                (cascade, Vec::new())
+            } else {
+                (Empty.into_any_element(), Vec::new())
+            };
+        (runtime_controls_cascade, runtime_controls_other)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_composer_primary_action(
+        &self,
+        action_session_id: Option<VibexSessionId>,
+        primary_action_size: f32,
+        session_running: bool,
+        can_send: bool,
+        enabled: bool,
+        live_turn_pending: bool,
+        composer_background: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if session_running {
+            let stop_session_id = action_session_id.clone();
+            Button::new("interrupt-agent")
+                .danger()
+                .compact()
+                .size(px(primary_action_size))
+                .rounded(px(primary_action_size / 2.0))
+                .child(
+                    div()
+                        .size(px(10.0))
+                        .rounded(px(2.0))
+                        .bg(cx.theme().button_danger_foreground),
+                )
+                .tooltip(locale::text(
+                    "Stop current response",
+                    "停止当前回复",
+                    "停止目前回覆",
+                ))
+                .disabled(self.agent_action_pending || !enabled)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.with_session_view_for_render(stop_session_id.as_ref(), |this| {
+                        this.interrupt_session(window, cx)
+                    })
+                }))
+                .into_any_element()
+        } else {
+            // The send disc is the one saturated control on the surface, and
+            // the kit's disabled wash paints it at a tenth of the accent, which
+            // on a dark page leaves a flat grey hole where the reader expects
+            // the button. So the disc keeps its own fill — quiet until there is
+            // something to send, bright once there is — while the button stays
+            // disabled exactly as before: the press is what is gated, not the
+            // picture.
+            let send_ready = can_send && enabled && !self.agent_action_pending;
+            let send_fill = if send_ready {
+                cx.theme().foreground
+            } else {
+                motion::mix(cx.theme().foreground, composer_background, 0.62)
+            };
+            let send_ink = if send_ready {
+                cx.theme().background
+            } else {
+                cx.theme().foreground.opacity(0.5)
+            };
+            let send_loading = self.agent_action_pending || live_turn_pending;
+            Button::new("send-agent-message")
+                // The variant owns the hover and active washes as well as the
+                // rest fill: a direct `.hover(...)` on a Button collides with
+                // the kit's own hover slot and panics.
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(send_fill)
+                        .foreground(send_ink)
+                        .hover(motion::mix(send_fill, cx.theme().background, 0.12))
+                        .active(motion::mix(send_fill, cx.theme().background, 0.2)),
+                )
+                .compact()
+                .size(px(primary_action_size))
+                .rounded(px(primary_action_size / 2.0))
+                .bg(send_fill)
+                // The arrow is a child at a fixed size rather than the button's
+                // icon: the kit draws an icon at three quarters of its button,
+                // and a 24px arrow inside a 32px disc filled the circle edge to
+                // edge instead of sitting in it. A pending send drops the arrow
+                // and lets the button mount its own spinner in that place, so
+                // the disc never shows two marks at once.
+                .when(!send_loading, |button| {
+                    button.child(
+                        crate::plugin_theme_visuals::themed_icon(
+                            "composer_send",
+                            cx.theme().is_dark(),
+                            || Icon::new(IconName::ArrowUp),
+                        )
+                        .size(px(16.0))
+                        .text_color(send_ink),
+                    )
+                })
+                .tooltip(if self.composer_message_schedule().is_some() {
+                    locale::text("Schedule message", "定时发送", "定時傳送")
+                } else {
+                    locale::text("Send message", "发送消息", "傳送訊息")
+                })
+                .loading(send_loading)
+                .disabled(!can_send || !enabled)
+                .on_click(cx.listener({
+                    let send_session_id = action_session_id.clone();
+                    move |this, _, window, cx| {
+                        this.with_session_view_for_render(send_session_id.as_ref(), |this| {
+                            this.submit_composer(window, cx)
+                        })
+                    }
+                }))
+                .into_any_element()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_composer_continuation_bar(
+        &self,
+        content_max_width: Option<f32>,
+        auto_continue_toggle_session_id: Option<VibexSessionId>,
+        auto_continue_enabled: bool,
+        auto_continue_remaining: Option<u8>,
+        continue_button_label: String,
+        live_turn_pending: bool,
+        action_session_id: Option<VibexSessionId>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .when_some(content_max_width, |this, max_width| {
+                            this.max_w(px(max_width))
+                        })
+                        .min_h(px(42.0))
+                        .items_center()
+                        .gap_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(cx.theme().danger.opacity(0.45))
+                        .bg(cx.theme().danger.opacity(0.06))
+                        .px_3()
+                        .py_2()
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .small()
+                                .text_color(cx.theme().danger),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(180.0))
+                                .flex_1()
+                                .text_xs()
+                                .child(locale::text(
+                                    "The previous Agent turn did not finish normally. Continue in this session.",
+                                    "上一次 Agent 执行未正常结束，请在此会话中继续。",
+                                    "上一次 Agent 執行未正常結束，請在此會話中繼續。",
+                                )),
+                        )
+                        .when_some(auto_continue_toggle_session_id, |this, session_id| {
+                            let toggle_session_id = session_id.clone();
+                            this.child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap_2()
+                                    .child(
+                                        Switch::new("auto-continue-agent")
+                                            .small()
+                                            .checked(auto_continue_enabled)
+                                            .label(locale::text(
+                                                "Auto continue",
+                                                "自动继续",
+                                                "自動繼續",
+                                            ))
+                                            .tooltip(locale::text(
+                                                "Automatically continue unfinished turns",
+                                                "自动继续未正常结束的回合",
+                                                "自動繼續未正常結束的回合",
+                                            ))
+                                            .on_click(cx.listener(move |this, enabled, _, cx| {
+                                                this.set_auto_continue_enabled(
+                                                    toggle_session_id.clone(),
+                                                    *enabled,
+                                                    cx,
+                                                )
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("continue-agent")
+                                            .small()
+                                            .primary()
+                                            .when(auto_continue_remaining.is_some(), |button| {
+                                                button.icon(IconName::Pause)
+                                            })
+                                            .label(continue_button_label)
+                                            .tooltip(if auto_continue_remaining.is_some() {
+                                                locale::text(
+                                                    "Pause this automatic continuation",
+                                                    "暂停本次自动继续",
+                                                    "暫停本次自動繼續",
+                                                )
+                                            } else {
+                                                locale::text(
+                                                    "Continue this session",
+                                                    "继续此会话",
+                                                    "繼續此會話",
+                                                )
+                                            })
+                                            .disabled(
+                                                auto_continue_remaining.is_none()
+                                                    && (self.agent_action_pending
+                                                        || live_turn_pending),
+                                            )
+                                            .on_click(cx.listener({
+                                                let continue_session_id = action_session_id.clone();
+                                                move |this, _, _, cx| {
+                                                    this.with_session_view_for_render(
+                                                        continue_session_id.as_ref(),
+                                                        |this| this.activate_continue_button(cx),
+                                                    )
+                                                }
+                                            })),
+                                    ),
+                            )
+                        })
+                        .into_any_element()
     }
 }

@@ -4823,9 +4823,7 @@ impl SessionView {
             timeline_scroll_anchor_pending: false,
             timeline_list_padding_top_px: AGENT_TIMELINE_LIST_PADDING_TOP_PX,
             timeline_scroll_wheel_idle_task: None,
-            timeline_bottom_control_visible: false,
-            timeline_bottom_control_mounted: false,
-            timeline_bottom_control_close_task: None,
+            timeline_bottom_control: TimelineBottomControlState::default(),
             timeline_duration_tick_task: None,
             timeline_scrollbar_interaction_active: false,
             timeline_viewport: Bounds::default(),
@@ -4884,9 +4882,7 @@ impl SessionView {
             content_width,
             collapsed_timeline_rows: BTreeSet::new(),
             reasoning_expansion: BTreeMap::new(),
-            timeline_body_reveal: BTreeMap::new(),
-            timeline_body_folds: BTreeMap::new(),
-            timeline_body_windows: BTreeMap::new(),
+            timeline_body: TimelineBodyFoldState::default(),
             timeline_process_expansion: BTreeMap::new(),
             timeline_command_expansion: BTreeMap::new(),
             timeline_file_changes_expansion: BTreeMap::new(),
@@ -4894,19 +4890,8 @@ impl SessionView {
             composer_attachments: Vec::new(),
             composer_attachment_serial: 0,
             composer_command_entry: None,
-            suggestions: Vec::new(),
-            phrase_suggestions: Vec::new(),
-            delegation_suggestions: Vec::new(),
-            session_suggestions: Vec::new(),
-            suggestion_tab: ComposerSuggestionTab::default(),
-            suggestion_selection: ComposerSuggestionSelection::default(),
-            suggestion_delegation_action: ComposerDelegationAction::default(),
-            suggestion_scroll: ScrollHandle::new(),
-            suggestion_context: None,
+            composer_suggestions: ComposerSuggestionState::default(),
             suggestion_dismissed: None,
-            suggestion_loading: false,
-            suggestion_request_serial: 0,
-            suggestion_task: None,
             composer_history: ComposerHistoryState::default(),
             composer_expanded: false,
             composer_run_tray_collapsed: false,
@@ -4915,9 +4900,7 @@ impl SessionView {
             composer_density_probe: None,
             composer_applied_placeholder: SharedString::default(),
             dismissed_predicted_inputs: BTreeSet::new(),
-            composer_goal_editing: false,
-            composer_plan_expanded: None,
-            dismissed_composer_plans: BTreeSet::new(),
+            composer_plan: ComposerPlanState::default(),
             attachment_image_preview: None,
             user_message_thumbnail_cache: user_message_thumbnails::UserMessageThumbnailCache::new(
                 USER_MESSAGE_THUMBNAIL_CACHE_LIMIT,
@@ -5065,8 +5048,8 @@ impl SessionView {
         *self.conversation_turns_render_cache.borrow_mut() = Rc::new(Vec::new());
         self.timeline_streaming_shrink_candidates.clear();
         self.timeline_markdown_sources.clear();
-        self.timeline_body_folds.clear();
-        self.timeline_body_windows.clear();
+        self.timeline_body.folds.clear();
+        self.timeline_body.windows.clear();
         self.markdown_text_states.clear();
         self.timeline_reasoning_summaries.clear();
         self.timeline_tool_card_projections.clear();
@@ -5133,19 +5116,22 @@ impl SessionView {
                     .sum::<usize>(),
             )
             .saturating_add(
-                self.timeline_body_reveal
+                self.timeline_body
+                    .reveal
                     .keys()
                     .map(String::len)
                     .sum::<usize>(),
             )
             .saturating_add(
-                self.timeline_body_folds
+                self.timeline_body
+                    .folds
                     .keys()
                     .map(String::len)
                     .sum::<usize>(),
             )
             .saturating_add(
-                self.timeline_body_windows
+                self.timeline_body
+                    .windows
                     .keys()
                     .map(String::len)
                     .sum::<usize>(),
