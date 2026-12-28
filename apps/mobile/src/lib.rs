@@ -22,6 +22,7 @@ mod bot_avatar;
 mod discovery;
 mod forge;
 mod host;
+mod live_activity;
 mod management;
 mod migration;
 mod pairing;
@@ -57,7 +58,9 @@ use session::SessionService;
 use settings::SettingsState;
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 use vibex_mobile_ui::screens::session::PhoneControlBannerHost;
-use vibex_mobile_ui::screens::settings::SettingsPage;
+use vibex_mobile_ui::screens::settings::{
+    LiveUpdatesSettingsHost, LiveUpdatesSystemStatus, SettingsPage,
+};
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 use vibex_mobile_ui::screens::settings::{PhoneControlSettingsHost, PhoneControlUiState};
 use vibex_mobile_ui::screens::{
@@ -175,6 +178,7 @@ pub fn App() -> impl IntoElement {
     let attempt = signal(0u64);
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     let phone_control_state = signal(phone_control::snapshot());
+    let live_updates_system_status = signal(live_activity::system_status());
 
     install_service_effect(
         pairing.clone(),
@@ -187,10 +191,9 @@ pub fn App() -> impl IntoElement {
     );
     start_host_poller(
         services,
-        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         pairing.clone(),
-        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         settings_open,
+        live_updates_system_status,
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         phone_control_state,
     );
@@ -256,6 +259,7 @@ pub fn App() -> impl IntoElement {
         settings_open,
         settings_page,
         services,
+        live_updates_system_status,
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         phone_control_state,
     );
@@ -422,6 +426,7 @@ fn settings_host(
     open: Signal<bool>,
     page: Signal<SettingsPage>,
     services: Signal<Option<Rc<SessionService>>>,
+    live_updates_system_status: Signal<LiveUpdatesSystemStatus>,
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))] phone_control_state: Signal<
         PhoneControlUiState,
     >,
@@ -553,6 +558,25 @@ fn settings_host(
     } else {
         None
     };
+    let live_updates = if cfg!(target_os = "android") {
+        let settings_for_live = settings.clone();
+        let settings_for_lock = settings.clone();
+        Some(LiveUpdatesSettingsHost {
+            enabled: settings.live_updates,
+            lock_screen_details: settings.lock_screen_details,
+            system_status: live_updates_system_status,
+            on_set_enabled: Rc::new(move |enabled| {
+                settings_for_live.set_live_updates(enabled);
+            }),
+            on_set_lock_screen_details: Rc::new(move |enabled| {
+                settings_for_lock.set_lock_screen_details(enabled);
+            }),
+            on_open_promotion_settings: Rc::new(host::request_live_updates_settings),
+        })
+    } else {
+        let _ = live_updates_system_status;
+        None
+    };
     SettingsHost {
         open,
         page,
@@ -576,6 +600,7 @@ fn settings_host(
         saved: pairing.saved(),
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         phone_control,
+        live_updates,
         on_appearance: Rc::new(move |appearance| {
             settings_for_appearance.set_appearance(appearance);
         }),
@@ -664,8 +689,9 @@ fn settings_host(
 
 fn start_host_poller(
     services: Signal<Option<Rc<SessionService>>>,
-    #[cfg(all(feature = "phone-control", not(target_os = "ios")))] pairing: PairingService,
-    #[cfg(all(feature = "phone-control", not(target_os = "ios")))] settings_open: Signal<bool>,
+    pairing: PairingService,
+    settings_open: Signal<bool>,
+    live_updates_system_status: Signal<LiveUpdatesSystemStatus>,
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))] phone_control_state: Signal<
         PhoneControlUiState,
     >,
@@ -675,8 +701,45 @@ fn start_host_poller(
         let mut last_phone_rev = 0u64;
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         let mut last_capsule_status = session::CapsuleStatusSnapshot::idle();
+        let mut last_live_status_rev = 0u64;
+        let mut live_tracker = live_activity::LiveActivityTracker::default();
+        let mut last_live_snapshot: Option<live_activity::LiveActivitySnapshot> = None;
         loop {
             timer(Duration::from_millis(32)).await;
+            let live_rev = live_activity::system_status_revision();
+            if live_rev != last_live_status_rev {
+                last_live_status_rev = live_rev;
+                live_updates_system_status.set(live_activity::system_status());
+            }
+            for dismissed_key in live_activity::take_dismissed() {
+                live_tracker.dismiss(&dismissed_key);
+            }
+            for target_session_id in live_activity::take_open_sessions() {
+                settings_open.set(false);
+                if pairing.overlay_open() {
+                    pairing.close_overlay();
+                }
+                if pairing.switcher().get_untracked() {
+                    pairing.close_switcher();
+                }
+                if let Some(service) = services.get_untracked() {
+                    service.open_live_activity_session(target_session_id.as_deref());
+                }
+                session_screen::show_conversation();
+            }
+            let permission_actions = live_activity::take_permission_actions();
+            if !permission_actions.is_empty()
+                && let Some(service) = services.get_untracked()
+            {
+                for action in permission_actions {
+                    service.resolve_permission_from_notification(
+                        &action.session_id,
+                        &action.request_id,
+                        action.provider_option_id.as_deref(),
+                        action.approve,
+                    );
+                }
+            }
             #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
             {
                 let rev = phone_control::revision();
@@ -772,11 +835,30 @@ fn start_host_poller(
                         last_capsule_status = next_status;
                     }
                 }
+                let next_live = live_tracker.evaluate(&service.live_activity_input());
+                if last_live_snapshot.as_ref() != Some(&next_live) {
+                    live_activity::push_snapshot(&next_live);
+                    last_live_snapshot = Some(next_live);
+                }
             } else {
                 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
                 if last_capsule_status != session::CapsuleStatusSnapshot::idle() {
                     last_capsule_status = session::CapsuleStatusSnapshot::idle();
                     phone_control::update_capsule_status("idle", "", "");
+                }
+                if last_live_snapshot
+                    .as_ref()
+                    .is_some_and(|snap| snap.phase != "idle")
+                {
+                    live_tracker.reset();
+                    let idle = live_activity::LiveActivitySnapshot::idle(
+                        crate::settings::notifications_master_enabled()
+                            && crate::settings::live_updates_enabled(),
+                        crate::settings::lock_screen_details_enabled(),
+                        vibex_mobile_ui::copy::language().locale().tag().to_owned(),
+                    );
+                    live_activity::push_snapshot(&idle);
+                    last_live_snapshot = Some(idle);
                 }
             }
             if let Some(path) = host::take_camera_photo()

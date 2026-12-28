@@ -4,6 +4,24 @@ use nsh_core::{element::ImageSrc, prelude::*};
 
 use crate::theme;
 
+/// Returns the bundled SVG markup and `uses_current_color` flag for an Agent
+/// identified by its id and display name, or `None` when no brand mark matches.
+pub fn agent_mark_svg_source(agent_id: &str, agent_name: &str) -> Option<(&'static str, bool)> {
+    let identity = vibex_brands::identity(&[agent_id, agent_name]);
+    if identity.is_empty() {
+        return None;
+    }
+    let mark = vibex_brands::agent_mark(&identity)?;
+    let bytes = vibex_brands::mark_bytes(mark.path)?;
+    let markup = std::str::from_utf8(bytes).ok()?;
+    Some((markup, mark.uses_current_color))
+}
+
+/// The Vibex brand mark SVG source.
+pub fn vibex_mark_svg_source() -> &'static str {
+    include_str!("../../assets/icons/vibex-mark.svg")
+}
+
 /// The mark alone, drawn at `size` points in the current text color.
 ///
 /// The SVG is inlined so it shows in the first frame and needs no asset

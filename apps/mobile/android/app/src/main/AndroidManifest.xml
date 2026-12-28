@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
@@ -169,6 +170,9 @@
             android:exported="false" />
         <receiver
             android:name="ai.vibex.mobile.vscreen.ui.VScreenHandoffReceiver"
+            android:exported="false" />
+        <receiver
+            android:name="ai.vibex.mobile.live.LiveActivityActionReceiver"
             android:exported="false" />
         <service
             android:name="ai.vibex.mobile.vscreen.a11y.VScreenAccessibilityService"

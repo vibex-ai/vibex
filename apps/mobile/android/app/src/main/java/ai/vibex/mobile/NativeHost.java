@@ -184,4 +184,30 @@ public final class NativeHost {
     /** Forwards a `vibex:action` or `vibex:mcp_request` bridge event from the sandboxed WebView sheet to Rust. */
     public static native void nativeHtmlSheetAction(
             String surfaceId, int revision, String actionId, String valuesJson);
+
+    // -------------------------------------------------------------------------
+    // Android Live Updates / Promoted Ongoing Notifications bridge
+    // -------------------------------------------------------------------------
+
+    /** Requests opening a session tapped on a Live Update or lock-screen notification. */
+    public static native void nativeLiveActivityOpenSession(String sessionId);
+
+    /** Delivers an Approve / Deny quick action tapped on a Live Update notification. */
+    public static native void nativeLiveActivityPermissionAction(
+            String sessionId, String requestId, String providerOptionId, boolean approve);
+
+    /** Records that the user explicitly dismissed a transient Live Update notification. */
+    public static native void nativeLiveActivityDismissed(String leadKey);
+
+    /** Reports Android Live Updates system capability and permission JSON to Rust. */
+    public static native void nativeLiveActivitySystemStatus(String statusJson);
+
+    /** Rasterizes a bundled Agent brand SVG mark to PNG bytes for notification icons, or null. */
+    public static native byte[] nativeRenderAgentIconPng(
+            String agentId, String agentName, int sizePx, boolean monoWhite, boolean darkMode);
+
+    /** Invoked by Rust via JNI whenever the Live Updates snapshot changes. */
+    public static void updateLiveActivity(String payloadJson) {
+        ai.vibex.mobile.live.LiveActivityController.onSnapshotJson(payloadJson);
+    }
 }

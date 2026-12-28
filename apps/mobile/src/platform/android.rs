@@ -403,7 +403,8 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeConnectionServiceCh
     )
 }
 
-/// Captures the JVM and `NativeHost` class reference for event-driven phone RPCs.
+/// Captures the JVM and `NativeHost` class reference for event-driven phone RPCs
+/// and background Live Updates pushes.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeAttachPhoneBridge(
     mut env: EnvUnowned<'_>,
@@ -411,6 +412,8 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeAttachPhoneBridge(
 ) {
     env.with_env(|env| -> jni::errors::Result<()> {
         let vm = env.get_java_vm()?;
+        let live_class = env.new_global_ref(&class)?;
+        crate::live_activity::android_jni::attach(vm.clone(), live_class);
         let global_class = env.new_global_ref(class)?;
         crate::phone_control::android_jni::attach(vm, global_class);
         Ok(())
@@ -589,4 +592,132 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeHtmlSheetAction(
         Ok(())
     })
     .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+// -----------------------------------------------------------------------------
+// Android Live Updates / Promoted Ongoing Notifications bridge
+// -----------------------------------------------------------------------------
+
+/// Signals that the user tapped a Live Update card or "Open" action to open a session.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeLiveActivityOpenSession(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    session_id: JString<'_>,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        let id = if session_id.is_null() {
+            None
+        } else {
+            Some(session_id.to_string())
+        };
+        crate::live_activity::push_open_session(id.as_deref());
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// Delivers an Approve / Deny quick action tapped on a Live Update or lock-screen card.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeLiveActivityPermissionAction(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    session_id: JString<'_>,
+    request_id: JString<'_>,
+    provider_option_id: JString<'_>,
+    approve: jni::sys::jboolean,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        let sid = if session_id.is_null() {
+            String::new()
+        } else {
+            session_id.to_string()
+        };
+        let rid = if request_id.is_null() {
+            String::new()
+        } else {
+            request_id.to_string()
+        };
+        let opt = if provider_option_id.is_null() {
+            None
+        } else {
+            Some(provider_option_id.to_string())
+        };
+        crate::live_activity::push_permission_action(&sid, &rid, opt.as_deref(), approve);
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// Records that the user dismissed a transient Live Update card.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeLiveActivityDismissed(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    lead_key: JString<'_>,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        if !lead_key.is_null() {
+            crate::live_activity::push_dismissed(&lead_key.to_string());
+        }
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// Receives Android Live Updates capability & permission JSON and ensures the JNI push handle is attached.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeLiveActivitySystemStatus(
+    mut env: EnvUnowned<'_>,
+    class: JClass<'_>,
+    status_json: JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        if let (Ok(vm), Ok(global_class)) = (env.get_java_vm(), env.new_global_ref(class)) {
+            crate::live_activity::android_jni::attach(vm, global_class);
+        }
+        if !status_json.is_null() {
+            crate::live_activity::update_system_status_json(&status_json.to_string());
+        }
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// Rasterizes a bundled Agent brand SVG into PNG bytes for Android Live Update icons, or null.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeRenderAgentIconPng(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    agent_id: JString<'_>,
+    agent_name: JString<'_>,
+    size_px: jni::sys::jint,
+    mono_white: jni::sys::jboolean,
+    dark_mode: jni::sys::jboolean,
+) -> jni::sys::jbyteArray {
+    let mut out = std::ptr::null_mut();
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let id = if agent_id.is_null() {
+            String::new()
+        } else {
+            agent_id.to_string()
+        };
+        let name = if agent_name.is_null() {
+            String::new()
+        } else {
+            agent_name.to_string()
+        };
+        if let Some(png) = crate::live_activity::render_agent_icon_png(
+            &id,
+            &name,
+            size_px.max(16) as u32,
+            mono_white,
+            dark_mode,
+        ) {
+            out = env.byte_array_from_slice(&png)?.into_raw();
+        }
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+    out
 }

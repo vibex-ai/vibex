@@ -83,6 +83,9 @@ public final class MainActivity extends Activity {
                     voiceInput.cancel();
                 } else if (request == 9 && voiceInput != null) {
                     voiceInput.start(MainActivity.this, false);
+                } else if (request == 10) {
+                    ai.vibex.mobile.live.LiveActivityPlatform.openPromotionSettings(
+                            MainActivity.this);
                 }
             }
             String updateUrl = NativeHost.nativeTakeUpdateUrl();
@@ -132,6 +135,7 @@ public final class MainActivity extends Activity {
                 voiceInput.hasMicrophone());
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.attachActivity(this);
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.init(getApplicationContext());
+        ai.vibex.mobile.live.LiveActivityController.init(getApplicationContext());
         lanDiscovery = new LanDiscovery(this, NativeHost::nativeDiscoveryEvent);
         // Made again for a configuration change it does not take as it runs —
         // an overlay changing its resources, such as the navigation mode or
@@ -158,6 +162,7 @@ public final class MainActivity extends Activity {
                 view.handleUrlSchemeIntent(getIntent());
                 readSharedText(getIntent());
                 readShortcut(getIntent());
+                readLiveActivityIntent(getIntent());
             }
             view.runRustApp("nsh");
             DevActivity.systemBars(this);
@@ -860,6 +865,18 @@ public final class MainActivity extends Activity {
         }
         readSharedText(intent);
         readShortcut(intent);
+        readLiveActivityIntent(intent);
+    }
+
+    private void readLiveActivityIntent(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        String sessionId = intent.getStringExtra(
+                ai.vibex.mobile.live.LiveActivityController.EXTRA_OPEN_SESSION_ID);
+        if (sessionId != null && !sessionId.trim().isEmpty()) {
+            NativeHost.nativeLiveActivityOpenSession(sessionId);
+        }
     }
 
     private void openAppSettings() {
@@ -895,6 +912,7 @@ public final class MainActivity extends Activity {
         super.onResume();
         ConnectionService.ensureRunningIfDesired(this);
         NativeHost.nativeConnectionWake();
+        ai.vibex.mobile.live.LiveActivityPlatform.reportSystemStatus(this);
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.attachActivity(this);
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.onActivityResumed();
     }
@@ -925,6 +943,7 @@ public final class MainActivity extends Activity {
         if (isChangingConfigurations() && view != null && view.canMove()) {
             view.leaveActivity();
         } else {
+            ai.vibex.mobile.live.LiveActivityController.cancel();
             ConnectionService.stop(this);
             if (view != null) {
                 view.destroy();

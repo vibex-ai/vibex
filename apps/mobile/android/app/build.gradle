@@ -36,14 +36,14 @@ def vibexVersionCode = {
 
 android {
     namespace 'ai.vibex.mobile'
-    compileSdk 35
+    compileSdk 36
 
     defaultConfig {
         applicationId releasedApplicationId
         // The minSdk every released build used: lowering it is harmless, but
         // raising it would drop phones that already run this app.
         minSdk 28
-        targetSdk 35
+        targetSdk 36
         versionCode vibexVersionCode
         versionName vibexVersionName
 
@@ -87,6 +87,10 @@ android {
         jniLibs {
             useLegacyPackaging = false
         }
+    }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
     }
 }
 

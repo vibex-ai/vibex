@@ -39,12 +39,33 @@ static AUTO_CONTINUE: AtomicBool = AtomicBool::new(false);
 /// input and failure are bits of one byte, read on the event path.
 static NOTIFICATION_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0b1111);
 
+/// Whether Android Live Updates (promoted ongoing status capsule & lock screen live card) are enabled.
+static LIVE_UPDATES_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Whether session titles and approval details are shown on the lock screen.
+static LOCK_SCREEN_DETAILS_ENABLED: AtomicBool = AtomicBool::new(true);
+
 /// Which notification a turn produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotificationKind {
     Completed,
     NeedsInput,
     Failed,
+}
+
+/// Whether the notification master switch is enabled.
+pub fn notifications_master_enabled() -> bool {
+    NOTIFICATION_POLICY.load(Ordering::Relaxed) & 0b0001 != 0
+}
+
+/// Whether Android Live Updates (promoted ongoing / lock screen live card) are enabled.
+pub fn live_updates_enabled() -> bool {
+    LIVE_UPDATES_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Whether session titles and approval details may be displayed on the lock screen.
+pub fn lock_screen_details_enabled() -> bool {
+    LOCK_SCREEN_DETAILS_ENABLED.load(Ordering::Relaxed)
 }
 
 /// Whether the reader asked for this category.
@@ -137,6 +158,10 @@ struct StoredSettings {
     notify_needs_input: bool,
     #[serde(default = "default_true")]
     notify_failed: bool,
+    #[serde(default = "default_true")]
+    live_updates: bool,
+    #[serde(default = "default_true")]
+    lock_screen_details: bool,
     #[serde(default)]
     show_token_usage: bool,
     #[serde(default = "default_true")]
@@ -168,6 +193,8 @@ impl Default for StoredSettings {
             notify_completed: true,
             notify_needs_input: true,
             notify_failed: true,
+            live_updates: true,
+            lock_screen_details: true,
             show_token_usage: false,
             show_plan_goal: true,
             show_generation_status: true,
@@ -200,6 +227,10 @@ pub struct SettingsState {
     pub notify_completed: Signal<bool>,
     pub notify_needs_input: Signal<bool>,
     pub notify_failed: Signal<bool>,
+    /// Whether Android Live Updates (promoted ongoing capsule & lock screen card) are enabled.
+    pub live_updates: Signal<bool>,
+    /// Whether session titles and request details are shown on the lock screen.
+    pub lock_screen_details: Signal<bool>,
     /// Whether the composer and transcript show their optional chrome.
     pub show_token_usage: Signal<bool>,
     pub show_plan_goal: Signal<bool>,
@@ -250,6 +281,8 @@ impl SettingsState {
             notify_completed: signal(stored.notify_completed),
             notify_needs_input: signal(stored.notify_needs_input),
             notify_failed: signal(stored.notify_failed),
+            live_updates: signal(stored.live_updates),
+            lock_screen_details: signal(stored.lock_screen_details),
             show_token_usage: signal(stored.show_token_usage),
             show_plan_goal: signal(stored.show_plan_goal),
             show_generation_status: signal(stored.show_generation_status),
@@ -284,6 +317,9 @@ impl SettingsState {
         );
         vibex_mobile_ui::theme::set_font_scale_percent(self.font_scale.get_untracked());
         self.refresh_notifications();
+        LIVE_UPDATES_ENABLED.store(self.live_updates.get_untracked(), Ordering::Relaxed);
+        LOCK_SCREEN_DETAILS_ENABLED
+            .store(self.lock_screen_details.get_untracked(), Ordering::Relaxed);
         vibex_mobile_ui::motion::set_reduce_motion(self.reduce_motion.get_untracked());
         vibex_mobile_ui::update::set_channel(self.update_channel.get_untracked());
         vibex_mobile_ui::layout::set_preferred_pane_widths(
@@ -429,6 +465,24 @@ impl SettingsState {
         self.persist();
     }
 
+    pub fn set_live_updates(&self, enabled: bool) {
+        if self.live_updates.get_untracked() == enabled {
+            return;
+        }
+        self.live_updates.set(enabled);
+        LIVE_UPDATES_ENABLED.store(enabled, Ordering::Relaxed);
+        self.persist();
+    }
+
+    pub fn set_lock_screen_details(&self, enabled: bool) {
+        if self.lock_screen_details.get_untracked() == enabled {
+            return;
+        }
+        self.lock_screen_details.set(enabled);
+        LOCK_SCREEN_DETAILS_ENABLED.store(enabled, Ordering::Relaxed);
+        self.persist();
+    }
+
     pub fn set_update_channel(&self, channel: vibex_mobile_ui::update::UpdateChannel) {
         if self.update_channel.get_untracked() == channel {
             return;
@@ -463,6 +517,8 @@ impl SettingsState {
             notify_completed: self.notify_completed.get_untracked(),
             notify_needs_input: self.notify_needs_input.get_untracked(),
             notify_failed: self.notify_failed.get_untracked(),
+            live_updates: self.live_updates.get_untracked(),
+            lock_screen_details: self.lock_screen_details.get_untracked(),
             show_token_usage: self.show_token_usage.get_untracked(),
             show_plan_goal: self.show_plan_goal.get_untracked(),
             show_generation_status: self.show_generation_status.get_untracked(),
@@ -493,6 +549,8 @@ impl From<crate::migration::ImportedSettings> for StoredSettings {
             notify_completed: settings.notify_completed.unwrap_or_else(default_true),
             notify_needs_input: settings.notify_needs_input.unwrap_or_else(default_true),
             notify_failed: settings.notify_failed.unwrap_or_else(default_true),
+            live_updates: true,
+            lock_screen_details: true,
             show_token_usage: false,
             show_plan_goal: true,
             show_generation_status: true,

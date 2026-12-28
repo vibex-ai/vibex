@@ -1354,6 +1354,8 @@ pub struct SessionService {
     edit_state: Rc<RefCell<Option<EditState>>>,
     /// Notification id -> session id, for a press that arrives later.
     notification_sessions: Rc<RefCell<BTreeMap<String, String>>>,
+    /// Pending approval/question notice by session id `(request_id, is_question)` for Live Updates.
+    pending_notice_by_session: Rc<RefCell<BTreeMap<String, (String, bool)>>>,
     /// Bumped when the service stops, so its notification reader ends.
     notification_generation: Rc<Cell<u64>>,
     on_disconnect: Rc<dyn Fn()>,
@@ -1828,6 +1830,7 @@ impl SessionService {
             editing: signal(false),
             edit_state: Rc::new(RefCell::new(None)),
             notification_sessions: Rc::new(RefCell::new(BTreeMap::new())),
+            pending_notice_by_session: Rc::new(RefCell::new(BTreeMap::new())),
             notification_generation: Rc::new(Cell::new(0)),
             on_disconnect,
             on_switch_runtime,
@@ -4540,6 +4543,25 @@ impl SessionService {
 
     /// Presents a notification and keeps its session for a later tap.
     fn present_notification(&self, intent: vibex_core::AgentNotificationIntent) {
+        match &intent.kind {
+            AgentNotificationKind::ApprovalRequired { request_id } => {
+                self.pending_notice_by_session.borrow_mut().insert(
+                    intent.session_id.as_str().to_owned(),
+                    (request_id.as_str().to_owned(), false),
+                );
+            }
+            AgentNotificationKind::InputRequired { request_id } => {
+                self.pending_notice_by_session.borrow_mut().insert(
+                    intent.session_id.as_str().to_owned(),
+                    (request_id.as_str().to_owned(), true),
+                );
+            }
+            AgentNotificationKind::TurnCompleted | AgentNotificationKind::TurnFailed => {
+                self.pending_notice_by_session
+                    .borrow_mut()
+                    .remove(intent.session_id.as_str());
+            }
+        }
         let kind = match intent.kind {
             AgentNotificationKind::TurnCompleted => crate::settings::NotificationKind::Completed,
             AgentNotificationKind::ApprovalRequired { .. }
@@ -4740,6 +4762,11 @@ impl SessionService {
                     .session_states
                     .borrow_mut()
                     .insert(session.id.as_str().to_owned(), session.state);
+                if session.state != AgentSessionState::NeedsInput {
+                    self.pending_notice_by_session
+                        .borrow_mut()
+                        .remove(session.id.as_str());
+                }
                 let has_pending_turn = self
                     .pending_turn
                     .get_untracked()
@@ -4852,6 +4879,9 @@ impl SessionService {
                     sessions.retain(|session| !removed.contains(&session.id));
                 });
                 self.session_states
+                    .borrow_mut()
+                    .retain(|id, _| !ids.contains(id));
+                self.pending_notice_by_session
                     .borrow_mut()
                     .retain(|id, _| !ids.contains(id));
                 self.auto_continue_paused_turn_sessions
@@ -6868,6 +6898,180 @@ impl SessionService {
             && active_id.as_deref() != Some(target_id.as_str())
         {
             self.open(&target_id);
+        }
+    }
+
+    /// Opens the session referenced by a Live Update notification tap.
+    pub fn open_live_activity_session(&self, requested_id: Option<&str>) {
+        let sessions = self.sessions.get_untracked();
+        let active_id = self.active.get_untracked();
+        let target_id = requested_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .filter(|id| active_id.as_deref() == Some(*id) || sessions.iter().any(|s| s.id == *id))
+            .map(str::to_owned)
+            .or(active_id.clone());
+
+        if let Some(target_id) = target_id
+            && active_id.as_deref() != Some(target_id.as_str())
+        {
+            self.open(&target_id);
+        }
+    }
+
+    /// Resolves a pending permission directly from a notification quick action
+    /// ("Allow once" or "Deny") without requiring the session to be open in foreground.
+    pub fn resolve_permission_from_notification(
+        &self,
+        session_id_raw: &str,
+        request_id_raw: &str,
+        provider_option_id: Option<&str>,
+        approve: bool,
+    ) {
+        let Ok(session_id) = VibexSessionId::parse(session_id_raw.to_owned()) else {
+            return;
+        };
+        let Ok(request_id) = RequestId::parse(request_id_raw) else {
+            return;
+        };
+        let resolution = PermissionResolution {
+            request_id: request_id.clone(),
+            session_id: session_id.clone(),
+            response: if approve {
+                PermissionResponseKind::Approve
+            } else {
+                PermissionResponseKind::Deny
+            },
+            responder_device_id: None,
+            provider_resolution_id: provider_option_id
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            note: None,
+            resolved_at_ms: unix_timestamp_ms(),
+            responder: Some(ApprovalResponder::Human),
+        };
+
+        let request_id_str = request_id.as_str().to_owned();
+        let is_active = self.active.get_untracked().as_deref() == Some(session_id.as_str());
+        self.pending_notice_by_session
+            .borrow_mut()
+            .remove(session_id.as_str());
+        if is_active {
+            self.optimistically_resolved_requests
+                .borrow_mut()
+                .insert(request_id_str.clone());
+            self.pending.set(None);
+        }
+
+        let service = self.clone();
+        let backend = self.backend.clone();
+        detach(async move {
+            let request_session = session_id.clone();
+            let request_request = request_id.clone();
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    backend
+                        .resolve_permission(MutationRequest::new(ResolvePermissionRequest {
+                            session_id: request_session,
+                            request_id: request_request,
+                            resolution,
+                        }))
+                        .await
+                })
+                .await;
+            if !service.alive.get() {
+                return;
+            }
+            let still_active =
+                service.active.get_untracked().as_deref() == Some(session_id.as_str());
+            match result {
+                Ok(Ok(_)) => {
+                    if still_active {
+                        service.reload(&session_id);
+                    } else {
+                        service.request_refresh(RefreshUrgency::Prompt, false);
+                    }
+                }
+                Ok(Err(error)) if card_is_gone(&error) => {
+                    if still_active {
+                        service.reload(&session_id);
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    service
+                        .optimistically_resolved_requests
+                        .borrow_mut()
+                        .remove(&request_id_str);
+                    if still_active {
+                        service.refresh_pending();
+                    }
+                }
+            }
+        });
+    }
+
+    /// Collects the current multi-session snapshot consumed by Android Live Updates.
+    pub fn live_activity_input(&self) -> crate::live_activity::LiveActivityInput {
+        let sessions_summary = self.sessions.get_untracked();
+        let records = self.session_records.get_untracked();
+        let pending_notices = self.pending_notice_by_session.borrow();
+        let record_by_id: BTreeMap<&str, &AgentSession> = records
+            .iter()
+            .map(|record| (record.id.as_str(), record))
+            .collect();
+
+        let sessions = sessions_summary
+            .iter()
+            .map(|summary| {
+                let record = record_by_id.get(summary.id.as_str()).copied();
+                let agent_id = record
+                    .map(|rec| rec.agent_id.as_str().to_owned())
+                    .unwrap_or_else(|| summary.agent.clone());
+                let updated_at_ms = record.map(|rec| rec.updated_at_ms).unwrap_or(0);
+                let (pending_request_id, pending_is_question) = pending_notices
+                    .get(summary.id.as_str())
+                    .map(|(req_id, is_q)| (Some(req_id.clone()), *is_q))
+                    .unwrap_or((None, false));
+                crate::live_activity::LiveActivitySessionInput {
+                    id: summary.id.clone(),
+                    title: summary.title.clone(),
+                    agent_id,
+                    agent_name: summary.agent.clone(),
+                    state: summary.state,
+                    updated_at_ms,
+                    pending_request_id,
+                    pending_is_question,
+                }
+            })
+            .collect();
+
+        let enabled = crate::settings::notifications_master_enabled()
+            && crate::settings::live_updates_enabled();
+        let host_name = self
+            .runtime
+            .get_untracked()
+            .map(|name| name.as_str().to_owned())
+            .unwrap_or_default();
+
+        crate::live_activity::LiveActivityInput {
+            now_ms: unix_timestamp_ms(),
+            enabled,
+            lock_screen_details: crate::settings::lock_screen_details_enabled(),
+            notify_completed: crate::settings::notification_allowed(
+                crate::settings::NotificationKind::Completed,
+            ),
+            notify_failed: crate::settings::notification_allowed(
+                crate::settings::NotificationKind::Failed,
+            ),
+            in_foreground: self.foreground.get(),
+            locale: copy::language().locale().tag().to_owned(),
+            host_name,
+            active_session_id: self.active.get_untracked(),
+            sessions,
+            active_pending: self.pending.get_untracked(),
+            active_question: self.question.get_untracked(),
+            active_plan: self.plan.get_untracked(),
         }
     }
 

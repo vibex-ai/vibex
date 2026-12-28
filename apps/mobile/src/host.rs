@@ -838,6 +838,8 @@ pub enum HostRequest {
     VoiceCancel,
     /// Begin listening with the platform speech recognizer only (no WAV fallback).
     VoiceStartSystemOnly,
+    /// Open Android Live Updates / Fluid Cloud promotion settings.
+    LiveUpdatesSettings,
 }
 
 impl HostRequest {
@@ -853,6 +855,7 @@ impl HostRequest {
             HostRequest::VoiceStop => 7,
             HostRequest::VoiceCancel => 8,
             HostRequest::VoiceStartSystemOnly => 9,
+            HostRequest::LiveUpdatesSettings => 10,
         }
     }
 }
@@ -1173,6 +1176,18 @@ pub fn request_scan() {
 #[allow(dead_code, reason = "an embedding host may still poll this queue")]
 pub fn request_app_settings() {
     push_request(HostRequest::AppSettings);
+}
+
+/// Asks the Android host to open Live Updates / Fluid Cloud promotion settings.
+#[cfg_attr(
+    not(target_os = "android"),
+    allow(
+        dead_code,
+        reason = "only Android exposes promoted live update settings"
+    )
+)]
+pub fn request_live_updates_settings() {
+    push_request(HostRequest::LiveUpdatesSettings);
 }
 
 /// Asks the shell to start or stop local-network discovery.
