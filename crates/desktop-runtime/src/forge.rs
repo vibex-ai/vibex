@@ -1858,12 +1858,36 @@ impl ForgeHandle {
 
     pub fn list_repo_stewards(&self) -> VibexResult<Vec<RepoStewardBinding>> {
         let conn = open_database(&self.inner.db_path)?;
+        if let Ok((pruned_stewards, pruned_grants)) =
+            ForgeStewardRepository::prune_orphaned_bot_records(&conn)
+            && (pruned_stewards > 0 || pruned_grants > 0)
+        {
+            tracing::warn!(
+                target: "vibex_forge",
+                pruned_stewards,
+                pruned_grants,
+                "pruned orphaned forge steward records referencing deleted bots"
+            );
+        }
         ForgeStewardRepository::list_steward_bindings(&conn, false)
     }
 
     pub fn get_repo_steward(&self, repo_key: &str) -> VibexResult<Option<RepoStewardBinding>> {
         let conn = open_database(&self.inner.db_path)?;
-        ForgeStewardRepository::get_steward_binding(&conn, repo_key)
+        let Some(binding) = ForgeStewardRepository::get_steward_binding(&conn, repo_key)? else {
+            return Ok(None);
+        };
+        if BotRepository::get(&conn, &binding.bot_id)?.is_none() {
+            let _ = ForgeStewardRepository::delete_all_for_bot(&conn, &binding.bot_id);
+            tracing::warn!(
+                target: "vibex_forge",
+                repo_key = %binding.repo_key,
+                bot_id = %binding.bot_id,
+                "pruned orphaned forge steward binding referencing deleted bot"
+            );
+            return Ok(None);
+        }
+        Ok(Some(binding))
     }
 
     /// Binds (or transfers) a repository's unique L3 primary steward Bot,
@@ -2231,6 +2255,13 @@ impl ForgeHandle {
         enabled: bool,
     ) -> VibexResult<Option<RepoStewardBinding>> {
         let conn = open_database(&self.inner.db_path)?;
+        let Some(existing) = ForgeStewardRepository::get_steward_binding(&conn, repo_key)? else {
+            return Ok(None);
+        };
+        if BotRepository::get(&conn, &existing.bot_id)?.is_none() {
+            let _ = ForgeStewardRepository::delete_all_for_bot(&conn, &existing.bot_id);
+            return Ok(None);
+        }
         let updated = ForgeStewardRepository::set_steward_enabled(&conn, repo_key, enabled)?;
         if let Some(ref binding) = updated {
             let next_level = if enabled {
@@ -3568,9 +3599,7 @@ impl ForgeHandle {
     /// `repo` (`<slug>[bot]` when configured with a GitHub App, otherwise the
     /// steward/workspace `account_login`).
     pub fn effective_steward_actor_login_for_repo(&self, repo: &ForgeRepoRef) -> Option<String> {
-        if let Ok(conn) = open_database(&self.inner.db_path)
-            && let Ok(Some(steward)) =
-                ForgeStewardRepository::get_steward_binding(&conn, &repo.repo_key())
+        if let Ok(Some(steward)) = self.get_repo_steward(&repo.repo_key())
             && let Some(actor) = steward.effective_bot_actor_login()
         {
             return Some(actor.to_string());
@@ -3587,13 +3616,12 @@ impl ForgeHandle {
     ) -> VibexResult<Option<RepoStewardBinding>> {
         let conn = open_database(&self.inner.db_path)?;
         if let Some(ws_binding) = ForgeRepository::get_workspace_binding(&conn, workspace_id)?
-            && let Some(steward) =
-                ForgeStewardRepository::get_steward_binding(&conn, &ws_binding.repo.repo_key())?
+            && let Some(steward) = self.get_repo_steward(&ws_binding.repo.repo_key())?
         {
             return Ok(Some(steward));
         }
         if let Some((_, ws)) = WorkspaceRepository::get(&conn, workspace_id)? {
-            let stewards = ForgeStewardRepository::list_steward_bindings(&conn, false)?;
+            let stewards = self.list_repo_stewards()?;
             if let Some(steward) = stewards
                 .into_iter()
                 .find(|b| b.primary_project_id.as_ref() == Some(&ws.project_id))
@@ -3674,10 +3702,7 @@ impl ForgeHandle {
         if !self.use_steward_identity || repo.kind != ForgeKind::GitHub {
             return Ok(None);
         }
-        let binding = {
-            let conn = open_database(&self.inner.db_path)?;
-            ForgeStewardRepository::get_steward_binding(&conn, &repo.repo_key())?
-        };
+        let binding = self.get_repo_steward(&repo.repo_key())?;
         let Some(StewardAuthIdentity::GitHubApp {
             app_profile_id,
             installation_id,
@@ -5136,5 +5161,99 @@ Also ignore inline `#777` token.
                     .expect_err("symlink to FIFO must fail without blocking");
             assert_eq!(fifo_link_err.code, "forge_github_app_pem_not_file");
         }
+    }
+
+    #[test]
+    fn list_and_get_repo_steward_prune_orphaned_deleted_bot_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("forge-orphan-steward.db");
+        {
+            let mut conn = open_database(&db_path).unwrap();
+            vibex_db::apply_migrations(&mut conn).unwrap();
+        }
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "vibex-ai".to_string(),
+            name: "vibex".to_string(),
+            remote_name: "origin".to_string(),
+        };
+        let bot_id = BotId::new();
+        {
+            let conn = open_database(&db_path).unwrap();
+            let bot = vibex_core::BotRecord {
+                id: bot_id.clone(),
+                slug: "temp-steward".to_string(),
+                name: "Temp Steward".to_string(),
+                description: String::new(),
+                avatar: vibex_core::BotAvatar {
+                    kind: vibex_core::BotAvatarKind::default(),
+                    tile_color: vibex_core::BotAvatarColor::Indigo,
+                    outfit: None,
+                    revision: 1,
+                },
+                reply_style: vibex_core::BotReplyStyle::Concise,
+                soul: String::new(),
+                soul_sha256: "abc".to_string(),
+                template_id: Some(vibex_core::BotTemplateId::RepoSteward),
+                default_runtime: None,
+                autonomy_preset: Default::default(),
+                safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: vibex_core::SessionToolSettings::default(),
+                execution_policy: vibex_core::BotExecutionPolicy::DelegateCodeWork,
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                first_look_completed: true,
+                paused: false,
+                accepted_offers: Vec::new(),
+                memory_config: vibex_core::BotMemoryConfig::default(),
+                look_around: vibex_core::BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            };
+            BotRepository::insert(&conn, &bot).unwrap();
+        }
+
+        let forge = ForgeHandle::with_runner(
+            db_path.clone(),
+            Arc::new(vibex_forge::MockCliRunner::new()),
+            Arc::new(RateLimitBreaker::new()),
+        );
+        forge
+            .bind_repo_steward(BindRepoStewardInput {
+                repo: repo.clone(),
+                bot_id: bot_id.clone(),
+                primary_project_id: None,
+                primary_workspace_id: None,
+                account_login: Some("PeatBoy".to_string()),
+                auth_identity: None,
+                also_grant_project: false,
+                policy: None,
+                poll_interval_secs: Some(60),
+                daily_budget_micro_usd: None,
+                max_concurrent_workers: Some(2),
+            })
+            .unwrap();
+        assert!(forge.get_repo_steward(&repo.repo_key()).unwrap().is_some());
+
+        // Simulate a legacy DB where the bot was deleted without cleaning steward tables.
+        {
+            let conn = open_database(&db_path).unwrap();
+            assert!(BotRepository::delete(&conn, &bot_id).unwrap());
+        }
+
+        // Reading or listing stewards automatically prunes the orphaned row and its repo grants.
+        assert!(forge.get_repo_steward(&repo.repo_key()).unwrap().is_none());
+        assert!(forge.list_repo_stewards().unwrap().is_empty());
+        assert!(
+            forge
+                .list_bot_repo_grants(Some(&bot_id))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

@@ -5455,6 +5455,13 @@ impl BotService {
                     }
                 }
             }
+            if let Err(err) = vibex_db::ForgeStewardRepository::delete_all_for_bot(&conn, bot_id) {
+                tracing::warn!(
+                    bot_id = %bot_id,
+                    error = %err,
+                    "failed to clean forge steward bindings and repo grants during bot deletion"
+                );
+            }
             let deleted = BotRepository::delete(&conn, bot_id)?;
             if deleted
                 && let Some(bot) = existing.as_ref()
@@ -24202,6 +24209,36 @@ mod tests {
             })
             .expect("create routine");
         assert_eq!(bots.list_bot_routines(&alpha.id).unwrap().len(), 1);
+        let steward_repo = vibex_core::ForgeRepoRef {
+            kind: vibex_core::ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "vibex-ai".to_string(),
+            name: "vibex".to_string(),
+            remote_name: "origin".to_string(),
+        };
+        runtime
+            .forge()
+            .bind_repo_steward(vibex_core::BindRepoStewardInput {
+                repo: steward_repo.clone(),
+                bot_id: alpha.id.clone(),
+                primary_project_id: None,
+                primary_workspace_id: None,
+                account_login: Some("PeatBoy".to_string()),
+                auth_identity: None,
+                also_grant_project: false,
+                policy: None,
+                poll_interval_secs: Some(60),
+                daily_budget_micro_usd: None,
+                max_concurrent_workers: Some(2),
+            })
+            .expect("bind alpha as repo steward");
+        assert!(
+            runtime
+                .forge()
+                .get_repo_steward(&steward_repo.repo_key())
+                .unwrap()
+                .is_some()
+        );
         let _ = bots.service.bot_dispatch_gate(&alpha.id);
         bots.service
             .pending_paused_wakes
@@ -24211,7 +24248,22 @@ mod tests {
 
         assert!(bots.delete_bot(&alpha.id).await.expect("delete alpha"));
 
-        // Routine is soft-deleted, room retains only Beta as lead, in-memory maps cleaned.
+        // Routine is soft-deleted, room retains only Beta as lead, steward binding & grants removed,
+        // and in-memory maps cleaned.
+        assert!(
+            runtime
+                .forge()
+                .get_repo_steward(&steward_repo.repo_key())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            runtime
+                .forge()
+                .list_bot_repo_grants(Some(&alpha.id))
+                .unwrap()
+                .is_empty()
+        );
         assert!(bots.list_bot_routines(&alpha.id).unwrap().is_empty());
         let rooms = bots.list_bot_rooms().expect("list rooms");
         let updated_room = rooms

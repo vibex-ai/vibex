@@ -842,6 +842,61 @@ impl ForgeStewardRepository {
         Ok(changed > 0)
     }
 
+    /// Removes all L3 repository steward bindings and L2 repository access
+    /// grants referencing `bot_id`. Called when a Bot is deleted so repositories
+    /// never retain orphaned steward rows pointing to nonexistent Bots.
+    pub fn delete_all_for_bot(conn: &Connection, bot_id: &BotId) -> VibexResult<(usize, usize)> {
+        let stewards_deleted = conn
+            .execute(
+                "DELETE FROM forge_repo_steward_bindings WHERE bot_id = ?1",
+                params![bot_id.as_str()],
+            )
+            .map_err(storage_err(
+                "forge_steward_delete_for_bot_failed",
+                "failed to delete repository steward bindings for bot",
+            ))?;
+        let grants_deleted = conn
+            .execute(
+                "DELETE FROM forge_bot_repo_grants WHERE bot_id = ?1",
+                params![bot_id.as_str()],
+            )
+            .map_err(storage_err(
+                "forge_bot_repo_grant_delete_for_bot_failed",
+                "failed to delete repository access grants for bot",
+            ))?;
+        Ok((stewards_deleted, grants_deleted))
+    }
+
+    /// Prunes any orphaned L3 repository steward bindings and L2 repository
+    /// grants whose `bot_id` no longer exists in `bots`.
+    pub fn prune_orphaned_bot_records(conn: &Connection) -> VibexResult<(usize, usize)> {
+        let stewards_pruned = conn
+            .execute(
+                "DELETE FROM forge_repo_steward_bindings
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM bots WHERE bots.id = forge_repo_steward_bindings.bot_id
+                 )",
+                [],
+            )
+            .map_err(storage_err(
+                "forge_steward_prune_orphaned_failed",
+                "failed to prune orphaned repository steward bindings",
+            ))?;
+        let grants_pruned = conn
+            .execute(
+                "DELETE FROM forge_bot_repo_grants
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM bots WHERE bots.id = forge_bot_repo_grants.bot_id
+                 )",
+                [],
+            )
+            .map_err(storage_err(
+                "forge_bot_repo_grant_prune_orphaned_failed",
+                "failed to prune orphaned repository access grants",
+            ))?;
+        Ok((stewards_pruned, grants_pruned))
+    }
+
     /// Reverse-linkage handler invoked when a local `ProjectId` is removed from
     /// a Bot's `allowed_project_ids`: pauses, downgrades to remote-only, or
     /// unbinds steward bindings anchored to `(bot_id, project_id)`.
@@ -2020,5 +2075,135 @@ mod tests {
             .unwrap();
         assert_eq!(reloaded.auth_identity, StewardAuthIdentity::InheritedCli);
         assert_eq!(reloaded.effective_bot_actor_login(), Some("PeatBoy"));
+    }
+
+    #[test]
+    fn delete_all_for_bot_and_prune_orphaned_bot_records_clean_stale_rows() {
+        let conn = open_in_memory();
+        let live_bot_id = BotId::new();
+        let gone_bot_id = BotId::new();
+        let direct_delete_bot_id = BotId::new();
+
+        // Insert only `live_bot_id` and `direct_delete_bot_id` into `bots`; `gone_bot_id` is orphaned.
+        let make_bot = |id: &BotId, slug: &str| vibex_core::BotRecord {
+            id: id.clone(),
+            slug: slug.to_string(),
+            name: slug.to_string(),
+            description: String::new(),
+            avatar: vibex_core::BotAvatar {
+                kind: vibex_core::BotAvatarKind::default(),
+                tile_color: vibex_core::BotAvatarColor::Indigo,
+                outfit: None,
+                revision: 1,
+            },
+            reply_style: vibex_core::BotReplyStyle::Concise,
+            soul: String::new(),
+            soul_sha256: "abc".to_string(),
+            template_id: None,
+            default_runtime: None,
+            autonomy_preset: Default::default(),
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: vibex_core::SessionToolSettings::default(),
+            execution_policy: vibex_core::BotExecutionPolicy::DelegateCodeWork,
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: None,
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            first_look_completed: true,
+            paused: false,
+            accepted_offers: Vec::new(),
+            memory_config: vibex_core::BotMemoryConfig::default(),
+            look_around: vibex_core::BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            archived_at_ms: None,
+        };
+        crate::BotRepository::insert(&conn, &make_bot(&live_bot_id, "live-steward")).unwrap();
+        crate::BotRepository::insert(&conn, &make_bot(&direct_delete_bot_id, "delete-steward"))
+            .unwrap();
+
+        let make_repo = |name: &str| ForgeRepoRef {
+            kind: ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "vibex-ai".to_string(),
+            name: name.to_string(),
+            remote_name: "origin".to_string(),
+        };
+        let make_binding = |repo: &ForgeRepoRef, bot_id: &BotId| RepoStewardBinding {
+            repo_key: repo.repo_key(),
+            repo: repo.clone(),
+            primary_project_id: None,
+            primary_workspace_id: None,
+            account_login: Some("PeatBoy".to_string()),
+            auth_identity: StewardAuthIdentity::InheritedCli,
+            bot_id: bot_id.clone(),
+            enabled: true,
+            policy: RepoAutomationPolicy::default(),
+            poll_interval_secs: 120,
+            daily_budget_micro_usd: None,
+            max_concurrent_workers: 2,
+            webhook_secret_ref: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+
+        let repo_live = make_repo("live-repo");
+        let repo_gone = make_repo("gone-repo");
+        let repo_direct = make_repo("direct-repo");
+
+        for (repo, bot_id) in [
+            (&repo_live, &live_bot_id),
+            (&repo_gone, &gone_bot_id),
+            (&repo_direct, &direct_delete_bot_id),
+        ] {
+            ForgeStewardRepository::upsert_steward_binding(&conn, &make_binding(repo, bot_id))
+                .unwrap();
+            ForgeStewardRepository::upsert_bot_repo_grant(
+                &conn,
+                bot_id,
+                &repo.repo_key(),
+                ForgeRepoAccessLevel::PolicyAutoWrite,
+            )
+            .unwrap();
+        }
+
+        // Direct cleanup for a specific bot removes only its steward binding and repo grant.
+        assert_eq!(
+            ForgeStewardRepository::delete_all_for_bot(&conn, &direct_delete_bot_id).unwrap(),
+            (1, 1)
+        );
+        assert!(
+            ForgeStewardRepository::get_steward_binding(&conn, &repo_direct.repo_key())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ForgeStewardRepository::list_bot_repo_grants(&conn, Some(&direct_delete_bot_id))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Orphan pruning removes the nonexistent bot's records while keeping the live bot intact.
+        assert_eq!(
+            ForgeStewardRepository::prune_orphaned_bot_records(&conn).unwrap(),
+            (1, 1)
+        );
+        assert!(
+            ForgeStewardRepository::get_steward_binding(&conn, &repo_gone.repo_key())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ForgeStewardRepository::get_steward_binding(&conn, &repo_live.repo_key())
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            ForgeStewardRepository::list_bot_repo_grants(&conn, Some(&live_bot_id))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

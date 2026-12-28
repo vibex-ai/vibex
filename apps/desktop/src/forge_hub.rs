@@ -2858,9 +2858,16 @@ impl ForgeHubView {
                     verify_repo: verify_repo.clone(),
                 })
                 .await
-                .map_err(|err| err.message)?;
+                .map_err(|err| (err.message, None::<Vec<ForgeGitHubAppProfile>>))?;
+
+            let profiles = backend
+                .forge()
+                .list_github_app_profiles()
+                .await
+                .unwrap_or_default();
 
             let mut updated_binding = None;
+            let mut cleared_stale_binding = false;
             let pending_identity = if saved.installed_on_repo
                 && let Some(installation_id) = saved.installation_id
             {
@@ -2871,7 +2878,8 @@ impl ForgeHubView {
                     bot_user_id: saved.profile.bot_user_id,
                 };
                 if let Some(binding) = existing_binding {
-                    let res = backend
+                    let stale_repo_key = binding.repo_key.clone();
+                    match backend
                         .forge()
                         .bind_repo_steward(BindRepoStewardInput {
                             repo: binding.repo,
@@ -2887,9 +2895,20 @@ impl ForgeHubView {
                             max_concurrent_workers: Some(binding.max_concurrent_workers),
                         })
                         .await
-                        .map_err(|err| err.message)?;
-                    updated_binding = Some(res.binding);
-                    None
+                    {
+                        Ok(res) => {
+                            updated_binding = Some(res.binding);
+                            None
+                        }
+                        Err(err) if err.code == "bot_not_found" => {
+                            let _ = backend.forge().unbind_repo_steward(stale_repo_key).await;
+                            cleared_stale_binding = true;
+                            Some(identity)
+                        }
+                        Err(err) => {
+                            return Err((err.message, Some(profiles)));
+                        }
+                    }
                 } else {
                     Some(identity)
                 }
@@ -2897,12 +2916,13 @@ impl ForgeHubView {
                 None
             };
 
-            let profiles = backend
-                .forge()
-                .list_github_app_profiles()
-                .await
-                .unwrap_or_default();
-            Ok::<_, String>((saved, profiles, updated_binding, pending_identity))
+            Ok::<_, (String, Option<Vec<ForgeGitHubAppProfile>>)>((
+                saved,
+                profiles,
+                updated_binding,
+                pending_identity,
+                cleared_stale_binding,
+            ))
         });
 
         self._action_task = Some(cx.spawn(async move |this, cx| {
@@ -2910,17 +2930,35 @@ impl ForgeHubView {
             let _ = this.update(cx, |view, cx| {
                 view.github_app_saving = false;
                 match outcome {
-                    Ok(Ok((saved, profiles, updated_binding, pending_identity))) => {
+                    Ok(Ok((
+                        saved,
+                        profiles,
+                        updated_binding,
+                        pending_identity,
+                        cleared_stale_binding,
+                    ))) => {
                         view.github_app_profiles = profiles;
                         view.github_app_modal_open = false;
                         view.github_app_error = None;
                         if let Some(binding) = updated_binding {
                             view.steward_binding = Some(binding);
                             view.pending_steward_auth_identity = None;
-                        } else if let Some(identity) = pending_identity {
-                            view.pending_steward_auth_identity = Some(identity);
+                        } else {
+                            if cleared_stale_binding {
+                                view.steward_binding = None;
+                            }
+                            if let Some(identity) = pending_identity {
+                                view.pending_steward_auth_identity = Some(identity);
+                            }
                         }
-                        let msg = if saved.installed_on_repo {
+                        let msg = if cleared_stale_binding {
+                            locale::text_filled(
+                                "Saved GitHub App {bot}. The previous Repo Steward Bot no longer exists — select a Bot to activate it.",
+                                "已验证并保存 GitHub App {bot}。原仓库管家 Bot 已不存在，请重新选择一个 Bot 启用。",
+                                "已驗證並儲存 GitHub App {bot}。原倉庫管家 Bot 已不存在，請重新選擇一個 Bot 啟用。",
+                                &[("bot", saved.profile.bot_login)],
+                            )
+                        } else if saved.installed_on_repo {
                             locale::text_filled(
                                 "Connected GitHub App {bot} for Repo Steward.",
                                 "已连接 GitHub App {bot} 作为仓库管家执行身份。",
@@ -2947,7 +2985,10 @@ impl ForgeHubView {
                         });
                         view.load_steward_state(true, cx);
                     }
-                    Ok(Err(message)) => {
+                    Ok(Err((message, refreshed_profiles))) => {
+                        if let Some(profiles) = refreshed_profiles {
+                            view.github_app_profiles = profiles;
+                        }
                         view.github_app_error = Some(message);
                     }
                     Err(err) => {
@@ -2982,8 +3023,10 @@ impl ForgeHubView {
                 bot_login: resolved.profile.bot_login.clone(),
                 bot_user_id: resolved.profile.bot_user_id,
             };
+            let mut cleared_stale_binding = false;
             let updated_binding = if let Some(binding) = existing_binding {
-                let res = backend
+                let stale_repo_key = binding.repo_key.clone();
+                match backend
                     .forge()
                     .bind_repo_steward(BindRepoStewardInput {
                         repo: binding.repo,
@@ -2999,12 +3042,24 @@ impl ForgeHubView {
                         max_concurrent_workers: Some(binding.max_concurrent_workers),
                     })
                     .await
-                    .map_err(|err| err.message)?;
-                Some(res.binding)
+                {
+                    Ok(res) => Some(res.binding),
+                    Err(err) if err.code == "bot_not_found" => {
+                        let _ = backend.forge().unbind_repo_steward(stale_repo_key).await;
+                        cleared_stale_binding = true;
+                        None
+                    }
+                    Err(err) => return Err(err.message),
+                }
             } else {
                 None
             };
-            Ok::<_, String>((resolved.profile.bot_login, identity, updated_binding))
+            Ok::<_, String>((
+                resolved.profile.bot_login,
+                identity,
+                updated_binding,
+                cleared_stale_binding,
+            ))
         });
 
         self._action_task = Some(cx.spawn(async move |this, cx| {
@@ -3012,24 +3067,39 @@ impl ForgeHubView {
             let _ = this.update(cx, |view, cx| {
                 view.steward_saving = false;
                 match outcome {
-                    Ok(Ok((bot_login, identity, updated_binding))) => {
+                    Ok(Ok((bot_login, identity, updated_binding, cleared_stale_binding))) => {
                         if let Some(binding) = updated_binding {
                             view.steward_binding = Some(binding);
                             view.pending_steward_auth_identity = None;
                         } else {
+                            if cleared_stale_binding {
+                                view.steward_binding = None;
+                            }
                             view.pending_steward_auth_identity = Some(identity);
                         }
-                        let msg = locale::text_filled(
-                            "Repo Steward execution identity switched to {bot}.",
-                            "仓库管家执行身份已切换为 {bot}。",
-                            "倉庫管家執行身份已切換為 {bot}。",
-                            &[("bot", bot_login)],
-                        );
+                        let msg = if cleared_stale_binding {
+                            locale::text_filled(
+                                "Selected {bot}. The previous Repo Steward Bot no longer exists — select a Bot to bind.",
+                                "已选中 {bot}。原仓库管家 Bot 已不存在，请重新选择一个 Bot 绑定。",
+                                "已選中 {bot}。原倉庫管家 Bot 已不存在，請重新選擇一個 Bot 綁定。",
+                                &[("bot", bot_login)],
+                            )
+                        } else {
+                            locale::text_filled(
+                                "Repo Steward execution identity switched to {bot}.",
+                                "仓库管家执行身份已切换为 {bot}。",
+                                "倉庫管家執行身份已切換為 {bot}。",
+                                &[("bot", bot_login)],
+                            )
+                        };
                         view.notice_message = Some(msg.clone());
                         cx.emit(ForgeHubEvent::StatusToast {
                             message: msg,
                             is_error: false,
                         });
+                        if cleared_stale_binding {
+                            view.load_steward_state(true, cx);
+                        }
                     }
                     Ok(Err(message)) => view.error_message = Some(message),
                     Err(err) => view.error_message = Some(err.to_string()),
@@ -3056,7 +3126,8 @@ impl ForgeHubView {
         cx.notify();
 
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
+            let stale_repo_key = binding.repo_key.clone();
+            match backend
                 .forge()
                 .bind_repo_steward(BindRepoStewardInput {
                     repo: binding.repo,
@@ -3072,7 +3143,14 @@ impl ForgeHubView {
                     max_concurrent_workers: Some(binding.max_concurrent_workers),
                 })
                 .await
-                .map_err(|err| err.message)
+            {
+                Ok(res) => Ok(Some(res.binding)),
+                Err(err) if err.code == "bot_not_found" => {
+                    let _ = backend.forge().unbind_repo_steward(stale_repo_key).await;
+                    Ok(None)
+                }
+                Err(err) => Err(err.message),
+            }
         });
 
         self._action_task = Some(cx.spawn(async move |this, cx| {
@@ -3080,8 +3158,9 @@ impl ForgeHubView {
             let _ = this.update(cx, |view, cx| {
                 view.steward_saving = false;
                 match outcome {
-                    Ok(Ok(res)) => {
-                        view.steward_binding = Some(res.binding);
+                    Ok(Ok(binding)) => {
+                        let cleared_stale = binding.is_none();
+                        view.steward_binding = binding;
                         let msg = locale::text(
                             "Repo Steward switched back to personal gh CLI.",
                             "仓库管家已切回个人 gh CLI 身份。",
@@ -3093,6 +3172,9 @@ impl ForgeHubView {
                             message: msg,
                             is_error: false,
                         });
+                        if cleared_stale {
+                            view.load_steward_state(true, cx);
+                        }
                     }
                     Ok(Err(message)) => view.error_message = Some(message),
                     Err(err) => view.error_message = Some(err.to_string()),
