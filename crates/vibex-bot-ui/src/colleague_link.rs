@@ -959,6 +959,18 @@ pub fn render_colleague_link_dialog(
         .child(dialog_card)
 }
 
+fn visible_invite_origin(option: Option<&BotLinkRemoteMethodOption>) -> Option<&str> {
+    let option = option?;
+    if option.method == BotLinkRemoteMethod::OfficialRelay {
+        return None;
+    }
+    option
+        .origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty() && !vibex_core::is_official_relay_origin(origin))
+}
+
 /// Tab 0 (`发起邀请`): two-column master–detail view matching `Connect a device`.
 fn render_invite_tab(
     dlg: &crate::bridge::BotColleagueLinkDialogState,
@@ -976,7 +988,7 @@ fn render_invite_tab(
     let selected_status = selected_opt
         .map(|item| item.status)
         .unwrap_or(BotLinkMethodStatus::Disabled);
-    let selected_origin = selected_opt.and_then(|item| item.origin.as_deref());
+    let selected_origin = visible_invite_origin(selected_opt);
 
     let selected_row_bg = if theme.dark {
         mix_hsla(theme.surface_elevated, theme.fg, 0.085)
@@ -1216,7 +1228,7 @@ fn render_invite_tab(
             .child(text(notice).text_size(px(12.0)).text_color(theme.fg_muted))
             .child(render_security_scope_note(locale, theme));
     } else {
-        if let Some(origin) = selected_origin.filter(|o| !o.trim().is_empty()) {
+        if let Some(origin) = selected_origin {
             right_card = right_card.child(
                 view()
                     .w_full()
@@ -2409,6 +2421,58 @@ mod tests {
                 BotSpaceLocale::ZhCn,
             ),
             "#9 来自 peatboy 的提问"
+        );
+    }
+
+    #[test]
+    fn official_relay_origin_is_hidden_from_invite_endpoint() {
+        let make_opt =
+            |method: BotLinkRemoteMethod, origin: Option<&str>| BotLinkRemoteMethodOption {
+                method,
+                status: BotLinkMethodStatus::Online,
+                origin: origin.map(ToString::to_string),
+            };
+
+        let official = make_opt(
+            BotLinkRemoteMethod::OfficialRelay,
+            Some(vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN),
+        );
+        assert_eq!(visible_invite_origin(Some(&official)), None);
+
+        let self_hosted_with_official = make_opt(
+            BotLinkRemoteMethod::SelfHostedRelay,
+            Some(vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN),
+        );
+        assert_eq!(
+            visible_invite_origin(Some(&self_hosted_with_official)),
+            None
+        );
+
+        let self_hosted_custom = make_opt(
+            BotLinkRemoteMethod::SelfHostedRelay,
+            Some("https://relay.example.com"),
+        );
+        assert_eq!(
+            visible_invite_origin(Some(&self_hosted_custom)),
+            Some("https://relay.example.com")
+        );
+
+        let tailscale = make_opt(
+            BotLinkRemoteMethod::TailscaleServe,
+            Some("https://box.tailnet.ts.net"),
+        );
+        assert_eq!(
+            visible_invite_origin(Some(&tailscale)),
+            Some("https://box.tailnet.ts.net")
+        );
+
+        let direct = make_opt(
+            BotLinkRemoteMethod::DirectHttps,
+            Some("https://desktop.example.com"),
+        );
+        assert_eq!(
+            visible_invite_origin(Some(&direct)),
+            Some("https://desktop.example.com")
         );
     }
 }

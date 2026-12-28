@@ -7720,7 +7720,7 @@ fn build_colleague_remote_methods_from_snapshot(
         BotLinkRemoteMethodOption {
             method: BotLinkRemoteMethod::OfficialRelay,
             status: map_remote_method_state(s),
-            origin: s.origin.clone(),
+            origin: None,
         }
     } else {
         BotLinkRemoteMethodOption {
@@ -7828,7 +7828,10 @@ fn build_colleague_remote_methods_from_publications(
         };
         if let Some(slot) = options.iter_mut().find(|item| item.method == target) {
             slot.status = status;
-            slot.origin = pub_item.origin.clone();
+            slot.origin = (target != BotLinkRemoteMethod::OfficialRelay)
+                .then(|| pub_item.origin.clone())
+                .flatten()
+                .filter(|o| !vibex_core::is_official_relay_origin(o));
         }
     }
     options
