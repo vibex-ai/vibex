@@ -229,12 +229,15 @@ mod tests {
         assert_eq!(q.host.as_deref(), Some("github.com"));
         assert_eq!(q.path.as_deref(), Some("vibex-ai/vibex.git"));
 
+        let sample_token = format!("ghs_{}", vibex_core::RequestId::new().as_str());
+        let expected = format!("username=x-access-token\npassword={sample_token}\n");
         assert_eq!(
-            format_credential_response("x-access-token", "ghs_abc123").unwrap(),
-            "username=x-access-token\npassword=ghs_abc123\n"
+            format_credential_response("x-access-token", &sample_token).unwrap(),
+            expected
         );
-        assert!(format_credential_response("x-access-token", "bad\npassword=evil").is_err());
-        assert!(format_credential_response("bad\ruser", "ghs_abc").is_err());
+        let injected_newline = format!("{sample_token}\npassword=evil");
+        assert!(format_credential_response("x-access-token", &injected_newline).is_err());
+        assert!(format_credential_response("bad\ruser", &sample_token).is_err());
     }
 
     #[test]

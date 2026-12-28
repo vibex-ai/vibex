@@ -62,6 +62,32 @@ use crate::secrets::{
     store_provider_secret,
 };
 
+fn shared_plugin_oauth_https_client() -> VibexResult<&'static reqwest::blocking::Client> {
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .user_agent("Vibex-Plugin-OAuth/0.2")
+                .build()
+                .map_err(|err| format!("failed to initialize OAuth HTTP client: {err}"))
+        })
+        .as_ref()
+        .map_err(|msg| VibexError::provider("plugin_oauth_http_client_failed", msg.clone()))
+}
+
+fn parse_plugin_public_https_endpoint(raw: &str, message: &str) -> VibexResult<reqwest::Url> {
+    if !is_valid_plugin_public_https_url(raw) {
+        return Err(VibexError::validation("plugin_oauth_url_invalid", message));
+    }
+    reqwest::Url::parse(raw.trim())
+        .map_err(|_| VibexError::validation("plugin_oauth_url_invalid", message))
+}
+
 /// Active Ed25519 public key (raw 32 bytes, standard Base64) for verifying
 /// `catalog.v1.json.sig` and `advisories.v1.json.sig` from `vibex-ai/vibex-plugins`.
 pub const OFFICIAL_PLUGIN_CATALOG_PUBLIC_KEY_B64: &str =
@@ -1897,7 +1923,7 @@ impl PluginConfigService {
             ));
         }
         let params = self.prepare_plugin_oauth_connect(&req.plugin_id)?;
-        let oauth = &params.oauth;
+        let contribution = &params.oauth;
         let redirect_uri = req.redirect_uri.trim();
         let parsed_redirect = url::Url::parse(redirect_uri).map_err(|_| {
             VibexError::validation(
@@ -1905,13 +1931,13 @@ impl PluginConfigService {
                 "OAuth redirect_uri must be a valid callback URL",
             )
         })?;
-        let expected_path = oauth
+        let expected_path = contribution
             .redirect_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("/oauth/callback");
-        let redirect_valid = match oauth.redirect_mode {
+        let redirect_valid = match contribution.redirect_mode {
             PluginOAuthRedirectMode::LoopbackEphemeral => {
                 parsed_redirect.scheme() == "http"
                     && matches!(
@@ -1929,7 +1955,7 @@ impl PluginConfigService {
                     && parsed_redirect.path() == expected_path
                     && parsed_redirect
                         .port()
-                        .is_some_and(|p| oauth.redirect_ports.contains(&p))
+                        .is_some_and(|p| contribution.redirect_ports.contains(&p))
             }
             PluginOAuthRedirectMode::CustomScheme => {
                 parsed_redirect.scheme() == "vibex"
@@ -1946,33 +1972,27 @@ impl PluginConfigService {
                 ),
             ));
         }
-        let client_secret = match oauth.client_secret_setting.as_deref() {
+        let client_secret = match contribution.client_secret_setting.as_deref() {
             Some(key) if !key.trim().is_empty() => {
                 self.resolve_plugin_secret_plaintext(&req.plugin_id, key.trim())?
             }
             _ => None,
         };
 
-        let http = reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .user_agent("Vibex-Plugin-OAuth/0.2")
-            .build()
-            .map_err(|err| {
-                VibexError::provider(
-                    "plugin_oauth_http_client_failed",
-                    format!("failed to initialize OAuth HTTP client: {err}"),
-                )
-            })?;
+        let endpoint = parse_plugin_public_https_endpoint(
+            &contribution.token_url,
+            "OAuth tokenUrl must be a public https:// URL",
+        )?;
+        let http = shared_plugin_oauth_https_client()?;
 
-        let use_basic = oauth
+        let use_basic = contribution
             .token_auth_method
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("basic"));
 
         let mut request = http
-            .post(&oauth.token_url)
+            .post(endpoint)
+            .timeout(Duration::from_secs(30))
             .header(reqwest::header::ACCEPT, "application/json");
 
         if use_basic {
@@ -2107,7 +2127,7 @@ impl PluginConfigService {
                     .collect::<Vec<String>>()
             })
             .filter(|list| !list.is_empty())
-            .unwrap_or_else(|| oauth.scopes.clone());
+            .unwrap_or_else(|| contribution.scopes.clone());
 
         self.store_plugin_oauth_tokens(
             &req.plugin_id,
@@ -2158,7 +2178,7 @@ impl PluginConfigService {
     pub fn ensure_fresh_plugin_oauth_access_token_sync(
         &self,
         plugin_id: &PluginId,
-        oauth: &PluginOAuthContribution,
+        contribution: &PluginOAuthContribution,
     ) -> VibexResult<bool> {
         const OAUTH_REFRESH_SKEW_MS: i64 = 60_000;
         let status = self.plugin_oauth_status(plugin_id)?;
@@ -2176,7 +2196,7 @@ impl PluginConfigService {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
         else {
-            if oauth.grant_flow == PluginOAuthGrantFlow::ClientCredentials {
+            if contribution.grant_flow == PluginOAuthGrantFlow::ClientCredentials {
                 self.connect_plugin_oauth_client_credentials(plugin_id)?;
                 return Ok(true);
             }
@@ -2185,37 +2205,25 @@ impl PluginConfigService {
                 "OAuth access token expired and no refresh token is available; reconnect the account in plugin settings",
             ));
         };
-        if !is_valid_plugin_public_https_url(&oauth.token_url) {
-            return Err(VibexError::validation(
-                "plugin_oauth_url_invalid",
-                "OAuth token endpoint must be a public https:// URL",
-            ));
-        }
-        let client_id = self.resolve_plugin_oauth_client_id(plugin_id, oauth)?;
-        let client_secret = match oauth.client_secret_setting.as_deref() {
+        let endpoint = parse_plugin_public_https_endpoint(
+            &contribution.token_url,
+            "OAuth token endpoint must be a public https:// URL",
+        )?;
+        let client_id = self.resolve_plugin_oauth_client_id(plugin_id, contribution)?;
+        let client_secret = match contribution.client_secret_setting.as_deref() {
             Some(key) if !key.trim().is_empty() => {
                 self.resolve_plugin_secret_plaintext(plugin_id, key.trim())?
             }
             _ => None,
         };
-        let http = reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .user_agent("Vibex-Plugin-OAuth/0.2")
-            .build()
-            .map_err(|err| {
-                VibexError::provider(
-                    "plugin_oauth_http_client_failed",
-                    format!("failed to initialize OAuth HTTP client: {err}"),
-                )
-            })?;
-        let use_basic = oauth
+        let http = shared_plugin_oauth_https_client()?;
+        let use_basic = contribution
             .token_auth_method
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("basic"));
         let mut request = http
-            .post(&oauth.token_url)
+            .post(endpoint)
+            .timeout(Duration::from_secs(20))
             .header(reqwest::header::ACCEPT, "application/json");
         if use_basic {
             let secret = client_secret.as_deref().ok_or_else(|| {
@@ -2330,7 +2338,7 @@ impl PluginConfigService {
             .filter(|list| !list.is_empty())
             .unwrap_or_else(|| {
                 if status.scopes.is_empty() {
-                    oauth.scopes.clone()
+                    contribution.scopes.clone()
                 } else {
                     status.scopes
                 }
@@ -2354,14 +2362,14 @@ impl PluginConfigService {
         plugin_id: &PluginId,
     ) -> VibexResult<PluginOAuthStatus> {
         let params = self.prepare_plugin_oauth_connect(plugin_id)?;
-        let oauth = &params.oauth;
-        if oauth.grant_flow != PluginOAuthGrantFlow::ClientCredentials {
+        let contribution = &params.oauth;
+        if contribution.grant_flow != PluginOAuthGrantFlow::ClientCredentials {
             return Err(VibexError::validation(
                 "plugin_oauth_grant_mismatch",
                 "plugin OAuth does not declare `client_credentials` grantFlow",
             ));
         }
-        let client_secret = match oauth.client_secret_setting.as_deref() {
+        let client_secret = match contribution.client_secret_setting.as_deref() {
             Some(key) if !key.trim().is_empty() => {
                 self.resolve_plugin_secret_plaintext(plugin_id, key.trim())?
             }
@@ -2374,25 +2382,19 @@ impl PluginConfigService {
             )
         })?;
 
-        let http = reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .user_agent("Vibex-Plugin-OAuth/0.2")
-            .build()
-            .map_err(|err| {
-                VibexError::provider(
-                    "plugin_oauth_http_client_failed",
-                    format!("failed to initialize OAuth HTTP client: {err}"),
-                )
-            })?;
+        let endpoint = parse_plugin_public_https_endpoint(
+            &contribution.token_url,
+            "OAuth tokenUrl must be a public https:// URL",
+        )?;
+        let http = shared_plugin_oauth_https_client()?;
 
-        let use_basic = oauth
+        let use_basic = contribution
             .token_auth_method
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("basic"));
         let mut request = http
-            .post(&oauth.token_url)
+            .post(endpoint)
+            .timeout(Duration::from_secs(20))
             .header(reqwest::header::ACCEPT, "application/json");
         if use_basic {
             let basic = BASE64_STANDARD.encode(format!("{}:{client_secret}", params.client_id));
@@ -2402,8 +2404,11 @@ impl PluginConfigService {
                 "grant_type".to_owned(),
                 Value::String("client_credentials".to_owned()),
             );
-            if !oauth.scopes.is_empty() {
-                body.insert("scope".to_owned(), Value::String(oauth.scopes.join(" ")));
+            if !contribution.scopes.is_empty() {
+                body.insert(
+                    "scope".to_owned(),
+                    Value::String(contribution.scopes.join(" ")),
+                );
             }
             request = request.json(&Value::Object(body));
         } else {
@@ -2412,8 +2417,8 @@ impl PluginConfigService {
                 ("client_id", params.client_id.clone()),
                 ("client_secret", client_secret),
             ];
-            if !oauth.scopes.is_empty() {
-                form.push(("scope", oauth.scopes.join(" ")));
+            if !contribution.scopes.is_empty() {
+                form.push(("scope", contribution.scopes.join(" ")));
             }
             let encoded = url::form_urlencoded::Serializer::new(String::new())
                 .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
@@ -2481,13 +2486,13 @@ impl PluginConfigService {
             .filter(|secs| *secs > 0)
             .map(|secs| unix_timestamp_ms() + secs.saturating_mul(1_000));
         let account_label = extract_oauth_account_label_from_token(&token_json)
-            .or_else(|| Some(format!("{} (app)", oauth.provider_name)));
+            .or_else(|| Some(format!("{} (app)", contribution.provider_name)));
         let scopes = token_json
             .get("scope")
             .and_then(Value::as_str)
             .map(|s| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
             .filter(|list| !list.is_empty())
-            .unwrap_or_else(|| oauth.scopes.clone());
+            .unwrap_or_else(|| contribution.scopes.clone());
         let status = self.store_plugin_oauth_tokens(
             plugin_id,
             access_token,
@@ -2507,40 +2512,37 @@ impl PluginConfigService {
         plugin_id: &PluginId,
     ) -> VibexResult<PluginOAuthDeviceAuthStart> {
         let params = self.prepare_plugin_oauth_connect(plugin_id)?;
-        let oauth = &params.oauth;
-        if oauth.grant_flow != PluginOAuthGrantFlow::DeviceCode {
+        let contribution = &params.oauth;
+        if contribution.grant_flow != PluginOAuthGrantFlow::DeviceCode {
             return Err(VibexError::validation(
                 "plugin_oauth_grant_mismatch",
                 "plugin OAuth does not declare `device_code` grantFlow",
             ));
         }
-        let device_url = oauth.device_authorize_url.as_deref().ok_or_else(|| {
-            VibexError::validation(
-                "plugin_oauth_url_invalid",
-                "OAuth deviceAuthorizeUrl is required for device_code grantFlow",
-            )
-        })?;
-        let http = reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .user_agent("Vibex-Plugin-OAuth/0.2")
-            .build()
-            .map_err(|err| {
-                VibexError::provider(
-                    "plugin_oauth_http_client_failed",
-                    format!("failed to initialize OAuth HTTP client: {err}"),
+        let device_url = contribution
+            .device_authorize_url
+            .as_deref()
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "plugin_oauth_url_invalid",
+                    "OAuth deviceAuthorizeUrl is required for device_code grantFlow",
                 )
             })?;
+        let device_endpoint = parse_plugin_public_https_endpoint(
+            device_url,
+            "OAuth deviceAuthorizeUrl must be a public https:// URL",
+        )?;
+        let http = shared_plugin_oauth_https_client()?;
         let mut form: Vec<(&str, String)> = vec![("client_id", params.client_id.clone())];
-        if !oauth.scopes.is_empty() {
-            form.push(("scope", oauth.scopes.join(" ")));
+        if !contribution.scopes.is_empty() {
+            form.push(("scope", contribution.scopes.join(" ")));
         }
         let encoded = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
             .finish();
         let response = http
-            .post(device_url)
+            .post(device_endpoint)
+            .timeout(Duration::from_secs(20))
             .header(reqwest::header::ACCEPT, "application/json")
             .header(
                 reqwest::header::CONTENT_TYPE,
@@ -2670,25 +2672,18 @@ impl PluginConfigService {
             });
         }
         let params = self.prepare_plugin_oauth_connect(&entry.plugin_id)?;
-        let oauth = &params.oauth;
-        let client_secret = match oauth.client_secret_setting.as_deref() {
+        let contribution = &params.oauth;
+        let client_secret = match contribution.client_secret_setting.as_deref() {
             Some(key) if !key.trim().is_empty() => {
                 self.resolve_plugin_secret_plaintext(&entry.plugin_id, key.trim())?
             }
             _ => None,
         };
-        let http = reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .user_agent("Vibex-Plugin-OAuth/0.2")
-            .build()
-            .map_err(|err| {
-                VibexError::provider(
-                    "plugin_oauth_http_client_failed",
-                    format!("failed to initialize OAuth HTTP client: {err}"),
-                )
-            })?;
+        let endpoint = parse_plugin_public_https_endpoint(
+            &contribution.token_url,
+            "OAuth tokenUrl must be a public https:// URL",
+        )?;
+        let http = shared_plugin_oauth_https_client()?;
         let mut form: Vec<(&str, String)> = vec![
             (
                 "grant_type",
@@ -2704,7 +2699,8 @@ impl PluginConfigService {
             .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
             .finish();
         let response = http
-            .post(&oauth.token_url)
+            .post(endpoint)
+            .timeout(Duration::from_secs(20))
             .header(reqwest::header::ACCEPT, "application/json")
             .header(
                 reqwest::header::CONTENT_TYPE,
@@ -2779,7 +2775,7 @@ impl PluginConfigService {
             .and_then(Value::as_str)
             .map(|s| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
             .filter(|list| !list.is_empty())
-            .unwrap_or_else(|| oauth.scopes.clone());
+            .unwrap_or_else(|| contribution.scopes.clone());
         self.store_plugin_oauth_tokens(
             &entry.plugin_id,
             access_token,
@@ -8701,5 +8697,44 @@ export default function App() {
             recovered.plugin.lifecycle_state,
             PluginLifecycleState::Enabled
         );
+    }
+
+    #[test]
+    fn shared_plugin_oauth_https_client_reuses_pool_and_rejects_cleartext_http() {
+        let first = shared_plugin_oauth_https_client().expect("build pooled oauth https client");
+        let second = shared_plugin_oauth_https_client().expect("reuse pooled oauth https client");
+        assert!(std::ptr::eq(first, second));
+
+        let err = first
+            .post("http://127.0.0.1:9/oauth/token")
+            .send()
+            .expect_err("OAuth blocking HTTP client must enforce https_only");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("https")
+                || err.is_builder()
+                || err.is_request(),
+            "unexpected error for cleartext http URL: {err}"
+        );
+
+        assert!(
+            parse_plugin_public_https_endpoint(
+                "http://oauth.example.com/token",
+                "OAuth tokenUrl must be a public https:// URL",
+            )
+            .is_err()
+        );
+        assert!(
+            parse_plugin_public_https_endpoint(
+                "https://127.0.0.1/token",
+                "OAuth tokenUrl must be a public https:// URL",
+            )
+            .is_err()
+        );
+        let parsed = parse_plugin_public_https_endpoint(
+            "https://oauth.example.com/token",
+            "OAuth tokenUrl must be a public https:// URL",
+        )
+        .expect("public https endpoint should parse");
+        assert_eq!(parsed.scheme(), "https");
     }
 }

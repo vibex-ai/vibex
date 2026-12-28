@@ -1227,9 +1227,12 @@ mod tests {
         {
             use std::os::unix::fs::{PermissionsExt as _, symlink};
 
-            for dir in [&via_tmpdir, &via_home, &via_fallback, &expected_home_tmp] {
+            for (idx, dir) in [&via_tmpdir, &via_home, &via_fallback, &expected_home_tmp]
+                .into_iter()
+                .enumerate()
+            {
                 let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o700, "directory {dir:?} must have 0700 mode");
+                assert_eq!(mode, 0o700, "fallback directory #{idx} must have 0700 mode");
             }
             let leaf = via_fallback.file_name().unwrap().to_string_lossy();
             assert_ne!(

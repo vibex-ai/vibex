@@ -711,6 +711,19 @@ fn pooled_http_clients_are_reused_and_custom_overrides_fall_back() {
         ProviderHttpClient::Custom(_)
     ));
 
+    let mut locked_catalog_tls_profile = profile(Vec::new());
+    locked_catalog_tls_profile.metadata.catalog_id = Some("openai".to_string());
+    locked_catalog_tls_profile.metadata.category = Some("vendor".to_string());
+    locked_catalog_tls_profile.metadata.tls_accept_invalid = true;
+    match provider_http_client(&locked_catalog_tls_profile, None)
+        .expect("catalog provider must stay on pooled verified client")
+    {
+        ProviderHttpClient::Pooled(ptr) => assert!(std::ptr::eq(ptr, sys1)),
+        ProviderHttpClient::Custom(_) => {
+            panic!("catalogued non-local provider must ignore tls_accept_invalid")
+        }
+    }
+
     let mut connect_timeout_profile = profile(Vec::new());
     connect_timeout_profile.metadata.connect_timeout_ms = Some(500);
     assert!(matches!(

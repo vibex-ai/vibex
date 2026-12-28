@@ -3338,11 +3338,7 @@ pub fn nearest_rank_percentile(mut samples: Vec<i64>, p: f64) -> Option<i64> {
 /// `Allow self-signed TLS` MUST be disabled (locked off) for catalogued
 /// non-local providers (`catalog_id.is_some() && category != Some("local")`).
 pub fn provider_tls_override_locked(catalog_id: Option<&str>, category: Option<&str>) -> bool {
-    let has_catalog = catalog_id.is_some_and(|id| !id.trim().is_empty());
-    let is_local = category
-        .map(str::trim)
-        .is_some_and(|cat| cat.eq_ignore_ascii_case("local"));
-    has_catalog && !is_local
+    vibex_core::provider_tls_override_locked(catalog_id, category)
 }
 
 /// Safe human-readable model label stripping internal `group/<route_id>/` routing prefix.

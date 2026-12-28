@@ -648,10 +648,14 @@ fn provider_http_client(
     proxy: Option<reqwest::Proxy>,
 ) -> VibexResult<ProviderHttpClient> {
     let no_proxy = matches!(profile.proxy_policy, ModelProviderProxyPolicy::Disabled);
-    if !profile.metadata.tls_accept_invalid
-        && profile.metadata.connect_timeout_ms.is_none()
-        && proxy.is_none()
-    {
+    let allow_invalid_tls = profile.metadata.effective_tls_accept_invalid();
+    if profile.metadata.tls_accept_invalid && !allow_invalid_tls {
+        tracing::warn!(
+            target: "vibex.helper_ai",
+            "ignoring tls_accept_invalid on a catalogued non-local provider"
+        );
+    }
+    if !allow_invalid_tls && profile.metadata.connect_timeout_ms.is_none() && proxy.is_none() {
         return Ok(ProviderHttpClient::Pooled(default_provider_http_client(
             no_proxy,
         )?));
@@ -666,8 +670,10 @@ fn provider_http_client(
                 .unwrap_or(HELPER_PROVIDER_DEFAULT_CONNECT_TIMEOUT),
         )
         .redirect(helper_provider_redirect_policy())
-        .danger_accept_invalid_certs(profile.metadata.tls_accept_invalid)
         .user_agent("vibex-helper/1");
+    if allow_invalid_tls {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
     if no_proxy && proxy.is_none() {
         builder = builder.no_proxy();
     }

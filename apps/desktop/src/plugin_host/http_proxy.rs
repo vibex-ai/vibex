@@ -896,7 +896,7 @@ mod tests {
         );
         assert!(
             !send_err.contains("sk-secret-123456"),
-            "leaked raw secret: {send_err}"
+            "raw secret token must be redacted from proxy error message"
         );
         assert!(send_err.contains("[REDACTED]"));
 
@@ -910,7 +910,7 @@ mod tests {
         assert!(!read_err.contains("ya29-oauth-token-987654"));
         assert!(
             read_err.contains("tiny"),
-            "tokens shorter than 6 chars must not be scrubbed individually: {read_err}"
+            "tokens shorter than 6 chars must not be scrubbed individually"
         );
     }
 

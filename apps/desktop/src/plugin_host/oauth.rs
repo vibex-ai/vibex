@@ -203,6 +203,7 @@ fn shared_oauth_http_client() -> Result<&'static reqwest::Client, String> {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(OAUTH_HTTP_CONNECT_TIMEOUT)
                 .timeout(OAUTH_HTTP_TIMEOUT)
@@ -212,6 +213,44 @@ fn shared_oauth_http_client() -> Result<&'static reqwest::Client, String> {
         })
         .as_ref()
         .map_err(Clone::clone)
+}
+
+#[cfg(test)]
+fn test_loopback_oauth_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(OAUTH_HTTP_CONNECT_TIMEOUT)
+                .timeout(OAUTH_HTTP_TIMEOUT)
+                .user_agent("Vibex-Plugin-OAuth/0.2")
+                .build()
+                .map_err(|err| format!("auth/http_client_failed: {err}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn parse_oauth_token_endpoint(
+    raw: &str,
+    require_public_https: bool,
+) -> Result<reqwest::Url, String> {
+    if require_public_https && !is_valid_plugin_public_https_url(raw) {
+        return Err(
+            "validation/oauth_url_invalid: OAuth token endpoint must be a public https:// URL"
+                .to_owned(),
+        );
+    }
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|err| format!("validation/oauth_url_invalid: {err}"))?;
+    if require_public_https && parsed.scheme() != "https" {
+        return Err(
+            "validation/oauth_url_invalid: OAuth token endpoint must be a public https:// URL"
+                .to_owned(),
+        );
+    }
+    Ok(parsed)
 }
 
 type OAuthRefreshLockKey = (PathBuf, String);
@@ -269,15 +308,15 @@ pub fn oauth_token_needs_refresh(expires_at_ms: Option<i64>, now_ms: i64) -> boo
 pub async fn ensure_fresh_plugin_oauth_access_token(
     home_dir: &Path,
     plugin_id: &PluginId,
-    oauth: &PluginOAuthContribution,
+    contribution: &PluginOAuthContribution,
 ) -> Result<bool, String> {
-    ensure_fresh_plugin_oauth_access_token_inner(home_dir, plugin_id, oauth, true).await
+    ensure_fresh_plugin_oauth_access_token_inner(home_dir, plugin_id, contribution, true).await
 }
 
 async fn ensure_fresh_plugin_oauth_access_token_inner(
     home_dir: &Path,
     plugin_id: &PluginId,
-    oauth: &PluginOAuthContribution,
+    contribution: &PluginOAuthContribution,
     require_public_https: bool,
 ) -> Result<bool, String> {
     let service = PluginConfigService::new(home_dir, home_dir.join("vibex.db"));
@@ -310,7 +349,7 @@ async fn ensure_fresh_plugin_oauth_access_token_inner(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
     else {
-        if oauth.grant_flow == PluginOAuthGrantFlow::ClientCredentials {
+        if contribution.grant_flow == PluginOAuthGrantFlow::ClientCredentials {
             let pid = plugin_id.clone();
             let dir = home_dir.to_path_buf();
             tokio::task::spawn_blocking(move || {
@@ -328,30 +367,39 @@ async fn ensure_fresh_plugin_oauth_access_token_inner(
         );
     };
 
-    if require_public_https && !is_valid_plugin_public_https_url(&oauth.token_url) {
-        return Err(
-            "validation/oauth_url_invalid: OAuth token endpoint must be a public https:// URL"
-                .to_owned(),
-        );
-    }
+    let endpoint = parse_oauth_token_endpoint(&contribution.token_url, require_public_https)?;
 
-    let client_id = resolve_client_id(&service, plugin_id, oauth)?;
-    let client_secret = match oauth.client_secret_setting.as_deref() {
+    let client_id = resolve_client_id(&service, plugin_id, contribution)?;
+    let client_secret = match contribution.client_secret_setting.as_deref() {
         Some(key) if !key.trim().is_empty() => service
             .resolve_plugin_secret_plaintext(plugin_id, key.trim())
             .map_err(|e| format!("auth/secret_lookup_failed: {}", e.message))?,
         _ => None,
     };
 
-    let client = shared_oauth_http_client()?;
+    let client = if require_public_https {
+        shared_oauth_http_client()?
+    } else {
+        #[cfg(test)]
+        {
+            test_loopback_oauth_http_client()?
+        }
+        #[cfg(not(test))]
+        {
+            return Err(
+                "validation/oauth_url_invalid: OAuth token endpoint must be a public https:// URL"
+                    .to_owned(),
+            );
+        }
+    };
 
-    let use_basic = oauth
+    let use_basic = contribution
         .token_auth_method
         .as_deref()
         .is_some_and(|m| m.eq_ignore_ascii_case("basic"));
 
     let mut request = client
-        .post(&oauth.token_url)
+        .post(endpoint)
         .header(reqwest::header::ACCEPT, "application/json");
 
     if use_basic {
@@ -436,7 +484,7 @@ async fn ensure_fresh_plugin_oauth_access_token_inner(
         .filter(|list| !list.is_empty())
         .unwrap_or_else(|| {
             if status.scopes.is_empty() {
-                oauth.scopes.clone()
+                contribution.scopes.clone()
             } else {
                 status.scopes
             }
@@ -462,9 +510,9 @@ async fn ensure_fresh_plugin_oauth_access_token_inner(
 pub async fn run_plugin_oauth_connect(
     home_dir: &Path,
     plugin_id: &PluginId,
-    oauth: &PluginOAuthContribution,
+    contribution: &PluginOAuthContribution,
 ) -> Result<PluginOAuthStatus, String> {
-    if oauth.grant_flow == PluginOAuthGrantFlow::ClientCredentials {
+    if contribution.grant_flow == PluginOAuthGrantFlow::ClientCredentials {
         let dir = home_dir.to_path_buf();
         let pid = plugin_id.clone();
         return tokio::task::spawn_blocking(move || {
@@ -475,46 +523,45 @@ pub async fn run_plugin_oauth_connect(
         .map_err(|err| format!("auth/join_failed: {err}"))?
         .map_err(|err| format!("{}: {}", err.code, err.message));
     }
-    if oauth.grant_flow == PluginOAuthGrantFlow::DeviceCode {
+    if contribution.grant_flow == PluginOAuthGrantFlow::DeviceCode {
         return Err(
             "auth/device_code_requires_settings_ui: connect this plugin from Config Center -> Plugins -> Settings to display the one-time device verification code"
                 .to_owned(),
         );
     }
 
-    if !is_valid_plugin_public_https_url(&oauth.authorize_url)
-        || !is_valid_plugin_public_https_url(&oauth.token_url)
-    {
+    if !is_valid_plugin_public_https_url(&contribution.authorize_url) {
         return Err(
             "validation/oauth_url_invalid: OAuth endpoints must be public https:// URLs".to_owned(),
         );
     }
+    let endpoint = parse_oauth_token_endpoint(&contribution.token_url, true)?;
 
     let service = PluginConfigService::new(home_dir, home_dir.join("vibex.db"));
 
     // Resolve client_id (user setting > manifest defaultClientId).
-    let client_id = resolve_client_id(&service, plugin_id, oauth)?;
-    let client_secret = match oauth.client_secret_setting.as_deref() {
+    let client_id = resolve_client_id(&service, plugin_id, contribution)?;
+    let client_secret = match contribution.client_secret_setting.as_deref() {
         Some(key) if !key.trim().is_empty() => service
             .resolve_plugin_secret_plaintext(plugin_id, key.trim())
             .map_err(|e| format!("auth/secret_lookup_failed: {}", e.message))?,
         _ => None,
     };
 
-    let (listener_opt, redirect_uri, callback_path) = match oauth.redirect_mode {
+    let (listener_opt, redirect_uri, callback_path) = match contribution.redirect_mode {
         PluginOAuthRedirectMode::CustomScheme => (
             None,
             format!("vibex://oauth/callback/{}", plugin_id.slug()),
             "/oauth/callback".to_owned(),
         ),
         PluginOAuthRedirectMode::LoopbackEphemeral | PluginOAuthRedirectMode::LoopbackFixed => {
-            let (listener, uri, path) = bind_oauth_loopback_listener(oauth).await?;
+            let (listener, uri, path) = bind_oauth_loopback_listener(contribution).await?;
             (Some(listener), uri, path)
         }
     };
 
     let state = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let pkce_verifier = oauth
+    let pkce_verifier = contribution
         .pkce
         .then(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
     let pkce_challenge = pkce_verifier.as_deref().map(|verifier| {
@@ -522,7 +569,7 @@ pub async fn run_plugin_oauth_connect(
         URL_SAFE_NO_PAD.encode(digest)
     });
 
-    let mut auth_url = Url::parse(&oauth.authorize_url)
+    let mut auth_url = Url::parse(&contribution.authorize_url)
         .map_err(|err| format!("validation/oauth_url_invalid: {err}"))?;
     {
         let mut qp = auth_url.query_pairs_mut();
@@ -530,14 +577,14 @@ pub async fn run_plugin_oauth_connect(
         qp.append_pair("client_id", &client_id);
         qp.append_pair("redirect_uri", &redirect_uri);
         qp.append_pair("state", &state);
-        if !oauth.scopes.is_empty() {
-            qp.append_pair("scope", &oauth.scopes.join(" "));
+        if !contribution.scopes.is_empty() {
+            qp.append_pair("scope", &contribution.scopes.join(" "));
         }
         if let Some(challenge) = &pkce_challenge {
             qp.append_pair("code_challenge", challenge);
             qp.append_pair("code_challenge_method", "S256");
         }
-        for (k, v) in &oauth.extra_authorize_params {
+        for (k, v) in &contribution.extra_authorize_params {
             if !k.trim().is_empty() {
                 qp.append_pair(k.trim(), v.trim());
             }
@@ -549,8 +596,13 @@ pub async fn run_plugin_oauth_connect(
 
     let code = match listener_opt {
         Some(listener) => {
-            await_loopback_callback_on_path(listener, &state, &oauth.provider_name, &callback_path)
-                .await?
+            await_loopback_callback_on_path(
+                listener,
+                &state,
+                &contribution.provider_name,
+                &callback_path,
+            )
+            .await?
         }
         None => await_custom_scheme_callback(Some(home_dir), &state).await?,
     };
@@ -558,13 +610,13 @@ pub async fn run_plugin_oauth_connect(
     // Exchange authorization code for access/refresh tokens.
     let client = shared_oauth_http_client()?;
 
-    let use_basic = oauth
+    let use_basic = contribution
         .token_auth_method
         .as_deref()
         .is_some_and(|m| m.eq_ignore_ascii_case("basic"));
 
     let mut request = client
-        .post(&oauth.token_url)
+        .post(endpoint)
         .header(reqwest::header::ACCEPT, "application/json");
 
     if use_basic {
@@ -651,7 +703,7 @@ pub async fn run_plugin_oauth_connect(
                 .collect::<Vec<String>>()
         })
         .filter(|list| !list.is_empty())
-        .unwrap_or_else(|| oauth.scopes.clone());
+        .unwrap_or_else(|| contribution.scopes.clone());
 
     service
         .store_plugin_oauth_tokens(
@@ -1581,13 +1633,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn shared_oauth_http_client_reuses_single_pooled_instance() {
+    #[tokio::test]
+    async fn shared_oauth_http_client_reuses_single_pooled_https_only_instance() {
         let first = shared_oauth_http_client().expect("build pooled oauth client");
         let second = shared_oauth_http_client().expect("reuse pooled oauth client");
         assert!(
             std::ptr::eq(first, second),
             "OAuth token exchange and refresh flows must share one pooled OnceLock reqwest::Client"
+        );
+        let err = first
+            .post("http://127.0.0.1:9/oauth/token")
+            .send()
+            .await
+            .expect_err("production OAuth HTTP client must reject cleartext http:// URLs");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("https")
+                || err.is_builder()
+                || err.is_request(),
+            "unexpected error for cleartext http URL: {err}"
         );
     }
 

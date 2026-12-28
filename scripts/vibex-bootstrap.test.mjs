@@ -20,12 +20,14 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const SCRIPT_PATH = join(ROOT, "scripts", "vibex-bootstrap.sh");
+const SCRIPT_PATH = "./scripts/vibex-bootstrap.sh";
 
 function runSh(snippet, args = [], extraEnv = {}) {
-  return spawnSync("sh", ["-c", snippet, "vibex-bootstrap-test", ...args], {
+  return spawnSync("sh", ["-s", "--", ...args], {
     cwd: ROOT,
     encoding: "utf8",
+    input: snippet,
+    shell: false,
     env: {
       ...process.env,
       VIBEX_BOOTSTRAP_SOURCE_ONLY: "1",
@@ -43,10 +45,10 @@ function futureExpiryMs(offsetMs = 10 * 60 * 1000) {
 }
 
 test("vibex-bootstrap.sh passes POSIX sh syntax check and --help", () => {
-  const syntax = spawnSync("sh", ["-n", SCRIPT_PATH], { encoding: "utf8" });
+  const syntax = spawnSync("sh", ["-n", SCRIPT_PATH], { cwd: ROOT, encoding: "utf8" });
   assert.equal(syntax.status, 0, syntax.stderr);
 
-  const help = spawnSync("sh", [SCRIPT_PATH, "--help"], { encoding: "utf8" });
+  const help = spawnSync("sh", [SCRIPT_PATH, "--help"], { cwd: ROOT, encoding: "utf8" });
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /usage: sh vibex-bootstrap\.sh/u);
 });

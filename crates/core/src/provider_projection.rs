@@ -681,6 +681,31 @@ pub struct ModelProviderMetadata {
     pub preset_source_provider_id: Option<String>,
 }
 
+/// Domain invariant from `docs/specs/surfaces/provider-workbench.md`:
+/// `Allow self-signed TLS` MUST be disabled (locked off) for catalogued
+/// non-local providers (`catalog_id.is_some() && category != Some("local")`).
+pub fn provider_tls_override_locked(catalog_id: Option<&str>, category: Option<&str>) -> bool {
+    let has_catalog = catalog_id.is_some_and(|id| !id.trim().is_empty());
+    let is_local = category
+        .map(str::trim)
+        .is_some_and(|cat| cat.eq_ignore_ascii_case("local"));
+    has_catalog && !is_local
+}
+
+impl ModelProviderMetadata {
+    /// Returns `true` when this provider is a catalogued non-local provider
+    /// whose TLS certificate validation must remain locked on.
+    pub fn tls_override_locked(&self) -> bool {
+        provider_tls_override_locked(self.catalog_id.as_deref(), self.category.as_deref())
+    }
+
+    /// Effective TLS certificate bypass flag enforced at runtime: only custom
+    /// or local providers may disable certificate verification.
+    pub fn effective_tls_accept_invalid(&self) -> bool {
+        self.tls_accept_invalid && !self.tls_override_locked()
+    }
+}
+
 /// One local model id mapped to the upstream id the Provider serves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3548,6 +3573,43 @@ mod advanced_metadata_tests {
         assert!(!encoded.contains("quota"));
         let decoded: ModelProviderMetadata = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, metadata);
+    }
+
+    #[test]
+    fn effective_tls_accept_invalid_is_locked_off_for_catalogued_non_local_providers() {
+        let custom = ModelProviderMetadata {
+            tls_accept_invalid: true,
+            ..Default::default()
+        };
+        assert!(!custom.tls_override_locked());
+        assert!(custom.effective_tls_accept_invalid());
+
+        let local_catalog = ModelProviderMetadata {
+            catalog_id: Some("ollama".to_string()),
+            category: Some("local".to_string()),
+            tls_accept_invalid: true,
+            ..Default::default()
+        };
+        assert!(!local_catalog.tls_override_locked());
+        assert!(local_catalog.effective_tls_accept_invalid());
+
+        let cloud_catalog = ModelProviderMetadata {
+            catalog_id: Some("openai".to_string()),
+            category: Some("vendor".to_string()),
+            tls_accept_invalid: true,
+            ..Default::default()
+        };
+        assert!(cloud_catalog.tls_override_locked());
+        assert!(!cloud_catalog.effective_tls_accept_invalid());
+
+        let uncategorized_catalog = ModelProviderMetadata {
+            catalog_id: Some("openrouter".to_string()),
+            category: None,
+            tls_accept_invalid: true,
+            ..Default::default()
+        };
+        assert!(uncategorized_catalog.tls_override_locked());
+        assert!(!uncategorized_catalog.effective_tls_accept_invalid());
     }
 
     /// The typed extra body is the one object the editor, the save and the

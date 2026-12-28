@@ -837,16 +837,19 @@ mod tests {
         assert!(output.contains("native_session_id_hash"));
         assert!(output.contains("restore_outcome"));
         assert!(output.contains("invalid_code"));
-        for forbidden in [
+        for (idx, forbidden) in [
             full_fingerprint,
             native_session_id,
             "secret-token",
             "prompt payload",
             "provider failed",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
                 !output.contains(forbidden),
-                "tracing leaked {forbidden}: {output}"
+                "tracing output leaked forbidden sentinel #{idx}"
             );
         }
     }

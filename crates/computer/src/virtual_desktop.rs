@@ -1501,22 +1501,31 @@ mod tests {
         let live_link = root.path().join("live-link");
         symlink(&created, &live_link).unwrap();
         let err = linux_impl::prepare_private_state_dir(&live_link).unwrap_err();
-        assert!(err.contains("symlink"), "{err}");
+        assert!(
+            err.contains("symlink"),
+            "expected live symlink rejection error"
+        );
 
         let dangling_link = root.path().join("dangling-link");
         symlink(root.path().join("does-not-exist"), &dangling_link).unwrap();
         let err = linux_impl::prepare_private_state_dir(&dangling_link).unwrap_err();
-        assert!(err.contains("symlink"), "{err}");
+        assert!(
+            err.contains("symlink"),
+            "expected dangling symlink rejection error"
+        );
 
         let file_path = root.path().join("not-a-dir");
         std::fs::write(&file_path, b"x").unwrap();
         let err = linux_impl::prepare_private_state_dir(&file_path).unwrap_err();
-        assert!(err.contains("not a directory"), "{err}");
+        assert!(
+            err.contains("not a directory"),
+            "expected non-directory rejection error"
+        );
 
         // 4. Rejects a foreign-UID directory when running as non-root.
         if unsafe { libc::geteuid() } != 0 {
             let err = linux_impl::prepare_private_state_dir(Path::new("/")).unwrap_err();
-            assert!(err.contains("uid"), "{err}");
+            assert!(err.contains("uid"), "expected foreign-uid rejection error");
         }
     }
 

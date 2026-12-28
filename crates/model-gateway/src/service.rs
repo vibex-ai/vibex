@@ -2752,8 +2752,15 @@ impl ModelGatewayService {
             },
             None => (None, None),
         };
+        let allow_invalid_tls = metadata.effective_tls_accept_invalid();
+        if metadata.tls_accept_invalid && !allow_invalid_tls {
+            tracing::warn!(
+                target: "vibex.model_gateway",
+                "ignoring tls_accept_invalid on a catalogued non-local provider"
+            );
+        }
         if effective_proxy.is_none()
-            && !metadata.tls_accept_invalid
+            && !allow_invalid_tls
             && metadata.connect_timeout_ms.is_none()
             && metadata.request_timeout_ms.is_none()
         {
@@ -2761,7 +2768,7 @@ impl ModelGatewayService {
         }
         let key = CustomClientKey {
             proxy: effective_proxy,
-            tls_accept_invalid: metadata.tls_accept_invalid,
+            tls_accept_invalid: allow_invalid_tls,
             connect_timeout_ms: metadata.connect_timeout_ms,
             request_timeout_ms: metadata.request_timeout_ms,
         };
@@ -2788,8 +2795,10 @@ impl ModelGatewayService {
                     .unwrap_or(std::time::Duration::from_secs(600)),
             )
             .redirect(gateway_redirect_policy())
-            .danger_accept_invalid_certs(metadata.tls_accept_invalid)
             .user_agent("vibex-model-gateway/1");
+        if allow_invalid_tls {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
         if let Some(proxy) = parsed_proxy {
             builder = builder.proxy(proxy);
         }
@@ -6306,6 +6315,14 @@ mod inflight_tests {
         // Default metadata with empty/whitespace proxy uses self.client directly.
         let _ = service.client_for_key(None, &default_meta);
         let _ = service.client_for_key(Some("   "), &default_meta);
+        // Catalogued non-local providers must ignore tls_accept_invalid and stay on the default verified client.
+        let locked_catalog_meta = vibex_core::ModelProviderMetadata {
+            catalog_id: Some("openai".to_string()),
+            category: Some("vendor".to_string()),
+            tls_accept_invalid: true,
+            ..Default::default()
+        };
+        let _ = service.client_for_key(None, &locked_catalog_meta);
         {
             let cache = service.custom_clients.lock().unwrap();
             assert_eq!(cache.len(), 0);
