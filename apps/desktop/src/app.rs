@@ -33954,6 +33954,7 @@ impl VibexWorkbench {
                     .overlay(true)
                     .overlay_closable(true)
                     .keyboard(true)
+                    .on_ok(|_, _, _| false)
                     .on_close(move |_, _, cx| {
                         close_view.update(cx, |view, cx| {
                             view.dismiss(cx);
@@ -69989,6 +69990,7 @@ impl VibexWorkbench {
                 .border_color(popover_foreground.opacity(0.10))
                 .overlay(true)
                 .overlay_closable(true)
+                .on_ok(|_, _, _| false)
                 .content(move |content, _, _| {
                     // `min_h_0` + `overflow_hidden` are load-bearing: the dialog
                     // content column is a `flex_1` item without a minimum, so
@@ -70167,6 +70169,7 @@ impl VibexWorkbench {
                 // the dialog defaults would confirm on every propagated
                 // keystroke before the browser sees it.
                 .keyboard(false)
+                .on_ok(|_, _, _| false)
                 .overlay(true)
                 .overlay_closable(true)
                 .content(move |content, _, _| {
@@ -82672,6 +82675,7 @@ impl VibexWorkbench {
                 .text_color(popover_foreground)
                 .border_color(popover_foreground.opacity(0.10))
                 .keyboard(false)
+                .on_ok(|_, _, _| false)
                 .overlay(true)
                 .overlay_closable(true)
                 .content(move |content, _, _| {
@@ -85301,24 +85305,10 @@ impl VibexWorkbench {
             });
             let resp_for_submit = responder.clone();
             let resp_for_cancel = responder.clone();
-            let resp_for_enter = responder.clone();
-            let input_for_enter = secret_input.clone();
             let title = format!(
                 "{} · {destination_label}",
                 locale::text("SSH Authentication", "SSH 身份验证", "SSH 身分驗證")
             );
-            let enter_sub = window.subscribe(
-                &secret_input,
-                cx,
-                move |_: Entity<InputState>, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
-                        let value = input_for_enter.read(cx).value().to_string();
-                        resp_for_enter.reply(Some(value));
-                        window.close_dialog(cx);
-                    }
-                },
-            );
-            enter_sub.detach();
             window.open_dialog(cx, move |dialog, _, _| {
                 let resp_cancel = resp_for_cancel.clone();
                 let resp_submit = resp_for_submit.clone();
@@ -85338,24 +85328,26 @@ impl VibexWorkbench {
                                 DialogClose::new().child(
                                     Button::new("ssh-askpass-cancel")
                                         .outline()
-                                        .label(locale::text("Cancel", "取消", "取消"))
-                                        .on_click(move |_, _, _| {
-                                            resp_cancel.reply(None);
-                                        }),
+                                        .label(locale::text("Cancel", "取消", "取消")),
                                 ),
                             )
                             .child(
                                 DialogAction::new().child(
                                     Button::new("ssh-askpass-submit")
                                         .primary()
-                                        .label(locale::text("Continue", "继续", "繼續"))
-                                        .on_click(move |_, _, cx| {
-                                            let value = input_read.read(cx).value().to_string();
-                                            resp_submit.reply(Some(value));
-                                        }),
+                                        .label(locale::text("Continue", "继续", "繼續")),
                                 ),
                             ),
                     )
+                    .on_ok(move |_, _, cx| {
+                        let value = input_read.read(cx).value().to_string();
+                        resp_submit.reply(Some(value));
+                        true
+                    })
+                    .on_cancel(move |_, _, _| {
+                        resp_cancel.reply(None);
+                        true
+                    })
             });
         });
     }
@@ -88091,6 +88083,7 @@ impl VibexWorkbench {
                 .close_button(false)
                 .overlay(true)
                 .overlay_closable(true)
+                .on_ok(|_, _, _| false)
                 .on_close(move |_, _, cx| {
                     let _ = on_close.update(cx, |this, cx| {
                         this.finish_settings_close(cx);
@@ -150844,6 +150837,7 @@ impl VibexWorkbench {
                 .text_color(popover_foreground)
                 .border_color(popover_foreground.opacity(0.10))
                 .keyboard(false)
+                .on_ok(|_, _, _| false)
                 .overlay(true)
                 .overlay_closable(true)
                 .content(move |content, _, _| {

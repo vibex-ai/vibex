@@ -1299,6 +1299,13 @@ impl gpui::Render for ProjectPortDialog {
             .size_full()
             .min_h_0()
             .gap_3()
+            // Consume plain `input::Enter` so pressing Enter in the target
+            // path field does not bubble to Dialog's surface and close/pause.
+            .on_action(|action: &gpui_component::input::Enter, _, cx| {
+                if action.secondary || action.shift {
+                    cx.propagate();
+                }
+            })
             .child(
                 div()
                     .id("project-port-dialog-scroll")
@@ -1404,6 +1411,7 @@ impl VibexWorkbench {
             let content = view.clone();
             let closing = view.downgrade();
             dialog
+                .on_ok(|_, _, _| false)
                 .on_close(move |_, _, cx| {
                     // Closing mid-transfer pauses the import.
                     let _ = closing.update(cx, |dialog, _| dialog.control.pause());

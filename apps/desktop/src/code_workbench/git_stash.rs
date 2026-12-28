@@ -160,7 +160,6 @@ struct StashPushDialogBody {
     scope_selected_only: bool,
     include_untracked: bool,
     untracked_touched: bool,
-    _subscription: Subscription,
 }
 
 impl StashPushDialogBody {
@@ -186,12 +185,6 @@ impl StashPushDialogBody {
         } else {
             has_untracked_any
         };
-        let subscription = cx.subscribe_in(&message_input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit(window, cx);
-                window.close_dialog(cx);
-            }
-        });
         let focus_input = message_input.clone();
         window.defer(cx, move |window, cx| {
             focus_input.update(cx, |input, cx| input.focus(window, cx));
@@ -206,7 +199,6 @@ impl StashPushDialogBody {
             scope_selected_only,
             include_untracked,
             untracked_touched: false,
-            _subscription: subscription,
         }
     }
 
@@ -424,22 +416,11 @@ impl StashBranchDialogBody {
                 .placeholder(locale::text("New branch name", "新分支名称", "新分支名稱"))
                 .default_value(default_name)
         });
-        let subscription =
-            cx.subscribe_in(
-                &branch_input,
-                window,
-                |this, _, event, window, cx| match event {
-                    InputEvent::Change => {
-                        if this.error.take().is_some() {
-                            cx.notify();
-                        }
-                    }
-                    InputEvent::PressEnter { .. } if this.try_submit(window, cx) => {
-                        window.close_dialog(cx);
-                    }
-                    _ => {}
-                },
-            );
+        let subscription = cx.subscribe_in(&branch_input, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) && this.error.take().is_some() {
+                cx.notify();
+            }
+        });
         let focus_input = branch_input.clone();
         window.defer(cx, move |window, cx| {
             focus_input.update(cx, |input, cx| input.focus(window, cx));

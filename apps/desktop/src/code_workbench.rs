@@ -6121,6 +6121,7 @@ impl CodeWorkbench {
                 // the dialog defaults would confirm on every propagated
                 // keystroke before the browser sees it.
                 .keyboard(false)
+                .on_ok(|_, _, _| false)
                 .overlay(true)
                 .overlay_closable(true)
                 .content(move |content, _, _| {

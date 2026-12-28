@@ -3419,6 +3419,7 @@ pub(crate) fn open_remote_access_pairing(
             .overlay(true)
             .overlay_closable(true)
             .keyboard(true)
+            .on_ok(|_, _, _| false)
             .content(move |content, _, _| content.min_h_0().child(view_for_content.clone()))
             .on_close(move |_, _, cx| {
                 close_view.update(cx, |view, cx| view.dismiss(cx));

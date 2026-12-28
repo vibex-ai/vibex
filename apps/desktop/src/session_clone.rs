@@ -2739,6 +2739,7 @@ impl SessionCloneDialog {
                 .text_color(popover_foreground)
                 .border_color(popover_foreground.opacity(0.10))
                 .keyboard(false)
+                .on_ok(|_, _, _| false)
                 .overlay(true)
                 .overlay_closable(true)
                 .content(move |content, _, _| {
@@ -3798,6 +3799,13 @@ impl gpui::Render for SessionCloneDialog {
             .overflow_y_scroll()
             .track_scroll(&self.body_scroll)
             .scroll_gutter()
+            // Consume plain `input::Enter` so pressing Enter in the target
+            // directory field does not bubble to Dialog's surface and confirm.
+            .on_action(|action: &gpui_component::input::Enter, _, cx| {
+                if action.secondary || action.shift {
+                    cx.propagate();
+                }
+            })
             .child(v_flex().w_full().gap_3().pb_2().child(body_content))
             .pinned_scrollbar(&self.body_scroll, ScrollbarAxis::Vertical)
     }
@@ -4120,6 +4128,7 @@ impl VibexWorkbench {
                 .text_color(popover_foreground)
                 .border_color(popover_foreground.opacity(0.10))
                 .keyboard(!is_cloning)
+                .on_ok(|_, _, _| false)
                 .overlay(true)
                 .overlay_closable(!is_cloning)
                 .content(move |content, _, _| {

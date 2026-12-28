@@ -23,7 +23,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Enter as InputEnter, Escape as InputEscape, Input, InputEvent, InputState},
     scroll::ScrollbarAxis,
     tooltip::Tooltip,
     v_flex,
@@ -644,12 +644,13 @@ impl DirectoryPickerDialog {
         let locale = locale::resolve_locale(locale_mode, locale::system_locale());
         let placeholder = text(locale, selection).search_placeholder;
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        let search_events = cx.subscribe(&search_input, |_, _, event: &InputEvent, cx| {
-            // Only the filter reset is handled here. Enter and Escape are
-            // deliberately left alone: the single-line field re-emits them
-            // while propagating, and the dialog-level key handler below is
-            // the single authority for those keys.
+        let search_events = cx.subscribe(&search_input, |this, _, event: &InputEvent, cx| {
+            // Reset the highlight when the filter text changes. Enter and
+            // Escape are handled by the picker card's action/key handlers
+            // before Dialog's surface can turn propagated input::Enter into a
+            // bare Confirm.
             if matches!(event, InputEvent::Change) {
+                this.active = 0;
                 cx.notify();
             }
         });
@@ -872,6 +873,22 @@ impl DirectoryPickerDialog {
             return self.confirm(window, cx);
         }
         self.open_query_path(window, cx)
+    }
+
+    fn handle_enter(
+        &mut self,
+        secondary: bool,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if secondary {
+            if self.confirm(window, cx) {
+                window.close_dialog(cx);
+            }
+        } else if !shift && self.activate_focused_row(window, cx) {
+            window.close_dialog(cx);
+        }
     }
 
     fn go_up(&mut self, cx: &mut Context<Self>) {
@@ -1582,27 +1599,44 @@ impl gpui::Render for DirectoryPickerDialog {
             .size_full()
             .min_h_0()
             .id("directory-picker-card")
-            // The dialog's own Enter/Escape bindings are disabled; this
-            // handler is the single keyboard authority so a plain Enter in
-            // the search field cannot both descend and confirm.
+            // The dialog's own Enter/Escape bindings are disabled, and
+            // `gpui-component`'s dialog surface also turns propagated
+            // `input::Enter` into `Confirm` unconditionally. Consume both
+            // input actions here (plus raw keys when focus is outside the
+            // input) so a plain Enter descends instead of confirming.
+            .on_action(cx.listener(|this, action: &InputEnter, window, cx| {
+                this.handle_enter(action.secondary, action.shift, window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &InputEscape, window, cx| {
+                window.close_dialog(cx);
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
-                    "up" if !event.keystroke.modifiers.modified() => this.move_active(-1, cx),
-                    "down" if !event.keystroke.modifiers.modified() => this.move_active(1, cx),
-                    "d" if event.keystroke.modifiers.secondary(cx) => {
-                        this.toggle_active_favorite(cx)
+                    "up" if !event.keystroke.modifiers.modified() => {
+                        this.move_active(-1, cx);
+                        cx.stop_propagation();
                     }
-                    "enter" if event.keystroke.modifiers.secondary(cx) => {
-                        if this.confirm(window, cx) {
-                            window.close_dialog(cx);
-                        }
+                    "down" if !event.keystroke.modifiers.modified() => {
+                        this.move_active(1, cx);
+                        cx.stop_propagation();
+                    }
+                    "d" if event.keystroke.modifiers.secondary(cx) => {
+                        this.toggle_active_favorite(cx);
+                        cx.stop_propagation();
                     }
                     "enter" => {
-                        if this.activate_focused_row(window, cx) {
-                            window.close_dialog(cx);
-                        }
+                        this.handle_enter(
+                            event.keystroke.modifiers.secondary(cx),
+                            event.keystroke.modifiers.shift,
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
                     }
-                    "escape" => window.close_dialog(cx),
+                    "escape" => {
+                        window.close_dialog(cx);
+                        cx.stop_propagation();
+                    }
                     _ => {}
                 }
             }))
@@ -2299,5 +2333,217 @@ mod tests {
             resolve_local_initial_directory(Some(unrelated_missing), fallback_home.clone()),
             fallback_home
         );
+    }
+
+    struct EmptyDialogHost;
+
+    impl gpui::Render for EmptyDialogHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    struct PickerTestFixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        alpha: PathBuf,
+        beta: PathBuf,
+        dialog: Entity<DirectoryPickerDialog>,
+        picked: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    fn open_directory_picker_for_test(
+        cx: &mut gpui::TestAppContext,
+    ) -> (PickerTestFixture, &mut gpui::VisualTestContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().to_path_buf();
+        let alpha = root.join("alpha");
+        let beta = root.join("beta");
+        std::fs::create_dir(&alpha).expect("create alpha");
+        std::fs::create_dir(&beta).expect("create beta");
+
+        cx.update(gpui_component::init);
+        cx.update(gpui_tokio::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+
+        let picked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let picked_cb = picked.clone();
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<DirectoryPickerDialog>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let captured = slot.clone();
+        let root_for_open = root.clone();
+
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| EmptyDialogHost);
+            gpui_component::Root::new(host, window, cx)
+        });
+        cx.update(|window, cx| {
+            let dialog_view = cx.new(|cx| {
+                let on_pick: DirectoryPickHandler = Arc::new(move |path, _, _| {
+                    picked_cb.lock().expect("picked lock").push(path);
+                    true
+                });
+                let on_favorites_change: DirectoryFavoritesHandler = Arc::new(|_, _| {});
+                DirectoryPickerDialog::new(
+                    LocaleMode::En,
+                    Some(root_for_open.clone()),
+                    Vec::new(),
+                    DirectoryBrowseTarget::Local,
+                    on_pick,
+                    on_favorites_change,
+                    window,
+                    cx,
+                )
+            });
+            *captured.borrow_mut() = Some(dialog_view.clone());
+            let dialog_entity = dialog_view.downgrade();
+            window.open_dialog(cx, move |dialog, _, cx| {
+                let footer = dialog_entity
+                    .update(cx, |picker, cx| picker.render_footer(cx).into_any_element())
+                    .unwrap_or_else(|_| div().into_any_element());
+                let content_view = dialog_view.clone();
+                dialog
+                    .title("Choose project directory")
+                    .w(px(640.0))
+                    .h(px(520.0))
+                    .keyboard(false)
+                    .on_ok(|_, _, _| false)
+                    .overlay(true)
+                    .overlay_closable(true)
+                    .content(move |content, _, _| {
+                        content
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(content_view.clone())
+                    })
+                    .footer(footer)
+            });
+        });
+
+        let dialog = slot
+            .borrow()
+            .clone()
+            .expect("directory picker entity should be created");
+        let entries = list_entries(&root, false).expect("list fixture entries");
+        cx.update(|_, cx| {
+            dialog.update(cx, |picker, cx| {
+                picker.browse_task = None;
+                picker.drives_task = None;
+                picker.browse_root = Some(root.clone());
+                picker.selected = Some(root.clone());
+                picker.entries = entries;
+                picker.active = 0;
+                picker.phase = BrowsePhase::Ready;
+                cx.notify();
+            });
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        (
+            PickerTestFixture {
+                _dir: dir,
+                root,
+                alpha,
+                beta,
+                dialog,
+                picked,
+            },
+            cx,
+        )
+    }
+
+    #[gpui::test]
+    fn enter_descends_into_highlighted_folder_without_closing_dialog(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (fixture, cx) = open_directory_picker_for_test(cx);
+        cx.update(|window, cx| {
+            let focus = fixture.dialog.read(cx).search_input.focus_handle(cx);
+            assert!(focus.is_focused(window), "search input starts focused");
+        });
+
+        cx.simulate_keystrokes("down enter");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.update(|window, cx| {
+            assert!(
+                window.has_active_dialog(cx),
+                "plain Enter must descend instead of closing the picker dialog"
+            );
+            assert!(
+                fixture.picked.lock().expect("picked lock").is_empty(),
+                "plain Enter on a folder must not confirm a pick"
+            );
+            assert_eq!(
+                fixture.dialog.read(cx).retry_target.as_deref(),
+                Some(fixture.beta.as_path()),
+                "Enter must browse into the highlighted folder"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn secondary_enter_confirms_current_directory_and_closes_dialog(cx: &mut gpui::TestAppContext) {
+        let (fixture, cx) = open_directory_picker_for_test(cx);
+        let shortcut = cx.update(|_, cx| {
+            if cx.platform_info().is_mac() {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            }
+        });
+        cx.simulate_keystrokes(shortcut);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "secondary+Enter must close the picker dialog after confirming"
+            );
+            assert_eq!(
+                *fixture.picked.lock().expect("picked lock"),
+                vec![fixture.root.to_string_lossy().into_owned()],
+                "secondary+Enter must pick the currently browsed directory"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn filtering_resets_active_index_before_enter(cx: &mut gpui::TestAppContext) {
+        let (fixture, cx) = open_directory_picker_for_test(cx);
+
+        cx.simulate_keystrokes("down");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|_, cx| {
+            assert_eq!(fixture.dialog.read(cx).active, 1);
+        });
+
+        cx.simulate_input("alpha");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|_, cx| {
+            assert_eq!(
+                fixture.dialog.read(cx).active,
+                0,
+                "changing the filter must reset the highlighted row index"
+            );
+        });
+
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| {
+            assert!(
+                window.has_active_dialog(cx),
+                "Enter after filtering must descend into the matched folder"
+            );
+            assert!(
+                fixture.picked.lock().expect("picked lock").is_empty(),
+                "Enter after filtering must not confirm a pick"
+            );
+            assert_eq!(
+                fixture.dialog.read(cx).retry_target.as_deref(),
+                Some(fixture.alpha.as_path()),
+                "Enter after filtering must browse into alpha"
+            );
+        });
     }
 }

@@ -1655,6 +1655,13 @@ impl Render for LocalHistoryImportDialog {
             .h_full()
             .min_h_0()
             .gap_2()
+            // Consume plain `input::Enter` so pressing Enter in the search
+            // field does not bubble to Dialog's surface and confirm.
+            .on_action(|action: &gpui_component::input::Enter, _, cx| {
+                if action.secondary || action.shift {
+                    cx.propagate();
+                }
+            })
             .when_some(self.focus_workspace.clone(), |view, workspace| {
                 // Opened from a project's context menu: show which workspace
                 // the scan is scoped to, otherwise the filtered list looks

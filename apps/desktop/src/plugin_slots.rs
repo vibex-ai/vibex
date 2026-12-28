@@ -3687,12 +3687,10 @@ impl VibexWorkbench {
                         Button::new("plugin-confirm-ok")
                             .danger()
                             .label(confirm_text.clone())
-                            .on_click(move |_, _, _| gate_confirm.send(true))
                     } else {
                         Button::new("plugin-confirm-ok")
                             .primary()
                             .label(confirm_text.clone())
-                            .on_click(move |_, _, _| gate_confirm.send(true))
                     };
                     dialog
                         .title(dialog_title.clone())
@@ -3703,12 +3701,19 @@ impl VibexWorkbench {
                                     DialogClose::new().child(
                                         Button::new("plugin-confirm-cancel")
                                             .outline()
-                                            .label(cancel_text.clone())
-                                            .on_click(move |_, _, _| gate_cancel.send(false)),
+                                            .label(cancel_text.clone()),
                                     ),
                                 )
                                 .child(DialogAction::new().child(confirm_btn)),
                         )
+                        .on_ok(move |_, _, _| {
+                            gate_confirm.send(true);
+                            true
+                        })
+                        .on_cancel(move |_, _, _| {
+                            gate_cancel.send(false);
+                            true
+                        })
                 });
             }
             PluginUiHostAction::RequestSetSecret {
@@ -3797,83 +3802,70 @@ impl VibexWorkbench {
                                     DialogClose::new().child(
                                         Button::new("plugin-secret-cancel")
                                             .outline()
-                                            .label(locale::text("Cancel", "取消", "取消"))
-                                            .on_click(move |_, _, _| gate_cancel.send(Ok(false))),
+                                            .label(locale::text("Cancel", "取消", "取消")),
                                     ),
                                 )
                                 .child(
                                     DialogAction::new().child(
-                                        Button::new("plugin-secret-save")
-                                            .primary()
-                                            .label(locale::text(
-                                                "Save secret",
-                                                "保存密钥",
-                                                "儲存金鑰",
-                                            ))
-                                            .on_click(move |_, _, cx| {
-                                                let value =
-                                                    input_for_save.read(cx).value().to_string();
-                                                if value.trim().is_empty() {
-                                                    gate_save.send(Ok(false));
-                                                    return;
-                                                }
-                                                let gate_task = gate_save.clone();
-                                                let backend = backend.clone();
-                                                let plugin_id = plugin_id.clone();
-                                                let setting_key = setting_key.clone();
-                                                let wb_weak = wb_weak.clone();
-                                                let handle = tokio_handle.clone();
-                                                cx.spawn(async move |cx| {
-                                                    let res = handle
-                                                        .spawn(async move {
-                                                            backend
-                                                                .plugin()
-                                                                .set_plugin_secret(
-                                                                    MutationRequest::new(
-                                                                        PluginSecretSetRequest {
-                                                                            plugin_id: plugin_id
-                                                                                .clone(),
-                                                                            setting_key,
-                                                                            plaintext_value: Some(
-                                                                                value,
-                                                                            ),
-                                                                        },
-                                                                    ),
-                                                                )
-                                                                .await
-                                                                .map(|_| plugin_id)
-                                                        })
-                                                        .await;
-                                                    match res {
-                                                        Ok(Ok(pid)) => {
-                                                            gate_task.send(Ok(true));
-                                                            let _ =
-                                                                wb_weak.update(cx, |this, cx| {
-                                                                    this.plugin_slots
-                                                                    .notify_plugin_settings_changed(
-                                                                        pid.as_str(),
-                                                                        cx,
-                                                                    );
-                                                                });
-                                                        }
-                                                        Ok(Err(err)) => {
-                                                            gate_task.send(Err(format!(
-                                                                "{}: {}",
-                                                                err.code, err.message
-                                                            )));
-                                                        }
-                                                        Err(err) => {
-                                                            gate_task.send(Err(format!(
-                                                                "storage/secret_task_failed: {err}"
-                                                            )));
-                                                        }
-                                                    }
-                                                })
-                                                .detach();
-                                            }),
+                                        Button::new("plugin-secret-save").primary().label(
+                                            locale::text("Save secret", "保存密钥", "儲存金鑰"),
+                                        ),
                                     ),
                                 ),
                         )
+                        .on_ok(move |_, _, cx| {
+                            let value = input_for_save.read(cx).value().to_string();
+                            if value.trim().is_empty() {
+                                return false;
+                            }
+                            let gate_task = gate_save.clone();
+                            let backend = backend.clone();
+                            let plugin_id = plugin_id.clone();
+                            let setting_key = setting_key.clone();
+                            let wb_weak = wb_weak.clone();
+                            let handle = tokio_handle.clone();
+                            cx.spawn(async move |cx| {
+                                let res = handle
+                                    .spawn(async move {
+                                        backend
+                                            .plugin()
+                                            .set_plugin_secret(MutationRequest::new(
+                                                PluginSecretSetRequest {
+                                                    plugin_id: plugin_id.clone(),
+                                                    setting_key,
+                                                    plaintext_value: Some(value),
+                                                },
+                                            ))
+                                            .await
+                                            .map(|_| plugin_id)
+                                    })
+                                    .await;
+                                match res {
+                                    Ok(Ok(pid)) => {
+                                        gate_task.send(Ok(true));
+                                        let _ = wb_weak.update(cx, |this, cx| {
+                                            this.plugin_slots
+                                                .notify_plugin_settings_changed(pid.as_str(), cx);
+                                        });
+                                    }
+                                    Ok(Err(err)) => {
+                                        gate_task
+                                            .send(Err(format!("{}: {}", err.code, err.message)));
+                                    }
+                                    Err(err) => {
+                                        gate_task.send(Err(format!(
+                                            "storage/secret_task_failed: {err}"
+                                        )));
+                                    }
+                                }
+                            })
+                            .detach();
+                            true
+                        })
+                        .on_cancel(move |_, _, _| {
+                            gate_cancel.send(Ok(false));
+                            true
+                        })
                 });
             }
             PluginUiHostAction::SetStatusBadge { plugin_id, text } => {
@@ -4032,40 +4024,34 @@ impl VibexWorkbench {
                                     DialogClose::new().child(
                                         Button::new("plugin-url-cancel")
                                             .outline()
-                                            .label(locale::text("Cancel", "取消", "取消"))
-                                            .on_click(move |_, _, _| {
-                                                if let Some(req) = req_cancel
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner())
-                                                    .take()
-                                                {
-                                                    req.handled();
-                                                }
-                                            }),
+                                            .label(locale::text("Cancel", "取消", "取消")),
                                     ),
                                 )
-                                .child(
-                                    DialogAction::new().child(
-                                        Button::new("plugin-url-open")
-                                            .primary()
-                                            .label(locale::text(
-                                                "Open link",
-                                                "打开链接",
-                                                "開啟連結",
-                                            ))
-                                            .on_click(move |_, _, _| {
-                                                if let Some(req) = req_open
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner())
-                                                    .take()
-                                                {
-                                                    req.handled();
-                                                }
-                                                let _ = open_external_url(&url_for_open);
-                                            }),
-                                    ),
-                                ),
+                                .child(DialogAction::new().child(
+                                    Button::new("plugin-url-open").primary().label(locale::text(
+                                        "Open link",
+                                        "打开链接",
+                                        "開啟連結",
+                                    )),
+                                )),
                         )
+                        .on_ok(move |_, _, _| {
+                            if let Some(req) =
+                                req_open.lock().unwrap_or_else(|e| e.into_inner()).take()
+                            {
+                                req.handled();
+                            }
+                            let _ = open_external_url(&url_for_open);
+                            true
+                        })
+                        .on_cancel(move |_, _, _| {
+                            if let Some(req) =
+                                req_cancel.lock().unwrap_or_else(|e| e.into_inner()).take()
+                            {
+                                req.handled();
+                            }
+                            true
+                        })
                 });
             }
             PluginUiHostAction::AgentSendMessage {

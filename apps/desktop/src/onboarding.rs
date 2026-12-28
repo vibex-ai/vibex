@@ -5900,12 +5900,11 @@ impl OnboardingProxyDialog {
         }
     }
 
-    fn apply_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply(&mut self, cx: &mut Context<Self>) -> bool {
         let mode = self.mode;
         let url = self.url_input.read(cx).value().to_string();
         let bypass = self.bypass_input.read(cx).value().to_string();
-        let applied = self
-            .workbench
+        self.workbench
             .update(cx, |workbench, cx| {
                 workbench.onboarding_apply_network_proxy(
                     NetworkProxyUiState {
@@ -5916,8 +5915,11 @@ impl OnboardingProxyDialog {
                     cx,
                 )
             })
-            .unwrap_or(false);
-        if applied {
+            .unwrap_or(false)
+    }
+
+    fn apply_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.apply(cx) {
             window.close_dialog(cx);
         }
     }
@@ -6066,6 +6068,7 @@ pub(crate) fn open_onboarding_proxy_dialog(
         let footer = dialog_entity
             .update(cx, |view, cx| view.render_footer(cx))
             .unwrap_or_else(|_| div().into_any_element());
+        let dialog_for_ok = dialog_entity.clone();
         let content_view = dialog_view.clone();
 
         dialog
@@ -6081,6 +6084,11 @@ pub(crate) fn open_onboarding_proxy_dialog(
             .overlay_closable(true)
             .content(move |content, _, _| content.pt(px(4.0)).child(content_view.clone()))
             .footer(footer)
+            .on_ok(move |_, _, cx| {
+                dialog_for_ok
+                    .update(cx, |view, cx| view.apply(cx))
+                    .unwrap_or(false)
+            })
     });
 }
 
