@@ -1381,7 +1381,8 @@ pub(in crate::app) const COMMAND_PALETTE_DIALOG_MAX_HEIGHT: f32 = 620.0;
 pub(in crate::app) const COMMAND_PALETTE_DIALOG_VIEWPORT_WIDTH_RATIO: f32 = 0.88;
 pub(in crate::app) const COMMAND_PALETTE_DIALOG_VIEWPORT_HEIGHT_RATIO: f32 = 0.74;
 pub(in crate::app) const COMMAND_PALETTE_DIALOG_RADIUS: f32 = 14.0;
-pub(in crate::app) const SESSION_SEARCH_EXCERPT_MAX_CHARS: usize = 180;
+#[cfg(test)]
+pub(in crate::app) use vibex_desktop_model::SESSION_SEARCH_EXCERPT_MAX_CHARS;
 /// A keystroke waits this long before the result scan starts, so typing a word
 /// schedules one scan instead of one per character.
 pub(in crate::app) const SESSION_SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);

@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use vibex_core::{
     AgentSession, AgentSessionState, GitManagedWorktreeRecord, GitManagedWorktreeStatus,
-    GitProjectEligibility, GitWorktreeCreateRequest, GitWorktreeLifecycleSnapshot,
-    GitWorktreeOperationRecord, GitWorktreeOperationStatus, GitWorktreeReadinessRecord,
-    GitWorktreeReadinessState, ProjectId, ProjectRecord, WorkspaceId, WorkspaceMode,
-    WorkspaceRecord, managed_worktree_name_slug,
+    GitProjectEligibility, GitWorktreeConflictKind, GitWorktreeCreateRequest,
+    GitWorktreeLifecycleSnapshot, GitWorktreeOperationRecord, GitWorktreeOperationStatus,
+    GitWorktreeReadinessRecord, GitWorktreeReadinessState, ProjectId, ProjectRecord, WorkspaceId,
+    WorkspaceMode, WorkspaceRecord, managed_worktree_name_slug,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1129,6 +1129,84 @@ fn session_matches_query(session: &AgentSession, query: &str) -> bool {
 
 pub fn custom_worktree_path_is_absolute(path: &str) -> bool {
     Path::new(path).is_absolute()
+}
+
+pub fn worktree_assistance_prompt(operation: &GitWorktreeOperationRecord) -> String {
+    const CONFLICT_LIMIT: usize = 256;
+    const PROMPT_CHAR_LIMIT: usize = 64 * 1024;
+    let source_branch = operation.branch.as_deref().unwrap_or("source");
+    let target_branch = operation
+        .detail
+        .target_branch
+        .as_deref()
+        .unwrap_or("target");
+    let source_head = operation
+        .detail
+        .expected_source_head
+        .as_deref()
+        .unwrap_or("unknown");
+    let target_head = operation
+        .detail
+        .expected_target_head
+        .as_deref()
+        .unwrap_or("unknown");
+    let mut lines = vec![
+        "Help resolve the active Vibex-managed Git integration in this Workspace.".to_string(),
+        format!("Operation: {}", operation.operation_id.as_str()),
+        format!("Source: {source_branch} at {source_head}"),
+        format!("Target: {target_branch} at {target_head}"),
+        format!(
+            "Strategy: {}",
+            match operation.detail.merge_strategy {
+                Some(vibex_core::GitWorktreeMergeStrategy::NoFfMerge) => "no-ff merge",
+                Some(vibex_core::GitWorktreeMergeStrategy::RebaseAndMerge) => {
+                    "rebase and fast-forward"
+                }
+                Some(vibex_core::GitWorktreeMergeStrategy::Unknown) | None => "unknown",
+            }
+        ),
+        String::new(),
+        "Conflict files:".to_string(),
+    ];
+    lines.extend(
+        operation
+            .detail
+            .conflicts
+            .iter()
+            .take(CONFLICT_LIMIT)
+            .map(|conflict| {
+                format!(
+                    "- {} [{}{}]",
+                    conflict.path,
+                    worktree_assistance_conflict_kind(conflict.kind),
+                    if conflict.binary { ", binary" } else { "" }
+                )
+            }),
+    );
+    if operation.detail.conflicts.len() > CONFLICT_LIMIT {
+        lines.push(format!(
+            "- ... {} additional conflict(s) omitted from this bounded context",
+            operation.detail.conflicts.len() - CONFLICT_LIMIT
+        ));
+    }
+    lines.extend([
+        String::new(),
+        "Inspect the index and working tree, edit the resolution, and explain what you changed. You may use normal file and terminal tools in this Workspace.".to_string(),
+        "Do not run git merge --continue, git merge --abort, commit the merge, reset, checkout another branch, archive, or discard the Worktree. The user owns staging review and final continue/abort through Vibex.".to_string(),
+    ]);
+    lines.join("\n").chars().take(PROMPT_CHAR_LIMIT).collect()
+}
+
+pub fn worktree_assistance_conflict_kind(kind: GitWorktreeConflictKind) -> &'static str {
+    match kind {
+        GitWorktreeConflictKind::BothModified => "both_modified",
+        GitWorktreeConflictKind::BothAdded => "both_added",
+        GitWorktreeConflictKind::DeletedBySource => "deleted_by_source",
+        GitWorktreeConflictKind::DeletedByTarget => "deleted_by_target",
+        GitWorktreeConflictKind::Binary => "binary",
+        GitWorktreeConflictKind::Other => "other",
+        GitWorktreeConflictKind::Unknown => "unknown",
+    }
 }
 
 #[cfg(test)]

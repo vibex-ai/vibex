@@ -6335,7 +6335,7 @@ fn the_new_session_page_offers_the_projects_folders() {
     // The menu offers the project root as a real answer, so a draft can be
     // filed at the root without clearing a selection.
     assert!(page.contains("Button::new(\"new-session-folder-root\")"));
-    assert!(page.contains("let folder_control = folder_has_choices.then(|| {"));
+    assert!(page.contains("folder_has_choices.then(|| {"));
     // The control sits on the left, beside the project and location
     // triggers, rather than trailing the row.
     let control_row = page

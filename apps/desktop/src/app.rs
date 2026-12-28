@@ -188,14 +188,14 @@ use vibex_core::{
     ElicitationRequest, ElicitationResolutionAction, FetchTimelineRequest, FileEntryKind,
     FileOperationKind, FileOperationPatchFormat, ForkAgentSessionRequest,
     GetMessageSubmissionRequest, GitProjectEligibilityState, GitProjectIneligibleReason,
-    GitStatusSummary, GitWorktreeAssistanceSessionRequest, GitWorktreeConflictKind,
-    GitWorktreeDiscardRequest, GitWorktreeOperationRecord, GitWorktreeOperationStatus, GoalAction,
-    GoalPhase, GroupPresentationCommand, GroupPresentationReply, MessageAttachment,
-    MessageSubmissionState, MessageSubmissionStatus, OpenWorkspaceRequest, PermissionResolution,
-    PermissionResponseKind, PlanStepStatus, PresentationActivationPolicy, PresentationState,
-    ProjectId, ProjectRecord, PromptId, PromptUsageRecordRequest, ProviderProfileSummary,
-    RcImportPayload, RenameAgentSessionRequest, RenameProjectRequest, ReplaceUserMessagePayload,
-    RequestId, ResolvePermissionRequest, RuntimeAuthSource, RuntimeAuthSourceAvailability,
+    GitStatusSummary, GitWorktreeAssistanceSessionRequest, GitWorktreeDiscardRequest,
+    GitWorktreeOperationRecord, GitWorktreeOperationStatus, GoalAction, GoalPhase,
+    GroupPresentationCommand, GroupPresentationReply, MessageAttachment, MessageSubmissionState,
+    MessageSubmissionStatus, OpenWorkspaceRequest, PermissionResolution, PermissionResponseKind,
+    PlanStepStatus, PresentationActivationPolicy, PresentationState, ProjectId, ProjectRecord,
+    PromptId, PromptUsageRecordRequest, ProviderProfileSummary, RcImportPayload,
+    RenameAgentSessionRequest, RenameProjectRequest, ReplaceUserMessagePayload, RequestId,
+    ResolvePermissionRequest, RuntimeAuthSource, RuntimeAuthSourceAvailability,
     RuntimeAuthSourceKind, RuntimeAuthSourceSummary, RuntimeClientId, RuntimeLeaseRole,
     RuntimeModelSelection, RuntimeSelectionInteraction, SendAgentMessageRequest,
     SessionRuntimeFeature, SessionRuntimeFeatureKind, SessionRuntimeOption,
@@ -423,6 +423,8 @@ pub use foundation_settings::{
     bind_foundation_keys, claim_workbench_launch, open_workbench_window,
 };
 
+#[cfg(test)]
+use vibex_core::GitWorktreeConflictKind;
 #[cfg(test)]
 mod source_test_support;
 #[cfg(test)]
