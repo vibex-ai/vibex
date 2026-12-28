@@ -197,5 +197,79 @@ incremental = true
 opt-level = 2
 
 [profile.release]
+opt-level = "s"
 lto = "thin"
 strip = "symbols"
+
+# Keep frame-critical, text-shaping, terminal, JS-engine, crypto, and SQLite
+# hot paths at `opt-level = 3` while letting large UI state machines,
+# control-plane crates, `naga`, and the 35 `tree-sitter-*` grammar tables
+# optimize for size.
+[profile.release.package]
+# 1. Frame rendering, scene batching, layout, and vector geometry
+gpui-fast = { opt-level = 3 }
+gpui-fast-wgpu = { opt-level = 3 }
+gpui-fast-scheduler = { opt-level = 3 }
+gpui_sum_tree = { opt-level = 3 }
+taffy = { opt-level = 3 }
+lyon_geom = { opt-level = 3 }
+lyon_path = { opt-level = 3 }
+pathfinder_simd = { opt-level = 3 }
+nsh-gpu = { opt-level = 3 }
+
+# 2. Text shaping, glyph rasterization, SVG, and image/compression codecs
+cosmic-text = { opt-level = 3 }
+harfrust = { opt-level = 3 }
+skrifa = { opt-level = 3 }
+read-fonts = { opt-level = 3 }
+swash = { opt-level = 3 }
+tiny-skia = { opt-level = 3 }
+tiny-skia-path = { opt-level = 3 }
+resvg = { opt-level = 3 }
+usvg = { opt-level = 3 }
+image = { opt-level = 3 }
+png = { opt-level = 3 }
+zune-jpeg = { opt-level = 3 }
+zune-inflate = { opt-level = 3 }
+image-webp = { opt-level = 3 }
+moxcms = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+flate2 = { opt-level = 3 }
+zlib-rs = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+simd-adler32 = { opt-level = 3 }
+
+# 3. Terminal VT parsing, editor rope/diff, syntax runtime, and search
+alacritty_terminal = { opt-level = 3 }
+vte = { opt-level = 3 }
+tree-sitter = { opt-level = 3 }
+ropey = { opt-level = 3 }
+imara-diff = { opt-level = 3 }
+similar = { opt-level = 3 }
+memchr = { opt-level = 3 }
+aho-corasick = { opt-level = 3 }
+regex-automata = { opt-level = 3 }
+simdutf8 = { opt-level = 3 }
+pulldown-cmark = { opt-level = 3 }
+
+# 4. Plugin JS VM and signal/filter kernels
+quickjs-jit-sys = { opt-level = 3 }
+quickjs-jit-core = { opt-level = 3 }
+quickjs-jit = { opt-level = 3 }
+filtra_kernels = { opt-level = 3 }
+
+# 5. TLS, Relay E2EE crypto, and snapshot compression
+aws-lc-sys = { opt-level = 3 }
+aws-lc-rs = { opt-level = 3 }
+chacha20 = { opt-level = 3 }
+poly1305 = { opt-level = 3 }
+chacha20poly1305 = { opt-level = 3 }
+curve25519-dalek = { opt-level = 3 }
+ed25519-dalek = { opt-level = 3 }
+x25519-dalek = { opt-level = 3 }
+aes = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+zstd-sys = { opt-level = 3 }
+
+# 6. Embedded SQLite C engine
+libsqlite3-sys = { opt-level = 3 }
