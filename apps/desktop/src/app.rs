@@ -88281,6 +88281,8 @@ impl VibexWorkbench {
         let release = state.release().cloned();
         let auto_update = self.ui_state.desktop_behavior.auto_update;
         let muted_foreground = cx.theme().muted_foreground;
+        // Match the blue title-bar indicator across the Vibex upgrade section.
+        let info_color = cx.theme().info;
 
         let (description, control): (SharedString, AnyElement) = match &state {
             UpdateState::Idle | UpdateState::Checking => (
@@ -88299,6 +88301,7 @@ impl VibexWorkbench {
                             .into(),
                         Progress::new("update-panel-progress")
                             .small()
+                            .color(info_color)
                             .loading(true)
                             .into_any_element(),
                     )
@@ -88312,7 +88315,7 @@ impl VibexWorkbench {
                         .into(),
                         Button::new("update-panel-download")
                             .small()
-                            .primary()
+                            .info()
                             .icon(IconName::ArrowDown)
                             .label(locale::text("Update", "更新", "更新"))
                             .on_click(
@@ -88338,6 +88341,7 @@ impl VibexWorkbench {
                     .child(
                         Progress::new("update-panel-progress")
                             .small()
+                            .color(info_color)
                             .value(percent as f32),
                     )
                     .child(div().text_xs().text_color(muted_foreground).child(format!(
@@ -88364,6 +88368,7 @@ impl VibexWorkbench {
                 .into(),
                 Progress::new("update-panel-progress")
                     .small()
+                    .color(info_color)
                     .loading(true)
                     .into_any_element(),
             ),
@@ -88376,7 +88381,7 @@ impl VibexWorkbench {
                 .into(),
                 Button::new("update-panel-install")
                     .small()
-                    .primary()
+                    .info()
                     .label(locale::text(
                         "Install and restart",
                         "安装并重启",
@@ -88412,7 +88417,7 @@ impl VibexWorkbench {
                 .into(),
                 Button::new("update-panel-restart")
                     .small()
-                    .primary()
+                    .info()
                     .label(locale::text("Restart now", "立即重启", "立即重新啟動"))
                     .on_click(cx.listener(|this, _, _, cx| this.restart_after_update(cx)))
                     .into_any_element(),
@@ -88483,10 +88488,21 @@ impl VibexWorkbench {
                     .min_w_0()
                     .gap_1()
                     .child(
-                        div()
-                            .text_sm()
-                            .font_medium()
-                            .child(format!("Vibex {}", release.version)),
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::ArrowDown)
+                                    .size(px(14.0))
+                                    .text_color(info_color),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(info_color)
+                                    .child(format!("Vibex {}", release.version)),
+                            ),
                     )
                     .child(
                         div()
