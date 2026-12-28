@@ -6,7 +6,7 @@ use nsh_core::prelude::*;
 
 use crate::{
     icons,
-    theme::{NshTheme, mix_hsla, with_alpha},
+    theme::{NshTheme, with_alpha},
 };
 
 /// Compact borderless semantic status badge (no status dot).
@@ -144,27 +144,34 @@ pub fn agent_capsule(
     on_set_default: Option<Box<dyn Fn() + 'static>>,
 ) -> AnyElement {
     let base_bg = if enabled {
-        mix_hsla(
-            theme.surface_card,
-            theme.primary,
-            if theme.dark { 0.22 } else { 0.13 },
-        )
+        theme.capsule_active_bg()
     } else {
-        theme.segmented_track(true)
+        theme.capsule_inactive_bg()
     };
     let hover_bg = if enabled {
-        mix_hsla(
-            theme.surface_card,
-            theme.primary,
-            if theme.dark { 0.30 } else { 0.19 },
-        )
+        theme.capsule_active_hover_bg()
     } else {
-        mix_hsla(base_bg, theme.fg, if theme.dark { 0.08 } else { 0.05 })
+        theme.capsule_inactive_hover_bg()
     };
-    let fg = if enabled { theme.fg } else { theme.fg_muted };
-    let logo = icons::agent_brand_logo(agent_identity, false, 14.0, fg, fg);
+    let border = if enabled {
+        theme.capsule_active_border()
+    } else {
+        theme.control_border
+    };
+    let fg = if enabled {
+        theme.capsule_active_fg()
+    } else {
+        theme.fg_muted
+    };
+    let logo = view()
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .opacity(if enabled { 1.0 } else { 0.55 })
+        .child(icons::agent_brand_logo(agent_identity, false, 14.0, fg, fg));
 
-    let toggle_btn = button()
+    let mut toggle_btn = button()
         .disabled(disabled)
         .on_press(on_toggle)
         .flex_row()
@@ -176,34 +183,50 @@ pub fn agent_capsule(
         .bg(rgba(0x00000000))
         .transition_colors()
         .duration(110.0)
-        .ease_out()
-        .hover(move |s| s.bg(hover_bg))
-        .child(logo)
-        .child(
-            text(label.into())
-                .text_size(px(11.5))
-                .font_weight(if enabled {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(fg)
-                .truncate(),
+        .ease_out();
+    if !disabled {
+        toggle_btn = toggle_btn.hover(move |s| s.bg(hover_bg));
+    }
+    toggle_btn = toggle_btn.child(logo).child(
+        text(label.into())
+            .text_size(px(11.5))
+            .font_weight(if enabled {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(fg)
+            .truncate(),
+    );
+    if enabled && is_default.is_none() {
+        toggle_btn = toggle_btn.child(
+            svg(icons::check())
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(fg),
         );
+    }
 
     let mut capsule = view()
         .flex_row()
         .items_center()
         .flex_shrink_0()
         .rounded(px(8.0))
-        .p(px(1.0))
         .bg(base_bg)
-        .opacity(if disabled { 0.48 } else { 1.0 })
+        .border_1()
+        .border_color(border)
+        .opacity(if disabled {
+            if enabled { 0.65 } else { 0.48 }
+        } else {
+            1.0
+        })
         .child(toggle_btn);
 
     if let (Some(starred), Some(on_star)) = (is_default, on_set_default) {
         let star_color = if starred {
             theme.warning
+        } else if enabled {
+            with_alpha(fg, 0.72)
         } else {
             theme.fg_muted
         };
@@ -212,23 +235,29 @@ pub fn agent_capsule(
         } else {
             icons::star()
         };
-        let star_hover = theme.surface_hover;
-        capsule = capsule.child(
-            button()
-                .disabled(disabled)
-                .on_press(on_star)
-                .size(px(24.0))
-                .rounded(px(6.0))
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .transition_colors()
-                .duration(110.0)
-                .ease_out()
-                .hover(move |s| s.bg(star_hover))
-                .child(svg(star_icon).size(px(12.0)).text_color(star_color)),
-        );
+        let star_hover = if enabled {
+            hover_bg
+        } else {
+            theme.surface_hover
+        };
+        let mut star_btn = button()
+            .disabled(disabled)
+            .on_press(on_star)
+            .size(px(24.0))
+            .mr(px(1.0))
+            .rounded(px(6.0))
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .transition_colors()
+            .duration(110.0)
+            .ease_out();
+        if !disabled {
+            star_btn = star_btn.hover(move |s| s.bg(star_hover));
+        }
+        capsule =
+            capsule.child(star_btn.child(svg(star_icon).size(px(12.0)).text_color(star_color)));
     }
 
     capsule.into_element()

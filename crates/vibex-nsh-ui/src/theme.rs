@@ -586,6 +586,79 @@ impl NshTheme {
         }
     }
 
+    /// Resolve the active theme's chromatic accent color.
+    ///
+    /// Built-in neutral themes keep `primary` achromatic (near-black in light
+    /// mode, near-white in dark mode) and carry their accent hue on `info`
+    /// (`chart-category-1`), whereas custom and plugin themes may assign a
+    /// chromatic `primary`.
+    #[inline]
+    pub fn theme_accent(&self) -> Hsla {
+        let p: Rgba = self.primary.into();
+        let chroma = p.r.max(p.g).max(p.b) - p.r.min(p.g).min(p.b);
+        if chroma >= 0.12 {
+            self.primary
+        } else {
+            self.info
+        }
+    }
+
+    /// Tinted theme-accent fill for enabled toggle capsules and multi-select chips.
+    #[inline]
+    pub fn capsule_active_bg(&self) -> Hsla {
+        mix_hsla(
+            self.card_surface,
+            self.theme_accent(),
+            if self.dark { 0.22 } else { 0.14 },
+        )
+    }
+
+    /// Hover fill for enabled toggle capsules and multi-select chips.
+    #[inline]
+    pub fn capsule_active_hover_bg(&self) -> Hsla {
+        mix_hsla(
+            self.card_surface,
+            self.theme_accent(),
+            if self.dark { 0.30 } else { 0.21 },
+        )
+    }
+
+    /// Accent hairline border framing enabled toggle capsules and multi-select chips.
+    #[inline]
+    pub fn capsule_active_border(&self) -> Hsla {
+        with_alpha(self.theme_accent(), if self.dark { 0.54 } else { 0.48 })
+    }
+
+    /// High-contrast chromatic ink paired with [`Self::capsule_active_bg`].
+    #[inline]
+    pub fn capsule_active_fg(&self) -> Hsla {
+        if self.dark {
+            mix_hsla(self.theme_accent(), self.fg, 0.32)
+        } else {
+            mix_hsla(self.theme_accent(), self.fg, 0.28)
+        }
+    }
+
+    /// Quiet neutral fill for disabled toggle capsules sitting inside a card.
+    #[inline]
+    pub fn capsule_inactive_bg(&self) -> Hsla {
+        mix_hsla(
+            self.card_surface,
+            self.fg,
+            if self.dark { 0.03 } else { 0.025 },
+        )
+    }
+
+    /// Hover fill for disabled toggle capsules sitting inside a card.
+    #[inline]
+    pub fn capsule_inactive_hover_bg(&self) -> Hsla {
+        mix_hsla(
+            self.card_surface,
+            self.fg,
+            if self.dark { 0.08 } else { 0.06 },
+        )
+    }
+
     /// High-contrast inverted pill fill for selected filter chips.
     #[inline]
     pub fn inverted_chip_bg(&self) -> Hsla {

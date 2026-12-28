@@ -265,4 +265,73 @@ mod tests {
         assert_eq!(SortDirection::Asc.toggle(), SortDirection::Desc);
         assert_eq!(SortDirection::Desc.toggle(), SortDirection::Asc);
     }
+
+    #[test]
+    fn theme_accent_and_capsule_tokens_distinguish_enabled_state_across_themes() {
+        let chroma = |c: nsh_core::prelude::Hsla| -> f32 {
+            let r: Rgba = c.into();
+            r.r.max(r.g).max(r.b) - r.r.min(r.g).min(r.b)
+        };
+        let rel_lum = |c: nsh_core::prelude::Hsla| -> f32 {
+            let r: Rgba = c.into();
+            let lin = |ch: f32| {
+                if ch <= 0.04045 {
+                    ch / 12.92
+                } else {
+                    ((ch + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(r.r) + 0.7152 * lin(r.g) + 0.0722 * lin(r.b)
+        };
+        let contrast = |a: nsh_core::prelude::Hsla, b: nsh_core::prelude::Hsla| -> f32 {
+            let la = rel_lum(a);
+            let lb = rel_lum(b);
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        };
+
+        // Built-in neutral light/dark palettes keep `primary` achromatic and carry accent on `info`.
+        let neutral_light = NshTheme::from_palette(NshThemePalette {
+            primary: ThemeRgba::from_rgb8(0x23, 0x23, 0x28),
+            ..NshThemePalette::default_for_mode(false)
+        });
+        let neutral_dark = NshTheme::from_palette(NshThemePalette {
+            primary: ThemeRgba::from_rgb8(0xE4, 0xE4, 0xE7),
+            ..NshThemePalette::default_for_mode(true)
+        });
+        for theme in [neutral_light, neutral_dark] {
+            assert_eq!(theme.theme_accent(), theme.info);
+            assert!(
+                chroma(theme.capsule_active_bg()) > chroma(theme.capsule_inactive_bg()) + 0.05,
+                "enabled capsule fill must carry noticeably more chroma than disabled fill"
+            );
+            assert!(
+                chroma(theme.capsule_active_fg()) > 0.25,
+                "enabled capsule foreground must retain chromatic identity"
+            );
+            assert!(
+                contrast(theme.capsule_active_fg(), theme.capsule_active_bg()) >= 4.5,
+                "enabled capsule foreground must meet WCAG AA contrast on its active fill"
+            );
+            assert!(theme.capsule_active_border().a > theme.control_border.a);
+        }
+
+        // Custom/plugin chromatic themes keep their own `primary` accent.
+        let teal_light = NshTheme::from_palette(NshThemePalette {
+            primary: ThemeRgba::from_rgb8(0x0F, 0x76, 0x6E),
+            ..NshThemePalette::default_for_mode(false)
+        });
+        let mint_dark = NshTheme::from_palette(NshThemePalette {
+            primary: ThemeRgba::from_rgb8(0x2D, 0xD4, 0xBF),
+            ..NshThemePalette::default_for_mode(true)
+        });
+        for theme in [teal_light, mint_dark] {
+            assert_eq!(theme.theme_accent(), theme.primary);
+            assert!(
+                chroma(theme.capsule_active_bg()) > chroma(theme.capsule_inactive_bg()) + 0.05,
+                "chromatic custom theme must tint enabled capsule fill with primary"
+            );
+            assert_ne!(theme.capsule_active_bg(), theme.capsule_inactive_bg());
+        }
+    }
 }

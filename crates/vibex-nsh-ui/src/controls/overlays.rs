@@ -18,7 +18,7 @@ use crate::{
     icons,
     locale::NshLocale,
     motion::popover_enter_motion_spec,
-    theme::{NshTheme, mix_hsla, with_alpha},
+    theme::{NshTheme, mix_hsla},
 };
 
 /// Borderless elevated tooltip card passed to `.tooltip(...)`.
@@ -357,19 +357,24 @@ pub fn multi_select_chips(
     for (value, label, selected) in options {
         let cb = on_toggle.clone();
         let bg = if selected {
-            with_alpha(theme.primary, if theme.dark { 0.22 } else { 0.14 })
+            theme.capsule_active_bg()
         } else {
-            theme.segmented_track(true)
+            theme.capsule_inactive_bg()
         };
         let hover = if selected {
-            with_alpha(theme.primary, if theme.dark { 0.30 } else { 0.20 })
+            theme.capsule_active_hover_bg()
         } else {
-            theme.surface_hover
+            theme.capsule_inactive_hover_bg()
+        };
+        let border = if selected {
+            theme.capsule_active_border()
+        } else {
+            theme.control_border
         };
         let fg = if selected {
-            theme.primary
+            theme.capsule_active_fg()
         } else {
-            theme.fg_secondary
+            theme.fg_muted
         };
 
         let mut chip = button()
@@ -382,11 +387,19 @@ pub fn multi_select_chips(
             .px(px(9.0))
             .rounded_full()
             .bg(bg)
-            .opacity(if disabled { 0.48 } else { 1.0 })
+            .border_1()
+            .border_color(border)
+            .opacity(if disabled {
+                if selected { 0.65 } else { 0.48 }
+            } else {
+                1.0
+            })
             .transition_colors()
             .duration(110.0)
-            .ease_out()
-            .hover(move |s| s.bg(hover));
+            .ease_out();
+        if !disabled {
+            chip = chip.hover(move |s| s.bg(hover));
+        }
 
         if selected {
             chip = chip.child(svg(icons::check()).size(px(12.0)).text_color(fg));
