@@ -2455,6 +2455,247 @@ fn tool_input_schema_part_2(tool: VibexUseTool) -> Value {
     }
 }
 
+/// Minimal open `UiNode` JSON Schema stub used beyond the bounded explicit
+/// nesting depth so schemas stay finite without `$ref` / `$defs` loops while
+/// preserving nested node fields across OpenAI / OpenRouter / Goose / Gemini
+/// tool-call adapters.
+fn ui_node_open_stub_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "type": {
+                "type": "string",
+                "enum": crate::ui_surface::ALLOWED_UI_NODE_TYPES
+            }
+        },
+        "required": ["type"],
+        "additionalProperties": true
+    })
+}
+
+/// Bounded explicit `UiNode` JSON Schema with zero field-type collisions and no
+/// recursive `$ref` / `$defs` cycles.
+///
+/// Bare `{ "type": "object" }` schemas without `properties` or
+/// `"additionalProperties": true` are treated as empty closed objects by
+/// OpenAI-compatible / OpenRouter / Goose tool-call adapters, stripping
+/// `spec.root` down to `{}`. Declaring explicit `UiNode` properties alongside
+/// `"required": ["type"]` and `"additionalProperties": true` preserves both
+/// top-level and nested node fields across all providers.
+fn ui_node_schema(nested_depth: usize) -> Value {
+    use serde_json::{Map, json};
+
+    let child_node_schema = if nested_depth > 0 {
+        ui_node_schema(nested_depth - 1)
+    } else {
+        ui_node_open_stub_schema()
+    };
+    let tab_child_node_schema = if nested_depth > 1 {
+        ui_node_schema(nested_depth - 1)
+    } else {
+        ui_node_open_stub_schema()
+    };
+    let tone_schema = json!({
+        "type": "string",
+        "enum": ["neutral", "accent", "success", "warning", "danger"]
+    });
+    let mut properties = Map::new();
+    properties.insert(
+        "type".into(),
+        json!({
+            "type": "string",
+            "enum": crate::ui_surface::ALLOWED_UI_NODE_TYPES
+        }),
+    );
+    properties.insert(
+        "direction".into(),
+        json!({ "type": "string", "enum": ["vertical", "horizontal"] }),
+    );
+    properties.insert(
+        "gap".into(),
+        json!({ "type": "string", "enum": ["xs", "sm", "md", "lg"] }),
+    );
+    properties.insert(
+        "columns".into(),
+        json!({
+            "description": "Integer column count (1..4) for 'grid', or array of column objects ([{ label, key? }]) or strings for 'table'."
+        }),
+    );
+    properties.insert("title".into(), json!({ "type": "string" }));
+    properties.insert("subtitle".into(), json!({ "type": "string" }));
+    properties.insert("default_tab".into(), json!({ "type": "string" }));
+    properties.insert(
+        "tabs".into(),
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "label": { "type": "string" },
+                    "children": {
+                        "type": "array",
+                        "items": tab_child_node_schema
+                    }
+                },
+                "required": ["label", "children"],
+                "additionalProperties": true
+            }
+        }),
+    );
+    properties.insert(
+        "children".into(),
+        json!({
+            "type": "array",
+            "items": child_node_schema
+        }),
+    );
+    properties.insert("text".into(), json!({ "type": "string" }));
+    properties.insert("tone".into(), tone_schema.clone());
+    properties.insert("emphasis".into(), json!({ "type": "boolean" }));
+    properties.insert("monospace".into(), json!({ "type": "boolean" }));
+    properties.insert("label".into(), json!({ "type": "string" }));
+    properties.insert(
+        "value".into(),
+        json!({
+            "description": "Display string for 'metric', or current numeric value for 'progress'."
+        }),
+    );
+    properties.insert("delta".into(), json!({ "type": "string" }));
+    properties.insert(
+        "items".into(),
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "value": { "type": "string" },
+                    "tone": tone_schema
+                },
+                "required": ["key", "value"],
+                "additionalProperties": true
+            }
+        }),
+    );
+    properties.insert(
+        "rows".into(),
+        json!({
+            "type": "array",
+            "items": {
+                "description": "Array of cell values (string[]) or row object keyed by column key/label."
+            }
+        }),
+    );
+    properties.insert(
+        "kind".into(),
+        json!({
+            "type": "string",
+            "description": "Chart kind ('bar'|'line'|'area'|'pie') for 'chart', or button variant ('primary'|'secondary'|'ghost'|'danger') for 'button'."
+        }),
+    );
+    properties.insert(
+        "labels".into(),
+        json!({
+            "type": "array",
+            "items": { "type": "string" }
+        }),
+    );
+    properties.insert(
+        "series".into(),
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "values": {
+                        "type": "array",
+                        "items": { "type": "number" }
+                    },
+                    "color_slot": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 6
+                    }
+                },
+                "required": ["values"],
+                "additionalProperties": true
+            }
+        }),
+    );
+    properties.insert(
+        "data".into(),
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "label": { "type": "string" },
+                    "value": { "type": "number" }
+                },
+                "required": ["label", "value"],
+                "additionalProperties": true
+            }
+        }),
+    );
+    properties.insert("series_name".into(), json!({ "type": "string" }));
+    properties.insert("unit".into(), json!({ "type": "string" }));
+    properties.insert("min".into(), json!({ "type": "number" }));
+    properties.insert("max".into(), json!({ "type": "number" }));
+    properties.insert("step".into(), json!({ "type": "number" }));
+    properties.insert("display_value".into(), json!({ "type": "string" }));
+    properties.insert("path".into(), json!({ "type": "string" }));
+    properties.insert("language".into(), json!({ "type": "string" }));
+    properties.insert("diff".into(), json!({ "type": "string" }));
+    properties.insert("state_key".into(), json!({ "type": "string" }));
+    properties.insert("description".into(), json!({ "type": "string" }));
+    properties.insert("placeholder".into(), json!({ "type": "string" }));
+    properties.insert(
+        "options".into(),
+        json!({
+            "type": "array",
+            "items": {
+                "description": "Option string or { value, label?, description? } object."
+            }
+        }),
+    );
+    properties.insert(
+        "default".into(),
+        json!({
+            "description": "Default value: string for 'select'/'text_input', string[] for 'checkbox_group', number for 'slider'/'number_input', or boolean for 'switch'."
+        }),
+    );
+    properties.insert("multiline".into(), json!({ "type": "boolean" }));
+    properties.insert("required".into(), json!({ "type": "boolean" }));
+    properties.insert("action_id".into(), json!({ "type": "string" }));
+    properties.insert("submit".into(), json!({ "type": "boolean" }));
+    properties.insert("line".into(), json!({ "type": "integer", "minimum": 1 }));
+    properties.insert(
+        "end_line".into(),
+        json!({ "type": "integer", "minimum": 1 }),
+    );
+
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": ["type"],
+        "additionalProperties": true
+    })
+}
+
+fn ui_spec_schema(description: &str) -> Value {
+    serde_json::json!({
+        "type": "object",
+        "description": description,
+        "properties": {
+            "version": { "type": "integer", "minimum": 1, "maximum": 1 },
+            "root": ui_node_schema(2)
+        },
+        "required": ["version", "root"]
+    })
+}
+
 #[inline(never)]
 fn tool_input_schema_part_3(tool: VibexUseTool) -> Value {
     use serde_json::json;
@@ -2471,15 +2712,9 @@ fn tool_input_schema_part_3(tool: VibexUseTool) -> Value {
                     "enum": ["passive", "blocking"],
                     "description": "'passive' (default) renders immediately and returns surfaceRef; 'blocking' waits until the user submits or dismisses the card and returns their values."
                 },
-                "spec": {
-                    "type": "object",
-                    "description": "Declarative UI tree: { version: 1, root: UiNode }. Supported node types: stack (direction?: vertical|horizontal, gap?: xs|sm|md|lg, children), grid (columns: 1..4, gap?, children), section (title, subtitle?, children), tabs (default_tab?, tabs: [{ id?, label, children }]), divider, text (text, tone?: neutral|accent|success|warning|danger, emphasis?, monospace?), metric (label, value, delta?, tone?), badge (label, tone?), kv (items: [{ key, value, tone? }]), table (columns: [{ label, key? }], rows: string[][]), callout (title?, text, tone?), chart (kind?: bar|line|area|pie, title?, labels?: string[], series?: [{ name?, values: number[], color_slot?: 1..6 }], data?: [{ label, value }], unit?), progress (label?, value, max?: 100, display_value?, tone?), diff_snippet (path?, title?, language?, diff), select (state_key, label, description?, options, default?, required?), text_input (state_key, label, description?, placeholder?, default?, multiline?, required?), checkbox_group (state_key, label, description?, options, default?: string[], required?), slider (state_key, label, description?, min, max, step?, default?, unit?), switch (state_key, label, description?, default?: boolean), number_input (state_key, label, description?, placeholder?, min?, max?, step?, default?, unit?, required?), button (action_id, label, kind?: primary|secondary|danger|ghost, submit?), file_link (path, line?, end_line?, label?).",
-                    "properties": {
-                        "version": { "type": "integer", "minimum": 1, "maximum": 1 },
-                        "root": { "type": "object" }
-                    },
-                    "required": ["version", "root"]
-                },
+                "spec": ui_spec_schema(
+                    "Declarative UI tree: { version: 1, root: UiNode }. Supported node types: stack (direction?: vertical|horizontal, gap?: xs|sm|md|lg, children), grid (columns: 1..4, gap?, children), section (title, subtitle?, children), tabs (default_tab?, tabs: [{ id?, label, children }]), divider, text (text, tone?: neutral|accent|success|warning|danger, emphasis?, monospace?), metric (label, value, delta?, tone?), badge (label, tone?), kv (items: [{ key, value, tone? }]), table (columns: [{ label, key? }], rows: string[][]), callout (title?, text, tone?), chart (kind?: bar|line|area|pie, title?, labels?: string[], series?: [{ name?, values: number[], color_slot?: 1..6 }], data?: [{ label, value }], unit?), progress (label?, value, max?: 100, display_value?, tone?), diff_snippet (path?, title?, language?, diff), select (state_key, label, description?, options, default?, required?), text_input (state_key, label, description?, placeholder?, default?, multiline?, required?), checkbox_group (state_key, label, description?, options, default?: string[], required?), slider (state_key, label, description?, min, max, step?, default?, unit?), switch (state_key, label, description?, default?: boolean), number_input (state_key, label, description?, placeholder?, min?, max?, step?, default?, unit?, required?), button (action_id, label, kind?: primary|secondary|danger|ghost, submit?), file_link (path, line?, end_line?, label?)."
+                ),
                 "fallbackMarkdown": string(
                     "Optional concise Markdown representation used for copy/export, notifications, and IM/text fallback. Auto-generated from spec if omitted."
                 ),
@@ -2498,15 +2733,9 @@ fn tool_input_schema_part_3(tool: VibexUseTool) -> Value {
                 "surfaceRef": string("vibex://ui/... reference returned by an earlier vibex_render_ui or vibex_render_html call."),
                 "title": string("Optional updated title."),
                 "subtitle": string("Optional updated subtitle."),
-                "spec": {
-                    "type": "object",
-                    "description": "Replacement declarative UI tree { version: 1, root: UiNode } for spec surfaces.",
-                    "properties": {
-                        "version": { "type": "integer", "minimum": 1, "maximum": 1 },
-                        "root": { "type": "object" }
-                    },
-                    "required": ["version", "root"]
-                },
+                "spec": ui_spec_schema(
+                    "Replacement declarative UI tree { version: 1, root: UiNode } for spec surfaces."
+                ),
                 "html": string("Replacement self-contained HTML fragment/document for HTML canvas surfaces."),
                 "preferredHeightPx": {
                     "type": "integer",
@@ -5544,5 +5773,375 @@ mod tests {
 
         assert!(VibexUseRef::parse("vibex://@/workspace/ws_42").is_none());
         assert!(VibexUseRef::parse("vibex://@bad host/workspace/ws_42").is_none());
+    }
+
+    #[test]
+    fn render_and_update_ui_schemas_declare_explicit_open_ui_nodes_without_refs_or_collisions() {
+        fn assert_schema_hygiene(schema: &Value, path: &str) {
+            let Some(obj) = schema.as_object() else {
+                return;
+            };
+            for forbidden in ["$ref", "$defs", "definitions", "oneOf", "anyOf", "allOf"] {
+                assert!(
+                    !obj.contains_key(forbidden),
+                    "{path}: schema must not contain '{forbidden}'"
+                );
+            }
+            if obj.get("type").and_then(Value::as_str) == Some("array") {
+                assert!(
+                    obj.contains_key("items"),
+                    "{path}: array schema must define 'items'"
+                );
+            }
+            if obj.get("type").and_then(Value::as_str) == Some("object") {
+                assert!(
+                    obj.contains_key("properties") || obj.contains_key("additionalProperties"),
+                    "{path}: bare object schema without properties or additionalProperties strips nested fields"
+                );
+            }
+            if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+                for (name, child) in props {
+                    assert_schema_hygiene(child, &format!("{path}.properties.{name}"));
+                }
+            }
+            if let Some(items) = obj.get("items") {
+                assert_schema_hygiene(items, &format!("{path}.items"));
+            }
+        }
+
+        fn assert_value_matches_schema(value: &Value, schema: &Value, path: &str) {
+            let Some(obj) = schema.as_object() else {
+                return;
+            };
+            if let Some(expected_type) = obj.get("type").and_then(Value::as_str) {
+                let ok = match expected_type {
+                    "object" => value.is_object(),
+                    "array" => value.is_array(),
+                    "string" => value.is_string(),
+                    "boolean" => value.is_boolean(),
+                    "integer" => value.is_i64() || value.is_u64(),
+                    "number" => value.is_number(),
+                    other => panic!("{path}: unexpected schema type '{other}'"),
+                };
+                assert!(
+                    ok,
+                    "{path}: value {value} does not match schema type '{expected_type}'"
+                );
+            }
+            if let Some(allowed) = obj.get("enum").and_then(Value::as_array) {
+                assert!(
+                    allowed.contains(value),
+                    "{path}: value {value} not in enum {allowed:?}"
+                );
+            }
+            if let Some(value_obj) = value.as_object() {
+                if let Some(required) = obj.get("required").and_then(Value::as_array) {
+                    for req in required.iter().filter_map(Value::as_str) {
+                        assert!(
+                            value_obj.contains_key(req),
+                            "{path}: missing required key '{req}'"
+                        );
+                    }
+                }
+                let props = obj.get("properties").and_then(Value::as_object);
+                let allows_extra = obj
+                    .get("additionalProperties")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                for (key, child_val) in value_obj {
+                    if let Some(prop_schema) = props.and_then(|props| props.get(key)) {
+                        assert_value_matches_schema(
+                            child_val,
+                            prop_schema,
+                            &format!("{path}.{key}"),
+                        );
+                    } else {
+                        assert!(
+                            allows_extra,
+                            "{path}: unexpected extra key '{key}' where additionalProperties is not true"
+                        );
+                    }
+                }
+            }
+            if let Some(value_arr) = value.as_array()
+                && let Some(item_schema) = obj.get("items")
+            {
+                for (index, item) in value_arr.iter().enumerate() {
+                    assert_value_matches_schema(item, item_schema, &format!("{path}[{index}]"));
+                }
+            }
+        }
+
+        let expected_enum: Vec<Value> = crate::ui_surface::ALLOWED_UI_NODE_TYPES
+            .iter()
+            .map(|ty| json!(ty))
+            .collect();
+        let expected_fields = [
+            "type",
+            "direction",
+            "gap",
+            "columns",
+            "title",
+            "subtitle",
+            "default_tab",
+            "tabs",
+            "children",
+            "text",
+            "tone",
+            "emphasis",
+            "monospace",
+            "label",
+            "value",
+            "delta",
+            "items",
+            "rows",
+            "kind",
+            "labels",
+            "series",
+            "data",
+            "series_name",
+            "unit",
+            "min",
+            "max",
+            "step",
+            "display_value",
+            "path",
+            "language",
+            "diff",
+            "state_key",
+            "description",
+            "placeholder",
+            "options",
+            "default",
+            "multiline",
+            "required",
+            "action_id",
+            "submit",
+            "line",
+            "end_line",
+        ];
+
+        for tool in [VibexUseTool::RenderUi, VibexUseTool::UpdateUi] {
+            let schema = tool_input_schema(tool);
+            assert_schema_hygiene(&schema, tool.name());
+
+            let spec = &schema["properties"]["spec"];
+            assert_eq!(spec["required"], json!(["version", "root"]));
+            let root = &spec["properties"]["root"];
+            assert_eq!(root["type"], "object");
+            assert_eq!(root["additionalProperties"], true);
+            assert_eq!(root["required"], json!(["type"]));
+            assert_eq!(root["properties"]["type"]["type"], "string");
+            assert_eq!(
+                root["properties"]["type"]["enum"],
+                Value::Array(expected_enum.clone())
+            );
+
+            // Polymorphic fields across UiNode variants must never collide on a single primitive type.
+            for polymorphic in ["columns", "value", "default"] {
+                assert!(
+                    root["properties"][polymorphic].get("type").is_none(),
+                    "{}: polymorphic field '{polymorphic}' must not lock a single conflicting type",
+                    tool.name()
+                );
+            }
+            assert_eq!(root["properties"]["kind"]["type"], "string");
+            assert!(root["properties"]["kind"].get("enum").is_none());
+
+            for field in expected_fields {
+                assert!(
+                    !root["properties"][field].is_null(),
+                    "{}: root.properties missing UiNode field '{field}'",
+                    tool.name()
+                );
+            }
+
+            let child_item = &root["properties"]["children"]["items"];
+            assert_eq!(child_item["type"], "object");
+            assert_eq!(child_item["additionalProperties"], true);
+            assert_eq!(child_item["required"], json!(["type"]));
+            assert!(child_item["properties"]["text"].is_object());
+            assert!(child_item["properties"]["children"]["items"]["additionalProperties"] == true);
+
+            let tab_child_item =
+                &root["properties"]["tabs"]["items"]["properties"]["children"]["items"];
+            assert_eq!(tab_child_item["type"], "object");
+            assert_eq!(tab_child_item["additionalProperties"], true);
+            assert_eq!(tab_child_item["required"], json!(["type"]));
+            assert!(tab_child_item["properties"]["columns"].is_object());
+
+            // Realistic multi-level specs exercising every polymorphic field and node family
+            // must validate cleanly against both the published tool schema and canonicalize_ui_spec.
+            let realistic_spec = json!({
+                "version": 1,
+                "root": {
+                    "type": "stack",
+                    "direction": "vertical",
+                    "gap": "md",
+                    "children": [
+                        {
+                            "type": "grid",
+                            "columns": 2,
+                            "gap": "sm",
+                            "children": [
+                                {
+                                    "type": "metric",
+                                    "label": "P95 Latency",
+                                    "value": "42 ms",
+                                    "delta": "-18%",
+                                    "tone": "success"
+                                },
+                                {
+                                    "type": "progress",
+                                    "label": "Rollout",
+                                    "value": 75,
+                                    "max": 100,
+                                    "display_value": "75%",
+                                    "tone": "accent"
+                                }
+                            ]
+                        },
+                        {
+                            "type": "tabs",
+                            "default_tab": "overview",
+                            "tabs": [
+                                {
+                                    "id": "overview",
+                                    "label": "Overview",
+                                    "children": [
+                                        {
+                                            "type": "table",
+                                            "columns": [
+                                                { "key": "service", "label": "Service" },
+                                                { "key": "status", "label": "Status" }
+                                            ],
+                                            "rows": [["gateway", "healthy"], ["worker", "degraded"]]
+                                        },
+                                        {
+                                            "type": "chart",
+                                            "kind": "bar",
+                                            "title": "Throughput",
+                                            "labels": ["Mon", "Tue"],
+                                            "series": [{ "name": "Req/s", "values": [120, 185.5], "color_slot": 2 }],
+                                            "unit": "rps"
+                                        },
+                                        {
+                                            "type": "chart",
+                                            "kind": "pie",
+                                            "title": "Share",
+                                            "data": [{ "label": "Hit", "value": 92 }, { "label": "Miss", "value": 8 }]
+                                        },
+                                        {
+                                            "type": "kv",
+                                            "items": [{ "key": "Region", "value": "us-east-1", "tone": "neutral" }]
+                                        },
+                                        {
+                                            "type": "callout",
+                                            "title": "Heads up",
+                                            "text": "Review before promoting.",
+                                            "tone": "warning"
+                                        },
+                                        {
+                                            "type": "diff_snippet",
+                                            "path": "crates/core/src/vibex_use.rs",
+                                            "language": "rust",
+                                            "diff": "@@ -1 +1 @@\n-old\n+new"
+                                        },
+                                        {
+                                            "type": "file_link",
+                                            "path": "crates/core/src/ui_surface.rs",
+                                            "line": 10,
+                                            "end_line": 25,
+                                            "label": "Schema contract"
+                                        },
+                                        { "type": "divider" },
+                                        { "type": "badge", "label": "v0.2.1", "tone": "accent" },
+                                        { "type": "text", "text": "Ready", "emphasis": true, "monospace": false }
+                                    ]
+                                },
+                                {
+                                    "id": "form",
+                                    "label": "Decision",
+                                    "children": [
+                                        {
+                                            "type": "section",
+                                            "title": "Parameters",
+                                            "subtitle": "Choose rollout settings",
+                                            "children": [
+                                                {
+                                                    "type": "select",
+                                                    "state_key": "strategy",
+                                                    "label": "Strategy",
+                                                    "options": [
+                                                        { "value": "canary", "label": "Canary" },
+                                                        { "value": "blue_green", "label": "Blue/Green" }
+                                                    ],
+                                                    "default": "canary",
+                                                    "required": true
+                                                },
+                                                {
+                                                    "type": "checkbox_group",
+                                                    "state_key": "checks",
+                                                    "label": "Checks",
+                                                    "options": ["smoke", "canary"],
+                                                    "default": ["smoke"]
+                                                },
+                                                {
+                                                    "type": "text_input",
+                                                    "state_key": "notes",
+                                                    "label": "Notes",
+                                                    "placeholder": "Optional reason",
+                                                    "default": "ship it",
+                                                    "multiline": true
+                                                },
+                                                {
+                                                    "type": "slider",
+                                                    "state_key": "percent",
+                                                    "label": "Traffic",
+                                                    "min": 5,
+                                                    "max": 100,
+                                                    "step": 5,
+                                                    "default": 25,
+                                                    "unit": "%"
+                                                },
+                                                {
+                                                    "type": "switch",
+                                                    "state_key": "auto_rollback",
+                                                    "label": "Auto Rollback",
+                                                    "default": true
+                                                },
+                                                {
+                                                    "type": "number_input",
+                                                    "state_key": "timeout",
+                                                    "label": "Timeout",
+                                                    "min": 10,
+                                                    "max": 600,
+                                                    "step": 10,
+                                                    "default": 60,
+                                                    "unit": "s"
+                                                },
+                                                {
+                                                    "type": "button",
+                                                    "action_id": "apply",
+                                                    "label": "Apply",
+                                                    "kind": "primary",
+                                                    "submit": true
+                                                }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            });
+
+            assert_value_matches_schema(&realistic_spec, spec, &format!("{}.spec", tool.name()));
+            let canonical = crate::ui_surface::canonicalize_ui_spec(&realistic_spec)
+                .expect("realistic spec must canonicalize cleanly");
+            assert_eq!(canonical.input_field_count(), 6);
+            assert_eq!(canonical.buttons().len(), 1);
+        }
     }
 }

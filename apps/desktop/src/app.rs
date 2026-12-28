@@ -111155,6 +111155,8 @@ impl VibexWorkbench {
                 .min_w_0()
                 .gap_3()
                 .group(runtime_hover_group.clone());
+            let (process_session_id, process_child_session_id) =
+                self.disclosure_click_session_target();
             let header_left = if process_collapsible {
                 Button::new(format!("turn-process:{}", turn.id))
                     .small()
@@ -111184,13 +111186,19 @@ impl VibexWorkbench {
                             ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.prepare_timeline_disclosure(
-                            Some(&process_toggle_id),
-                            !process_expanded,
+                        this.run_timeline_disclosure_action(
+                            process_session_id.as_ref(),
+                            process_child_session_id.as_ref(),
+                            cx,
+                            |this, _| {
+                                this.prepare_timeline_disclosure(
+                                    Some(&process_toggle_id),
+                                    !process_expanded,
+                                );
+                                this.timeline_process_expansion
+                                    .insert(process_toggle_id.clone(), !process_expanded);
+                            },
                         );
-                        this.timeline_process_expansion
-                            .insert(process_toggle_id.clone(), !process_expanded);
-                        cx.notify();
                     }))
                     .into_any_element()
             } else {
@@ -111550,6 +111558,8 @@ impl VibexWorkbench {
         }
 
         let turn_id = turn.id.clone();
+        let (file_changes_session_id, file_changes_child_session_id) =
+            self.disclosure_click_session_target();
         let resolved_locale = self.resolved_locale();
         let disclosure = (summary.files.len() > TURN_FILE_CHANGES_VISIBLE_COUNT).then(|| {
             let label = if expanded {
@@ -111581,10 +111591,16 @@ impl VibexWorkbench {
                 })
                 .label(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.prepare_timeline_disclosure(Some(&turn_id), !expanded);
-                    this.timeline_file_changes_expansion
-                        .insert(turn_id.clone(), !expanded);
-                    cx.notify();
+                    this.run_timeline_disclosure_action(
+                        file_changes_session_id.as_ref(),
+                        file_changes_child_session_id.as_ref(),
+                        cx,
+                        |this, _| {
+                            this.prepare_timeline_disclosure(Some(&turn_id), !expanded);
+                            this.timeline_file_changes_expansion
+                                .insert(turn_id.clone(), !expanded);
+                        },
+                    );
                 }))
         });
         let has_disclosure = disclosure.is_some();
@@ -112391,6 +112407,7 @@ impl VibexWorkbench {
         let card_id = format!("claude-subagent-card:{}", row.id);
         let toggle_key = timeline_subagent_card_key(&subagent_ref);
         let toggle_turn_id = turn.id.clone();
+        let (click_session_id, click_child_session_id) = self.disclosure_click_session_target();
         let header = h_flex()
             .w_full()
             .min_w_0()
@@ -112414,12 +112431,18 @@ impl VibexWorkbench {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // Through the disclosure path, so the turn's cached
                         // view and measured heights let go of the old shape.
-                        this.set_timeline_disclosure(
-                            toggle_key.clone(),
-                            Some(&toggle_turn_id),
-                            !expanded,
+                        this.run_timeline_disclosure_action(
+                            click_session_id.as_ref(),
+                            click_child_session_id.as_ref(),
+                            cx,
+                            |this, _| {
+                                this.set_timeline_disclosure(
+                                    toggle_key.clone(),
+                                    Some(&toggle_turn_id),
+                                    !expanded,
+                                );
+                            },
                         );
-                        cx.notify();
                     })),
             )
             .child(
@@ -113307,6 +113330,7 @@ impl VibexWorkbench {
         } else {
             let menu_entity = cx.weak_entity();
             let menu_row_id = row.id.clone();
+            let menu_session_id = self.timeline.session_id.clone();
             let menu_row_is_live_view =
                 self.timeline.session_id.as_ref() == self.view_session_id.as_ref();
             div()
@@ -113318,15 +113342,19 @@ impl VibexWorkbench {
                         return menu;
                     };
                     let row_id = menu_row_id.clone();
+                    let session_id = menu_session_id.clone();
                     entity.update(cx, |this, cx| {
-                        this.build_activity_context_menu(
-                            menu,
-                            window,
-                            cx,
-                            menu_entity.clone(),
-                            row_id,
-                            menu_row_is_live_view,
-                        )
+                        this.with_session_view_for_render(session_id.as_ref(), |this| {
+                            this.build_activity_context_menu(
+                                menu,
+                                window,
+                                cx,
+                                menu_entity.clone(),
+                                row_id,
+                                session_id.clone(),
+                                menu_row_is_live_view,
+                            )
+                        })
                     })
                 })
                 .child(element)
@@ -113842,61 +113870,70 @@ impl VibexWorkbench {
             MarkdownPresentation::Agent
         };
         let entity = cx.weak_entity();
+        let window_session_id = if self.rendering_child_agent_timeline() {
+            None
+        } else {
+            self.timeline.session_id.clone()
+        };
         let build_entity = entity.clone();
+        let build_session_id = window_session_id.clone();
         let build_row_id = row_id.clone();
         let build_body = body.clone();
         let build_search = search.clone();
         let build_row = Box::new(move |index: usize, _window: &mut Window, cx: &mut App| {
             build_entity
                 .update(cx, |this, cx| {
-                    let Some((cached_revision, window)) =
-                        this.timeline_body_windows.get(&build_row_id)
-                    else {
-                        return Empty.into_any_element();
-                    };
-                    if *cached_revision != revision || window.body_len != build_body.len() {
-                        return Empty.into_any_element();
-                    }
-                    let source = window.source(&build_body, index);
-                    let source = this.annotate_session_markdown_source(
-                        &format!("markdown-chunk:{build_row_id}:{index}"),
-                        source,
-                        revision,
-                        false,
-                    );
-                    let state = this.markdown_text_state(
-                        &format!("markdown-chunk:{build_row_id}:{index}"),
-                        &source,
-                        build_search.as_ref(),
-                        false,
-                        cx,
-                    );
-                    let image_plugin = this.session_image_plugin(build_entity.clone());
-                    let token_plugin = this.inline_token_markdown_plugin(
-                        build_entity.clone(),
-                        Arc::new(BTreeMap::new()),
-                        None,
-                    );
-                    let link_entity = build_entity.clone();
-                    session_markdown_text_view(
-                        &state,
-                        presentation,
-                        cx,
-                        image_plugin,
-                        Some(token_plugin),
-                        move |url, _, window, cx| {
-                            let _ = link_entity.update(cx, |this, cx| {
-                                this.open_markdown_link(url, "", window, cx)
-                            });
-                        },
-                    )
-                    .w_full()
-                    .min_w_0()
-                    .into_any_element()
+                    this.with_session_view_for_render(build_session_id.as_ref(), |this| {
+                        let Some((cached_revision, window)) =
+                            this.timeline_body_windows.get(&build_row_id)
+                        else {
+                            return Empty.into_any_element();
+                        };
+                        if *cached_revision != revision || window.body_len != build_body.len() {
+                            return Empty.into_any_element();
+                        }
+                        let source = window.source(&build_body, index);
+                        let source = this.annotate_session_markdown_source(
+                            &format!("markdown-chunk:{build_row_id}:{index}"),
+                            source,
+                            revision,
+                            false,
+                        );
+                        let state = this.markdown_text_state(
+                            &format!("markdown-chunk:{build_row_id}:{index}"),
+                            &source,
+                            build_search.as_ref(),
+                            false,
+                            cx,
+                        );
+                        let image_plugin = this.session_image_plugin(build_entity.clone());
+                        let token_plugin = this.inline_token_markdown_plugin(
+                            build_entity.clone(),
+                            Arc::new(BTreeMap::new()),
+                            None,
+                        );
+                        let link_entity = build_entity.clone();
+                        session_markdown_text_view(
+                            &state,
+                            presentation,
+                            cx,
+                            image_plugin,
+                            Some(token_plugin),
+                            move |url, _, window, cx| {
+                                let _ = link_entity.update(cx, |this, cx| {
+                                    this.open_markdown_link(url, "", window, cx)
+                                });
+                            },
+                        )
+                        .w_full()
+                        .min_w_0()
+                        .into_any_element()
+                    })
                 })
                 .unwrap_or_else(|_| Empty.into_any_element())
         });
         let record_entity = entity;
+        let record_session_id = window_session_id;
         let record_row_id = row_id.clone();
         let record = Box::new(move |measurements: &[(usize, f32)], cx: &mut App| {
             let Some(entity) = record_entity.upgrade() else {
@@ -113904,8 +113941,14 @@ impl VibexWorkbench {
             };
             let already_settled = {
                 let this = entity.read(cx);
+                let view = match record_session_id.as_ref() {
+                    Some(sid) if this.timeline.session_id.as_ref() != Some(sid) => {
+                        this.session_views.get(sid.as_str())
+                    }
+                    _ => Some(&this.view),
+                };
                 let Some((cached_revision, window)) =
-                    this.timeline_body_windows.get(&record_row_id)
+                    view.and_then(|view| view.timeline_body_windows.get(&record_row_id))
                 else {
                     return;
                 };
@@ -113923,7 +113966,9 @@ impl VibexWorkbench {
                 return;
             }
             entity.update(cx, |this, _| {
-                this.record_timeline_body_heights(&record_row_id, revision, measurements);
+                this.with_session_view_for_render(record_session_id.as_ref(), |this| {
+                    this.record_timeline_body_heights(&record_row_id, revision, measurements);
+                });
             });
         });
         let selector = format!("timeline-body-window:{}", row.id);
@@ -114306,6 +114351,7 @@ impl VibexWorkbench {
         &mut self,
         menu: PopupMenu,
         entity: WeakEntity<Self>,
+        session_id: Option<VibexSessionId>,
         selection: SelectionMenuContext,
     ) -> PopupMenu {
         let count = selection.text.chars().count();
@@ -114338,6 +114384,7 @@ impl VibexWorkbench {
         }
 
         let quote_entity = entity.clone();
+        let quote_session_id = session_id;
         let quote_text = selection
             .markdown
             .clone()
@@ -114350,8 +114397,11 @@ impl VibexWorkbench {
             ))
             .on_click(move |_, window, cx| {
                 let text = quote_text.clone();
+                let session_id = quote_session_id.clone();
                 let _ = quote_entity.update(cx, |this, cx| {
-                    this.quote_in_composer(&text, window, cx);
+                    this.with_session_view_for_render(session_id.as_ref(), |this| {
+                        this.quote_in_composer(&text, window, cx);
+                    });
                 });
             }),
         );
@@ -114398,6 +114448,11 @@ impl VibexWorkbench {
         entity: WeakEntity<Self>,
         context: UserMessageMenuContext,
     ) -> PopupMenu {
+        let action_session_id = if context.child_session.is_none() {
+            context.session_id.clone()
+        } else {
+            None
+        };
         let prefixes = vec![format!("user-message-text:{}", context.row_id)];
         if let Some(selection) = self.selection_menu_context_for_row(
             window,
@@ -114406,7 +114461,7 @@ impl VibexWorkbench {
             &prefixes,
             false,
         ) {
-            return self.build_selection_context_menu(menu, entity, selection);
+            return self.build_selection_context_menu(menu, entity, action_session_id, selection);
         }
 
         let has_body = !context.row.body.trim().is_empty();
@@ -114469,6 +114524,7 @@ impl VibexWorkbench {
 
         if has_body {
             let quote_entity = entity.clone();
+            let quote_session_id = action_session_id.clone();
             let quote_text = context.row.body.clone();
             menu = menu.item(
                 PopupMenuItem::new(locale::text(
@@ -114478,8 +114534,11 @@ impl VibexWorkbench {
                 ))
                 .on_click(move |_, window, cx| {
                     let text = quote_text.clone();
+                    let session_id = quote_session_id.clone();
                     let _ = quote_entity.update(cx, |this, cx| {
-                        this.quote_in_composer(&text, window, cx);
+                        this.with_session_view_for_render(session_id.as_ref(), |this| {
+                            this.quote_in_composer(&text, window, cx);
+                        });
                     });
                 }),
             );
@@ -114487,6 +114546,11 @@ impl VibexWorkbench {
 
         if context.foldable {
             let toggle_entity = entity.clone();
+            let toggle_session_id = action_session_id.clone();
+            let toggle_child_session_id = context
+                .child_session
+                .as_deref()
+                .and_then(|id| VibexSessionId::parse(id).ok());
             let toggle_row_id = context.row.id.clone();
             let toggle_turn_id = context.turn_id.clone();
             let revealed = self.is_user_message_expanded(&context.row.id);
@@ -114499,8 +114563,17 @@ impl VibexWorkbench {
                 .on_click(move |_, _, cx| {
                     let row_id = toggle_row_id.clone();
                     let turn_id = toggle_turn_id.clone();
+                    let session_id = toggle_session_id.clone();
+                    let child_session_id = toggle_child_session_id.clone();
                     let _ = toggle_entity.update(cx, |this, cx| {
-                        this.toggle_user_message_expansion(row_id, turn_id, cx);
+                        this.run_timeline_disclosure_action(
+                            session_id.as_ref(),
+                            child_session_id.as_ref(),
+                            cx,
+                            |this, cx| {
+                                this.toggle_user_message_expansion(row_id, turn_id, cx);
+                            },
+                        );
                     });
                 }),
             );
@@ -114601,6 +114674,11 @@ impl VibexWorkbench {
         entity: WeakEntity<Self>,
         context: AgentMessageMenuContext,
     ) -> PopupMenu {
+        let action_session_id = if context.child_session.is_none() {
+            context.session_id.clone()
+        } else {
+            None
+        };
         let prefixes = vec![
             format!("markdown:{}", context.row_id),
             format!("markdown-chunk:{}", context.row_id),
@@ -114612,7 +114690,7 @@ impl VibexWorkbench {
             &prefixes,
             true,
         ) {
-            return self.build_selection_context_menu(menu, entity, selection);
+            return self.build_selection_context_menu(menu, entity, action_session_id, selection);
         }
 
         let has_body = !context.row.body.trim().is_empty();
@@ -114696,6 +114774,7 @@ impl VibexWorkbench {
             );
 
             let quote_entity = entity.clone();
+            let quote_session_id = action_session_id.clone();
             let quote_text = context.row.body.clone();
             menu = menu.item(
                 PopupMenuItem::new(locale::text(
@@ -114705,8 +114784,11 @@ impl VibexWorkbench {
                 ))
                 .on_click(move |_, window, cx| {
                     let text = quote_text.clone();
+                    let session_id = quote_session_id.clone();
                     let _ = quote_entity.update(cx, |this, cx| {
-                        this.quote_in_composer(&text, window, cx);
+                        this.with_session_view_for_render(session_id.as_ref(), |this| {
+                            this.quote_in_composer(&text, window, cx);
+                        });
                     });
                 }),
             );
@@ -114714,6 +114796,7 @@ impl VibexWorkbench {
 
         if context.foldable && !context.streaming && context.child_session.is_none() {
             let toggle_entity = entity.clone();
+            let toggle_session_id = action_session_id.clone();
             let toggle_row_id = context.row.id.clone();
             let toggle_turn_id = context.turn_id.clone();
             let revealed = self.timeline_row_body_revealed(&context.row.id);
@@ -114726,8 +114809,16 @@ impl VibexWorkbench {
                 .on_click(move |_, _, cx| {
                     let row_id = toggle_row_id.clone();
                     let turn_id = toggle_turn_id.clone();
+                    let session_id = toggle_session_id.clone();
                     let _ = toggle_entity.update(cx, |this, cx| {
-                        this.toggle_timeline_row_body(row_id, turn_id, cx);
+                        this.run_timeline_disclosure_action(
+                            session_id.as_ref(),
+                            None,
+                            cx,
+                            |this, cx| {
+                                this.toggle_timeline_row_body(row_id, turn_id, cx);
+                            },
+                        );
                     });
                 }),
             );
@@ -114784,6 +114875,7 @@ impl VibexWorkbench {
 
     fn activity_copy_item(
         entity: WeakEntity<Self>,
+        session_id: Option<VibexSessionId>,
         row_id: &str,
         label: &'static str,
         mode: ActivityCopyMode,
@@ -114793,12 +114885,16 @@ impl VibexWorkbench {
             .icon(IconName::Copy)
             .on_click(move |_, _, cx| {
                 let row_id = row_id.clone();
+                let session_id = session_id.clone();
                 let _ = entity.update(cx, |this, cx| {
-                    this.copy_activity_text(&row_id, mode, cx);
+                    this.with_session_view_for_render(session_id.as_ref(), |this| {
+                        this.copy_activity_text(&row_id, mode, cx);
+                    });
                 });
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_activity_context_menu(
         &mut self,
         menu: PopupMenu,
@@ -114806,6 +114902,7 @@ impl VibexWorkbench {
         cx: &mut App,
         entity: WeakEntity<Self>,
         row_id: String,
+        session_id: Option<VibexSessionId>,
         row_is_live_view: bool,
     ) -> PopupMenu {
         let Some(row) = self.timeline_row_by_id(&row_id).cloned() else {
@@ -114816,7 +114913,10 @@ impl VibexWorkbench {
             row.kind,
             TimelineRowKind::Reasoning | TimelineRowKind::Plan | TimelineRowKind::TodoUpdate
         ) {
-            let prefixes = vec![format!("thought:{}", row.id)];
+            let prefixes = vec![
+                format!("thought:{}", row.id),
+                format!("markdown-chunk:{}", row.id),
+            ];
             if let Some(selection) = self.selection_menu_context_for_row(
                 window,
                 cx,
@@ -114826,7 +114926,7 @@ impl VibexWorkbench {
                 &prefixes,
                 true,
             ) {
-                return self.build_selection_context_menu(menu, entity, selection);
+                return self.build_selection_context_menu(menu, entity, session_id, selection);
             }
         }
 
@@ -114857,17 +114957,20 @@ impl VibexWorkbench {
             TimelineRowKind::Reasoning => {
                 let open = self.reasoning_row_open(&row.id);
                 let toggle_entity = entity.clone();
+                let toggle_session_id = session_id.clone();
                 let toggle_row_id = row.id.clone();
                 let toggle_turn_id = row.turn_id.clone();
                 menu = menu
                     .item(Self::activity_copy_item(
                         entity.clone(),
+                        session_id.clone(),
                         &row.id,
                         locale::text("Copy Thought", "复制思考", "複製思考"),
                         ActivityCopyMode::Primary,
                     ))
                     .when(row_is_live_view && !row.body.trim().is_empty(), |menu| {
                         let quote_entity = entity.clone();
+                        let quote_session_id = session_id.clone();
                         let quote_row_id = row.id.clone();
                         menu.item(
                             PopupMenuItem::new(locale::text(
@@ -114877,12 +114980,18 @@ impl VibexWorkbench {
                             ))
                             .on_click(move |_, window, cx| {
                                 let row_id = quote_row_id.clone();
+                                let session_id = quote_session_id.clone();
                                 let _ = quote_entity.update(cx, |this, cx| {
-                                    let body = this
-                                        .timeline_row_by_id(&row_id)
-                                        .map(|row| row.body.clone())
-                                        .unwrap_or_default();
-                                    this.quote_in_composer(&body, window, cx);
+                                    this.with_session_view_for_render(
+                                        session_id.as_ref(),
+                                        |this| {
+                                            let body = this
+                                                .timeline_row_by_id(&row_id)
+                                                .map(|row| row.body.clone())
+                                                .unwrap_or_default();
+                                            this.quote_in_composer(&body, window, cx);
+                                        },
+                                    );
                                 });
                             }),
                         )
@@ -114897,8 +115006,16 @@ impl VibexWorkbench {
                         .on_click(move |_, _, cx| {
                             let row_id = toggle_row_id.clone();
                             let turn_id = toggle_turn_id.clone();
+                            let session_id = toggle_session_id.clone();
                             let _ = toggle_entity.update(cx, |this, cx| {
-                                this.toggle_reasoning_expansion(row_id, turn_id, open, cx);
+                                this.run_timeline_disclosure_action(
+                                    session_id.as_ref(),
+                                    None,
+                                    cx,
+                                    |this, cx| {
+                                        this.toggle_reasoning_expansion(row_id, turn_id, open, cx);
+                                    },
+                                );
                             });
                         }),
                     );
@@ -114910,17 +115027,20 @@ impl VibexWorkbench {
                     .copied()
                     .unwrap_or(false);
                 let toggle_entity = entity.clone();
+                let toggle_session_id = session_id.clone();
                 let toggle_row_id = row.id.clone();
                 let toggle_turn_id = row.turn_id.clone();
                 menu = menu
                     .item(Self::activity_copy_item(
                         entity.clone(),
+                        session_id.clone(),
                         &row.id,
                         locale::text("Copy Plan", "复制计划", "複製計畫"),
                         ActivityCopyMode::Primary,
                     ))
                     .when(row_is_live_view && !row.body.trim().is_empty(), |menu| {
                         let quote_entity = entity.clone();
+                        let quote_session_id = session_id.clone();
                         let quote_row_id = row.id.clone();
                         menu.item(
                             PopupMenuItem::new(locale::text(
@@ -114930,12 +115050,18 @@ impl VibexWorkbench {
                             ))
                             .on_click(move |_, window, cx| {
                                 let row_id = quote_row_id.clone();
+                                let session_id = quote_session_id.clone();
                                 let _ = quote_entity.update(cx, |this, cx| {
-                                    let body = this
-                                        .timeline_row_by_id(&row_id)
-                                        .map(|row| row.body.clone())
-                                        .unwrap_or_default();
-                                    this.quote_in_composer(&body, window, cx);
+                                    this.with_session_view_for_render(
+                                        session_id.as_ref(),
+                                        |this| {
+                                            let body = this
+                                                .timeline_row_by_id(&row_id)
+                                                .map(|row| row.body.clone())
+                                                .unwrap_or_default();
+                                            this.quote_in_composer(&body, window, cx);
+                                        },
+                                    );
                                 });
                             }),
                         )
@@ -114950,9 +115076,20 @@ impl VibexWorkbench {
                         .on_click(move |_, _, cx| {
                             let row_id = toggle_row_id.clone();
                             let turn_id = toggle_turn_id.clone();
+                            let session_id = toggle_session_id.clone();
                             let _ = toggle_entity.update(cx, |this, cx| {
-                                this.set_timeline_disclosure(row_id, turn_id.as_deref(), !open);
-                                cx.notify();
+                                this.run_timeline_disclosure_action(
+                                    session_id.as_ref(),
+                                    None,
+                                    cx,
+                                    |this, _| {
+                                        this.set_timeline_disclosure(
+                                            row_id,
+                                            turn_id.as_deref(),
+                                            !open,
+                                        );
+                                    },
+                                );
                             });
                         }),
                     );
@@ -114964,11 +115101,13 @@ impl VibexWorkbench {
                     .copied()
                     .unwrap_or(false);
                 let toggle_entity = entity.clone();
+                let toggle_session_id = session_id.clone();
                 let toggle_row_id = row.id.clone();
                 let toggle_turn_id = row.turn_id.clone();
                 menu = menu
                     .item(Self::activity_copy_item(
                         entity.clone(),
+                        session_id.clone(),
                         &row.id,
                         locale::text("Copy Command", "复制命令", "複製命令"),
                         ActivityCopyMode::Primary,
@@ -114976,6 +115115,7 @@ impl VibexWorkbench {
                     .when(has_output, |menu| {
                         menu.item(Self::activity_copy_item(
                             entity.clone(),
+                            session_id.clone(),
                             &row.id,
                             locale::text("Copy Output", "复制输出", "複製輸出"),
                             ActivityCopyMode::Output,
@@ -114983,6 +115123,7 @@ impl VibexWorkbench {
                     })
                     .item(Self::activity_copy_item(
                         entity.clone(),
+                        session_id.clone(),
                         &row.id,
                         locale::text("Copy Details", "复制详情", "複製詳細資料"),
                         ActivityCopyMode::Details,
@@ -114997,9 +115138,20 @@ impl VibexWorkbench {
                         .on_click(move |_, _, cx| {
                             let row_id = toggle_row_id.clone();
                             let turn_id = toggle_turn_id.clone();
+                            let session_id = toggle_session_id.clone();
                             let _ = toggle_entity.update(cx, |this, cx| {
-                                this.set_timeline_disclosure(row_id, turn_id.as_deref(), !open);
-                                cx.notify();
+                                this.run_timeline_disclosure_action(
+                                    session_id.as_ref(),
+                                    None,
+                                    cx,
+                                    |this, _| {
+                                        this.set_timeline_disclosure(
+                                            row_id,
+                                            turn_id.as_deref(),
+                                            !open,
+                                        );
+                                    },
+                                );
                             });
                         }),
                     );
@@ -115035,6 +115187,7 @@ impl VibexWorkbench {
                 let preview_label = viewed_image_activity.target().to_string();
                 let preview_entity = entity.clone();
                 let toggle_entity = entity.clone();
+                let toggle_session_id = session_id.clone();
                 let toggle_row_id = row.id.clone();
                 let toggle_turn_id = row.turn_id.clone();
                 let open_entity = entity.clone();
@@ -115101,6 +115254,7 @@ impl VibexWorkbench {
                     })
                     .item(Self::activity_copy_item(
                         entity.clone(),
+                        session_id.clone(),
                         &row.id,
                         locale::text("Copy Path", "复制路径", "複製路徑"),
                         ActivityCopyMode::Path,
@@ -115108,6 +115262,7 @@ impl VibexWorkbench {
                     .when(has_diff, |menu| {
                         menu.item(Self::activity_copy_item(
                             entity.clone(),
+                            session_id.clone(),
                             &row.id,
                             locale::text("Copy Diff", "复制差异", "複製差異"),
                             ActivityCopyMode::Diff,
@@ -115127,18 +115282,26 @@ impl VibexWorkbench {
                         menu.separator()
                             .item(PopupMenuItem::new(toggle_label).on_click({
                                 let toggle_entity = toggle_entity.clone();
+                                let toggle_session_id = toggle_session_id.clone();
                                 let row_id = toggle_row_id.clone();
                                 let turn_id = toggle_turn_id.clone();
                                 move |_, _, cx| {
                                     let row_id = row_id.clone();
                                     let turn_id = turn_id.clone();
+                                    let session_id = toggle_session_id.clone();
                                     let _ = toggle_entity.update(cx, |this, cx| {
-                                        this.set_timeline_disclosure(
-                                            row_id,
-                                            turn_id.as_deref(),
-                                            !open,
+                                        this.run_timeline_disclosure_action(
+                                            session_id.as_ref(),
+                                            None,
+                                            cx,
+                                            |this, _| {
+                                                this.set_timeline_disclosure(
+                                                    row_id,
+                                                    turn_id.as_deref(),
+                                                    !open,
+                                                );
+                                            },
                                         );
-                                        cx.notify();
                                     });
                                 }
                             }))
@@ -115180,6 +115343,7 @@ impl VibexWorkbench {
                     let preview_entity = entity.clone();
                     let reveal_entity = entity.clone();
                     let toggle_entity = entity.clone();
+                    let toggle_session_id = session_id.clone();
                     let toggle_row_id = row.id.clone();
                     let toggle_turn_id = row.turn_id.clone();
                     menu = menu
@@ -115233,9 +115397,20 @@ impl VibexWorkbench {
                             .on_click(move |_, _, cx| {
                                 let row_id = toggle_row_id.clone();
                                 let turn_id = toggle_turn_id.clone();
+                                let session_id = toggle_session_id.clone();
                                 let _ = toggle_entity.update(cx, |this, cx| {
-                                    this.set_timeline_disclosure(row_id, turn_id.as_deref(), !open);
-                                    cx.notify();
+                                    this.run_timeline_disclosure_action(
+                                        session_id.as_ref(),
+                                        None,
+                                        cx,
+                                        |this, _| {
+                                            this.set_timeline_disclosure(
+                                                row_id,
+                                                turn_id.as_deref(),
+                                                !open,
+                                            );
+                                        },
+                                    );
                                 });
                             }),
                         );
@@ -115246,12 +115421,14 @@ impl VibexWorkbench {
                         .copied()
                         .unwrap_or(false);
                     let toggle_entity = entity.clone();
+                    let toggle_session_id = session_id.clone();
                     let toggle_row_id = row.id.clone();
                     let toggle_turn_id = row.turn_id.clone();
                     menu = menu
                         .when(has_input, |menu| {
                             menu.item(Self::activity_copy_item(
                                 entity.clone(),
+                                session_id.clone(),
                                 &row.id,
                                 locale::text("Copy Input", "复制输入", "複製輸入"),
                                 ActivityCopyMode::Input,
@@ -115260,6 +115437,7 @@ impl VibexWorkbench {
                         .when(has_output, |menu| {
                             menu.item(Self::activity_copy_item(
                                 entity.clone(),
+                                session_id.clone(),
                                 &row.id,
                                 locale::text("Copy Output", "复制输出", "複製輸出"),
                                 ActivityCopyMode::Output,
@@ -115267,6 +115445,7 @@ impl VibexWorkbench {
                         })
                         .item(Self::activity_copy_item(
                             entity.clone(),
+                            session_id.clone(),
                             &row.id,
                             locale::text("Copy Details", "复制详情", "複製詳細資料"),
                             ActivityCopyMode::Details,
@@ -115281,9 +115460,20 @@ impl VibexWorkbench {
                             .on_click(move |_, _, cx| {
                                 let row_id = toggle_row_id.clone();
                                 let turn_id = toggle_turn_id.clone();
+                                let session_id = toggle_session_id.clone();
                                 let _ = toggle_entity.update(cx, |this, cx| {
-                                    this.set_timeline_disclosure(row_id, turn_id.as_deref(), !open);
-                                    cx.notify();
+                                    this.run_timeline_disclosure_action(
+                                        session_id.as_ref(),
+                                        None,
+                                        cx,
+                                        |this, _| {
+                                            this.set_timeline_disclosure(
+                                                row_id,
+                                                turn_id.as_deref(),
+                                                !open,
+                                            );
+                                        },
+                                    );
                                 });
                             }),
                         );
@@ -115293,12 +115483,14 @@ impl VibexWorkbench {
                 menu = menu
                     .item(Self::activity_copy_item(
                         entity.clone(),
+                        session_id.clone(),
                         &row.id,
                         locale::text("Copy Error", "复制错误", "複製錯誤"),
                         ActivityCopyMode::Primary,
                     ))
                     .when(row_is_live_view && !row.body.trim().is_empty(), |menu| {
                         let quote_entity = entity.clone();
+                        let quote_session_id = session_id.clone();
                         let quote_row_id = row.id.clone();
                         menu.item(
                             PopupMenuItem::new(locale::text(
@@ -115308,12 +115500,18 @@ impl VibexWorkbench {
                             ))
                             .on_click(move |_, window, cx| {
                                 let row_id = quote_row_id.clone();
+                                let session_id = quote_session_id.clone();
                                 let _ = quote_entity.update(cx, |this, cx| {
-                                    let body = this
-                                        .timeline_row_by_id(&row_id)
-                                        .map(|row| row.body.clone())
-                                        .unwrap_or_default();
-                                    this.quote_in_composer(&body, window, cx);
+                                    this.with_session_view_for_render(
+                                        session_id.as_ref(),
+                                        |this| {
+                                            let body = this
+                                                .timeline_row_by_id(&row_id)
+                                                .map(|row| row.body.clone())
+                                                .unwrap_or_default();
+                                            this.quote_in_composer(&body, window, cx);
+                                        },
+                                    );
                                 });
                             }),
                         )
@@ -115325,7 +115523,9 @@ impl VibexWorkbench {
                     .as_ref()
                     .is_some_and(|request| permission_request_is_pending(&row, request));
                 let review_entity = entity.clone();
+                let review_session_id = session_id.clone();
                 let copy_entity = entity.clone();
+                let copy_session_id = session_id.clone();
                 let copy_row_id = row.id.clone();
                 menu = menu
                     .when(pending, |menu| {
@@ -115337,8 +115537,15 @@ impl VibexWorkbench {
                             ))
                             .icon(IconName::Eye)
                             .on_click(move |_, _, cx| {
-                                let _ = review_entity
-                                    .update(cx, |this, cx| this.reveal_pending_permission_card(cx));
+                                let session_id = review_session_id.clone();
+                                let _ = review_entity.update(cx, |this, cx| {
+                                    this.with_session_view_for_render(
+                                        session_id.as_ref(),
+                                        |this| {
+                                            this.reveal_pending_permission_card(cx);
+                                        },
+                                    );
+                                });
                             }),
                         )
                     })
@@ -115351,8 +115558,11 @@ impl VibexWorkbench {
                         .icon(IconName::Copy)
                         .on_click(move |_, _, cx| {
                             let row_id = copy_row_id.clone();
+                            let session_id = copy_session_id.clone();
                             let _ = copy_entity.update(cx, |this, cx| {
-                                this.copy_permission_request_text(&row_id, cx);
+                                this.with_session_view_for_render(session_id.as_ref(), |this| {
+                                    this.copy_permission_request_text(&row_id, cx);
+                                });
                             });
                         }),
                     );
@@ -115360,6 +115570,7 @@ impl VibexWorkbench {
             _ => {
                 menu = menu.item(Self::activity_copy_item(
                     entity.clone(),
+                    session_id,
                     &row.id,
                     locale::text("Copy", "复制", "複製"),
                     ActivityCopyMode::Primary,
@@ -115386,6 +115597,7 @@ impl VibexWorkbench {
 
         if context.process_collapsible {
             let toggle_entity = entity.clone();
+            let toggle_session_id = context.session_id.clone();
             let turn_id = context.turn_id.clone();
             let expanded = context.process_expanded;
             menu = menu.item(
@@ -115396,23 +115608,36 @@ impl VibexWorkbench {
                 })
                 .on_click(move |_, _, cx| {
                     let turn_id = turn_id.clone();
+                    let session_id = toggle_session_id.clone();
                     let _ = toggle_entity.update(cx, |this, cx| {
-                        this.prepare_timeline_disclosure(Some(&turn_id), !expanded);
-                        this.timeline_process_expansion.insert(turn_id, !expanded);
-                        cx.notify();
+                        this.run_timeline_disclosure_action(
+                            session_id.as_ref(),
+                            None,
+                            cx,
+                            |this, _| {
+                                this.prepare_timeline_disclosure(Some(&turn_id), !expanded);
+                                this.timeline_process_expansion.insert(turn_id, !expanded);
+                            },
+                        );
                     });
                 }),
             );
         }
 
         let copy_entity = entity.clone();
+        let copy_session_id = context.session_id.clone();
         let copy_turn_id = context.turn_id.clone();
         menu = menu.item(
             PopupMenuItem::new(locale::text("Copy Turn", "复制本轮", "複製本輪"))
                 .icon(IconName::Copy)
                 .on_click(move |_, _, cx| {
                     let turn_id = copy_turn_id.clone();
-                    let _ = copy_entity.update(cx, |this, cx| this.copy_turn(&turn_id, cx));
+                    let session_id = copy_session_id.clone();
+                    let _ = copy_entity.update(cx, |this, cx| {
+                        this.with_session_view_for_render(session_id.as_ref(), |this| {
+                            this.copy_turn(&turn_id, cx);
+                        });
+                    });
                 }),
         );
 
@@ -115841,6 +116066,7 @@ impl VibexWorkbench {
         let selector = format!("timeline-body-reveal:{}", row.id);
         let toggle_id = row.id.clone();
         let turn_id = row.turn_id.clone();
+        let (click_session_id, click_child_session_id) = self.disclosure_click_session_target();
         let debug_selector = selector.clone();
         h_flex()
             .id(selector)
@@ -115881,11 +116107,15 @@ impl VibexWorkbench {
                 label.to_string()
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
-                // The control sits inside rows that answer a click of their own
-                // (an opened reasoning row toggles on one), so the click ends
-                // here rather than doing both things at once.
                 cx.stop_propagation();
-                this.toggle_timeline_row_body(toggle_id.clone(), turn_id.clone(), cx)
+                this.run_timeline_disclosure_action(
+                    click_session_id.as_ref(),
+                    click_child_session_id.as_ref(),
+                    cx,
+                    |this, cx| {
+                        this.toggle_timeline_row_body(toggle_id.clone(), turn_id.clone(), cx);
+                    },
+                );
             }))
             .into_any_element()
     }
@@ -117394,14 +117624,21 @@ impl VibexWorkbench {
                     let Some(entity) = menu_entity.upgrade() else {
                         return menu;
                     };
+                    let menu_session_id = if menu_context.child_session.is_none() {
+                        menu_context.session_id.clone()
+                    } else {
+                        None
+                    };
                     entity.update(cx, |this, cx| {
-                        this.build_user_message_context_menu(
-                            menu,
-                            window,
-                            cx,
-                            menu_entity.clone(),
-                            menu_context.clone(),
-                        )
+                        this.with_session_view_for_render(menu_session_id.as_ref(), |this| {
+                            this.build_user_message_context_menu(
+                                menu,
+                                window,
+                                cx,
+                                menu_entity.clone(),
+                                menu_context.clone(),
+                            )
+                        })
                     })
                 })
                 .into_any_element()
@@ -118027,6 +118264,7 @@ impl VibexWorkbench {
         let debug_selector = selector.clone();
         let toggle_id = row_id.to_string();
         let toggle_turn_id = turn_id.map(str::to_string);
+        let (click_session_id, click_child_session_id) = self.disclosure_click_session_target();
         h_flex()
             .id(selector)
             .debug_selector(move || debug_selector.clone())
@@ -118057,7 +118295,18 @@ impl VibexWorkbench {
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.toggle_user_message_expansion(toggle_id.clone(), toggle_turn_id.clone(), cx);
+                this.run_timeline_disclosure_action(
+                    click_session_id.as_ref(),
+                    click_child_session_id.as_ref(),
+                    cx,
+                    |this, cx| {
+                        this.toggle_user_message_expansion(
+                            toggle_id.clone(),
+                            toggle_turn_id.clone(),
+                            cx,
+                        );
+                    },
+                );
             }))
             .into_any_element()
     }
@@ -118148,6 +118397,7 @@ impl VibexWorkbench {
         let scroll_to_user_message_turn_id = row.turn_id.clone();
         let show_answer_actions = !self.rendering_child_agent_timeline()
             && show_agent_answer_actions(conversation_conclusion, row);
+        let action_session_id = self.timeline.session_id.clone();
         let answer_actions = if show_answer_actions {
             agent_answer_actions(timestamp.is_some())
                 .filter_map(|action| match action {
@@ -118157,6 +118407,7 @@ impl VibexWorkbench {
                         // the row rather than the surface: what the reader
                         // copies is what the row says.
                         let copy_row_id = row.id.clone();
+                        let copy_session_id = action_session_id.clone();
                         Some(
                             Button::new(format!("copy-conclusion:{}", row.id))
                                 .xsmall()
@@ -118166,13 +118417,19 @@ impl VibexWorkbench {
                                 .icon(IconName::Copy)
                                 .tooltip(locale::text("Copy", "复制", "複製"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.copy_timeline_row_body(&copy_row_id, cx);
+                                    this.with_session_view_for_render(
+                                        copy_session_id.as_ref(),
+                                        |this| {
+                                            this.copy_timeline_row_body(&copy_row_id, cx);
+                                        },
+                                    );
                                 }))
                                 .into_any_element(),
                         )
                     }
                     AgentAnswerAction::ScrollToUserMessage => {
                         scroll_to_user_message_turn_id.clone().map(|turn_id| {
+                            let scroll_session_id = action_session_id.clone();
                             Button::new(format!("scroll-to-user-message:{}", row.id))
                                 .xsmall()
                                 .ghost()
@@ -118185,7 +118442,12 @@ impl VibexWorkbench {
                                     "捲動到使用者訊息",
                                 ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.scroll_to_timeline_turn_top(&turn_id, cx)
+                                    this.with_session_view_for_render(
+                                        scroll_session_id.as_ref(),
+                                        |this| {
+                                            this.scroll_to_timeline_turn_top(&turn_id, cx);
+                                        },
+                                    );
                                 }))
                                 .into_any_element()
                         })
@@ -118319,14 +118581,21 @@ impl VibexWorkbench {
                 let Some(entity) = menu_entity.upgrade() else {
                     return menu;
                 };
+                let menu_session_id = if menu_context.child_session.is_none() {
+                    menu_context.session_id.clone()
+                } else {
+                    None
+                };
                 entity.update(cx, |this, cx| {
-                    this.build_agent_message_context_menu(
-                        menu,
-                        window,
-                        cx,
-                        menu_entity.clone(),
-                        menu_context.clone(),
-                    )
+                    this.with_session_view_for_render(menu_session_id.as_ref(), |this| {
+                        this.build_agent_message_context_menu(
+                            menu,
+                            window,
+                            cx,
+                            menu_entity.clone(),
+                            menu_context.clone(),
+                        )
+                    })
                 })
             })
             .into_any_element()
@@ -118381,6 +118650,46 @@ impl VibexWorkbench {
                 .get_mut(session_id.as_str())
         {
             pending.retain(|_, entry| entry.turn_id != turn_id);
+        }
+        cx.notify();
+    }
+
+    /// Captures the owning session target for a timeline disclosure click:
+    /// `None` for the read-only child-agent rail (whose disclosures live on the
+    /// primary view and remeasure the child scroller), or the currently
+    /// borrowed session id otherwise (covering main, Side Chat, and split
+    /// Session Group panes).
+    fn disclosure_click_session_target(&self) -> (Option<VibexSessionId>, Option<VibexSessionId>) {
+        if let Some(child_session_id) = self.child_agent_render_session.clone() {
+            (None, Some(child_session_id))
+        } else {
+            (self.timeline.session_id.clone(), None)
+        }
+    }
+
+    /// Runs a timeline disclosure mutation against the `SessionView` that
+    /// rendered the clicked row so secondary panes (Side Chat, Session Groups)
+    /// update their own expansion state without mutating the main session, and
+    /// remeasures any child-agent rail `MessageScroller` whose row changed height.
+    fn run_timeline_disclosure_action(
+        &mut self,
+        session_id: Option<&VibexSessionId>,
+        child_agent_session_id: Option<&VibexSessionId>,
+        cx: &mut Context<Self>,
+        mutate: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        self.with_session_view_for_render(session_id, |this| {
+            mutate(this, cx);
+        });
+        if let Some(child_session_id) = child_agent_session_id {
+            if let Some(scroller) = self
+                .child_agent_timeline_scrollers
+                .get(child_session_id.as_str())
+                .cloned()
+            {
+                scroller.update(cx, |state, cx| state.remeasure(cx));
+            }
+            self.notify_child_agent_rail(cx);
         }
         cx.notify();
     }
@@ -118525,29 +118834,54 @@ impl VibexWorkbench {
         };
         let open = reveal.open;
         let toggle_id = row_id.clone();
-        // The reveal control answers a click of its own inside a row whose whole
-        // shape answers the reader's click, so it carries that click and stops.
-        // It rides inside the layout's vertical column: hanging it off this
-        // row's horizontal root would make its `w_full()` bid for the width the
-        // body needs.
-        let layout = render_reasoning_first_line_layout(
+        let header_id = format!("reasoning-header:{row_id}");
+        let header_debug_selector = header_id.clone();
+        let (click_session_id, click_child_session_id) = self.disclosure_click_session_target();
+        // Scope the collapse click target, pointer cursor, and tooltip strictly
+        // to the header row (`first_line_row`: brain icon + first line + chevron)
+        // rather than the entire expanded layout so drag-selecting text inside
+        // the Markdown body never collapses the thought on mouse-up.
+        let layout = render_reasoning_first_line_layout_with_header(
             cx.theme().muted_foreground,
             first_line,
             body.remaining,
             body.window,
             reveal,
             body_reveal,
+            move |header_row| {
+                header_row
+                    .id(header_id)
+                    .debug_selector(move || header_debug_selector.clone())
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        // Pressing the disclosure header toggles expansion rather
+                        // than anchoring a window-level text selection across the
+                        // reasoning body.
+                        gpui_base::GlobalState::suppress_text_selection(cx);
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // The click answers the state the reader asked for, not the spring:
+                        // a body still travelling back reopens instead of ignoring it.
+                        this.run_timeline_disclosure_action(
+                            click_session_id.as_ref(),
+                            click_child_session_id.as_ref(),
+                            cx,
+                            |this, cx| {
+                                this.toggle_reasoning_expansion(
+                                    toggle_id.clone(),
+                                    turn_id.clone(),
+                                    open,
+                                    cx,
+                                );
+                            },
+                        );
+                    }))
+                    .into_any_element()
+            },
         );
-        layout
-            .id(row_id)
-            .cursor_pointer()
-            .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                // The click answers the state the reader asked for, not the spring:
-                // a body still travelling back reopens instead of ignoring it.
-                this.toggle_reasoning_expansion(toggle_id.clone(), turn_id.clone(), open, cx)
-            }))
-            .into_any_element()
+        layout.id(row_id).into_any_element()
     }
 
     /// The height a live reasoning body is held to, or `None` while the reader's
@@ -118639,26 +118973,40 @@ impl VibexWorkbench {
             cx,
         );
         let toggle_id = row_id.clone();
+        let row_debug_selector = row_id.clone();
         let mut container = h_flex()
             .id(row_id.clone())
+            .debug_selector(move || row_debug_selector.clone())
             .w_full()
             .min_w_0()
             .items_center()
             .gap_1()
             .child(content);
         if summary.has_more {
+            let (click_session_id, click_child_session_id) = self.disclosure_click_session_target();
             container = container
                 .cursor_pointer()
                 .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    gpui_base::GlobalState::suppress_text_selection(cx);
+                    cx.stop_propagation();
+                })
                 .child(Icon::new(IconName::ChevronRight).size(px(14.0)).flex_none())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     // The preview is the closed shape, so the click opens it.
-                    this.toggle_reasoning_expansion(
-                        toggle_id.clone(),
-                        Some(turn_id.clone()),
-                        false,
+                    this.run_timeline_disclosure_action(
+                        click_session_id.as_ref(),
+                        click_child_session_id.as_ref(),
                         cx,
-                    )
+                        |this, cx| {
+                            this.toggle_reasoning_expansion(
+                                toggle_id.clone(),
+                                Some(turn_id.clone()),
+                                false,
+                                cx,
+                            );
+                        },
+                    );
                 }));
         }
         container.into_any_element()
@@ -118778,11 +119126,14 @@ impl VibexWorkbench {
         let tooltip = self.strings().agent_expand_process;
         let toggle_id = row_id.clone();
         let toggle_turn_id = turn_id.clone();
+        let row_selector = format!("reasoning-row:{row_id}");
+        let row_debug_selector = row_selector.clone();
         // Keep the disclosure chevron beside the text content instead of
         // pushing it to the far edge of the row. The content is shrinkable, so
         // long previews still truncate before the chevron.
         let mut container = h_flex()
-            .id(format!("reasoning-row:{row_id}"))
+            .id(row_selector)
+            .debug_selector(move || row_debug_selector.clone())
             .w_full()
             .min_w_0()
             .items_center()
@@ -118790,18 +119141,30 @@ impl VibexWorkbench {
             .text_color(cx.theme().muted_foreground)
             .child(content);
         if disclosure_visible {
+            let (click_session_id, click_child_session_id) = self.disclosure_click_session_target();
             container = container
                 .cursor_pointer()
                 .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    gpui_base::GlobalState::suppress_text_selection(cx);
+                    cx.stop_propagation();
+                })
                 .child(Icon::new(IconName::ChevronRight).size(px(14.0)).flex_none())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     // The preview is the closed shape, so the click opens it.
-                    this.toggle_reasoning_expansion(
-                        toggle_id.clone(),
-                        toggle_turn_id.clone(),
-                        false,
+                    this.run_timeline_disclosure_action(
+                        click_session_id.as_ref(),
+                        click_child_session_id.as_ref(),
                         cx,
-                    )
+                        |this, cx| {
+                            this.toggle_reasoning_expansion(
+                                toggle_id.clone(),
+                                toggle_turn_id.clone(),
+                                false,
+                                cx,
+                            );
+                        },
+                    );
                 }));
         }
         container.into_any_element()
@@ -118908,6 +119271,7 @@ impl VibexWorkbench {
         let progress = self.timeline_disclosure_progress(&group.id, expanded, window, cx);
         let group_id = group.id.clone();
         let turn_id = turn.id.clone();
+        let (click_session_id, click_child_session_id) = self.disclosure_click_session_target();
         let mut summary = timeline_activity::ActivitySummary::default();
         for row in rows {
             let activity = self.activity_projection_cached(row);
@@ -118929,8 +119293,14 @@ impl VibexWorkbench {
             self.strings().agent_expand_process
         })
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.set_timeline_disclosure(group_id.clone(), Some(&turn_id), !expanded);
-            cx.notify();
+            this.run_timeline_disclosure_action(
+                click_session_id.as_ref(),
+                click_child_session_id.as_ref(),
+                cx,
+                |this, _| {
+                    this.set_timeline_disclosure(group_id.clone(), Some(&turn_id), !expanded);
+                },
+            );
         }));
         let summary_selector = format!("activity-summary:{}", group.id);
         let group_selector = format!("activity-group:{}", group.id);
@@ -119490,6 +119860,7 @@ impl VibexWorkbench {
             });
         let toggle_id = row.id.clone();
         let turn_id = row.turn_id.clone();
+        let (click_session_id, click_child_session_id) = self.disclosure_click_session_target();
         let header = timeline_activity::viewed_image_header(
             format!("activity:{}", row.id),
             label,
@@ -119503,8 +119874,14 @@ impl VibexWorkbench {
         )
         .tab_stop(true)
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.set_timeline_disclosure(toggle_id.clone(), turn_id.as_deref(), !expanded);
-            cx.notify();
+            this.run_timeline_disclosure_action(
+                click_session_id.as_ref(),
+                click_child_session_id.as_ref(),
+                cx,
+                |this, _| {
+                    this.set_timeline_disclosure(toggle_id.clone(), turn_id.as_deref(), !expanded);
+                },
+            );
         }));
         let detail = if progress > 0.0 {
             let rem_size = f32::from(window.rem_size());
@@ -119595,6 +119972,7 @@ impl VibexWorkbench {
         let progress = self.timeline_disclosure_progress(&row.id, expanded, window, cx);
         let toggle_id = row.id.clone();
         let turn_id = row.turn_id.clone();
+        let (click_session_id, click_child_session_id) = self.disclosure_click_session_target();
         let target = timeline_activity::target(&projection.activity).to_string();
         let accessibility_label = if target.trim().is_empty() {
             label.clone()
@@ -119620,8 +119998,14 @@ impl VibexWorkbench {
         )
         .tab_stop(true)
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.set_timeline_disclosure(toggle_id.clone(), turn_id.as_deref(), !expanded);
-            cx.notify();
+            this.run_timeline_disclosure_action(
+                click_session_id.as_ref(),
+                click_child_session_id.as_ref(),
+                cx,
+                |this, _| {
+                    this.set_timeline_disclosure(toggle_id.clone(), turn_id.as_deref(), !expanded);
+                },
+            );
         }));
         let detail = if progress > 0.0 {
             let rem_size = f32::from(window.rem_size());
@@ -119696,6 +120080,7 @@ impl VibexWorkbench {
         let progress = self.timeline_disclosure_progress(&row.id, expanded, window, cx);
         let toggle_id = row.id.clone();
         let turn_id = row.turn_id.clone();
+        let (click_session_id, click_child_session_id) = self.disclosure_click_session_target();
         let target = self
             .session_search_highlight_for_rows(std::slice::from_ref(row))
             .map(|highlight| {
@@ -119725,8 +120110,18 @@ impl VibexWorkbench {
         .tab_stop(has_details)
         .when(has_details, |this| {
             this.on_click(cx.listener(move |this, _, _, cx| {
-                this.set_timeline_disclosure(toggle_id.clone(), turn_id.as_deref(), !expanded);
-                cx.notify();
+                this.run_timeline_disclosure_action(
+                    click_session_id.as_ref(),
+                    click_child_session_id.as_ref(),
+                    cx,
+                    |this, _| {
+                        this.set_timeline_disclosure(
+                            toggle_id.clone(),
+                            turn_id.as_deref(),
+                            !expanded,
+                        );
+                    },
+                );
             }))
         });
         let detail = if progress > 0.0 {
@@ -119807,6 +120202,7 @@ impl VibexWorkbench {
             .is_some_and(|(row, request)| permission_request_is_pending(row, request));
         let toggle_id = row.id.clone();
         let turn_id = row.turn_id.clone();
+        let (click_session_id, click_child_session_id) = self.disclosure_click_session_target();
         let description = vibex_ui::timeline::command_description(&command);
         let has_description = description.is_some();
         let title = if let Some(description) = description {
@@ -119887,12 +120283,18 @@ impl VibexWorkbench {
                     .accessibility_label(title)
                     .child(header)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_timeline_disclosure(
-                            toggle_id.clone(),
-                            turn_id.as_deref(),
-                            !expanded,
+                        this.run_timeline_disclosure_action(
+                            click_session_id.as_ref(),
+                            click_child_session_id.as_ref(),
+                            cx,
+                            |this, _| {
+                                this.set_timeline_disclosure(
+                                    toggle_id.clone(),
+                                    turn_id.as_deref(),
+                                    !expanded,
+                                );
+                            },
                         );
-                        cx.notify();
                     })),
             );
         if progress > 0.0 {
@@ -119981,6 +120383,7 @@ impl VibexWorkbench {
         let progress = self.timeline_disclosure_progress(&row.id, expanded, window, cx);
         let toggle_id = row.id.clone();
         let turn_id = row.turn_id.clone();
+        let (click_session_id, click_child_session_id) = self.disclosure_click_session_target();
         let open_path = agent_file_operation_preview_path(
             &operation_path,
             self.view_session()
@@ -120028,8 +120431,14 @@ impl VibexWorkbench {
             cx,
         )
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.set_timeline_disclosure(toggle_id.clone(), turn_id.as_deref(), !expanded);
-            cx.notify();
+            this.run_timeline_disclosure_action(
+                click_session_id.as_ref(),
+                click_child_session_id.as_ref(),
+                cx,
+                |this, _| {
+                    this.set_timeline_disclosure(toggle_id.clone(), turn_id.as_deref(), !expanded);
+                },
+            );
         }));
         let header = h_flex()
             .w_full()
@@ -120272,6 +120681,7 @@ impl VibexWorkbench {
                 .unwrap_or(false);
         let toggle_id = row.id.clone();
         let measured_turn_id = row.turn_id.clone();
+        let (click_session_id, click_child_session_id) = self.disclosure_click_session_target();
         let card_bg = theme::semantic_color("card", cx.theme().is_dark());
         let summary = if image.summary.trim().is_empty() {
             locale::text("Image generation", "图片生成", "圖片生成").to_string()
@@ -120307,12 +120717,18 @@ impl VibexWorkbench {
                         this.cursor_pointer()
                             .hover(|style| style.bg(cx.theme().muted.opacity(0.35)))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_timeline_disclosure(
-                                    toggle_id.clone(),
-                                    measured_turn_id.as_deref(),
-                                    !expanded,
+                                this.run_timeline_disclosure_action(
+                                    click_session_id.as_ref(),
+                                    click_child_session_id.as_ref(),
+                                    cx,
+                                    |this, _| {
+                                        this.set_timeline_disclosure(
+                                            toggle_id.clone(),
+                                            measured_turn_id.as_deref(),
+                                            !expanded,
+                                        );
+                                    },
                                 );
-                                cx.notify();
                             }))
                     })
                     .child(
@@ -121477,8 +121893,11 @@ impl VibexWorkbench {
         };
         let click_row_id = row.id.clone();
         let click_turn_id = row.turn_id.clone();
+        let (click_session_id, click_child_session_id) = self.disclosure_click_session_target();
         let key_row_id = row.id.clone();
         let key_turn_id = row.turn_id.clone();
+        let key_session_id = click_session_id.clone();
+        let key_child_session_id = click_child_session_id.clone();
 
         let header = h_flex()
             .w_full()
@@ -121673,11 +122092,33 @@ impl VibexWorkbench {
                 ])
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_elicitation_expansion(click_row_id.clone(), click_turn_id.clone(), cx)
+                this.run_timeline_disclosure_action(
+                    click_session_id.as_ref(),
+                    click_child_session_id.as_ref(),
+                    cx,
+                    |this, cx| {
+                        this.toggle_elicitation_expansion(
+                            click_row_id.clone(),
+                            click_turn_id.clone(),
+                            cx,
+                        );
+                    },
+                );
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                    this.toggle_elicitation_expansion(key_row_id.clone(), key_turn_id.clone(), cx);
+                    this.run_timeline_disclosure_action(
+                        key_session_id.as_ref(),
+                        key_child_session_id.as_ref(),
+                        cx,
+                        |this, cx| {
+                            this.toggle_elicitation_expansion(
+                                key_row_id.clone(),
+                                key_turn_id.clone(),
+                                cx,
+                            );
+                        },
+                    );
                     cx.stop_propagation();
                 }
             }))
@@ -128170,6 +128611,10 @@ impl VibexWorkbench {
                 view.update(cx, |_, cx| cx.notify());
                 notified_any = true;
             }
+            if let Some(view) = self.side_chat_pane_views.get(&key) {
+                view.update(cx, |_, cx| cx.notify());
+                notified_any = true;
+            }
         }
         // Direct workbench probes in tests can render the timeline inline
         // without mounting a `TimelineView` or pane view; fall back to the
@@ -132716,6 +133161,7 @@ impl ReasoningReveal {
 /// per line and grew the row to the height of the whole thought (measured: a
 /// 4959-byte thought drew 46814px tall, with the header and the entire timeline
 /// below it pushed out of the viewport).
+#[cfg(test)]
 fn render_reasoning_first_line_layout(
     icon_color: Hsla,
     first_line: AnyElement,
@@ -132724,42 +133170,64 @@ fn render_reasoning_first_line_layout(
     reveal: ReasoningReveal,
     control: Option<AnyElement>,
 ) -> gpui::Div {
+    render_reasoning_first_line_layout_with_header(
+        icon_color,
+        first_line,
+        remaining,
+        window,
+        reveal,
+        control,
+        |row| row.into_any_element(),
+    )
+}
+
+fn render_reasoning_first_line_layout_with_header(
+    icon_color: Hsla,
+    first_line: AnyElement,
+    remaining: Option<AnyElement>,
+    window: Option<f32>,
+    reveal: ReasoningReveal,
+    control: Option<AnyElement>,
+    decorate_header: impl FnOnce(gpui::Div) -> AnyElement,
+) -> gpui::Div {
     let connector_color = icon_color.opacity(0.46);
-    let first_line_row = h_flex()
-        .min_w_0()
-        .items_center()
-        .gap_2()
-        .child(
-            div()
-                .size(px(16.0))
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .text_color(icon_color)
-                .child(
-                    Icon::default()
-                        .path("icons/vibex/brain.svg")
+    let first_line_row = decorate_header(
+        h_flex()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .size(px(16.0))
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .text_color(icon_color)
+                    .child(
+                        Icon::default()
+                            .path("icons/vibex/brain.svg")
+                            .size(px(14.0))
+                            .text_color(icon_color),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .items_center()
+                    .gap_1()
+                    .child(first_line)
+                    .child(
+                        Icon::new(if reveal.open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
                         .size(px(14.0))
-                        .text_color(icon_color),
-                ),
-        )
-        .child(
-            h_flex()
-                .min_w_0()
-                .flex_1()
-                .items_center()
-                .gap_1()
-                .child(first_line)
-                .child(
-                    Icon::new(if reveal.open {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .size(px(14.0))
-                    .flex_none(),
-                ),
-        );
+                        .flex_none(),
+                    ),
+            ),
+    );
     let mut content = v_flex().min_w_0().flex_1().child(first_line_row);
     if let Some(remaining) = remaining
         && reveal.draws_body()
@@ -132770,6 +133238,7 @@ fn render_reasoning_first_line_layout(
             Some(height) => reasoning_window_body(remaining, height),
             None => remaining,
         };
+        let body_selector = reveal.id.clone();
         content = content.child(timeline_disclosure_body(
             reveal.id,
             reveal.progress,
@@ -132785,7 +133254,13 @@ fn render_reasoning_first_line_layout(
                         .items_center()
                         .child(div().w(px(1.0)).flex_1().bg(connector_color)),
                 )
-                .child(body)
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .debug_selector(move || body_selector.clone())
+                        .child(body),
+                )
                 .into_any_element(),
         ));
     }

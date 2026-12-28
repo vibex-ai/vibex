@@ -2478,10 +2478,11 @@ impl VibexWorkbench {
     }
 }
 
-fn is_conversation_selection_surface_key(key: &str) -> bool {
+pub(super) fn is_conversation_selection_surface_key(key: &str) -> bool {
     key.starts_with("markdown:")
         || key.starts_with("markdown-chunk:")
         || key.starts_with("user-message-text:")
         || key.starts_with("turn-translation:")
+        || key.starts_with("thought:")
         || key.starts_with("reasoning-")
 }

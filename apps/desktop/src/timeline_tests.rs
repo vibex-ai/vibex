@@ -8806,3 +8806,518 @@ fn timeline_surface_smooth_scroll_after_wheel_does_not_underflow_retained_paint_
         });
     }
 }
+
+/// Drag-selecting or clicking inside an expanded reasoning block's Markdown body
+/// must select text and keep the thought open, while clicking the header row
+/// collapses and re-expands it cleanly.
+#[gpui::test]
+fn expanded_reasoning_body_supports_drag_selection_while_header_toggles(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let session_id = VibexSessionId::parse("session_reasoning_select").unwrap();
+    let slot: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+    let stored = slot.clone();
+    let session_for_setup = session_id.clone();
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let workbench = cx.new(|cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            ui_state.session.turn_preview_rail = false;
+            ui_state.session.reasoning_display_mode = ReasoningDisplayMode::Timeline;
+            ui_state.session.reasoning_expanded_by_default = true;
+            let mut workbench =
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.agent_loading = false;
+            workbench.selected_session_id = Some(session_for_setup.clone());
+            workbench.view_session_id = Some(session_for_setup.clone());
+            let items = vec![
+                resume_test_timeline_item(
+                    &session_for_setup,
+                    1,
+                    TimelinePayload::UserMessage(UserMessagePayload {
+                        text: "Explain the root cause".into(),
+                        ..Default::default()
+                    }),
+                ),
+                resume_test_timeline_item(
+                    &session_for_setup,
+                    2,
+                    TimelinePayload::Reasoning(vibex_core::ReasoningPayload {
+                        text: "Header summary line for reasoning block\n\nSelectable reasoning detail text for drag selection verification.".into(),
+                        is_final: true,
+                    }),
+                ),
+                resume_test_timeline_item(
+                    &session_for_setup,
+                    3,
+                    TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                        text: "Here is the final answer.".into(),
+                        is_final: true,
+                    }),
+                ),
+            ];
+            workbench
+                .timeline
+                .replace_authoritative(session_for_setup.clone(), items);
+            let turns = workbench.conversation_turns_cached();
+            let turn_id = turns[0].id.clone();
+            workbench.timeline_process_expansion.insert(turn_id, true);
+            workbench.rebuild_timeline_sizes();
+            workbench
+        });
+        *stored.borrow_mut() = Some(workbench.clone());
+        let probe = cx.new(|_| LiveTimelineProbe { workbench });
+        Root::new(probe, window, cx)
+    });
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    let workbench = slot.borrow().clone().expect("probe should mount workbench");
+
+    for _ in 0..8 {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    let row_id = workbench.read_with(cx, |workbench, _| {
+        workbench.conversation_turns_cache[0]
+            .process_rows
+            .iter()
+            .find(|row| row.kind == TimelineRowKind::Reasoning)
+            .map(|row| row.id.clone())
+            .expect("turn should include a reasoning row")
+    });
+    let header_selector: &'static str =
+        Box::leak(format!("reasoning-header:{row_id}").into_boxed_str());
+    let body_selector: &'static str =
+        Box::leak(format!("reasoning-body:{row_id}").into_boxed_str());
+    let collapsed_selector: &'static str =
+        Box::leak(format!("reasoning-row:{row_id}").into_boxed_str());
+
+    let header_bounds = cx
+        .debug_bounds(header_selector)
+        .expect("expanded reasoning header should be laid out");
+    let body_bounds = cx
+        .debug_bounds(body_selector)
+        .expect("expanded reasoning body should be laid out");
+
+    // 1. Drag across the reasoning body to select text. Mouse-up must keep the
+    //    reasoning block expanded and retain the text selection.
+    let drag_start = point(
+        body_bounds.origin.x + px(4.0),
+        body_bounds.origin.y + px(10.0),
+    );
+    let drag_end = point(
+        (body_bounds.origin.x + px(220.0)).min(body_bounds.right() - px(4.0)),
+        body_bounds.origin.y + px(10.0),
+    );
+    cx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(drag_end, Some(MouseButton::Left), Modifiers::none());
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::none());
+    for _ in 0..3 {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    let selected = cx.update(TextSelection::selected_text);
+    assert!(
+        !selected.trim().is_empty()
+            && "Selectable reasoning detail text for drag selection verification."
+                .contains(selected.trim()),
+        "dragging inside an expanded reasoning body must select its text, got {selected:?}"
+    );
+    assert!(
+        session_features::is_conversation_selection_surface_key(&format!(
+            "thought:{row_id}:remaining"
+        )),
+        "expanded reasoning surfaces must participate in the floating selection toolbar"
+    );
+    let selection_context = cx.update(|window, cx| {
+        let prefixes = vec![
+            format!("thought:{row_id}"),
+            format!("markdown-chunk:{row_id}"),
+        ];
+        workbench.update(cx, |this, cx| {
+            this.selection_menu_context_for_row(window, cx, None, &prefixes, true)
+        })
+    });
+    assert!(
+        selection_context
+            .as_ref()
+            .is_some_and(|ctx| !ctx.text.trim().is_empty()),
+        "right-clicking selected reasoning text must resolve the selection context menu"
+    );
+    assert!(
+        workbench.read_with(cx, |workbench, _| workbench.reasoning_row_open(&row_id)),
+        "drag-selecting inside an expanded reasoning body must not collapse the row"
+    );
+    assert!(
+        cx.debug_bounds(body_selector).is_some(),
+        "expanded reasoning body must remain mounted after drag selection"
+    );
+
+    // 2. A plain click inside the reasoning body must also not collapse it.
+    cx.simulate_click(body_bounds.center(), Modifiers::none());
+    for _ in 0..3 {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    assert!(
+        workbench.read_with(cx, |workbench, _| workbench.reasoning_row_open(&row_id)),
+        "clicking inside the reasoning body must not collapse the row"
+    );
+
+    // 3. Clicking the header row must collapse the reasoning block cleanly.
+    cx.simulate_click(header_bounds.center(), Modifiers::none());
+    for _ in 0..4 {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    assert!(
+        !workbench.read_with(cx, |workbench, _| workbench.reasoning_row_open(&row_id)),
+        "clicking the reasoning header row must collapse the thought"
+    );
+    assert!(
+        cx.debug_bounds(body_selector).is_none(),
+        "collapsed reasoning row must hide its body"
+    );
+
+    // 4. Clicking the collapsed reasoning preview row must re-expand it.
+    let collapsed_bounds = cx
+        .debug_bounds(collapsed_selector)
+        .expect("collapsed reasoning preview row should be laid out");
+    cx.simulate_click(collapsed_bounds.center(), Modifiers::none());
+    for _ in 0..6 {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    assert!(
+        workbench.read_with(cx, |workbench, _| workbench.reasoning_row_open(&row_id)),
+        "clicking the collapsed reasoning preview row must expand the thought again"
+    );
+    assert!(
+        cx.debug_bounds(body_selector).is_some(),
+        "re-expanded reasoning body should be laid out"
+    );
+}
+
+struct SideChatDisclosureProbe {
+    pane: Entity<SideChatPaneView>,
+}
+
+impl Render for SideChatDisclosureProbe {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().w(px(640.0)).h(px(520.0)).child(self.pane.clone())
+    }
+}
+
+/// Clicking a reasoning block or timeline disclosure inside a Side Chat pane
+/// (rendered via a borrowed secondary `SessionView` while a different main
+/// session is selected) must expand/collapse inside the Side Chat's own
+/// `SessionView` without mutating the main session's state.
+#[gpui::test]
+fn side_chat_reasoning_and_tool_disclosures_mutate_only_side_chat_view(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let main_id = VibexSessionId::parse("session_main_primary").unwrap();
+    let side_id = VibexSessionId::parse("session_side_chat_secondary").unwrap();
+    let project_id = vibex_core::ProjectId::parse("project_side_chat_test").unwrap();
+    let workspace_id = vibex_core::WorkspaceId::parse("workspace_side_chat_test").unwrap();
+
+    let make_session = |id: &VibexSessionId, title: &str| AgentSession {
+        id: id.clone(),
+        title: title.into(),
+        project_id: project_id.clone(),
+        workspace_id: workspace_id.clone(),
+        workspace_root: "/tmp/vibex-side-chat-test".into(),
+        workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+        agent_id: AgentId::parse("codex").unwrap(),
+        state: AgentSessionState::Idle,
+        safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+        created_at_ms: 1_000,
+        updated_at_ms: 2_000,
+        last_message_at_ms: 2_000,
+        archived_at_ms: None,
+        deleted_at_ms: None,
+        tools: Default::default(),
+        transport: vibex_core::SessionTransport::Acp,
+        terminal: None,
+    };
+
+    let slot: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+    let stored = slot.clone();
+    let main_for_setup = main_id.clone();
+    let side_for_setup = side_id.clone();
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let workbench = cx.new(|cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            ui_state.session.turn_preview_rail = false;
+            ui_state.session.reasoning_display_mode = ReasoningDisplayMode::Timeline;
+            ui_state.session.reasoning_expanded_by_default = false;
+            ui_state.session.auto_collapse_tool_calls = false;
+            let mut workbench =
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.sessions = vec![make_session(&main_for_setup, "Main Chat")];
+            workbench.selected_session_id = Some(main_for_setup.clone());
+            workbench.ui_state.session.side_chat_sessions.insert(
+                main_for_setup.as_str().to_string(),
+                side_for_setup.as_str().to_string(),
+            );
+            workbench.side_chat_sessions_by_id.insert(
+                side_for_setup.as_str().to_string(),
+                make_session(&side_for_setup, "Side Chat"),
+            );
+
+            // Populate the main session view.
+            workbench.borrow_session_view(&main_for_setup);
+            workbench.agent_loading = false;
+            workbench.timeline.replace_authoritative(
+                main_for_setup.clone(),
+                vec![
+                    resume_test_timeline_item(
+                        &main_for_setup,
+                        1,
+                        TimelinePayload::UserMessage(UserMessagePayload {
+                            text: "Main question".into(),
+                            ..Default::default()
+                        }),
+                    ),
+                    resume_test_timeline_item(
+                        &main_for_setup,
+                        2,
+                        TimelinePayload::Reasoning(vibex_core::ReasoningPayload {
+                            text: "Main reasoning header\n\nMain reasoning body.".into(),
+                            is_final: true,
+                        }),
+                    ),
+                    resume_test_timeline_item(
+                        &main_for_setup,
+                        3,
+                        TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                            text: "Main answer.".into(),
+                            is_final: true,
+                        }),
+                    ),
+                ],
+            );
+            workbench.rebuild_timeline_sizes();
+
+            // Populate the Side Chat secondary SessionView and release back to main.
+            workbench.with_session_view(&side_for_setup, |this| {
+                this.agent_loading = false;
+                this.timeline.replace_authoritative(
+                    side_for_setup.clone(),
+                    vec![
+                        resume_test_timeline_item(
+                            &side_for_setup,
+                            10,
+                            TimelinePayload::UserMessage(UserMessagePayload {
+                                text: "Side chat question".into(),
+                                ..Default::default()
+                            }),
+                        ),
+                        resume_test_timeline_item(
+                            &side_for_setup,
+                            11,
+                            TimelinePayload::Reasoning(vibex_core::ReasoningPayload {
+                                text: "Side reasoning header line\n\nSide reasoning expanded body line."
+                                    .into(),
+                                is_final: true,
+                            }),
+                        ),
+                        resume_test_timeline_item(
+                            &side_for_setup,
+                            12,
+                            TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                                tool_call_id: "side-call-1".into(),
+                                tool_name: "read_file".into(),
+                                status: vibex_core::ToolCallStatus::Completed,
+                                summary: "Read apps/desktop/src/app.rs".into(),
+                                input_summary: Some("apps/desktop/src/app.rs".into()),
+                                output_summary: Some("Read 42 lines".into()),
+                                raw_extension: None,
+                            }),
+                        ),
+                        resume_test_timeline_item(
+                            &side_for_setup,
+                            13,
+                            TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                                text: "Side chat answer.".into(),
+                                is_final: true,
+                            }),
+                        ),
+                    ],
+                );
+                let turns = this.conversation_turns_cached();
+                let side_turn_id = turns[0].id.clone();
+                this.timeline_process_expansion.insert(side_turn_id, true);
+                this.rebuild_timeline_sizes();
+            });
+            workbench
+        });
+        *stored.borrow_mut() = Some(workbench.clone());
+        let pane = workbench.update(cx, |workbench, cx| {
+            workbench.ensure_side_chat_pane_view(side_for_setup.as_str(), cx)
+        });
+        let probe = cx.new(|_| SideChatDisclosureProbe { pane });
+        Root::new(probe, window, cx)
+    });
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    let workbench = slot.borrow().clone().expect("probe should mount workbench");
+
+    for _ in 0..8 {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    let (side_reasoning_row_id, side_tool_row_id) = workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.selected_session_id.as_ref(), Some(&main_id));
+        assert_eq!(workbench.view_session_id.as_ref(), Some(&main_id));
+        let side_view = workbench
+            .session_views
+            .get(side_id.as_str())
+            .expect("side chat SessionView must be stored separately from main");
+        let turn = &side_view.conversation_turns_cache[0];
+        let reasoning_id = turn
+            .process_rows
+            .iter()
+            .find(|row| row.kind == TimelineRowKind::Reasoning)
+            .map(|row| row.id.clone())
+            .expect("side chat turn should have a reasoning row");
+        let tool_id = turn
+            .process_rows
+            .iter()
+            .find(|row| row.kind == TimelineRowKind::ToolCall)
+            .map(|row| row.id.clone())
+            .expect("side chat turn should have a tool row");
+        (reasoning_id, tool_id)
+    });
+
+    let collapsed_selector: &'static str =
+        Box::leak(format!("reasoning-row:{side_reasoning_row_id}").into_boxed_str());
+    let header_selector: &'static str =
+        Box::leak(format!("reasoning-header:{side_reasoning_row_id}").into_boxed_str());
+    let body_selector: &'static str =
+        Box::leak(format!("reasoning-body:{side_reasoning_row_id}").into_boxed_str());
+
+    // 1. Click the collapsed reasoning row in Side Chat -> expands Side Chat's
+    //    SessionView and leaves the main session's reasoning_expansion empty.
+    let collapsed_bounds = cx
+        .debug_bounds(collapsed_selector)
+        .expect("collapsed Side Chat reasoning row should be laid out");
+    cx.simulate_click(collapsed_bounds.center(), Modifiers::none());
+    for _ in 0..6 {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.selected_session_id.as_ref(), Some(&main_id));
+        assert_eq!(workbench.view_session_id.as_ref(), Some(&main_id));
+        assert!(
+            workbench.reasoning_expansion.is_empty(),
+            "clicking Side Chat reasoning must not mutate main session reasoning_expansion: {:?}",
+            workbench.reasoning_expansion
+        );
+        let side_view = workbench
+            .session_views
+            .get(side_id.as_str())
+            .expect("side chat SessionView should remain stored");
+        assert_eq!(
+            side_view
+                .reasoning_expansion
+                .get(&side_reasoning_row_id)
+                .copied(),
+            Some(true),
+            "clicking Side Chat reasoning must expand it inside Side Chat's SessionView"
+        );
+    });
+    assert!(
+        cx.debug_bounds(body_selector).is_some(),
+        "expanded Side Chat reasoning body should be visible"
+    );
+
+    // 2. Click the expanded reasoning header in Side Chat -> collapses it inside
+    //    Side Chat's SessionView and still never touches the main session.
+    let header_bounds = cx
+        .debug_bounds(header_selector)
+        .expect("expanded Side Chat reasoning header should be laid out");
+    cx.simulate_click(header_bounds.center(), Modifiers::none());
+    for _ in 0..6 {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    workbench.read_with(cx, |workbench, _| {
+        assert!(
+            workbench.reasoning_expansion.is_empty(),
+            "collapsing Side Chat reasoning must not mutate main session reasoning_expansion"
+        );
+        let side_view = workbench
+            .session_views
+            .get(side_id.as_str())
+            .expect("side chat SessionView should remain stored");
+        assert_eq!(
+            side_view
+                .reasoning_expansion
+                .get(&side_reasoning_row_id)
+                .copied(),
+            Some(false),
+            "clicking Side Chat reasoning header must collapse it inside Side Chat's SessionView"
+        );
+    });
+    assert!(
+        cx.debug_bounds(body_selector).is_none(),
+        "collapsed Side Chat reasoning body should hide"
+    );
+
+    // 3. Click the tool activity row in Side Chat -> toggles disclosure in Side
+    //    Chat's SessionView without mutating the main session's command expansion.
+    let tool_selector: &'static str =
+        Box::leak(format!("activity-target:activity:{side_tool_row_id}").into_boxed_str());
+    let tool_bounds = cx
+        .debug_bounds(tool_selector)
+        .expect("Side Chat tool row header should be laid out");
+    cx.simulate_click(tool_bounds.center(), Modifiers::none());
+    for _ in 0..6 {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    workbench.read_with(cx, |workbench, _| {
+        assert!(
+            workbench.timeline_command_expansion.is_empty(),
+            "clicking Side Chat tool row must not mutate main session timeline_command_expansion"
+        );
+        let side_view = workbench
+            .session_views
+            .get(side_id.as_str())
+            .expect("side chat SessionView should remain stored");
+        assert_eq!(
+            side_view
+                .timeline_command_expansion
+                .get(&side_tool_row_id)
+                .copied(),
+            Some(true),
+            "clicking Side Chat tool row must expand it inside Side Chat's SessionView"
+        );
+    });
+}

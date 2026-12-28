@@ -438,9 +438,11 @@ impl VibexWorkbench {
         let full_markdown = ui_surface_copy_markdown(surface);
 
         if let Some(selected) = self.ui_surface_selected_text(&surface_id, window, cx) {
+            let session_id = self.timeline.session_id.clone();
             let mut menu = self.build_selection_context_menu(
                 menu,
                 entity,
+                session_id,
                 SelectionMenuContext {
                     text: selected,
                     markdown: None,
