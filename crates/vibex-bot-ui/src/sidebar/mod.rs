@@ -2038,14 +2038,14 @@ fn render_linked_colleagues_section(
     let b_add = bridge.clone();
     let mut section = view()
         .w_full()
-        .px(px(6.0))
-        .pt(px(10.0))
-        .pb(px(6.0))
-        .gap(px(4.0))
+        .px(px(8.0))
+        .pt(px(6.0))
+        .pb(px(12.0))
+        .gap(px(5.0))
         .child(
             view()
                 .w_full()
-                .px(px(6.0))
+                .px(px(4.0))
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -2058,9 +2058,13 @@ fn render_linked_colleagues_section(
                         .flex_1()
                         .min_w(px(0.0))
                         .h(px(24.0))
+                        .px(px(4.0))
+                        .rounded(px(6.0))
                         .flex_row()
                         .items_center()
                         .gap(px(4.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.sidebar_hover_surface()))
                         .child(
                             svg(if collapsed {
                                 icons::chevron_right()
@@ -2087,7 +2091,8 @@ fn render_linked_colleagues_section(
                         .rounded(px(5.0))
                         .items_center()
                         .justify_center()
-                        .hover(move |s| s.bg(theme.surface_hover))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.sidebar_hover_surface()))
                         .child(svg(icons::plus()).size(px(11.0)).text_color(theme.fg_muted)),
                 ),
         );
@@ -2116,25 +2121,27 @@ fn render_linked_colleagues_section(
             let iid_arm = peer.instance_id.clone();
             let mut peer_card = view()
                 .w_full()
-                .px(px(8.0))
-                .py(px(7.0))
-                .rounded(px(9.0))
+                .px(px(4.0))
+                .py(px(5.0))
+                .rounded(px(10.0))
                 .bg(theme.sidebar_subtle_surface())
-                .gap(px(5.0))
+                .gap(px(4.0))
                 .child(
                     view()
                         .w_full()
+                        .px(px(6.0))
+                        .py(px(2.0))
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap(px(7.0))
+                        .gap(px(8.0))
                         .child(
                             view()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .flex_row()
                                 .items_center()
-                                .gap(px(7.0))
+                                .gap(px(8.0))
                                 .child(
                                     view()
                                         .size(px(24.0))
@@ -2198,7 +2205,8 @@ fn render_linked_colleagues_section(
                                 .rounded(px(5.0))
                                 .items_center()
                                 .justify_center()
-                                .hover(move |s| s.bg(theme.surface_hover))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.sidebar_hover_surface()))
                                 .child(
                                     svg(icons::more_horizontal())
                                         .size(px(11.5))
@@ -2272,14 +2280,11 @@ fn render_linked_colleagues_section(
                         ),
                 );
             } else if !bots.is_empty() {
+                let mut bots_col = view().w_full().gap(px(2.0));
                 for remote_bot in bots.iter() {
                     let b_row = bridge.clone();
-                    let b_ask = bridge.clone();
-                    let b_room = bridge.clone();
                     let peer_iid_row = peer.instance_id.clone();
                     let rbot_id_row = remote_bot.bot_id.clone();
-                    let peer_iid_ask = peer.instance_id.clone();
-                    let rbot_id_ask = remote_bot.bot_id.clone();
                     let is_active_peer_bot = active_peer_bot.is_some_and(|(inst, bid)| {
                         inst == peer.instance_id.as_str() && bid == &remote_bot.bot_id
                     });
@@ -2287,111 +2292,108 @@ fn render_linked_colleagues_section(
                         &format!("peer:{}:{}", peer.instance_id, remote_bot.bot_id.as_str()),
                         Some(remote_bot),
                     );
-                    peer_card = peer_card.child(
-                        view()
-                            .w_full()
-                            .px(px(4.0))
-                            .py(px(3.0))
-                            .rounded(px(7.0))
-                            .bg(if is_active_peer_bot {
+                    let mut bot_btn = button()
+                        .on_press(move || {
+                            signals.close_menus();
+                            signals.colleague_disconnect_armed.set(None);
+                            b_row.send(BotSpaceCommand::OpenPeerBotChat {
+                                instance_id: peer_iid_row.clone(),
+                                bot_id: rbot_id_row.clone(),
+                            });
+                        })
+                        .w_full()
+                        .px(px(6.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(if is_active_peer_bot {
+                            theme.sidebar_glass_border()
+                        } else {
+                            Hsla::transparent_black()
+                        })
+                        .bg(if is_active_peer_bot {
+                            theme.sidebar_selected_card()
+                        } else {
+                            Hsla::transparent_black()
+                        })
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .transition_all()
+                        .duration(130.0)
+                        .ease_out()
+                        .active(|s| s.scale(0.99))
+                        .hover(move |s| {
+                            s.bg(if is_active_peer_bot {
                                 theme.sidebar_selected_card()
                             } else {
-                                Hsla::transparent_black()
+                                theme.sidebar_hover_surface()
                             })
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                button()
-                                    .on_press(move || {
-                                        b_row.send(BotSpaceCommand::OpenPeerBotChat {
-                                            instance_id: peer_iid_row.clone(),
-                                            bot_id: rbot_id_row.clone(),
-                                        });
-                                    })
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .rounded(px(6.0))
-                                    .hover(move |s| {
-                                        s.bg(if is_active_peer_bot {
-                                            theme.sidebar_selected_card()
-                                        } else {
-                                            theme.sidebar_hover_surface()
-                                        })
-                                    })
-                                    .child(crate::avatar::bot_avatar_live_passive(
-                                        &format!(
-                                            "sidebar-peer:{}:{}",
-                                            peer.instance_id,
-                                            remote_bot.bot_id.as_str()
-                                        ),
-                                        &remote_avatar,
-                                        if !peer.online || remote_bot.paused {
-                                            vibex_core::BotExpressionState::Paused
-                                        } else {
-                                            vibex_core::BotExpressionState::Idle
-                                        },
-                                        24.0,
-                                        theme.dark,
-                                        false,
-                                        avatar_clock,
-                                    ))
-                                    .child(
-                                        text(remote_bot.name.clone())
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .text_size(px(11.5))
-                                            .font_weight(if is_active_peer_bot {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if is_active_peer_bot {
-                                                theme.fg
-                                            } else {
-                                                theme.fg_secondary
-                                            })
-                                            .truncate(),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .flex_shrink_0()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(3.0))
-                                    .child(pill_button(
-                                        locale.tr("Ask", "提问", "提問"),
-                                        None,
-                                        theme.sidebar_selected_card(),
-                                        theme.sidebar_hover_surface(),
-                                        theme.fg,
-                                        None,
-                                        move || {
-                                            b_ask.send(BotSpaceCommand::OpenPeerBotChat {
-                                                instance_id: peer_iid_ask.clone(),
-                                                bot_id: rbot_id_ask.clone(),
-                                            });
-                                        },
-                                    ))
-                                    .child(pill_button(
-                                        locale.tr("Room", "拉群", "拉群"),
-                                        None,
-                                        theme.sidebar_selected_card(),
-                                        theme.sidebar_hover_surface(),
-                                        theme.fg_secondary,
-                                        None,
-                                        move || {
-                                            b_room.send(BotSpaceCommand::OpenNewGroup);
-                                        },
-                                    )),
+                        })
+                        .child(view().flex_shrink_0().child(
+                            crate::avatar::bot_avatar_live_passive(
+                                &format!(
+                                    "sidebar-peer:{}:{}",
+                                    peer.instance_id,
+                                    remote_bot.bot_id.as_str()
+                                ),
+                                &remote_avatar,
+                                if !peer.online || remote_bot.paused {
+                                    vibex_core::BotExpressionState::Paused
+                                } else {
+                                    vibex_core::BotExpressionState::Idle
+                                },
+                                24.0,
+                                theme.dark,
+                                false,
+                                avatar_clock,
                             ),
-                    );
+                        ))
+                        .child(
+                            text(remote_bot.name.clone())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .font_weight(if is_active_peer_bot {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_active_peer_bot {
+                                    theme.fg
+                                } else {
+                                    theme.fg_secondary
+                                })
+                                .truncate(),
+                        );
+
+                    if !peer.online || remote_bot.paused {
+                        bot_btn = bot_btn.opacity(0.68);
+                    }
+                    if remote_bot.paused {
+                        bot_btn = bot_btn.child(
+                            view()
+                                .flex_shrink_0()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(
+                                    svg(icons::pause())
+                                        .size(px(10.0))
+                                        .text_color(theme.fg_muted),
+                                )
+                                .child(
+                                    text(locale.tr("Paused", "已暂停", "已暫停"))
+                                        .text_size(px(10.0))
+                                        .text_color(theme.fg_muted),
+                                ),
+                        );
+                    }
+
+                    bots_col = bots_col.child(bot_btn);
                 }
+                peer_card = peer_card.child(bots_col);
             } else if peer.online {
                 peer_card = peer_card.child(
                     view().w_full().px(px(6.0)).py(px(3.0)).child(
@@ -4468,5 +4470,163 @@ mod tests {
             created_scrolls.is_empty(),
             "must not recreate horizontal favorites scroll container on routine updates"
         );
+    }
+
+    #[test]
+    fn linked_colleagues_sidebar_omits_ask_and_room_buttons_and_opens_peer_chat_on_row_press() {
+        use std::cell::RefCell;
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout,
+            element::{Root, component},
+        };
+
+        struct DummyTextEngine;
+        impl TextEngine for DummyTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points((chars as f32) * 7.0),
+                    height: Points(14.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        type LinkedSetup = (BotSpaceSnapshot, Arc<BotSpaceBridge>);
+        thread_local! {
+            static LINKED_SETUP: RefCell<Option<LinkedSetup>> = const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn LinkedColleaguesHarness() -> impl IntoElement {
+            let (initial_snap, bridge) = LINKED_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("linked colleagues harness setup");
+            let snapshot = signal(initial_snap);
+            let signals = BotSidebarSignals::new();
+            let avatar_clock = crate::avatar::use_avatar_clock();
+
+            view().relative().size_full().child(render_sidebar_root(
+                snapshot,
+                bridge,
+                signals,
+                avatar_clock,
+            ))
+        }
+
+        let peer_bot_id = BotId::parse("bot_peer_plugin").unwrap();
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..Default::default()
+        };
+        snap.peer_instances.push(vibex_core::PeerInstanceSummary {
+            instance_id: "peer-dev-home".to_string(),
+            server_id: "srv-dev-home".to_string(),
+            display_name: "dev-home".to_string(),
+            transport_kind: Default::default(),
+            trust_tier: vibex_core::PeerTrustTier::RestrictedPeer,
+            default_peer_link_preset: Default::default(),
+            confirm_before_autonomous_ask: true,
+            online: true,
+            capabilities: Vec::new(),
+            last_seen_at_ms: None,
+        });
+        snap.remote_peer_bots.insert(
+            "peer-dev-home".to_string(),
+            vec![vibex_core::DiscoverablePeerBotSummary {
+                bot_id: peer_bot_id.clone(),
+                slug: "plugin-king".to_string(),
+                name: "插件制作王".to_string(),
+                description: String::new(),
+                avatar: None,
+                avatar_id: None,
+                avatar_color: None,
+                paused: false,
+                autonomy_preset: Default::default(),
+                execution_policy: Default::default(),
+            }],
+        );
+
+        let (bridge, mut cmd_rx) = BotSpaceBridge::new(snap.clone());
+        LINKED_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((snap, bridge));
+        });
+
+        let mut core = Core::new(
+            DummyTextEngine,
+            Size {
+                width: Points(260.0),
+                height: Points(640.0),
+            },
+        );
+        let root = Root::new::<LinkedColleaguesHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut pressable: HashSet<NodeId> = HashSet::new();
+        let mut ordered_texts: Vec<(NodeId, String)> = Vec::new();
+        for _ in 0..4 {
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                match item {
+                    MountItem::Insert { parent, child, .. } => {
+                        parents.insert(child, parent);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        ordered_texts.push((id, text.text.to_string()));
+                    }
+                    MountItem::Events { id, events } => {
+                        if events.contains(EventKind::Press) {
+                            pressable.insert(id);
+                        } else {
+                            pressable.remove(&id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let texts: Vec<&str> = ordered_texts.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(
+            texts.contains(&"插件制作王"),
+            "expected linked peer Bot row text to render"
+        );
+        for forbidden in ["提问", "拉群", "Ask", "Room"] {
+            assert!(
+                !texts.contains(&forbidden),
+                "unexpected inline action button label {forbidden:?} in linked bots sidebar"
+            );
+        }
+
+        let mut cur = ordered_texts
+            .iter()
+            .find_map(|(id, text)| (text == "插件制作王").then_some(*id))
+            .expect("peer Bot label node present");
+        while !pressable.contains(&cur) {
+            cur = *parents
+                .get(&cur)
+                .expect("peer Bot label should live inside a pressable row button");
+        }
+        core.component_event(cur, EventKind::Press, &EventPayload::None);
+        let _ = core.commit();
+
+        let cmd = cmd_rx
+            .try_recv()
+            .expect("pressing linked peer Bot row should emit OpenPeerBotChat");
+        assert!(matches!(
+            cmd,
+            BotSpaceCommand::OpenPeerBotChat { instance_id, bot_id }
+                if instance_id == "peer-dev-home" && bot_id == peer_bot_id
+        ));
     }
 }

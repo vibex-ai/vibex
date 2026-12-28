@@ -108,7 +108,7 @@ Instead of flooding the chat stream with raw back-and-forth dumps, each Bot Link
 ### 3.3 Secondary Path: Collapsible Sidebar `Bot 互联` Section (`crates/vibex-bot-ui/src/sidebar/`)
 - Rendered at the bottom of `BotSidebarRoot` **only when linked peers exist**, collapsed/expandable with online count (`Bot 互联 · 2 在线`).
 - Each row shows peer avatar/initial, display name, online/offline indicator text (not color alone), and count of discoverable Bots.
-- Clicking a linked Bot offers direct actions: `发起提问` (`Ask now`, prefills `@PeerBot` in the active Bot composer) or `拉入协作群` (`Add to room`).
+- Clicking a linked Bot row opens its direct Bot Link chat directly (without inline Ask/Room action buttons on the row); group chat creation remains available via the sidebar `+` menu and Collaboration Cards.
 
 ---
 
