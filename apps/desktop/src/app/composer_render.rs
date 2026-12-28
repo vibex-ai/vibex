@@ -5628,7 +5628,10 @@ impl VibexWorkbench {
                             build_entity.clone(),
                             Arc::new(BTreeMap::new()),
                             None,
+                            cx,
                         );
+                        let reply_card_plugin = (presentation == MarkdownPresentation::Agent)
+                            .then(|| this.reply_card_markdown_plugin(build_entity.clone(), false));
                         let link_entity = build_entity.clone();
                         session_markdown_text_view(
                             &state,
@@ -5636,6 +5639,7 @@ impl VibexWorkbench {
                             cx,
                             image_plugin,
                             Some(token_plugin),
+                            reply_card_plugin,
                             move |url, _, window, cx| {
                                 let _ = link_entity.update(cx, |this, cx| {
                                     this.open_markdown_link(url, "", window, cx)

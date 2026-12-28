@@ -1390,6 +1390,8 @@ pub enum SettingsCommand {
     SetAutoUpdateSessionTitle(bool),
     SetPredictSessionInput(bool),
     SetIntelligentUiMode(IntelligentUiMode),
+    SetInlineCodeHighlightEnabled(bool),
+    SetFileHoverPreviewEnabled(bool),
     SetComposerQueueMode(ComposerQueueSendMode),
     SetComposerSendKey(MessageSendKey),
     SetAutoContinueEnabledByDefault(bool),

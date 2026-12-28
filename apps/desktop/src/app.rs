@@ -1015,6 +1015,8 @@ pub struct VibexWorkbench {
     ui_surface_forms: BTreeMap<String, vibex_ui::UiSurfaceFormState>,
     ui_surface_selection_handles: BTreeMap<String, ui_surface_card::UiSurfaceSelectionHandles>,
     ui_surface_snapshots: BTreeMap<String, ui_surface_card::UiSurfaceSnapshotEntry>,
+    file_hover_preview: crate::file_hover_preview::FileHoverPreviewStore,
+    reply_cards: crate::reply_cards::ReplyCardStore,
     ui_surface_html_cache: BTreeMap<String, String>,
     ui_surface_measured_heights: BTreeMap<String, u32>,
     ui_surface_inline_loading: BTreeSet<String>,

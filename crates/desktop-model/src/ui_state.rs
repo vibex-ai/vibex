@@ -2602,6 +2602,14 @@ pub struct SessionUiState {
     /// a turn so the composer can offer it as a Tab-acceptable placeholder.
     #[serde(default = "default_predict_session_input")]
     pub predict_session_input: bool,
+    /// Whether inline code spans in session Markdown render with a tinted
+    /// highlight coating and matching foreground ink.
+    #[serde(default = "default_inline_code_highlight_enabled")]
+    pub inline_code_highlight_enabled: bool,
+    /// Whether hovering a file reference chip in session messages opens an
+    /// interactive syntax-highlighted preview popover.
+    #[serde(default = "default_file_hover_preview_enabled")]
+    pub file_hover_preview_enabled: bool,
     /// One-to-one mapping from a main session id to its attached side-chat
     /// session id. Each main session holds at most one side chat at a time.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2669,6 +2677,8 @@ impl Default for SessionUiState {
             auto_archive_after_days: None,
             auto_update_session_title: default_auto_update_session_title(),
             predict_session_input: default_predict_session_input(),
+            inline_code_highlight_enabled: default_inline_code_highlight_enabled(),
+            file_hover_preview_enabled: default_file_hover_preview_enabled(),
             side_chat_sessions: BTreeMap::new(),
         }
     }
@@ -2695,6 +2705,14 @@ const fn default_auto_update_session_title() -> bool {
 }
 
 const fn default_predict_session_input() -> bool {
+    true
+}
+
+const fn default_inline_code_highlight_enabled() -> bool {
+    true
+}
+
+const fn default_file_hover_preview_enabled() -> bool {
     true
 }
 
@@ -4564,6 +4582,22 @@ mod tests {
         )
         .expect("an explicit off survives");
         assert!(!disabled.predict_session_input);
+    }
+
+    #[test]
+    fn inline_code_highlight_and_file_hover_preview_default_on() {
+        let legacy: SessionUiState =
+            serde_json::from_str(r#"{"contentWidth":"standard","turnPreviewRail":true}"#)
+                .expect("older session state omits new session extension flags");
+        assert!(legacy.inline_code_highlight_enabled);
+        assert!(legacy.file_hover_preview_enabled);
+
+        let disabled: SessionUiState = serde_json::from_str(
+            r#"{"contentWidth":"standard","turnPreviewRail":true,"inlineCodeHighlightEnabled":false,"fileHoverPreviewEnabled":false}"#,
+        )
+        .expect("explicit false survives round trip");
+        assert!(!disabled.inline_code_highlight_enabled);
+        assert!(!disabled.file_hover_preview_enabled);
     }
 
     #[test]

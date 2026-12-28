@@ -4066,6 +4066,7 @@ impl VibexWorkbench {
                 cx.weak_entity(),
                 Arc::new(BTreeMap::new()),
                 None,
+                cx,
             );
             let surface_id = format!("markdown:{}", row.id);
             let markdown_state = self.markdown_text_state(
@@ -4077,6 +4078,7 @@ impl VibexWorkbench {
             );
             let underlines =
                 self.render_surface_translation_underlines(&surface_id, &markdown_state, cx);
+            let reply_card_plugin = self.reply_card_markdown_plugin(cx.weak_entity(), arriving);
             let markdown_entity = cx.weak_entity();
             let text_view = session_markdown_text_view(
                 &markdown_state,
@@ -4084,6 +4086,7 @@ impl VibexWorkbench {
                 cx,
                 image_plugin,
                 Some(token_plugin),
+                Some(reply_card_plugin),
                 move |url, _, window, cx| {
                     let _ = markdown_entity
                         .update(cx, |this, cx| this.open_markdown_link(url, "", window, cx));
@@ -4492,6 +4495,7 @@ impl VibexWorkbench {
             markdown_entity.clone(),
             Arc::new(BTreeMap::new()),
             None,
+            cx,
         );
         let id: ElementId = id.into();
         let state = self.markdown_text_state(
@@ -4507,6 +4511,7 @@ impl VibexWorkbench {
             cx,
             image_plugin,
             Some(token_plugin),
+            None,
             move |url, _, window, cx| {
                 let _ = markdown_entity
                     .update(cx, |this, cx| this.open_markdown_link(url, "", window, cx));
@@ -4908,6 +4913,7 @@ impl VibexWorkbench {
             markdown_entity.clone(),
             Arc::new(BTreeMap::new()),
             None,
+            cx,
         );
         let markdown_state = self.markdown_text_state(
             &format!("thought:{}", row.id),
@@ -4922,6 +4928,7 @@ impl VibexWorkbench {
             cx,
             image_plugin,
             Some(token_plugin),
+            None,
             move |url, _, window, cx| {
                 let _ = markdown_entity
                     .update(cx, |this, cx| this.open_markdown_link(url, "", window, cx));
@@ -8379,6 +8386,7 @@ impl VibexWorkbench {
             view.clone(),
             attachment_kinds,
             Some(on_attachment_activate),
+            cx,
         );
         let parser_revision = token_plugin.parser_revision();
         let link_view = view;

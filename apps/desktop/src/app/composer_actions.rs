@@ -861,16 +861,330 @@ impl VibexWorkbench {
         Arc::new(avatars)
     }
 
+    pub(in crate::app) fn workspace_file_index(
+        &self,
+        cx: &App,
+    ) -> Arc<vibex_ui::file_preview::WorkspaceFileIndex> {
+        let workspace_root = self
+            .view_session()
+            .map(|session| session.workspace_root.clone())
+            .or_else(|| self.composer_attachment_workspace_root());
+        let entries = self.code_workbench.read(cx).known_file_entries();
+        Arc::new(vibex_ui::file_preview::WorkspaceFileIndex::new(
+            workspace_root,
+            entries,
+        ))
+    }
+
+    pub(in crate::app) fn file_hover_workspace_scope(&self, cx: &App) -> String {
+        if let Some(workspace_id) = self.code_workbench.read(cx).workspace_id() {
+            return format!("ws:{}", workspace_id.as_str());
+        }
+        self.view_session()
+            .map(|session| format!("root:{}", session.workspace_root))
+            .unwrap_or_else(|| "local".to_string())
+    }
+
+    pub(in crate::app) fn request_file_hover_preview(
+        &mut self,
+        target: crate::file_hover_preview::FileHoverTarget,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = self.file_hover_workspace_scope(cx);
+        let effective_dir = target.is_directory
+            || self
+                .file_hover_preview
+                .is_detected_directory(&scope, &target.path);
+        let effective_target = crate::file_hover_preview::FileHoverTarget {
+            path: target.path.clone(),
+            range: if effective_dir { None } else { target.range },
+            is_directory: effective_dir,
+        };
+        let cache_key = effective_target.cache_key(&scope);
+        let Some(started_gen) = self.file_hover_preview.begin_load(cache_key.clone(), force) else {
+            return;
+        };
+
+        let backend = self.backend_facade();
+        let workspace_id = self.code_workbench.read(cx).workspace_id();
+        let workspace_root = self
+            .view_session()
+            .map(|session| session.workspace_root.clone())
+            .or_else(|| self.composer_attachment_workspace_root());
+        let local_candidate = if Path::new(&effective_target.path).is_absolute() {
+            Some(PathBuf::from(&effective_target.path))
+        } else {
+            workspace_root
+                .as_deref()
+                .map(|root| PathBuf::from(root).join(&effective_target.path))
+        };
+
+        let is_external_abs = Path::new(&effective_target.path).is_absolute();
+        if is_external_abs || backend.is_none() || workspace_id.is_none() {
+            let local_path =
+                local_candidate.unwrap_or_else(|| PathBuf::from(&effective_target.path));
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                crate::file_hover_preview::read_local_file_preview(&local_path)
+            });
+            cx.spawn(async move |weak: WeakEntity<Self>, cx| {
+                let content = runner.await.ok();
+                let _ = weak.update(cx, |this, cx| {
+                    this.file_hover_preview
+                        .finish_load(&cache_key, started_gen, content);
+                    this.file_hover_preview.notify_active_hover_card(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let backend = backend.unwrap();
+        let workspace_id = workspace_id.unwrap();
+        let rel_path = effective_target.path.clone();
+        let scope_for_dir = scope.clone();
+        let retry_target = effective_target.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            if effective_dir {
+                let request = vibex_core::FileTreeRequest {
+                    workspace_id,
+                    path: (!rel_path.is_empty()).then_some(rel_path.clone()),
+                    max_depth: Some(1),
+                    include_hidden: true,
+                };
+                match backend.file().file_tree(request).await {
+                    Ok(entries) => Ok(
+                        crate::file_hover_preview::FileHoverPreviewContent::from_tree_entries(
+                            &rel_path, entries,
+                        ),
+                    ),
+                    Err(err) if err.code == "file_path_missing" => {
+                        Ok(crate::file_hover_preview::FileHoverPreviewContent::Missing)
+                    }
+                    Err(err) => Ok(crate::file_hover_preview::FileHoverPreviewContent::Error(
+                        err.message,
+                    )),
+                }
+            } else {
+                let request = vibex_core::FileReadRequest {
+                    workspace_id,
+                    path: rel_path.clone(),
+                    max_bytes: Some(crate::file_hover_preview::FILE_HOVER_MAX_READ_BYTES),
+                };
+                match backend.file().read_file(request).await {
+                    Ok(response) => Ok(
+                        crate::file_hover_preview::FileHoverPreviewContent::from_read_response(
+                            response,
+                            local_candidate,
+                        ),
+                    ),
+                    Err(err) if err.code == "file_path_missing" => {
+                        Ok(crate::file_hover_preview::FileHoverPreviewContent::Missing)
+                    }
+                    Err(err)
+                        if err.code.contains("directory")
+                            || err.message.to_ascii_lowercase().contains("directory") =>
+                    {
+                        Err(true)
+                    }
+                    Err(err) => Ok(crate::file_hover_preview::FileHoverPreviewContent::Error(
+                        err.message,
+                    )),
+                }
+            }
+        });
+
+        cx.spawn(async move |weak: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = weak.update(cx, |this, cx| match outcome {
+                Ok(Ok(content)) => {
+                    this.file_hover_preview
+                        .finish_load(&cache_key, started_gen, Some(content));
+                    this.file_hover_preview.notify_active_hover_card(cx);
+                    cx.notify();
+                }
+                Ok(Err(true)) => {
+                    this.file_hover_preview
+                        .finish_load(&cache_key, started_gen, None);
+                    this.file_hover_preview
+                        .mark_detected_directory(&scope_for_dir, &retry_target.path);
+                    this.request_file_hover_preview(
+                        crate::file_hover_preview::FileHoverTarget {
+                            path: retry_target.path,
+                            range: None,
+                            is_directory: true,
+                        },
+                        false,
+                        cx,
+                    );
+                }
+                _ => {
+                    this.file_hover_preview
+                        .finish_load(&cache_key, started_gen, None);
+                    this.file_hover_preview.notify_active_hover_card(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::app) fn reply_card_markdown_plugin(
+        &self,
+        entity: WeakEntity<Self>,
+        streaming: bool,
+    ) -> crate::reply_cards::ReplyCardMarkdownPlugin {
+        let session_scope = self
+            .view_session_id
+            .as_ref()
+            .map(|id| id.as_str().to_string())
+            .unwrap_or_else(|| "session".to_string());
+        let mode = self.ui_state.session.intelligent_ui_mode;
+        let locale = self.resolved_locale();
+
+        let read_wb = entity.clone();
+        let mutate_wb = entity.clone();
+        let send_wb = entity.clone();
+        let file_wb = entity.clone();
+        let link_wb = entity;
+
+        let callbacks = crate::reply_cards::ReplyCardCallbacks {
+            read_memory: Arc::new(move |key, cx| {
+                read_wb
+                    .read_with(cx, |this, _| this.reply_cards.get(key))
+                    .unwrap_or_default()
+            }),
+            mutate_memory: Arc::new(move |key, mutate, cx| {
+                let _ = mutate_wb.update(cx, |this, cx| {
+                    this.reply_cards.update(&key, mutate);
+                    cx.notify();
+                });
+            }),
+            send_reply: Arc::new(move |text, window, cx| {
+                let _ = send_wb.update(cx, |this, cx| {
+                    this.send_inline_reply_card_message(text, window, cx);
+                });
+            }),
+            open_file: Arc::new(move |path, window, cx| {
+                let _ = file_wb.update(cx, |this, cx| {
+                    let (clean, range) =
+                        vibex_ui::file_preview::parse_file_target_with_range(&path);
+                    this.open_code_file_at_line(clean, range.map(|r| r.start as u32), window, cx);
+                });
+            }),
+            open_link: Arc::new(move |url, window, cx| {
+                let _ = link_wb.update(cx, |this, cx| {
+                    this.open_markdown_link(&url, "", window, cx);
+                });
+            }),
+        };
+
+        crate::reply_cards::ReplyCardMarkdownPlugin::new(
+            session_scope,
+            mode,
+            streaming,
+            locale,
+            Some(callbacks),
+        )
+    }
+
+    pub(in crate::app) fn send_inline_reply_card_message(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(session_id) = self.view_session_id.clone() else {
+            return;
+        };
+        let Some(selection) = self.view_runtime_selection() else {
+            return;
+        };
+        self.composer_queue_serial = self.composer_queue_serial.saturating_add(1).max(1);
+        let message = ComposerQueueMessage {
+            id: self.composer_queue_serial,
+            session_id,
+            desired_runtime: selection,
+            text: trimmed.to_string(),
+            attachments: Vec::new(),
+            command_invocation: None,
+            scheduled_at_ms: None,
+            mentions: Vec::new(),
+            dispatch_key: mint_composer_queue_dispatch_key(),
+        };
+        self.dispatch_composer_message(
+            message,
+            ComposerQueueDispatchBehavior::ExplicitSend,
+            window,
+            cx,
+        );
+        self.composer_queue_changed();
+    }
+
     pub(in crate::app) fn inline_token_markdown_plugin(
         &self,
         entity: WeakEntity<Self>,
         attachment_kinds: Arc<BTreeMap<String, vibex_ui::inline_token::InlineTokenKind>>,
         on_attachment_activate: Option<inline_tokens::InlineAttachmentActivate>,
+        cx: &App,
     ) -> inline_tokens::InlineTokenMarkdownPlugin {
         let known = Arc::new(self.known_inline_entities());
         let bot_avatars = self.bot_inline_avatars();
         let side_chat_parent_titles = self.side_chat_parent_titles_map();
         let locale = self.resolved_locale();
+        let workspace_index = self.workspace_file_index(cx);
+        let hover_enabled = self.ui_state.session.file_hover_preview_enabled;
+
+        let open_entity = entity.clone();
+        let render_entity = entity.clone();
+        let file_hover = Some(inline_tokens::FileHoverProvider {
+            enabled: hover_enabled,
+            workspace_index,
+            on_hover_open: Arc::new(move |target, cx| {
+                let _ = open_entity.update(cx, |this, cx| {
+                    this.request_file_hover_preview(target, false, cx);
+                });
+            }),
+            render_preview: Arc::new(move |target, hover_card, window, cx| {
+                let target_for_retry = target.clone();
+                let open_wb = render_entity.clone();
+                let retry_wb = render_entity.clone();
+                render_entity
+                    .update(cx, |this, cx| {
+                        this.file_hover_preview.set_active_hover_card(hover_card);
+                        let scope = this.file_hover_workspace_scope(cx);
+                        let locale = this.resolved_locale();
+                        crate::file_hover_preview::render_file_hover_preview_card(
+                            &target,
+                            &scope,
+                            locale,
+                            &mut this.file_hover_preview,
+                            crate::file_hover_preview::FileHoverPreviewCallbacks {
+                                on_open_file: Arc::new(move |path, line, window, cx| {
+                                    let _ = open_wb.update(cx, |this, cx| {
+                                        this.open_code_file_at_line(path, line, window, cx);
+                                    });
+                                }),
+                                on_retry: Arc::new(move |cx| {
+                                    let retry_target = target_for_retry.clone();
+                                    let _ = retry_wb.update(cx, |this, cx| {
+                                        this.request_file_hover_preview(retry_target, true, cx);
+                                    });
+                                }),
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                    .unwrap_or_else(|_| Empty.into_any_element())
+            }),
+        });
+
         let on_activate: inline_tokens::InlineTokenActivate = Arc::new(move |token, window, cx| {
             let _ = entity.update(cx, |this, cx| {
                 this.activate_inline_token(token, window, cx);
@@ -881,6 +1195,7 @@ impl VibexWorkbench {
             bot_avatars,
             side_chat_parent_titles,
             attachment_kinds,
+            file_hover,
             locale,
             on_activate,
             on_attachment_activate,
@@ -958,15 +1273,23 @@ impl VibexWorkbench {
                 if target.is_empty() {
                     return;
                 }
+                let (path_only, line_range) =
+                    vibex_ui::file_preview::parse_file_target_with_range(target);
+                let line = line_range.map(|range| range.start as u32);
                 if self.composer_attachment_workspace_root().is_some() {
                     let workspace_root = self
                         .view_session()
                         .map(|session| session.workspace_root.as_str());
-                    if let Some(preview) = agent_file_operation_preview_path(target, workspace_root)
+                    if let Some(preview) =
+                        agent_file_operation_preview_path(&path_only, workspace_root)
                     {
-                        self.open_code_file(preview, window, cx);
+                        self.open_code_file_at_line(preview, line, window, cx);
                         return;
                     }
+                }
+                if line.is_some() {
+                    self.open_code_file_at_line(path_only, line, window, cx);
+                    return;
                 }
                 self.open_markdown_link(target, "", window, cx);
             }
@@ -2408,6 +2731,16 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_code_file_at_line(path, None, window, cx);
+    }
+
+    pub(in crate::app) fn open_code_file_at_line(
+        &mut self,
+        path: String,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let revealed_directory = self.code_workbench.update(cx, |workbench, cx| {
             workbench.try_reveal_directory(&path, cx)
         });
@@ -2416,7 +2749,7 @@ impl VibexWorkbench {
             return;
         }
         self.code_workbench.update(cx, |workbench, cx| {
-            workbench.open_file(path, false, window, cx)
+            workbench.open_file_at_line(path, line, window, cx)
         });
         self.reveal_code_preview(cx);
     }

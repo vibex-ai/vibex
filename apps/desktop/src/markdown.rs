@@ -10,9 +10,12 @@
 //! Nothing here renders: the component view owns layout, selection, code
 //! highlighting, tables and images.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gpui::{
-    App, Div, HighlightStyle, InteractiveElement as _, IntoElement, Overflow, ParentElement as _,
-    StyleRefinement, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    App, Div, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, Overflow,
+    ParentElement as _, StyleRefinement, Styled as _, Window, div, hsla,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_base::text::{CodeBlock, MarkdownExtensions, TableData, TextViewStyle};
 use gpui_component::{
@@ -148,6 +151,37 @@ pub enum MarkdownPresentation {
     Thought,
 }
 
+/// Process-wide mirror of `SessionUiState::inline_code_highlight_enabled` so
+/// every Markdown text view reflects the toggle immediately without threading
+/// the flag through every renderer helper.
+static INLINE_CODE_HIGHLIGHT_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Updates whether inline code spans render with tinted highlight coating.
+pub fn set_inline_code_highlight_enabled(enabled: bool) {
+    INLINE_CODE_HIGHLIGHT_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether inline code spans currently render with tinted highlight coating.
+pub fn inline_code_highlight_enabled() -> bool {
+    INLINE_CODE_HIGHLIGHT_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Warm, high-contrast foreground and translucent pill background colors for
+/// tinted inline code spans across light and dark themes.
+pub fn inline_code_tint_colors(theme: &gpui_component::Theme) -> (Hsla, Hsla) {
+    if theme.is_dark() {
+        (
+            hsla(20.0 / 360.0, 0.78, 0.73, 1.0),
+            hsla(19.0 / 360.0, 0.90, 0.56, 0.14),
+        )
+    } else {
+        (
+            hsla(18.0 / 360.0, 0.72, 0.37, 1.0),
+            hsla(18.0 / 360.0, 0.88, 0.52, 0.10),
+        )
+    }
+}
+
 /// The style a presentation renders with.
 ///
 /// Mirrors the component theme adapter while enabling `gpui-base`'s adaptive
@@ -156,14 +190,33 @@ pub enum MarkdownPresentation {
 pub fn text_view_style(presentation: MarkdownPresentation, cx: &App) -> Option<TextViewStyle> {
     let theme = cx.theme();
     match presentation {
-        MarkdownPresentation::Thought => Some(
-            themed_text_view_style(theme)
+        MarkdownPresentation::Thought => {
+            let mut style = themed_text_view_style(theme)
                 .with_foreground(theme.muted_foreground)
                 .with_strong(HighlightStyle {
                     color: Some(theme.foreground),
                     ..Default::default()
-                }),
-        ),
+                });
+            if inline_code_highlight_enabled() {
+                let (fg, bg) = inline_code_tint_colors(theme);
+                let muted_fg = fg.opacity(0.82);
+                let muted_bg = bg.opacity(0.75);
+                let pill_style = StyleRefinement::default()
+                    .bg(muted_bg)
+                    .text_color(muted_fg)
+                    .rounded(px(4.0))
+                    .px(px(4.0))
+                    .py(px(0.5));
+                style = style
+                    .with_inline_code(HighlightStyle {
+                        color: Some(muted_fg),
+                        background_color: Some(muted_bg),
+                        ..Default::default()
+                    })
+                    .with_inline_code_style(pill_style);
+            }
+            Some(style)
+        }
         MarkdownPresentation::Document | MarkdownPresentation::Agent => {
             Some(themed_text_view_style(theme))
         }
@@ -191,6 +244,31 @@ fn themed_text_view_style(theme: &gpui_component::Theme) -> TextViewStyle {
         .bg(theme.table_head)
         .text_color(theme.table_head_foreground);
 
+    let (inline_highlight, inline_box_style) = if inline_code_highlight_enabled() {
+        let (fg, bg) = inline_code_tint_colors(theme);
+        (
+            HighlightStyle {
+                color: Some(fg),
+                background_color: Some(bg),
+                ..Default::default()
+            },
+            StyleRefinement::default()
+                .bg(bg)
+                .text_color(fg)
+                .rounded(px(4.0))
+                .px(px(4.0))
+                .py(px(0.5)),
+        )
+    } else {
+        (
+            HighlightStyle {
+                background_color: Some(theme.accent),
+                ..Default::default()
+            },
+            StyleRefinement::default().rounded(px(4.0)).px(px(3.0)),
+        )
+    };
+
     TextViewStyle::default()
         .with_foreground(theme.foreground)
         .with_muted_foreground(theme.muted_foreground)
@@ -206,10 +284,8 @@ fn themed_text_view_style(theme: &gpui_component::Theme) -> TextViewStyle {
         // built here replaces that adapter wholesale, so the wash has to be
         // named again or a themed table stops answering the pointer.
         .with_table_row_hover(theme.table_hover)
-        .with_inline_code(HighlightStyle {
-            background_color: Some(theme.accent),
-            ..Default::default()
-        })
+        .with_inline_code(inline_highlight)
+        .with_inline_code_style(inline_box_style)
         .with_dark(theme.is_dark())
 }
 
@@ -479,6 +555,25 @@ mod tests {
         let style = themed_text_view_style(&theme);
         assert_eq!(style.table_row_hover(), Some(theme.table_hover));
         assert_eq!(style.table().overflow.x, Some(Overflow::Scroll));
+    }
+
+    #[test]
+    fn inline_code_highlight_setting_toggles_tinted_foreground_and_coating() {
+        let theme = themed_component_theme();
+        let previous = inline_code_highlight_enabled();
+
+        set_inline_code_highlight_enabled(true);
+        let tinted = themed_text_view_style(&theme);
+        let (expected_fg, expected_bg) = inline_code_tint_colors(&theme);
+        assert_eq!(tinted.inline_code().color, Some(expected_fg));
+        assert_eq!(tinted.inline_code().background_color, Some(expected_bg));
+
+        set_inline_code_highlight_enabled(false);
+        let plain = themed_text_view_style(&theme);
+        assert_eq!(plain.inline_code().color, None);
+        assert_eq!(plain.inline_code().background_color, Some(theme.accent));
+
+        set_inline_code_highlight_enabled(previous);
     }
 
     #[test]

@@ -2700,9 +2700,21 @@ impl VibexWorkbench {
             cx.theme()
                 .info
                 .opacity(if cx.theme().is_dark() { 0.06 } else { 0.035 })
+        } else if cx.theme().is_dark() {
+            cx.theme().secondary.opacity(0.26)
         } else {
-            cx.theme().secondary.opacity(0.35)
+            cx.theme().background
         };
+        let is_passive_card = !is_waiting
+            && !is_settled
+            && !surface.pinned
+            && !show_raw_json
+            && resolved.effective_status != UiSurfaceStatus::Streaming
+            && resolved.effective_status != UiSurfaceStatus::Error;
+        let show_origin_pill = !is_passive_card
+            || (!surface.origin_label.trim().is_empty()
+                && !surface.origin_label.eq_ignore_ascii_case("Agent UI"));
+        let card_hover_group: SharedString = format!("ui-surface-card:{surface_id}").into();
 
         let status_color = match resolved.effective_status {
             UiSurfaceStatus::Waiting => cx.theme().info,
@@ -2756,18 +2768,28 @@ impl VibexWorkbench {
                     .flex_1()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_none()
-                            .rounded_full()
-                            .px_2()
-                            .py(px(1.0))
-                            .text_xs()
-                            .font_medium()
-                            .bg(cx.theme().info.opacity(0.16))
-                            .text_color(cx.theme().info)
-                            .child(origin_label),
-                    )
+                    .when(show_origin_pill, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .rounded(px(5.0))
+                                .px_1p5()
+                                .py(px(1.0))
+                                .text_size(px(11.0))
+                                .font_medium()
+                                .bg(if is_waiting {
+                                    cx.theme().info.opacity(0.14)
+                                } else {
+                                    cx.theme().muted.opacity(0.65)
+                                })
+                                .text_color(if is_waiting {
+                                    cx.theme().info
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .child(origin_label),
+                        )
+                    })
                     .child(
                         div()
                             .min_w_0()
@@ -2803,6 +2825,10 @@ impl VibexWorkbench {
                     .flex_none()
                     .items_center()
                     .gap_1()
+                    .when(is_passive_card, |this| {
+                        this.opacity(0.0)
+                            .group_hover(card_hover_group.clone(), |style| style.opacity(1.0))
+                    })
                     .child(
                         Button::new(format!("ui-surface-pin:{surface_id}"))
                             .xsmall()
@@ -3036,15 +3062,17 @@ impl VibexWorkbench {
 
         v_flex()
             .id(row.id.clone())
+            .group(card_hover_group)
             .w_full()
             .min_w_0()
             .overflow_hidden()
             .gap_3()
-            .rounded_lg()
+            .rounded(px(12.0))
             .border_1()
             .border_color(border_color)
             .bg(card_bg)
-            .p_3()
+            .px_4()
+            .py_3p5()
             .child(header)
             .when_some(subtitle_el, |this, subtitle| {
                 this.child(

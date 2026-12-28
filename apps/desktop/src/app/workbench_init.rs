@@ -103,6 +103,9 @@ impl VibexWorkbench {
             .is_some(),
         );
         theme::apply_appearance(&ui_state.appearance, backdrop, Some(window), cx);
+        crate::markdown::set_inline_code_highlight_enabled(
+            ui_state.session.inline_code_highlight_enabled,
+        );
         let effective_has_wallpaper = backdrop.is_wallpaper()
             || crate::plugin_theme_visuals::active_wallpaper(cx.theme().is_dark()).is_some();
         theme::apply_workbench_window_backdrop(
@@ -522,6 +525,8 @@ impl VibexWorkbench {
             ui_surface_forms: BTreeMap::new(),
             ui_surface_selection_handles: BTreeMap::new(),
             ui_surface_snapshots: BTreeMap::new(),
+            file_hover_preview: crate::file_hover_preview::FileHoverPreviewStore::default(),
+            reply_cards: crate::reply_cards::ReplyCardStore::default(),
             ui_surface_html_cache: BTreeMap::new(),
             ui_surface_measured_heights: BTreeMap::new(),
             ui_surface_inline_loading: BTreeSet::new(),

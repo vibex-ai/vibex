@@ -453,11 +453,70 @@ pub fn render_session_page(
         theme,
     );
 
+    let inline_code_hl = sess.inline_code_highlight_enabled;
+    let b_inline_code = bridge.clone();
+    let inline_code_row = setting_row(
+        locale.tr(
+            "Inline code highlighting",
+            "行内代码彩色高亮",
+            "行內程式碼彩色高亮",
+        ),
+        Some(
+            locale
+                .tr(
+                    "Tint inline code spans in session replies so identifiers, keys, and commands stand out clearly.",
+                    "为会话回复中的行内代码片段添加柔和的彩色高亮涂层，让字段名、状态值与命令更易辨识。",
+                    "為工作階段回覆中的行內程式碼片段加入柔和的彩色高亮塗層，讓欄位名、狀態值與指令更易辨識。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(inline_code_hl, false, theme, move || {
+            b_inline_code.send(SettingsCommand::SetInlineCodeHighlightEnabled(
+                !inline_code_hl,
+            ));
+        }),
+        stacked,
+        false,
+        theme,
+    );
+
+    let file_hover = sess.file_hover_preview_enabled;
+    let b_file_hover = bridge.clone();
+    let file_hover_row = setting_row(
+        locale.tr(
+            "File reference hover preview",
+            "文件引用悬停预览",
+            "檔案引用懸停預覽",
+        ),
+        Some(
+            locale
+                .tr(
+                    "Show an interactive code, folder, or image preview popover when hovering over file links in replies.",
+                    "鼠标悬停在会话回复中的文件引用上时，弹出支持滚动、语法高亮和行号定位的预览面板。",
+                    "滑鼠懸停在工作階段回覆中的檔案引用上時，彈出支援捲動、語法高亮與行號定位的預覽面板。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(file_hover, false, theme, move || {
+            b_file_hover.send(SettingsCommand::SetFileHoverPreviewEnabled(!file_hover));
+        }),
+        stacked,
+        false,
+        theme,
+    );
+
     let ext_card = settings_card(
         Some(locale.tr("Session extensions", "会话扩展能力", "工作階段擴充功能")),
         None,
         None,
-        vec![react_row, atitle_row, pred_row, iui_row],
+        vec![
+            react_row,
+            atitle_row,
+            pred_row,
+            iui_row,
+            inline_code_row,
+            file_hover_row,
+        ],
         theme,
     );
 

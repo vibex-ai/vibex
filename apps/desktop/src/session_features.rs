@@ -2324,6 +2324,7 @@ impl VibexWorkbench {
                     markdown_entity.clone(),
                     Arc::new(BTreeMap::new()),
                     None,
+                    cx,
                 );
                 let state = self.markdown_text_state(&surface_id, &translated_md, None, false, cx);
                 let text_view = session_markdown_text_view(
@@ -2332,6 +2333,7 @@ impl VibexWorkbench {
                     cx,
                     image_plugin,
                     Some(token_plugin),
+                    None,
                     move |url, _, window, cx| {
                         let _ = markdown_entity
                             .update(cx, |this, cx| this.open_markdown_link(url, "", window, cx));

@@ -1831,6 +1831,33 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    pub(in crate::app) fn set_inline_code_highlight_enabled(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state.session.inline_code_highlight_enabled = enabled;
+            crate::markdown::set_inline_code_highlight_enabled(enabled);
+            this.queue_ui_state();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub(in crate::app) fn set_file_hover_preview_enabled(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state.session.file_hover_preview_enabled = enabled;
+            this.queue_ui_state();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     pub(in crate::app) fn set_notifications_enabled(
         &mut self,
         enabled: bool,
@@ -5366,6 +5393,12 @@ impl FoundationSettings {
             }
             SettingsCommand::SetIntelligentUiMode(mode) => {
                 self.set_intelligent_ui_mode(mode, cx);
+            }
+            SettingsCommand::SetInlineCodeHighlightEnabled(enabled) => {
+                self.set_inline_code_highlight_enabled(enabled, cx);
+            }
+            SettingsCommand::SetFileHoverPreviewEnabled(enabled) => {
+                self.set_file_hover_preview_enabled(enabled, cx);
             }
             SettingsCommand::SetComposerQueueMode(mode) => {
                 self.set_queue_send_mode(mode, cx);
@@ -9536,13 +9569,15 @@ pub(in crate::app) fn markdown_text_view(
 }
 
 /// A session Markdown view that claims workspace image embeds, inline
-/// reference tokens, GitHub alerts, LaTeX math, and Mermaid/PlantUML diagrams.
+/// reference tokens, inline reply cards, GitHub alerts, LaTeX math, and
+/// Mermaid/PlantUML diagrams.
 pub(in crate::app) fn session_markdown_text_view(
     state: &Entity<TextViewState>,
     presentation: MarkdownPresentation,
     cx: &App,
     image_plugin: Option<session_images::SessionImagePlugin>,
     token_plugin: Option<inline_tokens::InlineTokenMarkdownPlugin>,
+    reply_card_plugin: Option<crate::reply_cards::ReplyCardMarkdownPlugin>,
     on_link_click: impl Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync + 'static,
 ) -> TextView {
     // A reader who only sees the label cannot tell where a destination goes, so
@@ -9562,6 +9597,10 @@ pub(in crate::app) fn session_markdown_text_view(
     }
     if let Some(plugin) = token_plugin {
         parser_revision ^= plugin.parser_revision();
+        extensions = extensions.plugin(plugin);
+    }
+    if let Some(plugin) = reply_card_plugin {
+        parser_revision ^= plugin.parser_revision().rotate_left(31);
         extensions = extensions.plugin(plugin);
     }
     view.markdown_extensions(extensions.parser_revision(parser_revision))

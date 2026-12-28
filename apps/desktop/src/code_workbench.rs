@@ -8510,6 +8510,19 @@ impl CodeWorkbench {
         }));
     }
 
+    pub(crate) fn workspace_id(&self) -> Option<WorkspaceId> {
+        self.workspace
+            .as_ref()
+            .map(|workspace| workspace.id.clone())
+    }
+
+    pub(crate) fn known_file_entries(&self) -> Vec<(String, bool)> {
+        self.file_tree
+            .all_entries()
+            .map(|entry| (entry.path.clone(), entry.kind == FileEntryKind::Directory))
+            .collect()
+    }
+
     pub(crate) fn open_file(
         &mut self,
         path: String,
@@ -8518,6 +8531,33 @@ impl CodeWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.open_file_in_pane(path, None, temporary, window, cx);
+    }
+
+    pub(crate) fn open_file_at_line(
+        &mut self,
+        path: String,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(line) = line.filter(|&n| n > 0) else {
+            self.open_file(path, false, window, cx);
+            return;
+        };
+        if self.try_reveal_directory(&path, cx) {
+            return;
+        }
+        self.open_file_search_result(
+            FileSearchReveal {
+                path,
+                query: String::new(),
+                line,
+                match_start: None,
+                match_end: None,
+            },
+            window,
+            cx,
+        );
     }
 
     /// Whether a file should open in the embedded browser instead of the editor.
@@ -38364,7 +38404,7 @@ const EDITOR_LANGUAGE_CHOICES: &[(&str, &str)] = &[
     ("diff", "Diff"),
 ];
 
-fn language_for_path(path: &str) -> &'static str {
+pub(crate) fn language_for_path(path: &str) -> &'static str {
     let file_name = Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
