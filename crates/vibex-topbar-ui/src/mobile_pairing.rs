@@ -886,7 +886,7 @@ pub fn MobilePairingRoot() -> impl IntoElement {
             })
             .child(page_view);
 
-        let mut shell = view()
+        let shell = view()
             .relative()
             .flex_col()
             .size_full()
@@ -904,32 +904,50 @@ pub fn MobilePairingRoot() -> impl IntoElement {
                     .child(page_container),
             );
 
-        // Inline borderless confirmation overlay (Tailscale port OR local modal)
-        if let Some(port) = snap.tailscale_port_prompt {
-            shell = shell.child(render_tailscale_port_overlay(
-                port,
-                locale,
-                theme,
-                b_render.clone(),
-            ));
-        } else {
-            let active_modal = confirm_modal.get();
-            if active_modal != PairingConfirmModal::None {
-                shell = shell.child(render_confirm_modal_overlay(
-                    &active_modal,
-                    locale,
-                    theme,
-                    confirm_modal,
-                    rename_draft,
-                    b_render.clone(),
-                ));
-            }
-        }
-
         apply_ui_font(shell, &snap.appearance).into_element()
     });
 
+    // Keep confirmation / rename modals outside `body_content` and keyed ONLY
+    // on modal identity + theme/locale so background pairing/heartbeat snapshot
+    // updates never tear down the modal, replay `modal_scrim`'s entrance
+    // animation, or drop text input focus.
+    let modal_chrome_memo = computed(move || {
+        snapshot.with(|snap| {
+            (
+                snap.tailscale_port_prompt,
+                snap.theme_palette,
+                snap.dark_mode,
+                snap.locale,
+                snap.appearance.clone(),
+            )
+        })
+    });
+    let b_modal = bridge;
+    let modal_layer = dynamic(move || {
+        let (tailscale_port_prompt, theme_palette, dark_mode, locale, appearance) =
+            modal_chrome_memo.get();
+        let active_modal = confirm_modal.get();
+        if tailscale_port_prompt.is_none() && active_modal == PairingConfirmModal::None {
+            return view().size(px(0.0)).into_element();
+        }
+        let theme = TopbarTheme::from_optional(theme_palette, dark_mode);
+        let overlay = if let Some(port) = tailscale_port_prompt {
+            render_tailscale_port_overlay(port, locale, theme, b_modal.clone())
+        } else {
+            render_confirm_modal_overlay(
+                &active_modal,
+                locale,
+                theme,
+                confirm_modal,
+                rename_draft,
+                b_modal.clone(),
+            )
+        };
+        apply_ui_font(overlay, &appearance).into_element()
+    });
+
     view()
+        .relative()
         .size_full()
         .min_w(px(0.0))
         .min_h(px(0.0))
@@ -940,6 +958,7 @@ pub fn MobilePairingRoot() -> impl IntoElement {
             }
         })
         .child(body_content)
+        .child(modal_layer)
 }
 
 fn hairline_h(theme: TopbarTheme) -> View {
@@ -3406,30 +3425,35 @@ fn modal_scrim(theme: TopbarTheme, on_dismiss: impl Fn() + 'static, card: View) 
     } else {
         rgba(0x0F172A66)
     };
-    let scrim_motion = motion().entering(
-        MotionSpec::new(KeyframeTiming::new(180.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
-            .values(MotionChannel::Opacity, [0.0, 1.0]),
-    );
-    let card_motion = motion().entering(
-        MotionSpec::new(KeyframeTiming::new(220.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
-            .values(MotionChannel::Opacity, [0.0, 1.0])
-            .values(MotionChannel::ScaleX, [0.98, 1.0])
-            .values(MotionChannel::ScaleY, [0.98, 1.0])
-            .values(MotionChannel::TranslateY, [-6.0, 0.0]),
-    );
-    view()
+    let mut overlay = view()
         .absolute()
         .inset(px(0.0))
         .z_index(40)
         .items_center()
         .justify_center()
         .bg(scrim)
-        .bind_motion(&scrim_motion)
-        .on_press(move |_: &PressEvent| on_dismiss())
-        .child(
-            card.bind_motion(&card_motion)
-                .on_press(|_ev: &PressEvent| {}),
-        )
+        .on_press(move |_: &PressEvent| on_dismiss());
+    let mut card = card.on_press(|_ev: &PressEvent| {});
+    if !reduce_motion() {
+        let scrim_motion = motion().entering(
+            MotionSpec::new(
+                KeyframeTiming::new(180.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)),
+            )
+            .values(MotionChannel::Opacity, [0.0, 1.0]),
+        );
+        let card_motion = motion().entering(
+            MotionSpec::new(
+                KeyframeTiming::new(220.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)),
+            )
+            .values(MotionChannel::Opacity, [0.0, 1.0])
+            .values(MotionChannel::ScaleX, [0.98, 1.0])
+            .values(MotionChannel::ScaleY, [0.98, 1.0])
+            .values(MotionChannel::TranslateY, [-6.0, 0.0]),
+        );
+        overlay = overlay.bind_motion(&scrim_motion);
+        card = card.bind_motion(&card_motion);
+    }
+    overlay.child(card)
 }
 
 #[cfg(test)]

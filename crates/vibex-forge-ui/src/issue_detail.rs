@@ -378,7 +378,25 @@ pub fn render_issue_detail(
         main_col = main_col.child(comments);
     }
 
-    let can_submit = !comment_draft.get().trim().is_empty();
+    let busy_action = snap.busy_action;
+    let submit_btn_slot = dynamic(move || {
+        let can_submit = !comment_draft.get().trim().is_empty();
+        let b_submit = b_submit.clone();
+        primary_btn(
+            locale.tr("Post Comment", "发布评论", "發佈評論"),
+            None,
+            busy_action || !can_submit,
+            theme,
+            move || {
+                let body = comment_draft.get_untracked();
+                if !body.trim().is_empty() {
+                    comment_draft.set(String::new());
+                    b_submit.send(ForgeHubCommand::SubmitIssueComment { body });
+                }
+            },
+        )
+        .into_element()
+    });
     main_col = main_col.child(
         view()
             .w_full()
@@ -394,7 +412,7 @@ pub fn render_issue_detail(
                         .w_full()
                         .multiline(true)
                         .min_h(px(74.0))
-                        .value(comment_draft.get())
+                        .value(move || comment_draft.get())
                         .placeholder(locale.tr(
                             "Write a comment (Markdown supported)",
                             "输入评论内容（支持 Markdown）",
@@ -418,19 +436,7 @@ pub fn render_issue_detail(
                     .flex_row()
                     .items_center()
                     .justify_end()
-                    .child(primary_btn(
-                        locale.tr("Post Comment", "发布评论", "發佈評論"),
-                        None,
-                        snap.busy_action || !can_submit,
-                        theme,
-                        move || {
-                            let body = comment_draft.get_untracked();
-                            if !body.trim().is_empty() {
-                                comment_draft.set(String::new());
-                                b_submit.send(ForgeHubCommand::SubmitIssueComment { body });
-                            }
-                        },
-                    )),
+                    .child(submit_btn_slot),
             ),
     );
 

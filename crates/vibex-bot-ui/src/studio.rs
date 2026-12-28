@@ -350,10 +350,6 @@ pub fn render_create_bot_studio(
     let preset_count = presets.len();
 
     let cur_selected_idx = sig.selected_preset_idx.get();
-    let cur_name = sig.name.get();
-    let cur_name_focused = sig.name_focused.get();
-    let cur_desc = sig.description.get();
-    let cur_desc_focused = sig.desc_focused.get();
     let cur_custom = sig.custom_silhouette.get();
     let cur_preview_motion = sig.preview_motion.get();
     let cur_color = sig.color.get();
@@ -472,11 +468,6 @@ pub fn render_create_bot_studio(
     // Lower body: Phase 0 (Browsing invitation) vs Phase 1 (Minimalist Adoption Sheet)
     let lower_content = if let Some(active_preset) = selected_preset {
         let fallback_name = preset_label(&active_preset, locale).to_string();
-        let display_adopt_name = if cur_name.trim().is_empty() {
-            fallback_name.clone()
-        } else {
-            cur_name.trim().to_string()
-        };
 
         // Sample names for quick shuffle
         let sample_names: &'static [&'static str] = match locale {
@@ -487,7 +478,26 @@ pub fn render_create_bot_studio(
         // Borderless centered large name input with hairline underline & shuffle button.
         // We render a true centered overlay placeholder that disappears immediately on focus
         // so the blinking caret never appears parked after left-aligned placeholder text.
-        let mut name_input_wrap = view()
+        let name_placeholder_slot = dynamic(move || {
+            if sig.name.get().is_empty() && !sig.name_focused.get() {
+                view()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        text(locale.tr("Name your companion", "给它起个名字", "幫它取個名字"))
+                            .text_size(px(24.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(with_alpha(theme.fg_muted, 0.72)),
+                    )
+                    .into_element()
+            } else {
+                view().size(px(0.0)).into_element()
+            }
+        });
+        let name_input_wrap = view()
             .relative()
             .flex_1()
             .min_w(px(0.0))
@@ -496,7 +506,7 @@ pub fn render_create_bot_studio(
             .child(
                 input()
                     .w_full()
-                    .value(cur_name.clone())
+                    .value(move || sig.name.get())
                     .caret_color(theme.fg)
                     .text_size(px(24.0))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -509,33 +519,20 @@ pub fn render_create_bot_studio(
                         sig.pet_whisper.set(None);
                         sig.carousel.trigger_nod(avatar_clock.peek_time_secs());
                     }),
-            );
-        if cur_name.is_empty() && !cur_name_focused {
-            name_input_wrap = name_input_wrap.child(
-                view()
-                    .absolute()
-                    .inset_0()
-                    .items_center()
-                    .justify_center()
-                    .pointer_events(PointerEvents::None)
-                    .child(
-                        text(locale.tr("Name your companion", "给它起个名字", "幫它取個名字"))
-                            .text_size(px(24.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(with_alpha(theme.fg_muted, 0.72)),
-                    ),
-            );
-        }
+            )
+            .child(name_placeholder_slot);
 
         let name_row = view()
             .w_full()
             .max_w(px(360.0))
             .pb(px(6.0))
             .border_b_1()
-            .border_color(if cur_name_focused || !cur_name.trim().is_empty() {
-                theme.border_strong
-            } else {
-                theme.border
+            .border_color(move || {
+                if sig.name_focused.get() || !sig.name.get().trim().is_empty() {
+                    theme.border_strong
+                } else {
+                    theme.border
+                }
             })
             .flex_row()
             .items_center()
@@ -563,25 +560,8 @@ pub fn render_create_bot_studio(
 
         let preset_default_bio = preset_bot_bio(&active_preset, locale);
         // Centered quiet single-line description input with matching focus-aware placeholder
-        let mut desc_input_wrap = view()
-            .relative()
-            .w_full()
-            .min_h(px(22.0))
-            .justify_center()
-            .child(
-                input()
-                    .w_full()
-                    .value(cur_desc.clone())
-                    .caret_color(theme.fg)
-                    .text_size(px(13.0))
-                    .text_color(theme.fg_secondary)
-                    .text_center()
-                    .on_focus(move || sig.desc_focused.set(true))
-                    .on_blur(move || sig.desc_focused.set(false))
-                    .on_change(move |v: &str| sig.description.set(v.to_string())),
-            );
-        if cur_desc.is_empty() && !cur_desc_focused {
-            desc_input_wrap = desc_input_wrap.child(
+        let desc_placeholder_slot = dynamic(move || {
+            if sig.description.get().is_empty() && !sig.desc_focused.get() {
                 view()
                     .absolute()
                     .inset_0()
@@ -593,9 +573,30 @@ pub fn render_create_bot_studio(
                             .text_size(px(13.0))
                             .text_color(with_alpha(theme.fg_muted, 0.72))
                             .truncate(),
-                    ),
-            );
-        }
+                    )
+                    .into_element()
+            } else {
+                view().size(px(0.0)).into_element()
+            }
+        });
+        let desc_input_wrap = view()
+            .relative()
+            .w_full()
+            .min_h(px(22.0))
+            .justify_center()
+            .child(
+                input()
+                    .w_full()
+                    .value(move || sig.description.get())
+                    .caret_color(theme.fg)
+                    .text_size(px(13.0))
+                    .text_color(theme.fg_secondary)
+                    .text_center()
+                    .on_focus(move || sig.desc_focused.set(true))
+                    .on_blur(move || sig.desc_focused.set(false))
+                    .on_change(move |v: &str| sig.description.set(v.to_string())),
+            )
+            .child(desc_placeholder_slot);
         let desc_row = view().w_full().max_w(px(400.0)).child(desc_input_wrap);
 
         // Matte swatch dots (including theme-adaptive black/white) + rainbow custom color wheel trigger
@@ -1273,21 +1274,26 @@ pub fn render_create_bot_studio(
         };
 
         // Stark monochrome Grok-style primary Adopt pill with small signature Bot dot
-        let adopt_label = locale.tr_fmt(
-            "Adopt {name}",
-            "领养 {name}",
-            "領養 {name}",
-            &[("name", display_adopt_name.clone())],
-        );
-        let submit_name = display_adopt_name;
-        let submit_desc = {
-            let trimmed = cur_desc.trim();
-            if trimmed.is_empty() {
-                preset_default_bio.to_string()
+        let fallback_for_label = fallback_name.clone();
+        let adopt_label_slot = dynamic(move || {
+            let cur_name = sig.name.get();
+            let display_adopt_name = if cur_name.trim().is_empty() {
+                fallback_for_label.clone()
             } else {
-                trimmed.to_string()
-            }
-        };
+                cur_name.trim().to_string()
+            };
+            let adopt_label = locale.tr_fmt(
+                "Adopt {name}",
+                "领养 {name}",
+                "領養 {name}",
+                &[("name", display_adopt_name)],
+            );
+            text(adopt_label)
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.primary_fg)
+                .into_element()
+        });
         let submit_custom = cur_custom.or_else(|| Some(active_preset.spec.clone()));
         let submit_projects = cur_projects;
         let submit_remote_grants = cur_remote_grants;
@@ -1303,9 +1309,21 @@ pub fn render_create_bot_studio(
             .on_press(move || {
                 sig.carousel.set_cta_hovered(false);
                 sig.open_tray.set(None);
+                let raw_name = sig.name.get_untracked();
+                let submit_name = if raw_name.trim().is_empty() {
+                    fallback_name.clone()
+                } else {
+                    raw_name.trim().to_string()
+                };
+                let raw_desc = sig.description.get_untracked();
+                let submit_desc = if raw_desc.trim().is_empty() {
+                    preset_default_bio.to_string()
+                } else {
+                    raw_desc.trim().to_string()
+                };
                 b_create.send(BotSpaceCommand::CreateBot {
-                    name: submit_name.clone(),
-                    description: submit_desc.clone(),
+                    name: submit_name,
+                    description: submit_desc,
                     custom_silhouette: submit_custom.clone(),
                     tile_color: cur_color,
                     reply_style: cur_reply,
@@ -1338,12 +1356,7 @@ pub fn render_create_bot_studio(
                     .border_1()
                     .border_color(with_alpha(theme.primary_fg, 0.28)),
             )
-            .child(
-                text(adopt_label)
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.primary_fg),
-            );
+            .child(adopt_label_slot);
 
         let mut sheet = view()
             .w_full()
@@ -1670,16 +1683,8 @@ pub fn render_doc_editor(
     let code_px = appearance.code_font_base_px();
     let code_weight = FontWeight(appearance.clamped_code_font_weight());
 
-    let cur_title = sig.title.get();
-    let cur_content = sig.content.get();
     let is_new_topic = matches!(doc.target, BotDocTarget::NewTopic);
     let is_editing = is_new_topic || sig.edit_mode.get();
-    let dirty = cur_content != doc.content || (is_new_topic && !cur_title.trim().is_empty());
-
-    let (line_count, word_count) = doc_line_and_word_counts(&cur_content);
-    let byte_count = cur_content.len();
-    let can_save =
-        !doc.saving && (!is_new_topic || !cur_title.trim().is_empty()) && (is_new_topic || dirty);
 
     let (section_label, leaf_label, file_name) = doc_breadcrumb_segments(doc, locale);
 
@@ -1696,8 +1701,11 @@ pub fn render_doc_editor(
 
     let bot_id_save = doc.bot_id.clone();
     let target_save = doc.target.clone();
-    let title_save = cur_title.clone();
-    let content_save = cur_content.clone();
+    let doc_content_saved = doc.content.clone();
+    let doc_content_for_status = doc.content.clone();
+    let doc_saving = doc.saving;
+    let doc_max_lines = doc.max_lines;
+    let doc_max_bytes = doc.max_bytes;
 
     let bot_id_key = doc.bot_id.clone();
     let target_key = doc.target.clone();
@@ -1705,20 +1713,29 @@ pub fn render_doc_editor(
     let file_path_ext = doc.file_path.clone();
     let err_banner = doc.error.clone();
 
-    let status_text = if doc.saving {
-        locale.tr("Saving…", "保存中…", "儲存中…")
-    } else if dirty {
-        locale.tr("• Unsaved", "• 未保存", "• 未儲存")
-    } else {
-        locale.tr("✓ Saved", "✓ 已保存", "✓ 已儲存")
-    };
-    let status_color = if doc.saving {
-        theme.primary
-    } else if dirty {
-        theme.warning
-    } else {
-        theme.fg_muted
-    };
+    let status_slot = dynamic(move || {
+        let dirty = sig.content.get() != doc_content_for_status
+            || (is_new_topic && !sig.title.get().trim().is_empty());
+        let status_text = if doc_saving {
+            locale.tr("Saving…", "保存中…", "儲存中…")
+        } else if dirty {
+            locale.tr("• Unsaved", "• 未保存", "• 未儲存")
+        } else {
+            locale.tr("✓ Saved", "✓ 已保存", "✓ 已儲存")
+        };
+        let status_color = if doc_saving {
+            theme.primary
+        } else if dirty {
+            theme.warning
+        } else {
+            theme.fg_muted
+        };
+        text(status_text)
+            .text_size(px(11.5))
+            .text_color(status_color)
+            .flex_shrink_0()
+            .into_element()
+    });
 
     let mut header_right = view().flex_row().items_center().gap(px(6.0));
     if !is_new_topic {
@@ -1808,7 +1825,6 @@ pub fn render_doc_editor(
         ));
     }
 
-    let read_body_text = cur_content.clone();
     let body_content: AnyElement = if is_editing {
         let mut edit_col = view()
             .flex_1()
@@ -1818,7 +1834,7 @@ pub fn render_doc_editor(
             .gap(px(10.0));
         if is_new_topic {
             edit_col = edit_col.child(styled_input(
-                cur_title.clone(),
+                move || sig.title.get(),
                 locale.tr(
                     "Topic title (e.g. Architecture Decisions)",
                     "主题标题（如：架构决策）",
@@ -1836,7 +1852,7 @@ pub fn render_doc_editor(
                     .w_full()
                     .h_full()
                     .multiline(true)
-                    .value(cur_content)
+                    .value(move || sig.content.get())
                     .placeholder(locale.tr(
                         "Write Markdown notes here…",
                         "在此编写 Markdown 内容…",
@@ -1868,6 +1884,7 @@ pub fn render_doc_editor(
         );
         edit_col.into_element()
     } else {
+        let read_body_text = sig.content.get();
         scroll()
             .flex_1()
             .min_h(px(0.0))
@@ -1934,49 +1951,64 @@ pub fn render_doc_editor(
     };
 
     let footer: AnyElement = if is_editing {
-        view()
-            .w_full()
-            .px(px(14.0))
-            .py(px(10.0))
-            .border_t_1()
-            .border_color(theme.border_subtle)
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                text(format!(
-                    "{line_count}/{} · {} / {}",
-                    doc.max_lines,
-                    format_bytes(byte_count as u64),
-                    format_bytes(doc.max_bytes as u64),
+        dynamic(move || {
+            let cur_content = sig.content.get();
+            let cur_title = sig.title.get();
+            let dirty =
+                cur_content != doc_content_saved || (is_new_topic && !cur_title.trim().is_empty());
+            let (line_count, _) = doc_line_and_word_counts(&cur_content);
+            let byte_count = cur_content.len();
+            let can_save = !doc_saving
+                && (!is_new_topic || !cur_title.trim().is_empty())
+                && (is_new_topic || dirty);
+            let b_save = b_save.clone();
+            let bot_id_save = bot_id_save.clone();
+            let target_save = target_save.clone();
+            view()
+                .w_full()
+                .px(px(14.0))
+                .py(px(10.0))
+                .border_t_1()
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(format!(
+                        "{line_count}/{doc_max_lines} · {} / {}",
+                        format_bytes(byte_count as u64),
+                        format_bytes(doc_max_bytes as u64),
+                    ))
+                    .text_size(px(11.0))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+                )
+                .child(gradient_button(
+                    if doc_saving {
+                        locale.tr("Saving…", "保存中…", "儲存中…")
+                    } else {
+                        locale.tr("Save", "保存", "儲存")
+                    },
+                    Some(icons::check()),
+                    theme.primary,
+                    theme.primary_hover,
+                    theme.primary_fg,
+                    !can_save,
+                    move || {
+                        b_save.send(BotSpaceCommand::SaveDocEditor {
+                            bot_id: bot_id_save.clone(),
+                            target: target_save.clone(),
+                            title: sig.title.get_untracked().trim().to_string(),
+                            content: sig.content.get_untracked(),
+                        });
+                    },
                 ))
-                .text_size(px(11.0))
-                .text_color(theme.fg_muted)
-                .truncate(),
-            )
-            .child(gradient_button(
-                if doc.saving {
-                    locale.tr("Saving…", "保存中…", "儲存中…")
-                } else {
-                    locale.tr("Save", "保存", "儲存")
-                },
-                Some(icons::check()),
-                theme.primary,
-                theme.primary_hover,
-                theme.primary_fg,
-                !can_save,
-                move || {
-                    b_save.send(BotSpaceCommand::SaveDocEditor {
-                        bot_id: bot_id_save.clone(),
-                        target: target_save.clone(),
-                        title: title_save.trim().to_string(),
-                        content: content_save.clone(),
-                    });
-                },
-            ))
-            .into_element()
+                .into_element()
+        })
+        .into_element()
     } else {
+        let (line_count, word_count) = doc_line_and_word_counts(&sig.content.get_untracked());
         let stats_label = locale.tr_fmt(
             "{lines} lines · {words} words",
             "{lines} 行 · {words} 个词",
@@ -2058,12 +2090,7 @@ pub fn render_doc_editor(
                                 .text_color(theme.fg)
                                 .truncate(),
                         )
-                        .child(
-                            text(status_text)
-                                .text_size(px(11.5))
-                                .text_color(status_color)
-                                .flex_shrink_0(),
-                        ),
+                        .child(status_slot),
                 )
                 .child(header_right),
         );

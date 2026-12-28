@@ -421,10 +421,10 @@ pub(crate) fn render_bot_elicitation_card(
     }
 
     // Active pending conversational form card.
-    let current_draft = drafts
-        .with(|map| map.get(&req_key).cloned())
-        .unwrap_or_else(|| ElicitationFormDraft::from_request(request));
-    let current_error = errors.with(|map| map.get(&req_key).cloned());
+    // Keep the card shell and text inputs stably mounted across typing by reading
+    // per-field draft values and validation errors only inside fine-grained
+    // reactive closures / inner `dynamic` slots.
+    let default_draft = ElicitationFormDraft::from_request(request);
 
     let card_title = request
         .title
@@ -520,7 +520,7 @@ pub(crate) fn render_bot_elicitation_card(
         card = card.child(render_elicitation_field(
             request,
             field,
-            &current_draft,
+            &default_draft,
             pal,
             theme,
             locale,
@@ -529,8 +529,13 @@ pub(crate) fn render_bot_elicitation_card(
         ));
     }
 
-    if let Some(err_text) = current_error {
-        card = card.child(
+    {
+        let rk_err = req_key.clone();
+        let err_memo = computed(move || errors.with(|map| map.get(&rk_err).cloned()));
+        card = card.child(dynamic(move || {
+            let Some(err_text) = err_memo.get() else {
+                return view().into_element();
+            };
             view()
                 .w_full()
                 .px(px(10.0))
@@ -551,8 +556,9 @@ pub(crate) fn render_bot_elicitation_card(
                         .min_w(px(0.0))
                         .text_size(px(11.5))
                         .text_color(theme.danger),
-                ),
-        );
+                )
+                .into_element()
+        }));
     }
 
     // Friendly action buttons
@@ -664,7 +670,7 @@ pub(crate) fn render_bot_elicitation_card(
 fn render_elicitation_field(
     request: &ElicitationRequest,
     field: &ElicitationField,
-    draft: &ElicitationFormDraft,
+    default_draft: &ElicitationFormDraft,
     pal: BotPalette,
     theme: SpaceTheme,
     locale: BotSpaceLocale,
@@ -717,133 +723,74 @@ fn render_elicitation_field(
 
     match &field.kind {
         ElicitationFieldKind::Text { options, .. } if !options.is_empty() => {
-            let selected = draft.text(&field.id).unwrap_or("");
-            let mut choices = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-            for opt in options {
-                let is_sel = selected == opt.value;
-                let rk = req_key.clone();
-                let rt = req_template.clone();
-                let fid = field_id.clone();
-                let val = opt.value.clone();
-                let mut chip = button()
-                    .on_press(move || {
-                        drafts.update(|m| {
-                            let entry = m
-                                .entry(rk.clone())
-                                .or_insert_with(|| ElicitationFormDraft::from_request(&rt));
-                            entry.select_option(fid.clone(), val.clone());
-                        });
-                        errors.update(|m| {
-                            m.remove(&rk);
-                        });
+            let default_selected = default_draft.text(&field.id).unwrap_or("").to_string();
+            let rk_memo = req_key.clone();
+            let fid_memo = field_id.clone();
+            let sel_memo = computed(move || {
+                drafts
+                    .with(|m| {
+                        m.get(&rk_memo)
+                            .and_then(|d| d.text(&fid_memo))
+                            .map(ToOwned::to_owned)
                     })
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .rounded(px(12.0))
-                    .bg(if is_sel {
-                        pal.soft_tint
-                    } else {
-                        theme.surface_subtle
-                    })
-                    .border(px(1.0))
-                    .border_color(if is_sel {
-                        pal.accent
-                    } else {
-                        theme.border_subtle
-                    })
-                    .cursor_pointer()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .hover(move |s| {
-                        s.bg(if is_sel {
+                    .unwrap_or_else(|| default_selected.clone())
+            });
+            let options = options.clone();
+            col = col.child(dynamic(move || {
+                let selected = sel_memo.get();
+                let mut choices = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+                for opt in &options {
+                    let is_sel = selected == opt.value;
+                    let rk = req_key.clone();
+                    let rt = req_template.clone();
+                    let fid = field_id.clone();
+                    let val = opt.value.clone();
+                    let mut chip = button()
+                        .on_press(move || {
+                            drafts.update(|m| {
+                                let entry = m
+                                    .entry(rk.clone())
+                                    .or_insert_with(|| ElicitationFormDraft::from_request(&rt));
+                                entry.select_option(fid.clone(), val.clone());
+                            });
+                            errors.update(|m| {
+                                m.remove(&rk);
+                            });
+                        })
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .rounded(px(12.0))
+                        .bg(if is_sel {
                             pal.soft_tint
                         } else {
-                            theme.surface_hover
+                            theme.surface_subtle
                         })
-                    });
-                if is_sel {
-                    chip = chip.child(
-                        svg(icons::check())
-                            .size(px(12.0))
-                            .flex_shrink_0()
-                            .text_color(pal.accent),
-                    );
-                }
-                let mut label_col = view().min_w(px(0.0)).gap(px(1.5)).child(
-                    text(opt.title.clone())
-                        .text_size(px(12.5))
-                        .font_weight(if is_sel {
-                            FontWeight::SEMIBOLD
+                        .border(px(1.0))
+                        .border_color(if is_sel {
+                            pal.accent
                         } else {
-                            FontWeight::NORMAL
+                            theme.border_subtle
                         })
-                        .text_color(if is_sel { pal.accent } else { theme.fg }),
-                );
-                if let Some(opt_desc) = opt
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    label_col = label_col.child(
-                        text(opt_desc.to_string())
-                            .text_size(px(11.0))
-                            .text_color(theme.fg_muted),
-                    );
-                }
-                choices = choices.child(chip.child(label_col));
-            }
-            col = col.child(choices);
-        }
-        ElicitationFieldKind::MultiSelect { options, .. } => {
-            let mut choices = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-            for opt in options {
-                let is_sel = draft.multi_selected(&field.id, &opt.value);
-                let rk = req_key.clone();
-                let rt = req_template.clone();
-                let fid = field_id.clone();
-                let val = opt.value.clone();
-                let mut chip = button()
-                    .on_press(move || {
-                        drafts.update(|m| {
-                            let entry = m
-                                .entry(rk.clone())
-                                .or_insert_with(|| ElicitationFormDraft::from_request(&rt));
-                            entry.toggle_multi_option(fid.clone(), val.clone());
+                        .cursor_pointer()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .hover(move |s| {
+                            s.bg(if is_sel {
+                                pal.soft_tint
+                            } else {
+                                theme.surface_hover
+                            })
                         });
-                        errors.update(|m| {
-                            m.remove(&rk);
-                        });
-                    })
-                    .px(px(11.0))
-                    .py(px(7.0))
-                    .rounded(px(12.0))
-                    .bg(if is_sel {
-                        pal.soft_tint
-                    } else {
-                        theme.surface_subtle
-                    })
-                    .border(px(1.0))
-                    .border_color(if is_sel {
-                        pal.accent
-                    } else {
-                        theme.border_subtle
-                    })
-                    .cursor_pointer()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0));
-                if is_sel {
-                    chip = chip.child(
-                        svg(icons::check())
-                            .size(px(12.0))
-                            .flex_shrink_0()
-                            .text_color(pal.accent),
-                    );
-                }
-                choices = choices.child(
-                    chip.child(
+                    if is_sel {
+                        chip = chip.child(
+                            svg(icons::check())
+                                .size(px(12.0))
+                                .flex_shrink_0()
+                                .text_color(pal.accent),
+                        );
+                    }
+                    let mut label_col = view().min_w(px(0.0)).gap(px(1.5)).child(
                         text(opt.title.clone())
                             .text_size(px(12.5))
                             .font_weight(if is_sel {
@@ -852,23 +799,128 @@ fn render_elicitation_field(
                                 FontWeight::NORMAL
                             })
                             .text_color(if is_sel { pal.accent } else { theme.fg }),
-                    ),
-                );
-            }
-            col = col.child(choices);
+                    );
+                    if let Some(opt_desc) = opt
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        label_col = label_col.child(
+                            text(opt_desc.to_string())
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted),
+                        );
+                    }
+                    choices = choices.child(chip.child(label_col));
+                }
+                choices.into_element()
+            }));
+        }
+        ElicitationFieldKind::MultiSelect { options, .. } => {
+            let option_vals: Vec<String> = options.iter().map(|o| o.value.clone()).collect();
+            let default_flags: Vec<bool> = options
+                .iter()
+                .map(|o| default_draft.multi_selected(&field.id, &o.value))
+                .collect();
+            let rk_memo = req_key.clone();
+            let fid_memo = field_id.clone();
+            let flags_memo = computed(move || {
+                drafts
+                    .with(|m| {
+                        m.get(&rk_memo).map(|d| {
+                            option_vals
+                                .iter()
+                                .map(|v| d.multi_selected(&fid_memo, v))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .unwrap_or_else(|| default_flags.clone())
+            });
+            let options = options.clone();
+            col = col.child(dynamic(move || {
+                let flags = flags_memo.get();
+                let mut choices = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+                for (idx, opt) in options.iter().enumerate() {
+                    let is_sel = flags.get(idx).copied().unwrap_or(false);
+                    let rk = req_key.clone();
+                    let rt = req_template.clone();
+                    let fid = field_id.clone();
+                    let val = opt.value.clone();
+                    let mut chip = button()
+                        .on_press(move || {
+                            drafts.update(|m| {
+                                let entry = m
+                                    .entry(rk.clone())
+                                    .or_insert_with(|| ElicitationFormDraft::from_request(&rt));
+                                entry.toggle_multi_option(fid.clone(), val.clone());
+                            });
+                            errors.update(|m| {
+                                m.remove(&rk);
+                            });
+                        })
+                        .px(px(11.0))
+                        .py(px(7.0))
+                        .rounded(px(12.0))
+                        .bg(if is_sel {
+                            pal.soft_tint
+                        } else {
+                            theme.surface_subtle
+                        })
+                        .border(px(1.0))
+                        .border_color(if is_sel {
+                            pal.accent
+                        } else {
+                            theme.border_subtle
+                        })
+                        .cursor_pointer()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0));
+                    if is_sel {
+                        chip = chip.child(
+                            svg(icons::check())
+                                .size(px(12.0))
+                                .flex_shrink_0()
+                                .text_color(pal.accent),
+                        );
+                    }
+                    choices = choices.child(
+                        chip.child(
+                            text(opt.title.clone())
+                                .text_size(px(12.5))
+                                .font_weight(if is_sel {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_sel { pal.accent } else { theme.fg }),
+                        ),
+                    );
+                }
+                choices.into_element()
+            }));
         }
         ElicitationFieldKind::Boolean { .. } => {
-            let current = draft.boolean(&field.id);
-            let rk_yes = req_key.clone();
-            let rt_yes = req_template.clone();
-            let fid_yes = field_id.clone();
-            let rk_no = req_key.clone();
-            let rt_no = req_template;
-            let fid_no = field_id;
+            let default_bool = default_draft.boolean(&field.id);
+            let rk_memo = req_key.clone();
+            let fid_memo = field_id.clone();
+            let bool_memo = computed(move || {
+                drafts
+                    .with(|m| m.get(&rk_memo).and_then(|d| d.boolean(&fid_memo)))
+                    .or(default_bool)
+            });
+            col = col.child(dynamic(move || {
+                let current = bool_memo.get();
+                let rk_yes = req_key.clone();
+                let rt_yes = req_template.clone();
+                let fid_yes = field_id.clone();
+                let rk_no = req_key.clone();
+                let rt_no = req_template.clone();
+                let fid_no = field_id.clone();
 
-            let yes_selected = current == Some(true);
-            let no_selected = current == Some(false);
-            col = col.child(
+                let yes_selected = current == Some(true);
+                let no_selected = current == Some(false);
                 view()
                     .flex_row()
                     .items_center()
@@ -950,13 +1002,14 @@ fn render_elicitation_field(
                                     })
                                     .text_color(if no_selected { pal.accent } else { theme.fg }),
                             ),
-                    ),
-            );
+                    )
+                    .into_element()
+            }));
         }
         ElicitationFieldKind::Text { .. }
         | ElicitationFieldKind::Number { .. }
         | ElicitationFieldKind::Integer { .. } => {
-            let current_val = draft.text(&field.id).unwrap_or("").to_string();
+            let default_val = default_draft.text(&field.id).unwrap_or("").to_string();
             let placeholder = match &field.kind {
                 ElicitationFieldKind::Integer {
                     minimum, maximum, ..
@@ -978,6 +1031,8 @@ fn render_elicitation_field(
                     .tr("Type your answer…", "输入你的回答…", "輸入你的回答…")
                     .to_string(),
             };
+            let rk_val = req_key.clone();
+            let fid_val = field_id.clone();
             let rk = req_key.clone();
             let rt = req_template;
             let fid = field_id;
@@ -993,7 +1048,15 @@ fn render_elicitation_field(
                     .child(
                         input()
                             .w_full()
-                            .value(current_val)
+                            .value(move || {
+                                drafts
+                                    .with(|m| {
+                                        m.get(&rk_val)
+                                            .and_then(|d| d.text(&fid_val))
+                                            .map(ToOwned::to_owned)
+                                    })
+                                    .unwrap_or_else(|| default_val.clone())
+                            })
                             .placeholder(placeholder)
                             .placeholder_color(theme.fg_muted)
                             .caret_color(pal.accent)
@@ -1134,12 +1197,9 @@ pub(crate) fn render_bot_ui_surface_card(
         );
     }
     let sid_key = surface.surface_id.as_str().to_string();
-    let form_state = forms
-        .with(|m| m.get(&sid_key).cloned())
-        .unwrap_or_else(|| UiSurfaceFormState::from_spec(surface.spec.as_ref()));
-
+    let default_state = Arc::new(UiSurfaceFormState::from_spec(surface.spec.as_ref()));
     let is_settled = resolved.is_settled();
-    let is_collapsed = is_settled && !form_state.expanded_after_settled;
+    let is_waiting_blocking = resolved.is_waiting() && resolved.is_blocking();
 
     let (badge_label, badge_bg, badge_fg) = match resolved.effective_status {
         UiSurfaceStatus::Waiting if resolved.is_blocking() => (
@@ -1174,258 +1234,183 @@ pub(crate) fn render_bot_ui_surface_card(
         ),
     };
 
-    if is_collapsed {
-        let sk_toggle = sid_key.clone();
-        let spec_clone = surface.spec.clone();
-        let summary_line = resolved.summary_line();
-        let display_line = if summary_line.trim().is_empty() {
-            surface.title.clone()
-        } else {
-            format!("{} · {summary_line}", surface.title)
-        };
-        return view()
-            .key(format!("bot-uisurf-done-{sid_key}"))
-            .w_full()
-            .min_w(px(0.0))
-            .pt(px(10.0))
+    let surface_arc = Arc::new(surface.clone());
+    let appearance_owned = appearance.clone();
+    let summary_line_owned = resolved.summary_line();
+    let render_expanded_card = move || -> AnyElement {
+        let mut header_right = view()
+            .flex_shrink_0()
             .flex_row()
-            .justify_start()
-            .child(
+            .items_center()
+            .gap(px(6.0))
+            .child(badge_pill(badge_label, badge_bg, badge_fg));
+        if is_settled {
+            let sk_collapse = sid_key.clone();
+            let spec_clone = surface_arc.spec.clone();
+            header_right = header_right.child(
                 button()
                     .on_press(move || {
                         forms.update(|m| {
-                            let entry = m.entry(sk_toggle.clone()).or_insert_with(|| {
+                            let entry = m.entry(sk_collapse.clone()).or_insert_with(|| {
                                 UiSurfaceFormState::from_spec(spec_clone.as_ref())
                             });
-                            entry.expanded_after_settled = true;
+                            entry.expanded_after_settled = false;
                         });
                     })
-                    .flex_shrink(1.0)
-                    .w_full()
-                    .min_w(px(0.0))
-                    .max_w(max_w)
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(16.0))
-                    .bg(theme.surface_subtle)
-                    .border(px(1.0))
-                    .border_color(theme.border_subtle)
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .hover(move |s| s.bg(theme.surface_hover))
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
                     .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                svg(icons::check())
-                                    .size(px(13.0))
-                                    .flex_shrink_0()
-                                    .text_color(badge_fg),
-                            )
-                            .child(
-                                text(display_line)
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .text_size(px(12.5))
-                                    .text_color(theme.fg_secondary)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .flex_shrink_0()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(badge_pill(badge_label, badge_bg, badge_fg))
-                            .child(
-                                svg(icons::chevron_down())
-                                    .size(px(12.0))
-                                    .text_color(theme.fg_muted),
-                            ),
+                        svg(icons::chevron_up())
+                            .size(px(12.0))
+                            .text_color(theme.fg_muted),
                     ),
-            )
-            .into_element();
-    }
+            );
+        }
 
-    let mut header_right = view()
-        .flex_shrink_0()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(badge_pill(badge_label, badge_bg, badge_fg));
-    if is_settled {
-        let sk_collapse = sid_key.clone();
-        let spec_clone = surface.spec.clone();
-        header_right = header_right.child(
-            button()
-                .on_press(move || {
-                    forms.update(|m| {
-                        let entry = m
-                            .entry(sk_collapse.clone())
-                            .or_insert_with(|| UiSurfaceFormState::from_spec(spec_clone.as_ref()));
-                        entry.expanded_after_settled = false;
-                    });
-                })
-                .w(px(22.0))
-                .h(px(22.0))
-                .rounded_full()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(theme.surface_hover))
-                .child(
-                    svg(icons::chevron_up())
-                        .size(px(12.0))
-                        .text_color(theme.fg_muted),
-                ),
-        );
-    }
-
-    let mut header_left = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
-        text(surface.title.clone())
-            .w_full()
-            .min_w(px(0.0))
-            .whitespace_normal()
-            .text_size(px(14.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.fg),
-    );
-    if let Some(sub) = surface
-        .subtitle
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        header_left = header_left.child(
-            text(sub.to_string())
+        let mut header_left = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
+            text(surface_arc.title.clone())
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
-                .text_size(px(12.0))
-                .text_color(theme.fg_muted),
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg),
         );
-    }
-
-    let border_col = if resolved.is_waiting() && resolved.is_blocking() {
-        with_alpha(pal.accent, 0.36)
-    } else {
-        theme.border
-    };
-
-    let b_card_sel = bridge.clone();
-    let card_sel_key = format!("form-card:{sid_key}");
-    let mut card = view()
-        .key(format!("bot-uisurf-card-{sid_key}"))
-        .flex_shrink(1.0)
-        .w_full()
-        .min_w(px(0.0))
-        .max_w(max_w)
-        .p(px(16.0))
-        .rounded(px(18.0))
-        .bg(theme.surface_card)
-        .border(px(1.0))
-        .border_color(border_col)
-        .gap(px(12.0))
-        .selectable(true)
-        .on_text_selection_change(move |ev: &TextSelectionEvent| {
-            b_card_sel.set_active_bubble_selection(&card_sel_key, &ev.text);
-        })
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_row()
-                .items_start()
-                .justify_between()
-                .gap(px(10.0))
-                .child(header_left)
-                .child(header_right),
-        );
-
-    let read_only = is_settled || session_id.is_none();
-    if let Some(spec) = &surface.spec {
-        let ctx = UiNodeRenderCtx {
-            surface,
-            spec,
-            session_id: session_id.clone(),
-            bot_id: bot_id.clone(),
-            pal,
-            theme,
-            appearance,
-            locale,
-            read_only,
-            bridge: bridge.clone(),
-            forms,
-            reply_quote,
-            state: &form_state,
-        };
-        card = card.child(render_ui_node(&spec.root, &ctx));
-    } else if !surface.fallback_markdown.trim().is_empty() {
-        let normalized_fallback =
-            vibex_ui::markdown::normalize_emphasized_autolinks(&surface.fallback_markdown, false);
-        card = card.child(
-            view().w_full().min_w(px(0.0)).child(
-                text_view()
-                    .markdown(Some(SharedString::from(normalized_fallback)))
-                    .options(MarkdownOptions::default())
-                    .selectable(false)
+        if let Some(sub) = surface_arc
+            .subtitle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            header_left = header_left.child(
+                text(sub.to_string())
                     .w_full()
                     .min_w(px(0.0))
-                    .text_size(px(13.0))
-                    .text_color(theme.fg),
-            ),
-        );
-    }
+                    .whitespace_normal()
+                    .text_size(px(12.0))
+                    .text_color(theme.fg_muted),
+            );
+        }
 
-    if let Some(err_msg) = form_state.submit_error.as_deref() {
-        card = card.child(
-            view()
-                .w_full()
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(10.0))
-                .bg(with_alpha(theme.danger, 0.10))
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    svg(icons::alert_triangle())
-                        .size(px(12.0))
-                        .text_color(theme.danger),
-                )
-                .child(
-                    text(err_msg.to_string())
-                        .flex_1()
+        let border_col = if is_waiting_blocking {
+            with_alpha(pal.accent, 0.36)
+        } else {
+            theme.border
+        };
+
+        let b_card_sel = bridge.clone();
+        let card_sel_key = format!("form-card:{sid_key}");
+        let mut card = view()
+            .key(format!("bot-uisurf-card-{sid_key}"))
+            .flex_shrink(1.0)
+            .w_full()
+            .min_w(px(0.0))
+            .max_w(max_w)
+            .p(px(16.0))
+            .rounded(px(18.0))
+            .bg(theme.surface_card)
+            .border(px(1.0))
+            .border_color(border_col)
+            .gap(px(12.0))
+            .selectable(true)
+            .on_text_selection_change(move |ev: &TextSelectionEvent| {
+                b_card_sel.set_active_bubble_selection(&card_sel_key, &ev.text);
+            })
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(header_left)
+                    .child(header_right),
+            );
+
+        let read_only = is_settled || session_id.is_none();
+        if let Some(spec) = &surface_arc.spec {
+            let ctx = UiNodeRenderCtx {
+                surface: Arc::clone(&surface_arc),
+                spec: Arc::new(spec.clone()),
+                default_state: Arc::clone(&default_state),
+                session_id: session_id.clone(),
+                bot_id: bot_id.clone(),
+                pal,
+                theme,
+                appearance: appearance_owned.clone(),
+                locale,
+                read_only,
+                bridge: bridge.clone(),
+                forms,
+                reply_quote,
+            };
+            card = card.child(render_ui_node(&spec.root, &ctx));
+        } else if !surface_arc.fallback_markdown.trim().is_empty() {
+            let normalized_fallback = vibex_ui::markdown::normalize_emphasized_autolinks(
+                &surface_arc.fallback_markdown,
+                false,
+            );
+            card = card.child(
+                view().w_full().min_w(px(0.0)).child(
+                    text_view()
+                        .markdown(Some(SharedString::from(normalized_fallback)))
+                        .options(MarkdownOptions::default())
+                        .selectable(false)
+                        .w_full()
                         .min_w(px(0.0))
-                        .text_size(px(11.5))
-                        .text_color(theme.danger),
+                        .text_size(px(13.0))
+                        .text_color(theme.fg),
                 ),
-        );
-    }
+            );
+        }
 
-    // Provide a gentle dismiss option on blocking cards so the user is never stuck.
-    if resolved.is_waiting()
-        && resolved.is_blocking()
-        && let Some(sid) = session_id
-    {
-        let surf_clone = surface.clone();
-        let bid_dismiss = bot_id;
-        let b_dismiss = bridge;
-        card = card.child(
-            view()
-                .w_full()
-                .pt(px(2.0))
-                .flex_row()
-                .justify_end()
-                .child(pill_button(
+        {
+            let sk_err = sid_key.clone();
+            let submit_err_memo = computed(move || {
+                forms.with(|m| m.get(&sk_err).and_then(|s| s.submit_error.clone()))
+            });
+            card = card.child(dynamic(move || {
+                let Some(err_msg) = submit_err_memo.get() else {
+                    return view().into_element();
+                };
+                view()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(10.0))
+                    .bg(with_alpha(theme.danger, 0.10))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        svg(icons::alert_triangle())
+                            .size(px(12.0))
+                            .text_color(theme.danger),
+                    )
+                    .child(
+                        text(err_msg)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(11.5))
+                            .text_color(theme.danger),
+                    )
+                    .into_element()
+            }));
+        }
+
+        // Provide a gentle dismiss option on blocking cards so the user is never stuck.
+        if is_waiting_blocking && let Some(sid) = session_id.clone() {
+            let surf_clone = Arc::clone(&surface_arc);
+            let bid_dismiss = bot_id.clone();
+            let b_dismiss = bridge.clone();
+            card = card.child(view().w_full().pt(px(2.0)).flex_row().justify_end().child(
+                pill_button(
                     locale.tr("Maybe later", "先跳过", "先跳過"),
                     None,
                     theme.surface_subtle,
@@ -1435,7 +1420,7 @@ pub(crate) fn render_bot_ui_surface_card(
                     move || {
                         let req = UiSurfaceFormState::build_dismiss_request(
                             sid.clone(),
-                            &surf_clone,
+                            surf_clone.as_ref(),
                             Some("user_dismissed".to_string()),
                             None,
                         );
@@ -1444,18 +1429,118 @@ pub(crate) fn render_bot_ui_surface_card(
                             request: req,
                         });
                     },
-                )),
-        );
+                ),
+            ));
+        }
+
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .pt(px(12.0))
+            .flex_row()
+            .justify_start()
+            .child(card)
+            .into_element()
+    };
+
+    if !is_settled {
+        return render_expanded_card();
     }
 
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .pt(px(12.0))
-        .flex_row()
-        .justify_start()
-        .child(card)
-        .into_element()
+    let sk_exp = surface.surface_id.as_str().to_string();
+    let expanded_memo = computed(move || {
+        forms.with(|m| {
+            m.get(&sk_exp)
+                .map(|s| s.expanded_after_settled)
+                .unwrap_or(false)
+        })
+    });
+    let sk_collapsed = surface.surface_id.as_str().to_string();
+    let spec_collapsed = surface.spec.clone();
+    let title_collapsed = surface.title.clone();
+    dynamic(move || {
+        if !expanded_memo.get() {
+            let sk_toggle = sk_collapsed.clone();
+            let spec_clone = spec_collapsed.clone();
+            let display_line = if summary_line_owned.trim().is_empty() {
+                title_collapsed.clone()
+            } else {
+                format!("{title_collapsed} · {summary_line_owned}")
+            };
+            return view()
+                .key(format!("bot-uisurf-done-{sk_collapsed}"))
+                .w_full()
+                .min_w(px(0.0))
+                .pt(px(10.0))
+                .flex_row()
+                .justify_start()
+                .child(
+                    button()
+                        .on_press(move || {
+                            forms.update(|m| {
+                                let entry = m.entry(sk_toggle.clone()).or_insert_with(|| {
+                                    UiSurfaceFormState::from_spec(spec_clone.as_ref())
+                                });
+                                entry.expanded_after_settled = true;
+                            });
+                        })
+                        .flex_shrink(1.0)
+                        .w_full()
+                        .min_w(px(0.0))
+                        .max_w(max_w)
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(16.0))
+                        .bg(theme.surface_subtle)
+                        .border(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    svg(icons::check())
+                                        .size(px(13.0))
+                                        .flex_shrink_0()
+                                        .text_color(badge_fg),
+                                )
+                                .child(
+                                    text(display_line)
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(12.5))
+                                        .text_color(theme.fg_secondary)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(badge_pill(badge_label, badge_bg, badge_fg))
+                                .child(
+                                    svg(icons::chevron_down())
+                                        .size(px(12.0))
+                                        .text_color(theme.fg_muted),
+                                ),
+                        ),
+                )
+                .into_element();
+        }
+        render_expanded_card()
+    })
+    .into_element()
 }
 
 fn canvas_thumbnail_height_px(
@@ -2335,20 +2420,21 @@ fn compact_canvas_action_btn(
         )
 }
 
-struct UiNodeRenderCtx<'a> {
-    surface: &'a vibex_core::UiSurfacePayload,
-    spec: &'a vibex_core::UiSpecDocument,
+#[derive(Clone)]
+struct UiNodeRenderCtx {
+    surface: Arc<vibex_core::UiSurfacePayload>,
+    spec: Arc<vibex_core::UiSpecDocument>,
+    default_state: Arc<UiSurfaceFormState>,
     session_id: Option<VibexSessionId>,
     bot_id: BotId,
     pal: BotPalette,
     theme: SpaceTheme,
-    appearance: &'a BotSpaceAppearance,
+    appearance: BotSpaceAppearance,
     locale: BotSpaceLocale,
     read_only: bool,
     bridge: Arc<BotSpaceBridge>,
     forms: Signal<HashMap<String, UiSurfaceFormState>>,
     reply_quote: Signal<Option<(String, String)>>,
-    state: &'a UiSurfaceFormState,
 }
 
 fn gap_px(gap: UiGap) -> Points {
@@ -2370,9 +2456,9 @@ fn tone_color(tone: UiSemanticTone, pal: BotPalette, theme: SpaceTheme) -> Hsla 
     }
 }
 
-fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
+fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx) -> AnyElement {
     let sid_key = ctx.surface.surface_id.as_str().to_string();
-    let spec_clone = ctx.spec.clone();
+    let spec_clone = Arc::clone(&ctx.spec);
     let theme = ctx.theme;
     let pal = ctx.pal;
 
@@ -2455,64 +2541,89 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             sec.into_element()
         }
         UiNodeKind::Tabs { default_tab, tabs } => {
-            let active_id = ctx.state.active_tab(&node.id, default_tab.as_deref(), tabs);
-            let mut bar = view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(4.0))
-                .p(px(3.0))
-                .rounded(px(11.0))
-                .bg(theme.pill_track);
-            for tab in tabs {
-                let is_active = tab.id == active_id;
-                let sk = sid_key.clone();
-                let sp = spec_clone.clone();
-                let nid = node.id.clone();
-                let tid = tab.id.clone();
-                let forms = ctx.forms;
-                bar = bar.child(
-                    button()
-                        .on_press(move || {
-                            forms.update(|m| {
-                                let entry = m
-                                    .entry(sk.clone())
-                                    .or_insert_with(|| UiSurfaceFormState::from_spec(Some(&sp)));
-                                entry.set_active_tab(nid.clone(), tid.clone());
-                            });
+            let sk_memo = sid_key.clone();
+            let nid_memo = node.id.clone();
+            let default_tab_memo = default_tab.clone();
+            let tabs_memo = tabs.clone();
+            let default_state_memo = Arc::clone(&ctx.default_state);
+            let forms = ctx.forms;
+            let active_tab_memo = computed(move || {
+                forms
+                    .with(|m| {
+                        m.get(&sk_memo).map(|s| {
+                            s.active_tab(&nid_memo, default_tab_memo.as_deref(), &tabs_memo)
+                                .to_string()
                         })
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(8.0))
-                        .bg(if is_active {
-                            theme.surface_card
-                        } else {
-                            with_alpha(theme.surface_card, 0.0)
-                        })
-                        .cursor_pointer()
-                        .child(
-                            text(tab.label.clone())
-                                .text_size(px(12.0))
-                                .font_weight(if is_active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_active { theme.fg } else { theme.fg_muted }),
-                        ),
-                );
-            }
-            let mut out = view().w_full().min_w(px(0.0)).gap(px(10.0)).child(bar);
-            if let Some(tab) = tabs
-                .iter()
-                .find(|t| t.id == active_id)
-                .or_else(|| tabs.first())
-            {
-                for child in &tab.children {
-                    out = out.child(render_ui_node(child, ctx));
+                    })
+                    .unwrap_or_else(|| {
+                        default_state_memo
+                            .active_tab(&nid_memo, default_tab_memo.as_deref(), &tabs_memo)
+                            .to_string()
+                    })
+            });
+            let tabs_owned = tabs.clone();
+            let node_id_owned = node.id.clone();
+            let ctx_owned = ctx.clone();
+            dynamic(move || {
+                let active_id = active_tab_memo.get();
+                let mut bar = view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .p(px(3.0))
+                    .rounded(px(11.0))
+                    .bg(theme.pill_track);
+                for tab in &tabs_owned {
+                    let is_active = tab.id == active_id;
+                    let sk = sid_key.clone();
+                    let sp = Arc::clone(&spec_clone);
+                    let nid = node_id_owned.clone();
+                    let tid = tab.id.clone();
+                    bar = bar.child(
+                        button()
+                            .on_press(move || {
+                                forms.update(|m| {
+                                    let entry = m.entry(sk.clone()).or_insert_with(|| {
+                                        UiSurfaceFormState::from_spec(Some(sp.as_ref()))
+                                    });
+                                    entry.set_active_tab(nid.clone(), tid.clone());
+                                });
+                            })
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .bg(if is_active {
+                                theme.surface_card
+                            } else {
+                                with_alpha(theme.surface_card, 0.0)
+                            })
+                            .cursor_pointer()
+                            .child(
+                                text(tab.label.clone())
+                                    .text_size(px(12.0))
+                                    .font_weight(if is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_active { theme.fg } else { theme.fg_muted }),
+                            ),
+                    );
                 }
-            }
-            out.into_element()
+                let mut out = view().w_full().min_w(px(0.0)).gap(px(10.0)).child(bar);
+                if let Some(tab) = tabs_owned
+                    .iter()
+                    .find(|t| t.id == active_id)
+                    .or_else(|| tabs_owned.first())
+                {
+                    for child in &tab.children {
+                        out = out.child(render_ui_node(child, &ctx_owned));
+                    }
+                }
+                out.into_element()
+            })
+            .into_element()
         }
         UiNodeKind::Divider => view()
             .w_full()
@@ -2651,116 +2762,47 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             col.into_element()
         }
         UiNodeKind::Table { columns, rows } => {
-            let selected_row = ctx.state.selected_table_row(&node.id);
+            let sk_memo = sid_key.clone();
+            let nid_memo = node.id.clone();
+            let forms = ctx.forms;
+            let selected_row_memo = computed(move || {
+                forms.with(|m| {
+                    m.get(&sk_memo)
+                        .and_then(|s| s.selected_table_row(&nid_memo))
+                })
+            });
             let col_weights = compute_table_column_weights(columns, rows);
-            let mut tbl = view()
-                .w_full()
-                .min_w(px(0.0))
-                .rounded(px(12.0))
-                .border(px(1.0))
-                .border_color(theme.border_subtle)
-                .overflow_hidden();
+            let columns_owned = columns.clone();
+            let rows_owned = rows.clone();
+            let node_id_owned = node.id.clone();
+            let surface_title = ctx.surface.title.clone();
+            let reply_quote = ctx.reply_quote;
+            let bridge = ctx.bridge.clone();
+            let locale = ctx.locale;
+            dynamic(move || {
+                let selected_row = selected_row_memo.get();
+                let mut tbl = view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .rounded(px(12.0))
+                    .border(px(1.0))
+                    .border_color(theme.border_subtle)
+                    .overflow_hidden();
 
-            // Header row: proportional column weights, wrapped labels, leading spacer for chevron.
-            let mut head = view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_row()
-                .items_start()
-                .px(px(10.0))
-                .py(px(7.0))
-                .bg(theme.surface_subtle)
-                .gap(px(8.0))
-                .child(view().w(px(14.0)).flex_shrink_0());
-            for (col_idx, col) in columns.iter().enumerate() {
-                let weight = col_weights.get(col_idx).copied().unwrap_or(1.0);
-                head = head.child(
-                    view()
-                        .flex_grow(weight.max(0.25))
-                        .flex_shrink(1.0)
-                        .basis(px(0.0))
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .child(
-                            text(col.label.clone())
-                                .w_full()
-                                .min_w(px(0.0))
-                                .whitespace_normal()
-                                .text_size(px(11.5))
-                                .line_height(px(16.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg_secondary),
-                        ),
-                );
-            }
-            tbl = tbl.child(head);
-
-            // Body rows: full multi-line wrapped cells + click to expand inline detail drawer.
-            for (r_idx, row_cells) in rows.iter().enumerate() {
-                let is_expanded = selected_row == Some(r_idx);
-                let sk_row = sid_key.clone();
-                let sp_row = spec_clone.clone();
-                let nid_row = node.id.clone();
-                let forms_row = ctx.forms;
-                let row_bg = if is_expanded {
-                    pal.soft_tint
-                } else if r_idx % 2 == 1 {
-                    with_alpha(theme.surface_subtle, 0.45)
-                } else {
-                    with_alpha(theme.surface_card, 0.0)
-                };
-                let hover_bg = if is_expanded {
-                    pal.soft_tint
-                } else {
-                    theme.surface_hover
-                };
-
-                let mut row_btn = button()
-                    .on_press(move || {
-                        forms_row.update(|m| {
-                            let entry = m
-                                .entry(sk_row.clone())
-                                .or_insert_with(|| UiSurfaceFormState::from_spec(Some(&sp_row)));
-                            entry.toggle_table_row(nid_row.clone(), r_idx);
-                        });
-                    })
+                // Header row: proportional column weights, wrapped labels, leading spacer for chevron.
+                let mut head = view()
                     .w_full()
                     .min_w(px(0.0))
                     .flex_row()
                     .items_start()
                     .px(px(10.0))
-                    .py(px(8.0))
+                    .py(px(7.0))
+                    .bg(theme.surface_subtle)
                     .gap(px(8.0))
-                    .border_t(px(1.0))
-                    .border_color(theme.border_subtle)
-                    .bg(row_bg)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .child(
-                        view()
-                            .w(px(14.0))
-                            .pt(px(2.5))
-                            .flex_shrink_0()
-                            .items_center()
-                            .child(
-                                svg(if is_expanded {
-                                    icons::chevron_down()
-                                } else {
-                                    icons::chevron_right()
-                                })
-                                .size(px(11.0))
-                                .text_color(if is_expanded {
-                                    pal.accent
-                                } else {
-                                    theme.fg_muted
-                                }),
-                            ),
-                    );
-
-                for (col_idx, _col) in columns.iter().enumerate() {
+                    .child(view().w(px(14.0)).flex_shrink_0());
+                for (col_idx, col) in columns_owned.iter().enumerate() {
                     let weight = col_weights.get(col_idx).copied().unwrap_or(1.0);
-                    let cell_text = row_cells.get(col_idx).cloned().unwrap_or_default();
-                    row_btn = row_btn.child(
+                    head = head.child(
                         view()
                             .flex_grow(weight.max(0.25))
                             .flex_shrink(1.0)
@@ -2768,216 +2810,308 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                             .min_w(px(0.0))
                             .overflow_hidden()
                             .child(
-                                text(cell_text)
+                                text(col.label.clone())
                                     .w_full()
                                     .min_w(px(0.0))
                                     .whitespace_normal()
-                                    .text_size(px(12.0))
-                                    .line_height(px(17.5))
-                                    .text_color(theme.fg),
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg_secondary),
                             ),
                     );
                 }
-                tbl = tbl.child(row_btn);
+                tbl = tbl.child(head);
 
-                if is_expanded {
-                    let copy_text = format_table_row_copy_text(columns, row_cells);
-                    let summary_preview = row_cells
-                        .iter()
-                        .map(|s| s.trim())
-                        .find(|s| !s.is_empty())
-                        .unwrap_or("")
-                        .to_string();
-                    let quote_title = ctx.surface.title.clone();
-                    let quote_body = copy_text.clone();
-                    let rq = ctx.reply_quote;
-                    let b_copy = ctx.bridge.clone();
-                    let sk_collapse = sid_key.clone();
-                    let sp_collapse = spec_clone.clone();
-                    let nid_collapse = node.id.clone();
-                    let forms_collapse = ctx.forms;
+                // Body rows: full multi-line wrapped cells + click to expand inline detail drawer.
+                for (r_idx, row_cells) in rows_owned.iter().enumerate() {
+                    let is_expanded = selected_row == Some(r_idx);
+                    let sk_row = sid_key.clone();
+                    let sp_row = Arc::clone(&spec_clone);
+                    let nid_row = node_id_owned.clone();
+                    let forms_row = forms;
+                    let row_bg = if is_expanded {
+                        pal.soft_tint
+                    } else if r_idx % 2 == 1 {
+                        with_alpha(theme.surface_subtle, 0.45)
+                    } else {
+                        with_alpha(theme.surface_card, 0.0)
+                    };
+                    let hover_bg = if is_expanded {
+                        pal.soft_tint
+                    } else {
+                        theme.surface_hover
+                    };
 
-                    let details_badge = ctx.locale.tr_fmt(
-                        "Details #{n}",
-                        "详情 #{n}",
-                        "詳情 #{n}",
-                        &[("n", (r_idx + 1).to_string())],
-                    );
-
-                    let mut detail_header_left = view()
-                        .flex_1()
+                    let mut row_btn = button()
+                        .on_press(move || {
+                            forms_row.update(|m| {
+                                let entry = m.entry(sk_row.clone()).or_insert_with(|| {
+                                    UiSurfaceFormState::from_spec(Some(sp_row.as_ref()))
+                                });
+                                entry.toggle_table_row(nid_row.clone(), r_idx);
+                            });
+                        })
+                        .w_full()
                         .min_w(px(0.0))
                         .flex_row()
-                        .items_center()
+                        .items_start()
+                        .px(px(10.0))
+                        .py(px(8.0))
                         .gap(px(8.0))
-                        .child(badge_pill(details_badge, pal.soft_tint, pal.accent));
-                    if !summary_preview.is_empty() {
-                        detail_header_left = detail_header_left.child(
-                            text(summary_preview)
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.fg_secondary)
-                                .truncate(),
-                        );
-                    }
-
-                    let detail_actions = view()
-                        .flex_shrink_0()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
+                        .border_t(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .bg(row_bg)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
                         .child(
-                            button()
-                                .on_press(move || {
-                                    rq.set(Some((quote_title.clone(), quote_body.clone())));
-                                })
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .px(px(8.0))
-                                .h(px(24.0))
-                                .rounded_full()
-                                .bg(theme.surface_card)
-                                .border(px(1.0))
-                                .border_color(theme.border_subtle)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(theme.surface_hover))
-                                .child(
-                                    svg(icons::reply())
-                                        .size(px(11.0))
-                                        .text_color(theme.fg_secondary),
-                                )
-                                .child(
-                                    text(ctx.locale.tr("Quote row", "引用此行", "引用此列"))
-                                        .selectable(false)
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.fg_secondary),
-                                ),
-                        )
-                        .child(
-                            button()
-                                .on_press(move || {
-                                    b_copy.send(BotSpaceCommand::CopyText(copy_text.clone()));
-                                })
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .px(px(8.0))
-                                .h(px(24.0))
-                                .rounded_full()
-                                .bg(theme.surface_card)
-                                .border(px(1.0))
-                                .border_color(theme.border_subtle)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(theme.surface_hover))
-                                .child(
-                                    svg(icons::copy())
-                                        .size(px(11.0))
-                                        .text_color(theme.fg_secondary),
-                                )
-                                .child(
-                                    text(ctx.locale.tr("Copy", "复制", "複製"))
-                                        .selectable(false)
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.fg_secondary),
-                                ),
-                        )
-                        .child(
-                            button()
-                                .on_press(move || {
-                                    forms_collapse.update(|m| {
-                                        let entry =
-                                            m.entry(sk_collapse.clone()).or_insert_with(|| {
-                                                UiSurfaceFormState::from_spec(Some(&sp_collapse))
-                                            });
-                                        entry.toggle_table_row(nid_collapse.clone(), r_idx);
-                                    });
-                                })
-                                .px(px(8.0))
-                                .h(px(24.0))
-                                .rounded_full()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(theme.surface_hover))
-                                .child(
-                                    text(ctx.locale.tr("Collapse", "收起", "收合"))
-                                        .selectable(false)
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.fg_muted),
-                                ),
-                        );
-
-                    let mut fields_col = view().w_full().min_w(px(0.0)).gap(px(8.0));
-                    for (col_idx, col) in columns.iter().enumerate() {
-                        let raw_value = row_cells
-                            .get(col_idx)
-                            .map(|s| s.trim())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("—");
-                        let is_empty = raw_value == "—";
-                        fields_col = fields_col.child(
                             view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .gap(px(2.0))
+                                .w(px(14.0))
+                                .pt(px(2.5))
+                                .flex_shrink_0()
+                                .items_center()
                                 .child(
-                                    text(col.label.clone())
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .whitespace_normal()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.fg_muted),
-                                )
-                                .child(
-                                    text(raw_value.to_string())
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .whitespace_normal()
-                                        .text_size(px(12.5))
-                                        .line_height(px(18.5))
-                                        .text_color(if is_empty {
-                                            theme.fg_muted
+                                    svg(if is_expanded {
+                                        icons::chevron_down()
+                                    } else {
+                                        icons::chevron_right()
+                                    })
+                                    .size(px(11.0))
+                                    .text_color(
+                                        if is_expanded {
+                                            pal.accent
                                         } else {
-                                            theme.fg
-                                        }),
+                                            theme.fg_muted
+                                        },
+                                    ),
+                                ),
+                        );
+
+                    for (col_idx, _col) in columns_owned.iter().enumerate() {
+                        let weight = col_weights.get(col_idx).copied().unwrap_or(1.0);
+                        let cell_text = row_cells.get(col_idx).cloned().unwrap_or_default();
+                        row_btn = row_btn.child(
+                            view()
+                                .flex_grow(weight.max(0.25))
+                                .flex_shrink(1.0)
+                                .basis(px(0.0))
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .child(
+                                    text(cell_text)
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .whitespace_normal()
+                                        .text_size(px(12.0))
+                                        .line_height(px(17.5))
+                                        .text_color(theme.fg),
                                 ),
                         );
                     }
+                    tbl = tbl.child(row_btn);
 
-                    tbl = tbl.child(
-                        view()
-                            .w_full()
+                    if is_expanded {
+                        let copy_text = format_table_row_copy_text(&columns_owned, row_cells);
+                        let summary_preview = row_cells
+                            .iter()
+                            .map(|s| s.trim())
+                            .find(|s| !s.is_empty())
+                            .unwrap_or("")
+                            .to_string();
+                        let quote_title = surface_title.clone();
+                        let quote_body = copy_text.clone();
+                        let rq = reply_quote;
+                        let b_copy = bridge.clone();
+                        let sk_collapse = sid_key.clone();
+                        let sp_collapse = Arc::clone(&spec_clone);
+                        let nid_collapse = node_id_owned.clone();
+                        let forms_collapse = forms;
+
+                        let details_badge = locale.tr_fmt(
+                            "Details #{n}",
+                            "详情 #{n}",
+                            "詳情 #{n}",
+                            &[("n", (r_idx + 1).to_string())],
+                        );
+
+                        let mut detail_header_left = view()
+                            .flex_1()
                             .min_w(px(0.0))
-                            .px(px(12.0))
-                            .py(px(10.0))
-                            .gap(px(10.0))
-                            .border_t(px(1.0))
-                            .border_color(with_alpha(pal.accent, 0.25))
-                            .bg(with_alpha(theme.surface_subtle, 0.72))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(badge_pill(details_badge, pal.soft_tint, pal.accent));
+                        if !summary_preview.is_empty() {
+                            detail_header_left = detail_header_left.child(
+                                text(summary_preview)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg_secondary)
+                                    .truncate(),
+                            );
+                        }
+
+                        let detail_actions = view()
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
                             .child(
+                                button()
+                                    .on_press(move || {
+                                        rq.set(Some((quote_title.clone(), quote_body.clone())));
+                                    })
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(8.0))
+                                    .h(px(24.0))
+                                    .rounded_full()
+                                    .bg(theme.surface_card)
+                                    .border(px(1.0))
+                                    .border_color(theme.border_subtle)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .child(
+                                        svg(icons::reply())
+                                            .size(px(11.0))
+                                            .text_color(theme.fg_secondary),
+                                    )
+                                    .child(
+                                        text(locale.tr("Quote row", "引用此行", "引用此列"))
+                                            .selectable(false)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.fg_secondary),
+                                    ),
+                            )
+                            .child(
+                                button()
+                                    .on_press(move || {
+                                        b_copy.send(BotSpaceCommand::CopyText(copy_text.clone()));
+                                    })
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(8.0))
+                                    .h(px(24.0))
+                                    .rounded_full()
+                                    .bg(theme.surface_card)
+                                    .border(px(1.0))
+                                    .border_color(theme.border_subtle)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .child(
+                                        svg(icons::copy())
+                                            .size(px(11.0))
+                                            .text_color(theme.fg_secondary),
+                                    )
+                                    .child(
+                                        text(locale.tr("Copy", "复制", "複製"))
+                                            .selectable(false)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.fg_secondary),
+                                    ),
+                            )
+                            .child(
+                                button()
+                                    .on_press(move || {
+                                        forms_collapse.update(|m| {
+                                            let entry =
+                                                m.entry(sk_collapse.clone()).or_insert_with(|| {
+                                                    UiSurfaceFormState::from_spec(Some(
+                                                        sp_collapse.as_ref(),
+                                                    ))
+                                                });
+                                            entry.toggle_table_row(nid_collapse.clone(), r_idx);
+                                        });
+                                    })
+                                    .px(px(8.0))
+                                    .h(px(24.0))
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .child(
+                                        text(locale.tr("Collapse", "收起", "收合"))
+                                            .selectable(false)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.fg_muted),
+                                    ),
+                            );
+
+                        let mut fields_col = view().w_full().min_w(px(0.0)).gap(px(8.0));
+                        for (col_idx, col) in columns_owned.iter().enumerate() {
+                            let raw_value = row_cells
+                                .get(col_idx)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("—");
+                            let is_empty = raw_value == "—";
+                            fields_col = fields_col.child(
                                 view()
                                     .w_full()
                                     .min_w(px(0.0))
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .child(detail_header_left)
-                                    .child(detail_actions),
-                            )
-                            .child(fields_col),
-                    );
+                                    .gap(px(2.0))
+                                    .child(
+                                        text(col.label.clone())
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .whitespace_normal()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.fg_muted),
+                                    )
+                                    .child(
+                                        text(raw_value.to_string())
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .whitespace_normal()
+                                            .text_size(px(12.5))
+                                            .line_height(px(18.5))
+                                            .text_color(if is_empty {
+                                                theme.fg_muted
+                                            } else {
+                                                theme.fg
+                                            }),
+                                    ),
+                            );
+                        }
+
+                        tbl = tbl.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .px(px(12.0))
+                                .py(px(10.0))
+                                .gap(px(10.0))
+                                .border_t(px(1.0))
+                                .border_color(with_alpha(pal.accent, 0.25))
+                                .bg(with_alpha(theme.surface_subtle, 0.72))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(detail_header_left)
+                                        .child(detail_actions),
+                                )
+                                .child(fields_col),
+                        );
+                    }
                 }
-            }
-            tbl.into_element()
+                tbl.into_element()
+            })
+            .into_element()
         }
         UiNodeKind::Callout {
             title,
@@ -3225,106 +3359,129 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             required,
             ..
         } => {
-            let selected = ctx.state.string_value(state_key);
-            let mut col = render_field_label_block(
-                label,
-                description.as_deref(),
-                *required,
-                ctx.state.field_errors.get(state_key).map(String::as_str),
-                pal,
-                theme,
-            );
-            let mut list = view().w_full().gap(px(6.0));
-            for opt in options {
-                let is_sel = selected == opt.value;
-                let sk = sid_key.clone();
-                let sp = spec_clone.clone();
-                let key_id = state_key.clone();
-                let val = opt.value.clone();
-                let forms = ctx.forms;
-                let read_only = ctx.read_only;
-
-                let mut chip = button()
-                    .on_press(move || {
-                        if read_only {
-                            return;
-                        }
-                        forms.update(|m| {
-                            let entry = m
-                                .entry(sk.clone())
-                                .or_insert_with(|| UiSurfaceFormState::from_spec(Some(&sp)));
-                            entry.set_string(key_id.clone(), val.clone());
-                        });
-                    })
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(12.0))
-                    .bg(if is_sel {
-                        pal.soft_tint
-                    } else {
-                        theme.surface_subtle
-                    })
-                    .border(px(1.0))
-                    .border_color(if is_sel {
-                        pal.accent
-                    } else {
-                        theme.border_subtle
-                    })
-                    .cursor_pointer()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        view()
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .rounded_full()
-                            .border(px(1.5))
-                            .border_color(if is_sel {
-                                pal.accent
-                            } else {
-                                theme.border_strong
-                            })
-                            .bg(if is_sel {
-                                pal.accent
-                            } else {
-                                with_alpha(theme.surface_card, 0.0)
-                            })
-                            .items_center()
-                            .justify_center()
-                            .child(if is_sel {
-                                svg(icons::check())
-                                    .size(px(10.0))
-                                    .text_color(pal.bubble_fg)
-                                    .into_element()
-                            } else {
-                                view().into_element()
-                            }),
-                    );
-
-                let mut text_col = view().flex_1().min_w(px(0.0)).gap(px(1.5)).child(
-                    text(opt.label.clone())
-                        .text_size(px(12.5))
-                        .font_weight(if is_sel {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
+            let default_sel = ctx.default_state.string_value(state_key);
+            let sk_memo = sid_key.clone();
+            let key_memo = state_key.clone();
+            let forms = ctx.forms;
+            let select_memo = computed(move || {
+                forms
+                    .with(|m| {
+                        m.get(&sk_memo).map(|s| {
+                            (
+                                s.string_value(&key_memo),
+                                s.field_errors.get(&key_memo).cloned(),
+                            )
                         })
-                        .text_color(if is_sel { pal.accent } else { theme.fg }),
+                    })
+                    .unwrap_or_else(|| (default_sel.clone(), None))
+            });
+            let label = label.clone();
+            let description = description.clone();
+            let options = options.clone();
+            let state_key = state_key.clone();
+            let required = *required;
+            let read_only = ctx.read_only;
+            dynamic(move || {
+                let (selected, err) = select_memo.get();
+                let mut col = render_field_label_block(
+                    &label,
+                    description.as_deref(),
+                    required,
+                    err.as_deref(),
+                    pal,
+                    theme,
                 );
-                if let Some(d) = opt.description.as_deref().filter(|s| !s.trim().is_empty()) {
-                    text_col = text_col.child(
-                        text(d.to_string())
-                            .text_size(px(11.0))
-                            .text_color(theme.fg_muted),
+                let mut list = view().w_full().gap(px(6.0));
+                for opt in &options {
+                    let is_sel = selected == opt.value;
+                    let sk = sid_key.clone();
+                    let sp = Arc::clone(&spec_clone);
+                    let key_id = state_key.clone();
+                    let val = opt.value.clone();
+
+                    let mut chip = button()
+                        .on_press(move || {
+                            if read_only {
+                                return;
+                            }
+                            forms.update(|m| {
+                                let entry = m.entry(sk.clone()).or_insert_with(|| {
+                                    UiSurfaceFormState::from_spec(Some(sp.as_ref()))
+                                });
+                                entry.set_string(key_id.clone(), val.clone());
+                            });
+                        })
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(12.0))
+                        .bg(if is_sel {
+                            pal.soft_tint
+                        } else {
+                            theme.surface_subtle
+                        })
+                        .border(px(1.0))
+                        .border_color(if is_sel {
+                            pal.accent
+                        } else {
+                            theme.border_subtle
+                        })
+                        .cursor_pointer()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded_full()
+                                .border(px(1.5))
+                                .border_color(if is_sel {
+                                    pal.accent
+                                } else {
+                                    theme.border_strong
+                                })
+                                .bg(if is_sel {
+                                    pal.accent
+                                } else {
+                                    with_alpha(theme.surface_card, 0.0)
+                                })
+                                .items_center()
+                                .justify_center()
+                                .child(if is_sel {
+                                    svg(icons::check())
+                                        .size(px(10.0))
+                                        .text_color(pal.bubble_fg)
+                                        .into_element()
+                                } else {
+                                    view().into_element()
+                                }),
+                        );
+
+                    let mut text_col = view().flex_1().min_w(px(0.0)).gap(px(1.5)).child(
+                        text(opt.label.clone())
+                            .text_size(px(12.5))
+                            .font_weight(if is_sel {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_sel { pal.accent } else { theme.fg }),
                     );
+                    if let Some(d) = opt.description.as_deref().filter(|s| !s.trim().is_empty()) {
+                        text_col = text_col.child(
+                            text(d.to_string())
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted),
+                        );
+                    }
+                    chip = chip.child(text_col);
+                    list = list.child(chip);
                 }
-                chip = chip.child(text_col);
-                list = list.child(chip);
-            }
-            col = col.child(list);
-            col.into_element()
+                col = col.child(list);
+                col.into_element()
+            })
+            .into_element()
         }
         UiNodeKind::CheckboxGroup {
             state_key,
@@ -3334,105 +3491,134 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             required,
             ..
         } => {
-            let mut col = render_field_label_block(
-                label,
-                description.as_deref(),
-                *required,
-                ctx.state.field_errors.get(state_key).map(String::as_str),
-                pal,
-                theme,
-            );
-            let mut list = view().w_full().gap(px(6.0));
-            for opt in options {
-                let checked = ctx.state.is_checked(state_key, &opt.value);
-                let sk = sid_key.clone();
-                let sp = spec_clone.clone();
-                let key_id = state_key.clone();
-                let val = opt.value.clone();
-                let forms = ctx.forms;
-                let read_only = ctx.read_only;
-
-                let mut row = button()
-                    .on_press(move || {
-                        if read_only {
-                            return;
-                        }
-                        forms.update(|m| {
-                            let entry = m
-                                .entry(sk.clone())
-                                .or_insert_with(|| UiSurfaceFormState::from_spec(Some(&sp)));
-                            entry.toggle_checkbox(&key_id, &val);
-                        });
-                    })
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(12.0))
-                    .bg(if checked {
-                        pal.soft_tint
-                    } else {
-                        theme.surface_subtle
-                    })
-                    .border(px(1.0))
-                    .border_color(if checked {
-                        pal.accent
-                    } else {
-                        theme.border_subtle
-                    })
-                    .cursor_pointer()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        view()
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .rounded(px(5.0))
-                            .border(px(1.5))
-                            .border_color(if checked {
-                                pal.accent
-                            } else {
-                                theme.border_strong
-                            })
-                            .bg(if checked {
-                                pal.accent
-                            } else {
-                                with_alpha(theme.surface_card, 0.0)
-                            })
-                            .items_center()
-                            .justify_center()
-                            .child(if checked {
-                                svg(icons::check())
-                                    .size(px(10.0))
-                                    .text_color(pal.bubble_fg)
-                                    .into_element()
-                            } else {
-                                view().into_element()
-                            }),
-                    );
-
-                let mut text_col = view().flex_1().min_w(px(0.0)).gap(px(1.5)).child(
-                    text(opt.label.clone())
-                        .text_size(px(12.5))
-                        .font_weight(if checked {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
+            let opt_values: Vec<String> = options.iter().map(|o| o.value.clone()).collect();
+            let default_flags: Vec<bool> = options
+                .iter()
+                .map(|o| ctx.default_state.is_checked(state_key, &o.value))
+                .collect();
+            let sk_memo = sid_key.clone();
+            let key_memo = state_key.clone();
+            let forms = ctx.forms;
+            let cb_memo = computed(move || {
+                forms
+                    .with(|m| {
+                        m.get(&sk_memo).map(|s| {
+                            let flags = opt_values
+                                .iter()
+                                .map(|v| s.is_checked(&key_memo, v))
+                                .collect::<Vec<_>>();
+                            (flags, s.field_errors.get(&key_memo).cloned())
                         })
-                        .text_color(if checked { pal.accent } else { theme.fg }),
+                    })
+                    .unwrap_or_else(|| (default_flags.clone(), None))
+            });
+            let label = label.clone();
+            let description = description.clone();
+            let options = options.clone();
+            let state_key = state_key.clone();
+            let required = *required;
+            let read_only = ctx.read_only;
+            dynamic(move || {
+                let (flags, err) = cb_memo.get();
+                let mut col = render_field_label_block(
+                    &label,
+                    description.as_deref(),
+                    required,
+                    err.as_deref(),
+                    pal,
+                    theme,
                 );
-                if let Some(d) = opt.description.as_deref().filter(|s| !s.trim().is_empty()) {
-                    text_col = text_col.child(
-                        text(d.to_string())
-                            .text_size(px(11.0))
-                            .text_color(theme.fg_muted),
+                let mut list = view().w_full().gap(px(6.0));
+                for (idx, opt) in options.iter().enumerate() {
+                    let checked = flags.get(idx).copied().unwrap_or(false);
+                    let sk = sid_key.clone();
+                    let sp = Arc::clone(&spec_clone);
+                    let key_id = state_key.clone();
+                    let val = opt.value.clone();
+
+                    let mut row = button()
+                        .on_press(move || {
+                            if read_only {
+                                return;
+                            }
+                            forms.update(|m| {
+                                let entry = m.entry(sk.clone()).or_insert_with(|| {
+                                    UiSurfaceFormState::from_spec(Some(sp.as_ref()))
+                                });
+                                entry.toggle_checkbox(&key_id, &val);
+                            });
+                        })
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(12.0))
+                        .bg(if checked {
+                            pal.soft_tint
+                        } else {
+                            theme.surface_subtle
+                        })
+                        .border(px(1.0))
+                        .border_color(if checked {
+                            pal.accent
+                        } else {
+                            theme.border_subtle
+                        })
+                        .cursor_pointer()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded(px(5.0))
+                                .border(px(1.5))
+                                .border_color(if checked {
+                                    pal.accent
+                                } else {
+                                    theme.border_strong
+                                })
+                                .bg(if checked {
+                                    pal.accent
+                                } else {
+                                    with_alpha(theme.surface_card, 0.0)
+                                })
+                                .items_center()
+                                .justify_center()
+                                .child(if checked {
+                                    svg(icons::check())
+                                        .size(px(10.0))
+                                        .text_color(pal.bubble_fg)
+                                        .into_element()
+                                } else {
+                                    view().into_element()
+                                }),
+                        );
+
+                    let mut text_col = view().flex_1().min_w(px(0.0)).gap(px(1.5)).child(
+                        text(opt.label.clone())
+                            .text_size(px(12.5))
+                            .font_weight(if checked {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if checked { pal.accent } else { theme.fg }),
                     );
+                    if let Some(d) = opt.description.as_deref().filter(|s| !s.trim().is_empty()) {
+                        text_col = text_col.child(
+                            text(d.to_string())
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted),
+                        );
+                    }
+                    row = row.child(text_col);
+                    list = list.child(row);
                 }
-                row = row.child(text_col);
-                list = list.child(row);
-            }
-            col = col.child(list);
-            col.into_element()
+                col = col.child(list);
+                col.into_element()
+            })
+            .into_element()
         }
         UiNodeKind::TextInput {
             state_key,
@@ -3443,24 +3629,47 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             required,
             ..
         } => {
-            let current = ctx.state.string_value(state_key);
+            let default_val = ctx.default_state.string_value(state_key);
+            let sk_err = sid_key.clone();
+            let key_err = state_key.clone();
+            let forms = ctx.forms;
+            let err_memo = computed(move || {
+                forms.with(|m| {
+                    m.get(&sk_err)
+                        .and_then(|s| s.field_errors.get(&key_err).cloned())
+                })
+            });
             let mut col = render_field_label_block(
                 label,
                 description.as_deref(),
                 *required,
-                ctx.state.field_errors.get(state_key).map(String::as_str),
+                None,
                 pal,
                 theme,
             );
+            col = col.child(dynamic(move || {
+                let Some(err) = err_memo.get() else {
+                    return view().into_element();
+                };
+                text(err)
+                    .text_size(px(11.0))
+                    .text_color(theme.danger)
+                    .into_element()
+            }));
+            let sk_val = sid_key.clone();
+            let key_val = state_key.clone();
             let sk = sid_key.clone();
-            let sp = spec_clone.clone();
+            let sp = Arc::clone(&spec_clone);
             let key_id = state_key.clone();
-            let forms = ctx.forms;
             let read_only = ctx.read_only;
 
             let mut inp = input()
                 .w_full()
-                .value(current)
+                .value(move || {
+                    forms
+                        .with(|m| m.get(&sk_val).map(|s| s.string_value(&key_val)))
+                        .unwrap_or_else(|| default_val.clone())
+                })
                 .placeholder(placeholder.clone().unwrap_or_else(|| {
                     ctx.locale
                         .tr("Type here…", "输入内容…", "輸入內容…")
@@ -3477,7 +3686,7 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                     forms.update(|m| {
                         let entry = m
                             .entry(sk.clone())
-                            .or_insert_with(|| UiSurfaceFormState::from_spec(Some(&sp)));
+                            .or_insert_with(|| UiSurfaceFormState::from_spec(Some(sp.as_ref())));
                         entry.set_string(key_id.clone(), v.to_string());
                     });
                 });
@@ -3506,19 +3715,38 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             required,
             ..
         } => {
-            let current = ctx.state.string_value(state_key);
+            let default_val = ctx.default_state.string_value(state_key);
+            let sk_err = sid_key.clone();
+            let key_err = state_key.clone();
+            let forms = ctx.forms;
+            let err_memo = computed(move || {
+                forms.with(|m| {
+                    m.get(&sk_err)
+                        .and_then(|s| s.field_errors.get(&key_err).cloned())
+                })
+            });
             let mut col = render_field_label_block(
                 label,
                 description.as_deref(),
                 *required,
-                ctx.state.field_errors.get(state_key).map(String::as_str),
+                None,
                 pal,
                 theme,
             );
+            col = col.child(dynamic(move || {
+                let Some(err) = err_memo.get() else {
+                    return view().into_element();
+                };
+                text(err)
+                    .text_size(px(11.0))
+                    .text_color(theme.danger)
+                    .into_element()
+            }));
+            let sk_val = sid_key.clone();
+            let key_val = state_key.clone();
             let sk = sid_key.clone();
-            let sp = spec_clone.clone();
+            let sp = Arc::clone(&spec_clone);
             let key_id = state_key.clone();
-            let forms = ctx.forms;
             let read_only = ctx.read_only;
 
             let mut row = view()
@@ -3536,7 +3764,11 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                     input()
                         .flex_1()
                         .min_w(px(0.0))
-                        .value(current)
+                        .value(move || {
+                            forms
+                                .with(|m| m.get(&sk_val).map(|s| s.string_value(&key_val)))
+                                .unwrap_or_else(|| default_val.clone())
+                        })
                         .placeholder(placeholder.clone().unwrap_or_else(|| "0".to_string()))
                         .placeholder_color(theme.fg_muted)
                         .caret_color(pal.accent)
@@ -3547,9 +3779,9 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                                 return;
                             }
                             forms.update(|m| {
-                                let entry = m
-                                    .entry(sk.clone())
-                                    .or_insert_with(|| UiSurfaceFormState::from_spec(Some(&sp)));
+                                let entry = m.entry(sk.clone()).or_insert_with(|| {
+                                    UiSurfaceFormState::from_spec(Some(sp.as_ref()))
+                                });
                                 entry.set_string(key_id.clone(), v.to_string());
                             });
                         }),
@@ -3570,68 +3802,87 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             description,
             default,
         } => {
-            let on = ctx.state.bool_value(state_key, *default);
-            let sk = sid_key.clone();
-            let sp = spec_clone.clone();
-            let key_id = state_key.clone();
+            let default_on = ctx.default_state.bool_value(state_key, *default);
+            let sk_memo = sid_key.clone();
+            let key_memo = state_key.clone();
+            let default_flag = *default;
             let forms = ctx.forms;
+            let on_memo = computed(move || {
+                forms
+                    .with(|m| {
+                        m.get(&sk_memo)
+                            .map(|s| s.bool_value(&key_memo, default_flag))
+                    })
+                    .unwrap_or(default_on)
+            });
+            let label = label.clone();
+            let description = description.clone();
+            let key_id = state_key.clone();
             let read_only = ctx.read_only;
 
-            let mut label_col = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
-                text(label.clone())
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg),
-            );
-            if let Some(d) = description.as_deref().filter(|s| !s.trim().is_empty()) {
-                label_col = label_col.child(
-                    text(d.to_string())
-                        .text_size(px(11.5))
-                        .text_color(theme.fg_muted),
+            dynamic(move || {
+                let on = on_memo.get();
+                let sk = sid_key.clone();
+                let sp = Arc::clone(&spec_clone);
+                let key_id = key_id.clone();
+
+                let mut label_col = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
+                    text(label.clone())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
                 );
-            }
-            button()
-                .on_press(move || {
-                    if read_only {
-                        return;
-                    }
-                    forms.update(|m| {
-                        let entry = m
-                            .entry(sk.clone())
-                            .or_insert_with(|| UiSurfaceFormState::from_spec(Some(&sp)));
-                        entry.set_bool(key_id.clone(), !on);
-                    });
-                })
-                .w_full()
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(12.0))
-                .bg(theme.surface_subtle)
-                .cursor_pointer()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(label_col)
-                .child(
-                    view()
-                        .w(px(36.0))
-                        .h(px(20.0))
-                        .p(px(2.0))
-                        .rounded_full()
-                        .bg(if on { pal.accent } else { theme.border_strong })
-                        .flex_row()
-                        .items_center()
-                        .justify_end_if(on)
-                        .child(
-                            view()
-                                .w(px(16.0))
-                                .h(px(16.0))
-                                .rounded_full()
-                                .bg(pal.bubble_fg),
-                        ),
-                )
-                .into_element()
+                if let Some(d) = description.as_deref().filter(|s| !s.trim().is_empty()) {
+                    label_col = label_col.child(
+                        text(d.to_string())
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                    );
+                }
+                button()
+                    .on_press(move || {
+                        if read_only {
+                            return;
+                        }
+                        forms.update(|m| {
+                            let entry = m.entry(sk.clone()).or_insert_with(|| {
+                                UiSurfaceFormState::from_spec(Some(sp.as_ref()))
+                            });
+                            entry.set_bool(key_id.clone(), !on);
+                        });
+                    })
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(12.0))
+                    .bg(theme.surface_subtle)
+                    .cursor_pointer()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(label_col)
+                    .child(
+                        view()
+                            .w(px(36.0))
+                            .h(px(20.0))
+                            .p(px(2.0))
+                            .rounded_full()
+                            .bg(if on { pal.accent } else { theme.border_strong })
+                            .flex_row()
+                            .items_center()
+                            .justify_end_if(on)
+                            .child(
+                                view()
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded_full()
+                                    .bg(pal.bubble_fg),
+                            ),
+                    )
+                    .into_element()
+            })
+            .into_element()
         }
         UiNodeKind::Slider {
             state_key,
@@ -3643,124 +3894,149 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             default,
             unit,
         } => {
-            let current = ctx.state.number_value(state_key, default.get());
+            let default_num = default.get();
+            let default_cur = ctx.default_state.number_value(state_key, default_num);
             let min_f = min.get();
             let max_f = max.get().max(min_f + 1e-6);
             let step_f = step.get().abs().max(0.01);
-            let pct = ((current - min_f) / (max_f - min_f)).clamp(0.0, 1.0) as f32;
-            let unit_str = unit.as_deref().unwrap_or("");
-            let formatted = if (current - current.round()).abs() < 1e-6 {
-                format!("{}{}", current.round() as i64, unit_str)
-            } else {
-                format!("{current:.2}{unit_str}")
-            };
-
-            let mut col = render_field_label_block(
-                label,
-                description.as_deref(),
-                false,
-                ctx.state.field_errors.get(state_key).map(String::as_str),
-                pal,
-                theme,
-            );
-            let sk_dec = sid_key.clone();
-            let sp_dec = spec_clone.clone();
-            let key_dec = state_key.clone();
-            let sk_inc = sid_key.clone();
-            let sp_inc = spec_clone.clone();
-            let key_inc = state_key.clone();
+            let sk_memo = sid_key.clone();
+            let key_memo = state_key.clone();
             let forms = ctx.forms;
+            let slider_memo = computed(move || {
+                forms
+                    .with(|m| {
+                        m.get(&sk_memo).map(|s| {
+                            (
+                                s.number_value(&key_memo, default_num).to_bits(),
+                                s.field_errors.get(&key_memo).cloned(),
+                            )
+                        })
+                    })
+                    .unwrap_or_else(|| (default_cur.to_bits(), None))
+            });
+            let label = label.clone();
+            let description = description.clone();
+            let unit = unit.clone();
+            let state_key = state_key.clone();
             let read_only = ctx.read_only;
 
-            col = col.child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        button()
-                            .on_press(move || {
-                                if read_only {
-                                    return;
-                                }
-                                let next = (current - step_f).clamp(min_f, max_f);
-                                forms.update(|m| {
-                                    let entry = m.entry(sk_dec.clone()).or_insert_with(|| {
-                                        UiSurfaceFormState::from_spec(Some(&sp_dec))
+            dynamic(move || {
+                let (current_bits, err) = slider_memo.get();
+                let current = f64::from_bits(current_bits);
+                let pct = ((current - min_f) / (max_f - min_f)).clamp(0.0, 1.0) as f32;
+                let unit_str = unit.as_deref().unwrap_or("");
+                let formatted = if (current - current.round()).abs() < 1e-6 {
+                    format!("{}{}", current.round() as i64, unit_str)
+                } else {
+                    format!("{current:.2}{unit_str}")
+                };
+
+                let mut col = render_field_label_block(
+                    &label,
+                    description.as_deref(),
+                    false,
+                    err.as_deref(),
+                    pal,
+                    theme,
+                );
+                let sk_dec = sid_key.clone();
+                let sp_dec = Arc::clone(&spec_clone);
+                let key_dec = state_key.clone();
+                let sk_inc = sid_key.clone();
+                let sp_inc = Arc::clone(&spec_clone);
+                let key_inc = state_key.clone();
+
+                col = col.child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    if read_only {
+                                        return;
+                                    }
+                                    let next = (current - step_f).clamp(min_f, max_f);
+                                    forms.update(|m| {
+                                        let entry = m.entry(sk_dec.clone()).or_insert_with(|| {
+                                            UiSurfaceFormState::from_spec(Some(sp_dec.as_ref()))
+                                        });
+                                        entry.set_number(key_dec.clone(), next);
                                     });
-                                    entry.set_number(key_dec.clone(), next);
-                                });
-                            })
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded_full()
-                            .bg(theme.surface_subtle)
-                            .border(px(1.0))
-                            .border_color(theme.border_subtle)
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .child(
-                                text("−")
-                                    .selectable(false)
-                                    .text_size(px(13.0))
-                                    .text_color(theme.fg),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .flex_1()
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(theme.pill_track)
-                            .overflow_hidden()
-                            .child(
-                                view()
-                                    .h_full()
-                                    .w(relative(pct))
-                                    .rounded_full()
-                                    .bg(pal.accent),
-                            ),
-                    )
-                    .child(
-                        button()
-                            .on_press(move || {
-                                if read_only {
-                                    return;
-                                }
-                                let next = (current + step_f).clamp(min_f, max_f);
-                                forms.update(|m| {
-                                    let entry = m.entry(sk_inc.clone()).or_insert_with(|| {
-                                        UiSurfaceFormState::from_spec(Some(&sp_inc))
+                                })
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded_full()
+                                .bg(theme.surface_subtle)
+                                .border(px(1.0))
+                                .border_color(theme.border_subtle)
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .child(
+                                    text("−")
+                                        .selectable(false)
+                                        .text_size(px(13.0))
+                                        .text_color(theme.fg),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(theme.pill_track)
+                                .overflow_hidden()
+                                .child(
+                                    view()
+                                        .h_full()
+                                        .w(relative(pct))
+                                        .rounded_full()
+                                        .bg(pal.accent),
+                                ),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    if read_only {
+                                        return;
+                                    }
+                                    let next = (current + step_f).clamp(min_f, max_f);
+                                    forms.update(|m| {
+                                        let entry = m.entry(sk_inc.clone()).or_insert_with(|| {
+                                            UiSurfaceFormState::from_spec(Some(sp_inc.as_ref()))
+                                        });
+                                        entry.set_number(key_inc.clone(), next);
                                     });
-                                    entry.set_number(key_inc.clone(), next);
-                                });
-                            })
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded_full()
-                            .bg(theme.surface_subtle)
-                            .border(px(1.0))
-                            .border_color(theme.border_subtle)
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .child(
-                                text("+")
-                                    .selectable(false)
-                                    .text_size(px(13.0))
-                                    .text_color(theme.fg),
-                            ),
-                    )
-                    .child(
-                        text(formatted)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.accent),
-                    ),
-            );
-            col.into_element()
+                                })
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded_full()
+                                .bg(theme.surface_subtle)
+                                .border(px(1.0))
+                                .border_color(theme.border_subtle)
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .child(
+                                    text("+")
+                                        .selectable(false)
+                                        .text_size(px(13.0))
+                                        .text_color(theme.fg),
+                                ),
+                        )
+                        .child(
+                            text(formatted)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.accent),
+                        ),
+                );
+                col.into_element()
+            })
+            .into_element()
         }
         UiNodeKind::Button {
             action_id,
@@ -3769,8 +4045,8 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             ..
         } => {
             let sk = sid_key.clone();
-            let sp = spec_clone.clone();
-            let surf = ctx.surface.clone();
+            let sp = Arc::clone(&spec_clone);
+            let surf = Arc::clone(&ctx.surface);
             let sess = ctx.session_id.clone();
             let bid = ctx.bot_id.clone();
             let aid = action_id.clone();
@@ -3790,11 +4066,11 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                 forms.update(|m| {
                     let entry = m
                         .entry(sk.clone())
-                        .or_insert_with(|| UiSurfaceFormState::from_spec(Some(&sp)));
-                    if entry.validate(&sp).is_ok() {
+                        .or_insert_with(|| UiSurfaceFormState::from_spec(Some(sp.as_ref())));
+                    if entry.validate(sp.as_ref()).is_ok() {
                         valid_req = Some(entry.build_submit_request(
                             sid.clone(),
-                            &surf,
+                            surf.as_ref(),
                             Some(aid.clone()),
                             Some(lbl.clone()),
                             None,

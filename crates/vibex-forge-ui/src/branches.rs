@@ -350,11 +350,36 @@ fn render_branches_sidebar(
         );
 
     if create_open {
-        let name_val = signals.new_branch_name.get();
         let base_val = signals.new_branch_base.get();
         let checkout_val = signals.new_branch_checkout.get();
-        let can_submit = !name_val.trim().is_empty() && !busy;
         let b_create = bridge.clone();
+        let create_btn_slot = dynamic(move || {
+            let can_submit = !signals.new_branch_name.get().trim().is_empty() && !busy;
+            let b_create = b_create.clone();
+            primary_btn(
+                locale.tr("Create Branch", "创建分支", "建立分支"),
+                None,
+                !can_submit,
+                theme,
+                move || {
+                    let name = signals.new_branch_name.get_untracked().trim().to_string();
+                    if name.is_empty() {
+                        return;
+                    }
+                    let base_ref = signals.new_branch_base.get_untracked();
+                    let checkout = signals.new_branch_checkout.get_untracked();
+                    signals.create_open.set(false);
+                    signals.new_branch_name.set(String::new());
+                    signals.new_branch_base.set(None);
+                    b_create.send(ForgeHubCommand::CreateGitBranch {
+                        name,
+                        base_ref,
+                        checkout,
+                    });
+                },
+            )
+            .into_element()
+        });
         let mut form = view()
             .mx(px(12.0))
             .mb(px(8.0))
@@ -380,7 +405,7 @@ fn render_branches_sidebar(
                         view().flex_1().min_w(px(0.0)).child(
                             input()
                                 .w_full()
-                                .value(name_val)
+                                .value(move || signals.new_branch_name.get())
                                 .placeholder(locale.tr(
                                     "feature/branch-name",
                                     "输入新分支名，如 feat/foo",
@@ -446,28 +471,7 @@ fn render_branches_sidebar(
                         theme,
                         move || signals.create_open.set(false),
                     ))
-                    .child(primary_btn(
-                        locale.tr("Create Branch", "创建分支", "建立分支"),
-                        None,
-                        !can_submit,
-                        theme,
-                        move || {
-                            let name = signals.new_branch_name.get_untracked().trim().to_string();
-                            if name.is_empty() {
-                                return;
-                            }
-                            let base_ref = signals.new_branch_base.get_untracked();
-                            let checkout = signals.new_branch_checkout.get_untracked();
-                            signals.create_open.set(false);
-                            signals.new_branch_name.set(String::new());
-                            signals.new_branch_base.set(None);
-                            b_create.send(ForgeHubCommand::CreateGitBranch {
-                                name,
-                                base_ref,
-                                checkout,
-                            });
-                        },
-                    )),
+                    .child(create_btn_slot),
             );
         container = container.child(form);
     }
@@ -724,9 +728,31 @@ fn render_branches_sidebar(
 
         if is_renaming {
             let old_name = br.name.clone();
-            let draft_val = signals.rename_draft.get();
             let b_do_rename = bridge.clone();
-            let can_rename = !draft_val.trim().is_empty() && draft_val.trim() != old_name && !busy;
+            let rename_btn_slot = dynamic(move || {
+                let draft_val = signals.rename_draft.get();
+                let can_rename =
+                    !draft_val.trim().is_empty() && draft_val.trim() != old_name && !busy;
+                let old_name = old_name.clone();
+                let b_do_rename = b_do_rename.clone();
+                primary_btn(
+                    locale.tr("Rename", "重命名", "重新命名"),
+                    None,
+                    !can_rename,
+                    theme,
+                    move || {
+                        let new_name = signals.rename_draft.get_untracked().trim().to_string();
+                        signals.rename_target.set(None);
+                        if !new_name.is_empty() && new_name != old_name {
+                            b_do_rename.send(ForgeHubCommand::RenameGitBranch {
+                                old_name: old_name.clone(),
+                                new_name,
+                            });
+                        }
+                    },
+                )
+                .into_element()
+            });
             item_box = item_box.child(
                 view()
                     .mx(px(8.0))
@@ -753,7 +779,7 @@ fn render_branches_sidebar(
                                 view().flex_1().min_w(px(0.0)).child(
                                     input()
                                         .w_full()
-                                        .value(draft_val)
+                                        .value(move || signals.rename_draft.get())
                                         .caret_color(theme.fg)
                                         .text_size(px(12.0))
                                         .text_color(theme.fg)
@@ -777,23 +803,7 @@ fn render_branches_sidebar(
                                 theme,
                                 move || signals.rename_target.set(None),
                             ))
-                            .child(primary_btn(
-                                locale.tr("Rename", "重命名", "重新命名"),
-                                None,
-                                !can_rename,
-                                theme,
-                                move || {
-                                    let new_name =
-                                        signals.rename_draft.get_untracked().trim().to_string();
-                                    signals.rename_target.set(None);
-                                    if !new_name.is_empty() && new_name != old_name {
-                                        b_do_rename.send(ForgeHubCommand::RenameGitBranch {
-                                            old_name: old_name.clone(),
-                                            new_name,
-                                        });
-                                    }
-                                },
-                            )),
+                            .child(rename_btn_slot),
                     ),
             );
         }
@@ -961,8 +971,7 @@ fn render_commit_topology_pane(
     signals: BranchesSignals,
 ) -> impl IntoElement {
     let locale = snap.locale;
-    let search_val = signals.commit_search.get();
-    let has_search = !search_val.trim().is_empty() || !snap.git_history_search.trim().is_empty();
+    let has_snap_search = !snap.git_history_search.trim().is_empty();
     let b_submit = bridge.clone();
     let b_clear = bridge.clone();
     let b_refresh = bridge.clone();
@@ -1013,6 +1022,29 @@ fn render_commit_topology_pane(
         ));
     }
 
+    let clear_search_slot = dynamic(move || {
+        let has_search = !signals.commit_search.get().trim().is_empty() || has_snap_search;
+        if has_search {
+            let b_clear = b_clear.clone();
+            icon_btn(
+                icons::x_mark(),
+                18.0,
+                11.0,
+                theme.fg_muted,
+                None,
+                false,
+                theme,
+                move || {
+                    signals.commit_search.set(String::new());
+                    b_clear.send(ForgeHubCommand::SearchGitHistory(String::new()));
+                },
+            )
+            .into_element()
+        } else {
+            view().size(px(0.0)).into_element()
+        }
+    });
+
     let search_box = view()
         .w(px(240.0))
         .h(px(30.0))
@@ -1034,7 +1066,7 @@ fn render_commit_topology_pane(
             view().flex_1().min_w(px(0.0)).child(
                 input()
                     .w_full()
-                    .value(search_val)
+                    .value(move || signals.commit_search.get())
                     .placeholder(locale.tr(
                         "Search commits or hash",
                         "搜索提交信息或哈希",
@@ -1050,24 +1082,7 @@ fn render_commit_topology_pane(
                     }),
             ),
         )
-        .child(if has_search {
-            icon_btn(
-                icons::x_mark(),
-                18.0,
-                11.0,
-                theme.fg_muted,
-                None,
-                false,
-                theme,
-                move || {
-                    signals.commit_search.set(String::new());
-                    b_clear.send(ForgeHubCommand::SearchGitHistory(String::new()));
-                },
-            )
-            .into_element()
-        } else {
-            view().into_element()
-        });
+        .child(clear_search_slot);
 
     let toolbar = view()
         .w_full()

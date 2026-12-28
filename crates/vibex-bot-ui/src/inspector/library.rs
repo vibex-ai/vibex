@@ -49,10 +49,8 @@ pub(crate) fn render_bot_library_tab(
     let bid_soul = bot.id.clone();
     let b_new_topic = bridge.clone();
     let bid_new_topic = bot.id.clone();
-    let forget_val = sig.forget_query.get();
     let b_forget = bridge.clone();
     let bid_forget = bot.id.clone();
-    let forget_submit = forget_val.clone();
 
     let capacity_caption = locale.tr_fmt(
         "{lines} / {max} entries · {size}",
@@ -275,7 +273,7 @@ pub(crate) fn render_bot_library_tab(
                         .child(
                             input()
                                 .w_full()
-                                .value(forget_val.clone())
+                                .value(move || sig.forget_query.get())
                                 .placeholder(locale.tr(
                                     "Enter keyword to forget",
                                     "输入想让 Bot 忘掉的关键词",
@@ -296,7 +294,7 @@ pub(crate) fn render_bot_library_tab(
                     theme.danger,
                     None,
                     move || {
-                        let q = forget_submit.trim().to_string();
+                        let q = sig.forget_query.get_untracked().trim().to_string();
                         if !q.is_empty() {
                             b_forget.send(BotSpaceCommand::ForgetMemory {
                                 bot_id: bid_forget.clone(),

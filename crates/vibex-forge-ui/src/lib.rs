@@ -655,92 +655,149 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             .into_element()
     });
 
-    // Floating popovers & modal dialogs
-    let overlay_layer = dynamic(move || {
-        let snap = snapshot.get();
-        let theme = ForgeTheme::from_snapshot(&snap);
-        let mut stack = view()
-            .absolute()
-            .inset(px(0.0))
-            .pointer_events(PointerEvents::None);
-
-        let has_popover = header_popover.get() != HeaderPopover::None;
-        let has_modal = has_active_modal(&snap);
-
-        if !has_popover && !has_modal {
-            return stack.into_element();
-        }
-
-        stack = view().absolute().inset(px(0.0)).z_index(30);
-        if has_popover {
-            stack = stack.child(render_header_popover_overlay(
-                &snap,
-                theme,
-                b_overlays.clone(),
-                header_popover,
-                scope_search,
-            ));
-        }
-        if snap.create_mode != CreateComposerMode::None {
-            stack = stack.child(overlays::render_create_modal(
-                &snap,
-                theme,
-                b_overlays.clone(),
-                create_title_draft,
-                create_body_draft,
-            ));
-        }
-        if let Some(confirm) = snap.pending_merge.as_ref() {
-            stack = stack.child(overlays::render_merge_modal(
-                confirm,
-                &snap,
-                theme,
-                b_overlays.clone(),
-            ));
-        }
-        if let Some(guard) = snap.pending_fork_preview.as_ref() {
-            stack = stack.child(overlays::render_fork_preview_modal(
-                guard,
-                &snap,
-                theme,
-                b_overlays.clone(),
-            ));
-        }
-        if snap.dispatch_workflow_open {
-            stack = stack.child(overlays::render_dispatch_workflow_modal(
-                &snap,
-                theme,
-                b_overlays.clone(),
-                dispatch_workflow_id,
-                dispatch_git_ref,
-                dispatch_inputs_draft,
-            ));
-        }
-        if snap.create_release_draft_open {
-            stack = stack.child(overlays::render_create_release_draft_modal(
-                &snap,
-                theme,
-                b_overlays.clone(),
-                release_tag_draft,
-                release_target_draft,
-                release_title_draft,
-                release_notes_draft,
-                release_prerelease_draft,
-            ));
-        }
-        if snap.github_app_modal_open {
-            stack = stack.child(overlays::render_github_app_modal(
-                &snap,
-                theme,
-                b_overlays.clone(),
-                github_app_host_draft,
-                github_app_id_draft,
-                github_app_pem_path_draft,
-                github_app_pem_draft,
-            ));
-        }
-        stack.into_element()
+    // Floating popovers & modal dialogs.
+    // Each overlay is isolated in its own `dynamic` slot keyed ONLY on its own
+    // open identity + theme/locale so typing in modal/popover inputs or
+    // receiving background snapshot refreshes never tears down the overlay
+    // shell, replays entrance motion, or drops text input focus.
+    let locale_memo = computed(move || snapshot.with(|snap| snap.locale));
+    let create_mode_memo = computed(move || snapshot.with(|snap| snap.create_mode));
+    let merge_modal_key_memo =
+        computed(move || snapshot.with(|snap| snap.pending_merge.as_ref().map(|m| m.pr_number)));
+    let fork_preview_key_memo = computed(move || {
+        snapshot.with(|snap| snap.pending_fork_preview.as_ref().map(|g| g.pr_number))
     });
+    let dispatch_open_memo = computed(move || snapshot.with(|snap| snap.dispatch_workflow_open));
+    let release_draft_open_memo =
+        computed(move || snapshot.with(|snap| snap.create_release_draft_open));
+    let github_app_open_memo = computed(move || snapshot.with(|snap| snap.github_app_modal_open));
+
+    let b_popover = b_overlays.clone();
+    let popover_layer = dynamic(move || {
+        let active = header_popover.get();
+        if active == HeaderPopover::None {
+            return view().size(px(0.0)).into_element();
+        }
+        let theme = theme_memo.get();
+        let locale = locale_memo.get();
+        render_header_popover_overlay(
+            active,
+            snapshot,
+            locale,
+            theme,
+            b_popover.clone(),
+            header_popover,
+            scope_search,
+        )
+    });
+
+    let b_create = b_overlays.clone();
+    let create_modal_layer = dynamic(move || {
+        let mode = create_mode_memo.get();
+        if mode == CreateComposerMode::None {
+            return view().size(px(0.0)).into_element();
+        }
+        let theme = theme_memo.get();
+        let locale = locale_memo.get();
+        overlays::render_create_modal(
+            mode,
+            snapshot,
+            locale,
+            theme,
+            b_create.clone(),
+            create_title_draft,
+            create_body_draft,
+        )
+    });
+
+    let b_merge = b_overlays.clone();
+    let merge_modal_layer = dynamic(move || {
+        if merge_modal_key_memo.get().is_none() {
+            return view().size(px(0.0)).into_element();
+        }
+        let theme = theme_memo.get();
+        let locale = locale_memo.get();
+        overlays::render_merge_modal(snapshot, locale, theme, b_merge.clone())
+    });
+
+    let b_fork = b_overlays.clone();
+    let fork_preview_modal_layer = dynamic(move || {
+        if fork_preview_key_memo.get().is_none() {
+            return view().size(px(0.0)).into_element();
+        }
+        let theme = theme_memo.get();
+        let locale = locale_memo.get();
+        overlays::render_fork_preview_modal(snapshot, locale, theme, b_fork.clone())
+    });
+
+    let b_dispatch = b_overlays.clone();
+    let dispatch_workflow_modal_layer = dynamic(move || {
+        if !dispatch_open_memo.get() {
+            return view().size(px(0.0)).into_element();
+        }
+        let theme = theme_memo.get();
+        let locale = locale_memo.get();
+        overlays::render_dispatch_workflow_modal(
+            snapshot,
+            locale,
+            theme,
+            b_dispatch.clone(),
+            dispatch_workflow_id,
+            dispatch_git_ref,
+            dispatch_inputs_draft,
+        )
+    });
+
+    let b_release = b_overlays.clone();
+    let release_draft_modal_layer = dynamic(move || {
+        if !release_draft_open_memo.get() {
+            return view().size(px(0.0)).into_element();
+        }
+        let theme = theme_memo.get();
+        let locale = locale_memo.get();
+        overlays::render_create_release_draft_modal(
+            snapshot,
+            locale,
+            theme,
+            b_release.clone(),
+            release_tag_draft,
+            release_target_draft,
+            release_title_draft,
+            release_notes_draft,
+            release_prerelease_draft,
+        )
+    });
+
+    let b_github_app = b_overlays;
+    let github_app_modal_layer = dynamic(move || {
+        if !github_app_open_memo.get() {
+            return view().size(px(0.0)).into_element();
+        }
+        let theme = theme_memo.get();
+        let locale = locale_memo.get();
+        overlays::render_github_app_modal(
+            snapshot,
+            locale,
+            theme,
+            b_github_app.clone(),
+            github_app_host_draft,
+            github_app_id_draft,
+            github_app_pem_path_draft,
+            github_app_pem_draft,
+        )
+    });
+
+    let overlay_layer = view()
+        .absolute()
+        .inset(px(0.0))
+        .pointer_events(PointerEvents::BoxNone)
+        .child(popover_layer)
+        .child(create_modal_layer)
+        .child(merge_modal_layer)
+        .child(fork_preview_modal_layer)
+        .child(dispatch_workflow_modal_layer)
+        .child(release_draft_modal_layer)
+        .child(github_app_modal_layer);
 
     // Non-layout-shifting floating toast pill for notices & errors
     let toast_layer = dynamic(move || {
@@ -948,6 +1005,7 @@ fn compact_toast_message(raw: &str, max_chars: usize) -> String {
     cut.trim_end().to_string()
 }
 
+#[cfg(test)]
 fn has_active_modal(snap: &ForgeHubSnapshot) -> bool {
     snap.create_mode != CreateComposerMode::None
         || snap.pending_merge.is_some()
@@ -1110,5 +1168,197 @@ mod tests {
             vec![ws1.as_str()]
         );
         assert!(filter_workspace_options(&workspaces, "nonexistent").is_empty());
+    }
+
+    #[test]
+    fn github_app_modal_does_not_remount_inputs_when_typing_deleting_or_refreshing() {
+        use nsh_base::button;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+        };
+
+        #[derive(Default)]
+        struct FixedTextEngine;
+
+        impl TextEngine for FixedTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points((chars as f32) * 8.0),
+                    height: Points(18.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[component]
+        fn GithubAppModalHarness() -> impl IntoElement {
+            let initial = ForgeHubSnapshot {
+                github_app_modal_open: true,
+                ..Default::default()
+            };
+            let (bridge, _rx) = ForgeHubBridge::new(initial.clone());
+            let snapshot = signal(initial);
+            let host_draft = signal("github.com".to_string());
+            let app_id_draft = signal(String::new());
+            let pem_path_draft = signal(String::new());
+            let pem_draft = signal(String::new());
+
+            let modal_open = computed(move || snapshot.with(|s| s.github_app_modal_open));
+            let theme = ForgeTheme::from_snapshot(&ForgeHubSnapshot::default());
+            view()
+                .w_full()
+                .h_full()
+                .child(
+                    // Hidden trigger to simulate background ForgeHubSnapshot ticks on the engine thread.
+                    button().size(px(1.0)).on_press(move || {
+                        snapshot.update(|snap| {
+                            snap.revision += 1;
+                            snap.loading = !snap.loading;
+                        });
+                    }),
+                )
+                .child(dynamic(move || {
+                    if !modal_open.get() {
+                        return view().into_element();
+                    }
+                    overlays::render_github_app_modal(
+                        snapshot,
+                        ForgeHubLocale::En,
+                        theme,
+                        bridge.clone(),
+                        host_draft,
+                        app_id_draft,
+                        pem_path_draft,
+                        pem_draft,
+                    )
+                }))
+        }
+
+        let mut core = Core::new(
+            FixedTextEngine,
+            Size {
+                width: Points(1024.0),
+                height: Points(768.0),
+            },
+        );
+        let root = Root::new::<GithubAppModalHarness>(|| ());
+        core.mount_root(&root);
+
+        let initial_batch = core.commit().expect("initial mount batch");
+        let mut initial_input_ids: Vec<NodeId> = Vec::new();
+        let mut tick_trigger_id: Option<NodeId> = None;
+        for item in &initial_batch.items {
+            match item {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Input,
+                } => initial_input_ids.push(*id),
+                MountItem::Events { id, events }
+                    if tick_trigger_id.is_none() && events.contains(EventKind::Press) =>
+                {
+                    tick_trigger_id = Some(*id);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            initial_input_ids.len(),
+            4,
+            "GitHub App modal should mount 4 text inputs (host, app_id, pem_path, pem)"
+        );
+        let host_input = initial_input_ids[0];
+        let app_id_input = initial_input_ids[1];
+        let pem_path_input = initial_input_ids[2];
+        let pem_input = initial_input_ids[3];
+        let tick_trigger = tick_trigger_id.expect("background refresh trigger mounted");
+
+        let assert_inputs_stable = |core: &mut Core<FixedTextEngine>, step: &str| {
+            if let Some(batch) = core.commit() {
+                for item in &batch.items {
+                    assert!(
+                        !matches!(
+                            item,
+                            MountItem::Create {
+                                kind: ViewKind::Input,
+                                ..
+                            }
+                        ),
+                        "step `{step}` recreated a TextInput node (would cause flicker & drop focus)"
+                    );
+                    if let MountItem::Delete { id } = item {
+                        assert!(
+                            !initial_input_ids.contains(id),
+                            "step `{step}` deleted an existing TextInput node"
+                        );
+                    }
+                }
+            }
+        };
+
+        let mut edit_count = 0u32;
+        let mut type_into = |core: &mut Core<FixedTextEngine>, target: NodeId, text: &str| {
+            edit_count += 1;
+            assert!(
+                core.component_event(
+                    target,
+                    EventKind::ChangeText,
+                    &EventPayload::Text {
+                        text: text.into(),
+                        count: edit_count,
+                    },
+                ),
+                "ChangeText event must be handled by mounted input"
+            );
+        };
+
+        // Typing into App ID and PEM fields
+        type_into(&mut core, app_id_input, "1");
+        assert_inputs_stable(&mut core, "type app_id=1");
+        type_into(&mut core, app_id_input, "123456");
+        assert_inputs_stable(&mut core, "type app_id=123456");
+        type_into(&mut core, pem_input, "-----BEGIN RSA PRIVATE KEY-----\nabc");
+        assert_inputs_stable(&mut core, "paste pem");
+
+        // Typing & backspacing while submit eligibility stays unchanged must not create/delete any node.
+        type_into(&mut core, app_id_input, "1234567");
+        if let Some(batch) = core.commit() {
+            assert!(
+                !batch
+                    .items
+                    .iter()
+                    .any(|i| matches!(i, MountItem::Create { .. } | MountItem::Delete { .. })),
+                "steady-state typing must not create or delete any views"
+            );
+        }
+        type_into(&mut core, app_id_input, "123456");
+        if let Some(batch) = core.commit() {
+            assert!(
+                !batch
+                    .items
+                    .iter()
+                    .any(|i| matches!(i, MountItem::Create { .. } | MountItem::Delete { .. })),
+                "steady-state backspace must not create or delete any views"
+            );
+        }
+
+        // Deleting back to empty and changing host/path
+        type_into(&mut core, app_id_input, "");
+        assert_inputs_stable(&mut core, "clear app_id");
+        type_into(&mut core, host_input, "ghe.example.com");
+        assert_inputs_stable(&mut core, "edit host");
+        type_into(&mut core, pem_path_input, "~/Downloads/app.private-key.pem");
+        assert_inputs_stable(&mut core, "edit pem_path");
+
+        // Background snapshot refresh while modal remains open
+        assert!(core.component_event(tick_trigger, EventKind::Press, &EventPayload::None));
+        assert_inputs_stable(&mut core, "background snapshot tick");
     }
 }

@@ -39,7 +39,7 @@ pub fn render_custom_agent_editor(
             "小寫連字號識別碼，例如 my-acp-agent",
         )),
         text_field(
-            id_sig.get(),
+            id_sig,
             "my-acp-agent",
             true,
             false,
@@ -55,7 +55,7 @@ pub fn render_custom_agent_editor(
         locale.tr("Display name", "显示名称", "顯示名稱"),
         None,
         text_field(
-            label_sig.get(),
+            label_sig,
             locale.tr("My ACP Agent", "我的 ACP Agent", "我的 ACP Agent"),
             false,
             false,
@@ -71,7 +71,7 @@ pub fn render_custom_agent_editor(
         locale.tr("Description", "描述", "描述"),
         Some(locale.tr("Optional", "可选", "選填")),
         text_field(
-            desc_sig.get(),
+            desc_sig,
             locale.tr(
                 "Short summary shown in Agent lists",
                 "显示在 Agent 列表中的简短说明",
@@ -94,16 +94,9 @@ pub fn render_custom_agent_editor(
             "可执行文件路径或 PATH 中的命令名",
             "可執行檔路徑或 PATH 中的指令名稱",
         )),
-        text_field(
-            cmd_sig.get(),
-            "npx",
-            true,
-            false,
-            true,
-            None,
-            theme,
-            move |v| cmd_sig.set(v),
-        ),
+        text_field(cmd_sig, "npx", true, false, true, None, theme, move |v| {
+            cmd_sig.set(v)
+        }),
         theme,
     );
 
@@ -115,7 +108,7 @@ pub fn render_custom_agent_editor(
             "以空白分隔的啟動參數（選填）",
         )),
         text_field(
-            args_sig.get(),
+            args_sig,
             "-y @org/my-acp-agent",
             true,
             false,
@@ -135,7 +128,7 @@ pub fn render_custom_agent_editor(
             "每行一個 KEY=value 鍵值對（選填）",
         )),
         multiline_field(
-            env_sig.get(),
+            env_sig,
             "API_BASE_URL=https://example.com\nLOG_LEVEL=info",
             true,
             96.0,

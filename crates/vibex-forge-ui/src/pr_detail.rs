@@ -1266,9 +1266,32 @@ fn render_review_thread_card(
     }
 
     if is_replying {
-        let reply_val = signals.reply_thread_body.get();
-        let can_send = !snap.busy_action && !reply_val.trim().is_empty();
+        let busy_action = snap.busy_action;
         let b_send = bridge.clone();
+        let reply_btn_slot = dynamic(move || {
+            let can_send = !busy_action && !signals.reply_thread_body.get().trim().is_empty();
+            let b_send = b_send.clone();
+            let thread_id_submit = thread_id_submit.clone();
+            primary_btn(
+                locale.tr("Reply", "发送回复", "送出回覆"),
+                Some(icons::corner_down_right()),
+                !can_send,
+                theme,
+                move || {
+                    let body = signals.reply_thread_body.get_untracked();
+                    if !body.trim().is_empty() {
+                        b_send.send(ForgeHubCommand::ReplyReviewThread {
+                            pr_number: pr_num,
+                            thread_id: thread_id_submit.clone(),
+                            body,
+                        });
+                        signals.reply_thread_body.set(String::new());
+                        signals.reply_thread_id.set(None);
+                    }
+                },
+            )
+            .into_element()
+        });
 
         card = card.child(
             view()
@@ -1290,7 +1313,7 @@ fn render_review_thread_card(
                         .child(
                             input()
                                 .w_full()
-                                .value(reply_val)
+                                .value(move || signals.reply_thread_body.get())
                                 .placeholder(locale.tr(
                                     "Write a reply (Markdown supported)",
                                     "输入回复内容（支持 Markdown）",
@@ -1323,24 +1346,7 @@ fn render_review_thread_card(
                                 signals.reply_thread_body.set(String::new());
                             },
                         ))
-                        .child(primary_btn(
-                            locale.tr("Reply", "发送回复", "送出回覆"),
-                            Some(icons::corner_down_right()),
-                            !can_send,
-                            theme,
-                            move || {
-                                let body = signals.reply_thread_body.get_untracked();
-                                if !body.trim().is_empty() {
-                                    b_send.send(ForgeHubCommand::ReplyReviewThread {
-                                        pr_number: pr_num,
-                                        thread_id: thread_id_submit.clone(),
-                                        body,
-                                    });
-                                    signals.reply_thread_body.set(String::new());
-                                    signals.reply_thread_id.set(None);
-                                }
-                            },
-                        )),
+                        .child(reply_btn_slot),
                 ),
         );
     }
@@ -1892,10 +1898,67 @@ fn render_pr_overview(
 
     // Clean review composer
     let has_drafts = !snap.selected_pr_drafts.is_empty();
-    let can_submit_comment = !signals.review_comment.get().trim().is_empty() || has_drafts;
+    let busy_action = snap.busy_action;
     let b_comment = bridge.clone();
     let b_changes = bridge.clone();
     let b_approve = bridge.clone();
+    let review_actions_slot = dynamic(move || {
+        let can_submit_comment = !signals.review_comment.get().trim().is_empty() || has_drafts;
+        let b_comment = b_comment.clone();
+        let b_changes = b_changes.clone();
+        let b_approve = b_approve.clone();
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(secondary_btn(
+                locale.tr("Comment", "评论", "評論"),
+                None,
+                busy_action || !can_submit_comment,
+                theme,
+                move || {
+                    let body = signals.review_comment.get_untracked();
+                    if !body.trim().is_empty() || has_drafts {
+                        signals.review_comment.set(String::new());
+                        b_comment.send(ForgeHubCommand::SubmitPrReview {
+                            event: ReviewEvent::Comment,
+                            body,
+                        });
+                    }
+                },
+            ))
+            .child(secondary_btn(
+                locale.tr("Request Changes", "请求修改", "請求修改"),
+                None,
+                busy_action || !can_submit_comment,
+                theme,
+                move || {
+                    let body = signals.review_comment.get_untracked();
+                    if !body.trim().is_empty() || has_drafts {
+                        signals.review_comment.set(String::new());
+                        b_changes.send(ForgeHubCommand::SubmitPrReview {
+                            event: ReviewEvent::RequestChanges,
+                            body,
+                        });
+                    }
+                },
+            ))
+            .child(primary_btn(
+                locale.tr("Approve", "批准", "核准"),
+                Some(icons::check()),
+                busy_action,
+                theme,
+                move || {
+                    let body = signals.review_comment.get_untracked();
+                    signals.review_comment.set(String::new());
+                    b_approve.send(ForgeHubCommand::SubmitPrReview {
+                        event: ReviewEvent::Approve,
+                        body,
+                    });
+                },
+            ))
+            .into_element()
+    });
 
     col.child(
         view()
@@ -1912,7 +1975,7 @@ fn render_pr_overview(
                         .w_full()
                         .multiline(true)
                         .min_h(px(74.0))
-                        .value(signals.review_comment.get())
+                        .value(move || signals.review_comment.get())
                         .placeholder(locale.tr(
                             "Write a review summary or comment (Markdown supported)",
                             "输入评审总结或评论（支持 Markdown）",
@@ -1937,52 +2000,7 @@ fn render_pr_overview(
                     .items_center()
                     .justify_end()
                     .gap(px(8.0))
-                    .child(secondary_btn(
-                        locale.tr("Comment", "评论", "評論"),
-                        None,
-                        snap.busy_action || !can_submit_comment,
-                        theme,
-                        move || {
-                            let body = signals.review_comment.get_untracked();
-                            if !body.trim().is_empty() || has_drafts {
-                                signals.review_comment.set(String::new());
-                                b_comment.send(ForgeHubCommand::SubmitPrReview {
-                                    event: ReviewEvent::Comment,
-                                    body,
-                                });
-                            }
-                        },
-                    ))
-                    .child(secondary_btn(
-                        locale.tr("Request Changes", "请求修改", "請求修改"),
-                        None,
-                        snap.busy_action || !can_submit_comment,
-                        theme,
-                        move || {
-                            let body = signals.review_comment.get_untracked();
-                            if !body.trim().is_empty() || has_drafts {
-                                signals.review_comment.set(String::new());
-                                b_changes.send(ForgeHubCommand::SubmitPrReview {
-                                    event: ReviewEvent::RequestChanges,
-                                    body,
-                                });
-                            }
-                        },
-                    ))
-                    .child(primary_btn(
-                        locale.tr("Approve", "批准", "核准"),
-                        Some(icons::check()),
-                        snap.busy_action,
-                        theme,
-                        move || {
-                            let body = signals.review_comment.get_untracked();
-                            signals.review_comment.set(String::new());
-                            b_approve.send(ForgeHubCommand::SubmitPrReview {
-                                event: ReviewEvent::Approve,
-                                body,
-                            });
-                        },
-                    )),
+                    .child(review_actions_slot),
             ),
     )
 }
@@ -3745,7 +3763,7 @@ fn render_pr_files(
                         .child(
                             input()
                                 .w_full()
-                                .value(signals.draft_body.get())
+                                .value(move || signals.draft_body.get())
                                 .placeholder(locale.tr(
                                     "Add a local review note for this line",
                                     "为此行添加本地评审批注",

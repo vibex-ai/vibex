@@ -118,10 +118,31 @@ pub fn render_master_list(
     let mut container = view().size_full().flex_col().bg(theme.sidebar_bg);
 
     if show_filters {
-        let draft_val = search_draft.get();
-        let has_query = !draft_val.trim().is_empty() || !snap.search_query.trim().is_empty();
+        let has_snap_query = !snap.search_query.trim().is_empty();
         let b_submit = bridge.clone();
         let b_clear = bridge.clone();
+        let clear_btn_slot = dynamic(move || {
+            let has_query = !search_draft.get().trim().is_empty() || has_snap_query;
+            if has_query {
+                let b_clear = b_clear.clone();
+                icon_btn(
+                    icons::x_mark(),
+                    20.0,
+                    11.5,
+                    theme.fg_muted,
+                    None,
+                    false,
+                    theme,
+                    move || {
+                        search_draft.set(String::new());
+                        b_clear.send(ForgeHubCommand::ClearSearch);
+                    },
+                )
+                .into_element()
+            } else {
+                view().size(px(0.0)).into_element()
+            }
+        });
 
         let search_bar = view()
             .w_full()
@@ -143,7 +164,7 @@ pub fn render_master_list(
                 view().flex_1().min_w(px(0.0)).child(
                     input()
                         .w_full()
-                        .value(draft_val)
+                        .value(move || search_draft.get())
                         .placeholder(locale.tr(
                             "Search title, author, or #number",
                             "搜索标题、作者或编号",
@@ -161,24 +182,7 @@ pub fn render_master_list(
                         }),
                 ),
             )
-            .child(if has_query {
-                icon_btn(
-                    icons::x_mark(),
-                    20.0,
-                    11.5,
-                    theme.fg_muted,
-                    None,
-                    false,
-                    theme,
-                    move || {
-                        search_draft.set(String::new());
-                        b_clear.send(ForgeHubCommand::ClearSearch);
-                    },
-                )
-                .into_element()
-            } else {
-                view().into_element()
-            });
+            .child(clear_btn_slot);
 
         // Compact state filter pills on a single row
         let states: &[(&str, &str, &str, &str)] = if snap.active_tab == RepoHubTab::ChangeRequests {

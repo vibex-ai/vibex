@@ -706,7 +706,7 @@ pub(crate) fn info_row(label: &str, value: String, theme: SpaceTheme) -> impl In
 }
 
 pub fn styled_input(
-    val: String,
+    val: impl IntoReactive<String>,
     placeholder: &str,
     accent: Hsla,
     theme: SpaceTheme,

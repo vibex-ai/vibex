@@ -392,29 +392,34 @@ pub fn render_provider_form_sections(
         let default_model = local.create_default_model.get();
         let b_fetch = bridge;
 
-        let fetch_btn = secondary_btn(
-            if fetching_models {
-                locale.tr("Fetching", "获取中", "取得中")
-            } else {
-                locale.tr("Fetch models", "拉取模型", "拉取模型")
-            },
-            Some(icons::refresh()),
-            fetching_models || form.base_url.get().trim().is_empty(),
-            true,
-            26.0,
-            theme,
-            move || {
-                b_fetch.send(ManagementCommand::FetchDraftProviderModels {
-                    wire_api: form.wire_api.get_untracked(),
-                    base_url: form.base_url.get_untracked(),
-                    models_url: non_empty(form.models_url.get_untracked()),
-                    api_key: non_empty(local.create_api_key.get_untracked()),
-                    proxy_url: non_empty(form.proxy_url.get_untracked()),
-                    direct_connect: form.direct_connect.get_untracked(),
-                    headers_json: form.headers_json.get_untracked(),
-                });
-            },
-        );
+        let fetch_btn = dynamic(move || {
+            let b_fetch = b_fetch.clone();
+            secondary_btn(
+                if fetching_models {
+                    locale.tr("Fetching", "获取中", "取得中")
+                } else {
+                    locale.tr("Fetch models", "拉取模型", "拉取模型")
+                },
+                Some(icons::refresh()),
+                fetching_models || form.base_url.get().trim().is_empty(),
+                true,
+                26.0,
+                theme,
+                move || {
+                    b_fetch.send(ManagementCommand::FetchDraftProviderModels {
+                        wire_api: form.wire_api.get_untracked(),
+                        base_url: form.base_url.get_untracked(),
+                        models_url: non_empty(form.models_url.get_untracked()),
+                        api_key: non_empty(local.create_api_key.get_untracked()),
+                        proxy_url: non_empty(form.proxy_url.get_untracked()),
+                        direct_connect: form.direct_connect.get_untracked(),
+                        headers_json: form.headers_json.get_untracked(),
+                    });
+                },
+            )
+            .into_element()
+        })
+        .into_element();
 
         let mut chip_wrap = view().w_full().flex_row().flex_wrap().gap(px(6.0));
         for m in &models {
@@ -595,46 +600,56 @@ pub fn render_provider_form_sections(
         ))
         .child(field_pair(
             {
-                let proxy_val = form.proxy_url.get();
-                let proxy_err = validate_proxy_url(&proxy_val).err();
                 let direct = form.direct_connect.get();
-                let mut proxy_col = view().w_full().flex_col().gap(px(6.0)).child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(view().flex_1().min_w(px(0.0)).child(text_field(
-                            move || form.proxy_url.get(),
-                            "http://127.0.0.1:7890",
-                            true,
-                            false,
-                            true,
-                            None,
-                            theme,
-                            move |v| form.proxy_url.set(v),
-                        )))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .flex_shrink_0()
-                                .child(
-                                    text(locale.tr("Direct", "直连", "直連"))
-                                        .text_size(px(11.5))
-                                        .text_color(theme.fg_secondary),
-                                )
-                                .child(toggle_switch(direct, false, theme, move || {
-                                    form.direct_connect
-                                        .set(!form.direct_connect.get_untracked());
-                                })),
-                        ),
-                );
-                if let Some(err) = proxy_err {
-                    proxy_col =
-                        proxy_col.child(text(err).text_size(px(11.0)).text_color(theme.danger));
-                }
+                let proxy_err_slot = dynamic(move || {
+                    let proxy_val = form.proxy_url.get();
+                    if let Some(err) = validate_proxy_url(&proxy_val).err() {
+                        text(err)
+                            .text_size(px(11.0))
+                            .text_color(theme.danger)
+                            .into_element()
+                    } else {
+                        view().size(px(0.0)).into_element()
+                    }
+                });
+                let proxy_col = view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(view().flex_1().min_w(px(0.0)).child(text_field(
+                                move || form.proxy_url.get(),
+                                "http://127.0.0.1:7890",
+                                true,
+                                false,
+                                true,
+                                None,
+                                theme,
+                                move |v| form.proxy_url.set(v),
+                            )))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        text(locale.tr("Direct", "直连", "直連"))
+                                            .text_size(px(11.5))
+                                            .text_color(theme.fg_secondary),
+                                    )
+                                    .child(toggle_switch(direct, false, theme, move || {
+                                        form.direct_connect
+                                            .set(!form.direct_connect.get_untracked());
+                                    })),
+                            ),
+                    )
+                    .child(proxy_err_slot);
                 labeled_field(
                     locale.tr("Proxy URL", "代理地址", "代理位址"),
                     None,

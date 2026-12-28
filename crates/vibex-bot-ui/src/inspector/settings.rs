@@ -365,7 +365,7 @@ fn render_settings_root(
             },
         ));
 
-    // Group 3: SayGo & Environment
+    // Group 3: SayGo & Links
     let mut env_rows = view().child(inset_nav_row(
         Some(icons::mic()),
         locale.tr("SayGo & Host", "SayGo 与本机环境", "SayGo 與本機環境"),
@@ -517,11 +517,7 @@ fn render_settings_root(
             theme,
         ))
         .child(inset_group(
-            Some(locale.tr(
-                "SayGo & Environment",
-                "SayGo 与运行环境",
-                "SayGo 與執行環境",
-            )),
+            Some(locale.tr("SayGo & Links", "SayGo 与互联", "SayGo 與互聯")),
             None,
             env_rows,
             theme,
@@ -1158,10 +1154,12 @@ fn render_tag_group_subpage(
 ) -> impl IntoElement {
     let locale = snap.locale;
     let bot = &status.bot;
-    let current_tag = snap.bot_tags.get(&bot.id).map(String::as_str).unwrap_or("");
-    let tag_draft_val = sig.tag_draft.get();
-    let tag_dirty = tag_draft_val.trim() != current_tag.trim();
-    let has_any_tag_text = !current_tag.trim().is_empty() || !tag_draft_val.trim().is_empty();
+    let current_tag = snap
+        .bot_tags
+        .get(&bot.id)
+        .map(String::as_str)
+        .unwrap_or("")
+        .to_string();
     let current_group_id = snap.bot_group_assignments.get(&bot.id).map(String::as_str);
 
     let b_tag_submit = bridge.clone();
@@ -1170,8 +1168,63 @@ fn render_tag_group_subpage(
     let bid_tag_save = bot.id.clone();
     let b_tag_clear = bridge.clone();
     let bid_tag_clear = bot.id.clone();
+    let current_tag_border = current_tag.clone();
+    let current_tag_actions = current_tag.clone();
 
-    let mut tag_row = view()
+    let tag_actions_slot = dynamic(move || {
+        let tag_draft_val = sig.tag_draft.get();
+        let tag_dirty = tag_draft_val.trim() != current_tag_actions.trim();
+        let has_any_tag_text =
+            !current_tag_actions.trim().is_empty() || !tag_draft_val.trim().is_empty();
+        if !tag_dirty && !has_any_tag_text {
+            return view().size(px(0.0)).into_element();
+        }
+        let mut row = view().flex_row().items_center().gap(px(5.0));
+        if tag_dirty {
+            let save_val = tag_draft_val.trim().to_string();
+            let b_tag_save = b_tag_save.clone();
+            let bid_tag_save = bid_tag_save.clone();
+            row = row.child(icon_btn(
+                icons::check(),
+                28.0,
+                13.0,
+                theme.fg,
+                theme.surface_hover,
+                None,
+                move || {
+                    sig.tag_synced_value.set(save_val.clone());
+                    sig.tag_draft.set(save_val.clone());
+                    b_tag_save.send(BotSpaceCommand::SetBotTag {
+                        bot_id: bid_tag_save.clone(),
+                        tag: (!save_val.is_empty()).then_some(save_val.clone()),
+                    });
+                },
+            ));
+        }
+        if has_any_tag_text {
+            let b_tag_clear = b_tag_clear.clone();
+            let bid_tag_clear = bid_tag_clear.clone();
+            row = row.child(icon_btn(
+                icons::x_mark(),
+                28.0,
+                12.0,
+                theme.fg_muted,
+                theme.surface_hover,
+                None,
+                move || {
+                    sig.tag_synced_value.set(String::new());
+                    sig.tag_draft.set(String::new());
+                    b_tag_clear.send(BotSpaceCommand::SetBotTag {
+                        bot_id: bid_tag_clear.clone(),
+                        tag: None,
+                    });
+                },
+            ));
+        }
+        row.into_element()
+    });
+
+    let tag_row = view()
         .w_full()
         .flex_row()
         .items_center()
@@ -1185,10 +1238,12 @@ fn render_tag_group_subpage(
                 .rounded(px(9.0))
                 .bg(theme.input_bg)
                 .border_1()
-                .border_color(if tag_dirty {
-                    theme.border_strong
-                } else {
-                    theme.border
+                .border_color(move || {
+                    if sig.tag_draft.get().trim() != current_tag_border.trim() {
+                        theme.border_strong
+                    } else {
+                        theme.border
+                    }
                 })
                 .flex_row()
                 .items_center()
@@ -1198,7 +1253,7 @@ fn render_tag_group_subpage(
                     input()
                         .flex_1()
                         .min_w(px(0.0))
-                        .value(tag_draft_val.clone())
+                        .value(move || sig.tag_draft.get())
                         .placeholder(locale.tr(
                             "Short tag (e.g. Research, Coding)",
                             "简短标签（如：调研、代码）",
@@ -1219,44 +1274,8 @@ fn render_tag_group_subpage(
                             });
                         }),
                 ),
-        );
-    if tag_dirty {
-        let save_val = tag_draft_val.trim().to_string();
-        tag_row = tag_row.child(icon_btn(
-            icons::check(),
-            28.0,
-            13.0,
-            theme.fg,
-            theme.surface_hover,
-            None,
-            move || {
-                sig.tag_synced_value.set(save_val.clone());
-                sig.tag_draft.set(save_val.clone());
-                b_tag_save.send(BotSpaceCommand::SetBotTag {
-                    bot_id: bid_tag_save.clone(),
-                    tag: (!save_val.is_empty()).then_some(save_val.clone()),
-                });
-            },
-        ));
-    }
-    if has_any_tag_text {
-        tag_row = tag_row.child(icon_btn(
-            icons::x_mark(),
-            28.0,
-            12.0,
-            theme.fg_muted,
-            theme.surface_hover,
-            None,
-            move || {
-                sig.tag_synced_value.set(String::new());
-                sig.tag_draft.set(String::new());
-                b_tag_clear.send(BotSpaceCommand::SetBotTag {
-                    bot_id: bid_tag_clear.clone(),
-                    tag: None,
-                });
-            },
-        ));
-    }
+        )
+        .child(tag_actions_slot);
 
     let mut group_pills = view().w_full().flex_row().flex_wrap().gap(px(5.0));
     {
@@ -1340,11 +1359,33 @@ fn render_tag_group_subpage(
     group_body = group_body.child(group_pills);
 
     if new_grp_open {
-        let draft_grp = sig.new_group_draft.get();
-        let can_create_grp = !draft_grp.trim().is_empty();
         let b_create_sub = bridge.clone();
         let b_create_btn = bridge;
-        let draft_for_btn = draft_grp.clone();
+        let create_btn_slot = dynamic(move || {
+            let can_create_grp = !sig.new_group_draft.get().trim().is_empty();
+            let b_create_btn = b_create_btn.clone();
+            icon_btn(
+                icons::check(),
+                26.0,
+                12.5,
+                if can_create_grp {
+                    theme.fg
+                } else {
+                    theme.fg_muted
+                },
+                theme.surface_hover,
+                None,
+                move || {
+                    let trimmed = sig.new_group_draft.get_untracked().trim().to_string();
+                    if !trimmed.is_empty() {
+                        b_create_btn.send(BotSpaceCommand::CreateBotGroup { name: trimmed });
+                        sig.new_group_draft.set(String::new());
+                        sig.new_group_open.set(false);
+                    }
+                },
+            )
+            .into_element()
+        });
         group_body = group_body.child(
             view()
                 .w_full()
@@ -1367,7 +1408,7 @@ fn render_tag_group_subpage(
                             input()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .value(draft_grp)
+                                .value(move || sig.new_group_draft.get())
                                 .placeholder(locale.tr(
                                     "Group name (e.g. Productivity)",
                                     "分组名称（如：生产力）",
@@ -1389,26 +1430,7 @@ fn render_tag_group_subpage(
                                 }),
                         ),
                 )
-                .child(icon_btn(
-                    icons::check(),
-                    26.0,
-                    12.5,
-                    if can_create_grp {
-                        theme.fg
-                    } else {
-                        theme.fg_muted
-                    },
-                    theme.surface_hover,
-                    None,
-                    move || {
-                        let trimmed = draft_for_btn.trim().to_string();
-                        if !trimmed.is_empty() {
-                            b_create_btn.send(BotSpaceCommand::CreateBotGroup { name: trimmed });
-                            sig.new_group_draft.set(String::new());
-                            sig.new_group_open.set(false);
-                        }
-                    },
-                )),
+                .child(create_btn_slot),
         );
     }
 
@@ -1806,8 +1828,6 @@ fn render_memory_maintenance_subpage(
         );
     }
 
-    let forget_val = sig.forget_query.get();
-    let forget_submit = forget_val.clone();
     let b_forget = bridge.clone();
     let bid_forget = bot.id.clone();
 
@@ -1833,7 +1853,7 @@ fn render_memory_maintenance_subpage(
                     .child(
                         input()
                             .w_full()
-                            .value(forget_val)
+                            .value(move || sig.forget_query.get())
                             .placeholder(locale.tr(
                                 "Enter keyword to forget",
                                 "输入想让 Bot 忘掉的关键词",
@@ -1854,7 +1874,7 @@ fn render_memory_maintenance_subpage(
                 theme.danger,
                 None,
                 move || {
-                    let q = forget_submit.trim().to_string();
+                    let q = sig.forget_query.get_untracked().trim().to_string();
                     if !q.is_empty() {
                         b_forget.send(BotSpaceCommand::ForgetMemory {
                             bot_id: bid_forget.clone(),

@@ -2579,8 +2579,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
             }
 
             // 2f. Hybrid Text Composer (usable when muted or typing precise values)
-            let current_draft = draft_text.get();
-            let can_send = !current_draft.trim().is_empty();
+            let can_send_memo = computed(move || !draft_text.with(|s| s.trim().is_empty()));
             let bridge_send = bridge.clone();
             let composer = view()
                 .w_full()
@@ -2600,7 +2599,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                         .child(
                             input()
                                 .w_full()
-                                .value(current_draft.clone())
+                                .value(move || draft_text.get())
                                 .placeholder(locale.tr(
                                     "Type an instruction when speaking is inconvenient",
                                     "不便说话时可在此输入指令",
@@ -2615,7 +2614,9 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                                 }),
                         ),
                 )
-                .child(
+                .child(dynamic(move || {
+                    let can_send = can_send_memo.get();
+                    let bridge_send = bridge_send.clone();
                     button()
                         .on_press(move || {
                             let msg = draft_text.get_untracked();
@@ -2645,8 +2646,9 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                                 } else {
                                     theme.fg_muted
                                 }),
-                        ),
-                );
+                        )
+                        .into_element()
+                }));
             body = body.child(composer);
 
             // 2g. Footer Band: capture scope + temporary subtitles toggle + shortcut hint + End SayGo

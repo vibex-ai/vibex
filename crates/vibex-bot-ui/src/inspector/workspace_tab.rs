@@ -803,7 +803,6 @@ fn render_peer_collab_section(
             .filter(|id| peer_bots.iter().any(|(pid, _)| pid == id))
             .unwrap_or_else(|| peer_bots[0].0.clone());
         let current_kind = sig.peer_kind.get();
-        let peer_msg_val = sig.peer_message.get();
 
         let mut peer_picker = view().w_full().flex_row().flex_wrap().gap(px(5.0));
         for (pid, pname) in &peer_bots {
@@ -822,7 +821,6 @@ fn render_peer_collab_section(
         let b_collab = bridge;
         let from_id = bot.id.clone();
         let to_id = selected_peer;
-        let msg_submit = peer_msg_val.clone();
 
         section = section
             .child(
@@ -879,7 +877,7 @@ fn render_peer_collab_section(
                             .child(
                                 input()
                                     .w_full()
-                                    .value(peer_msg_val)
+                                    .value(move || sig.peer_message.get())
                                     .placeholder(locale.tr(
                                         "Ask or hand off a task",
                                         "输入要请对方协助或转交的内容",
@@ -900,7 +898,7 @@ fn render_peer_collab_section(
                         theme.primary_fg,
                         None,
                         move || {
-                            let body = msg_submit.trim().to_string();
+                            let body = sig.peer_message.get_untracked().trim().to_string();
                             if !body.is_empty() {
                                 b_collab.send(BotSpaceCommand::CollaborateWithBot {
                                     from_bot_id: from_id.clone(),

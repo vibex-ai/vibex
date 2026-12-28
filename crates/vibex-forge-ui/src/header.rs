@@ -15,7 +15,7 @@ use vibex_ui::visible_repo_hub_tabs_for_workspace;
 use crate::{
     bot_avatar::bot_avatar_3d,
     bridge::{
-        CreateComposerMode, ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot,
+        CreateComposerMode, ForgeHubBridge, ForgeHubCommand, ForgeHubLocale, ForgeHubSnapshot,
         ForgeHubWorkspaceOption,
     },
     controls::{
@@ -685,47 +685,48 @@ fn render_steward_header_capsule(
 }
 
 /// Floating popovers anchored below the top header (Scope switcher & New menu).
+///
+/// The popover frame and repository filter input stay stably mounted while
+/// `scope_search` updates only the clear button and filtered workspace rows so
+/// typing never remounts the popover or drops input focus.
 pub fn render_header_popover_overlay(
-    snap: &ForgeHubSnapshot,
+    active: HeaderPopover,
+    snapshot: Signal<ForgeHubSnapshot>,
+    locale: ForgeHubLocale,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
     header_popover: Signal<HeaderPopover>,
     scope_search: Signal<String>,
 ) -> AnyElement {
-    let active = header_popover.get();
     if active == HeaderPopover::None {
-        return view().into_element();
+        return view().size(px(0.0)).into_element();
     }
 
-    let locale = snap.locale;
     let card: AnyElement = match active {
         HeaderPopover::Scope => {
-            let repo_label = snap
-                .repo
-                .as_ref()
-                .map(|r| format!("{}/{}", r.owner, r.name))
-                .unwrap_or_else(|| {
-                    locale
-                        .tr("Current Workspace", "当前工作区", "目前工作區")
-                        .to_string()
+            let (account_info, show_search, initial_ws_count, initial_all_projects) = snapshot
+                .with_untracked(|snap| {
+                    let account_info = snap.readiness.as_ref().and_then(|r| {
+                        r.active_login.as_ref().map(|login| {
+                            if r.host.is_empty() {
+                                format!("@{login}")
+                            } else {
+                                format!("@{login} · {}", r.host)
+                            }
+                        })
+                    });
+                    let show_search = snap.available_workspaces.len() >= 5
+                        || !scope_search.get_untracked().trim().is_empty();
+                    (
+                        account_info,
+                        show_search,
+                        snap.available_workspaces.len(),
+                        snap.all_projects_scope,
+                    )
                 });
-            let account_info = snap.readiness.as_ref().and_then(|r| {
-                r.active_login.as_ref().map(|login| {
-                    if r.host.is_empty() {
-                        format!("@{login}")
-                    } else {
-                        format!("@{login} · {}", r.host)
-                    }
-                })
-            });
-            let search_query = scope_search.get();
-            let filtered_workspaces =
-                filter_workspace_options(&snap.available_workspaces, &search_query);
-            let show_search =
-                snap.available_workspaces.len() >= 5 || !search_query.trim().is_empty();
-            let b_curr = bridge.clone();
             let b_all = bridge.clone();
             let b_open_folder = bridge.clone();
+            let b_list = bridge;
 
             let mut menu = view()
                 .w(px(308.0))
@@ -749,7 +750,7 @@ pub fn render_header_popover_overlay(
                 .child(menu_row(
                     locale.tr("All Projects", "全部项目", "全部專案"),
                     icons::layers(),
-                    snap.all_projects_scope,
+                    initial_all_projects,
                     false,
                     theme,
                     move || {
@@ -780,15 +781,31 @@ pub fn render_header_popover_overlay(
                                 .text_color(theme.fg_muted),
                         )
                         .child(
-                            text(snap.available_workspaces.len().to_string())
+                            text(initial_ws_count.to_string())
                                 .text_size(px(10.5))
                                 .text_color(theme.fg_muted),
                         ),
                 );
 
             if show_search {
-                let has_query = !search_query.is_empty();
-                let mut search_box = view()
+                let clear_btn_slot = dynamic(move || {
+                    if scope_search.get().is_empty() {
+                        view().size(px(0.0)).into_element()
+                    } else {
+                        icon_btn(
+                            icons::x_mark(),
+                            18.0,
+                            11.0,
+                            theme.fg_muted,
+                            None,
+                            false,
+                            theme,
+                            move || scope_search.set(String::new()),
+                        )
+                        .into_element()
+                    }
+                });
+                let search_box = view()
                     .w_full()
                     .h(px(30.0))
                     .mb(px(4.0))
@@ -810,7 +827,7 @@ pub fn render_header_popover_overlay(
                         view().flex_1().min_w(px(0.0)).child(
                             input()
                                 .w_full()
-                                .value(search_query)
+                                .value(move || scope_search.get())
                                 .placeholder(locale.tr(
                                     "Filter repositories",
                                     "搜索项目或仓库",
@@ -824,157 +841,182 @@ pub fn render_header_popover_overlay(
                                     scope_search.set(v.to_string());
                                 }),
                         ),
-                    );
-                if has_query {
-                    search_box = search_box.child(icon_btn(
-                        icons::x_mark(),
-                        18.0,
-                        11.0,
-                        theme.fg_muted,
-                        None,
-                        false,
-                        theme,
-                        move || scope_search.set(String::new()),
-                    ));
-                }
+                    )
+                    .child(clear_btn_slot);
                 menu = menu.child(search_box);
             }
 
-            if snap.available_workspaces.is_empty() {
-                if snap.workspace_id.is_some() {
-                    menu = menu.child(menu_row(
-                        repo_label,
-                        icons::git_branch(),
-                        !snap.all_projects_scope,
-                        false,
-                        theme,
-                        move || {
-                            header_popover.set(HeaderPopover::None);
-                            scope_search.set(String::new());
-                            b_curr.send(ForgeHubCommand::SetAllProjectsScope(false));
-                        },
-                    ));
-                } else {
-                    menu = menu.child(
-                        view().px(px(10.0)).py(px(8.0)).child(
+            let workspaces_slot = dynamic(move || {
+                let search_query = scope_search.get();
+                let (available_workspaces, all_projects_scope, workspace_id, repo_label) = snapshot
+                    .with(|snap| {
+                        let repo_label = snap
+                            .repo
+                            .as_ref()
+                            .map(|r| format!("{}/{}", r.owner, r.name))
+                            .unwrap_or_else(|| {
+                                locale
+                                    .tr("Current Workspace", "当前工作区", "目前工作區")
+                                    .to_string()
+                            });
+                        (
+                            snap.available_workspaces.clone(),
+                            snap.all_projects_scope,
+                            snap.workspace_id.clone(),
+                            repo_label,
+                        )
+                    });
+                let filtered_workspaces =
+                    filter_workspace_options(&available_workspaces, &search_query);
+
+                if available_workspaces.is_empty() {
+                    if workspace_id.is_some() {
+                        let b_curr = b_list.clone();
+                        menu_row(
+                            repo_label,
+                            icons::git_branch(),
+                            !all_projects_scope,
+                            false,
+                            theme,
+                            move || {
+                                header_popover.set(HeaderPopover::None);
+                                scope_search.set(String::new());
+                                b_curr.send(ForgeHubCommand::SetAllProjectsScope(false));
+                            },
+                        )
+                        .into_element()
+                    } else {
+                        view()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .child(
+                                text(locale.tr(
+                                    "No registered repositories yet",
+                                    "暂无已添加的项目或仓库",
+                                    "尚無已新增的專案或倉庫",
+                                ))
+                                .text_size(px(12.0))
+                                .text_color(theme.fg_muted),
+                            )
+                            .into_element()
+                    }
+                } else if filtered_workspaces.is_empty() {
+                    view()
+                        .px(px(10.0))
+                        .py(px(10.0))
+                        .child(
                             text(locale.tr(
-                                "No registered repositories yet",
-                                "暂无已添加的项目或仓库",
-                                "尚無已新增的專案或倉庫",
+                                "No matching repositories",
+                                "未找到匹配的项目或仓库",
+                                "找不到相符的專案或倉庫",
                             ))
                             .text_size(px(12.0))
                             .text_color(theme.fg_muted),
-                        ),
-                    );
-                }
-            } else if filtered_workspaces.is_empty() {
-                menu = menu.child(
-                    view().px(px(10.0)).py(px(10.0)).child(
-                        text(locale.tr(
-                            "No matching repositories",
-                            "未找到匹配的项目或仓库",
-                            "找不到相符的專案或倉庫",
-                        ))
-                        .text_size(px(12.0))
-                        .text_color(theme.fg_muted),
-                    ),
-                );
-            } else {
-                let mut list = view().w_full().flex_col().gap(px(2.0));
-                for opt in filtered_workspaces {
-                    let is_selected = !snap.all_projects_scope
-                        && snap.workspace_id.as_ref() == Some(&opt.workspace_id);
-                    let title = opt
-                        .repo_full_name
-                        .clone()
-                        .unwrap_or_else(|| opt.project_name.clone());
-                    let subtitle = match opt.git_branch.as_deref().filter(|b| !b.is_empty()) {
-                        Some(branch) if opt.is_worktree => {
-                            format!("{branch} · worktree · {}", opt.display_path)
+                        )
+                        .into_element()
+                } else {
+                    let mut list = view().w_full().flex_col().gap(px(2.0));
+                    for opt in filtered_workspaces {
+                        let is_selected =
+                            !all_projects_scope && workspace_id.as_ref() == Some(&opt.workspace_id);
+                        let title = opt
+                            .repo_full_name
+                            .clone()
+                            .unwrap_or_else(|| opt.project_name.clone());
+                        let subtitle = match opt.git_branch.as_deref().filter(|b| !b.is_empty()) {
+                            Some(branch) if opt.is_worktree => {
+                                format!("{branch} · worktree · {}", opt.display_path)
+                            }
+                            Some(branch) => format!("{branch} · {}", opt.display_path),
+                            None => opt.display_path.clone(),
+                        };
+                        let ws_id = opt.workspace_id.clone();
+                        let b_sel = b_list.clone();
+                        let hover = theme.surface_hover;
+                        let mut row = button()
+                            .on_press(move || {
+                                header_popover.set(HeaderPopover::None);
+                                scope_search.set(String::new());
+                                b_sel.send(ForgeHubCommand::SelectWorkspace(ws_id.clone()));
+                            })
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(6.5))
+                            .rounded(px(7.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .bg(if is_selected {
+                                theme.surface_subtle
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .transition_all()
+                            .duration(100.0)
+                            .ease_out()
+                            .hover(move |s| s.bg(hover))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .min_w(px(0.0))
+                                    .flex_1()
+                                    .child(
+                                        svg(icons::git_branch())
+                                            .size(px(13.5))
+                                            .flex_shrink_0()
+                                            .text_color(if is_selected {
+                                                theme.fg
+                                            } else {
+                                                theme.fg_muted
+                                            }),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_col()
+                                            .min_w(px(0.0))
+                                            .flex_1()
+                                            .gap(px(1.5))
+                                            .child(
+                                                text(title)
+                                                    .text_size(px(12.5))
+                                                    .font_weight(if is_selected {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(theme.fg)
+                                                    .truncate(),
+                                            )
+                                            .child(
+                                                text(subtitle)
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.fg_muted)
+                                                    .truncate(),
+                                            ),
+                                    ),
+                            );
+                        if is_selected {
+                            row = row.child(
+                                svg(icons::check())
+                                    .size(px(13.5))
+                                    .flex_shrink_0()
+                                    .text_color(theme.fg),
+                            );
                         }
-                        Some(branch) => format!("{branch} · {}", opt.display_path),
-                        None => opt.display_path.clone(),
-                    };
-                    let ws_id = opt.workspace_id.clone();
-                    let b_sel = bridge.clone();
-                    let hover = theme.surface_hover;
-                    let mut row = button()
-                        .on_press(move || {
-                            header_popover.set(HeaderPopover::None);
-                            scope_search.set(String::new());
-                            b_sel.send(ForgeHubCommand::SelectWorkspace(ws_id.clone()));
-                        })
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(6.5))
-                        .rounded(px(7.0))
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .bg(if is_selected {
-                            theme.surface_subtle
-                        } else {
-                            rgba(0x00000000).into()
-                        })
-                        .transition_all()
-                        .duration(100.0)
-                        .ease_out()
-                        .hover(move |s| s.bg(hover))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .min_w(px(0.0))
-                                .flex_1()
-                                .child(
-                                    svg(icons::git_branch())
-                                        .size(px(13.5))
-                                        .flex_shrink_0()
-                                        .text_color(if is_selected {
-                                            theme.fg
-                                        } else {
-                                            theme.fg_muted
-                                        }),
-                                )
-                                .child(
-                                    view()
-                                        .flex_col()
-                                        .min_w(px(0.0))
-                                        .flex_1()
-                                        .gap(px(1.5))
-                                        .child(
-                                            text(title)
-                                                .text_size(px(12.5))
-                                                .font_weight(if is_selected {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(theme.fg)
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            text(subtitle)
-                                                .text_size(px(11.0))
-                                                .text_color(theme.fg_muted)
-                                                .truncate(),
-                                        ),
-                                ),
-                        );
-                    if is_selected {
-                        row = row.child(
-                            svg(icons::check())
-                                .size(px(13.5))
-                                .flex_shrink_0()
-                                .text_color(theme.fg),
-                        );
+                        list = list.child(row);
                     }
-                    list = list.child(row);
+                    scroll()
+                        .w_full()
+                        .max_h(px(268.0))
+                        .child(list)
+                        .into_element()
                 }
-                menu = menu.child(scroll().w_full().max_h(px(268.0)).child(list));
-            }
+            });
+
+            menu = menu.child(workspaces_slot);
 
             menu = menu
                 .child(
@@ -1090,8 +1132,16 @@ pub fn render_header_popover_overlay(
                     },
                 ));
 
-            let has_single_repo = !snap.all_projects_scope && snap.repo.is_some();
-            if has_single_repo && (snap.capabilities.ci_runs || snap.capabilities.releases) {
+            let (has_single_repo, can_ci_runs, can_releases, busy_action) = snapshot
+                .with_untracked(|snap| {
+                    (
+                        !snap.all_projects_scope && snap.repo.is_some(),
+                        snap.capabilities.ci_runs,
+                        snap.capabilities.releases,
+                        snap.busy_action,
+                    )
+                });
+            if has_single_repo && (can_ci_runs || can_releases) {
                 menu = menu.child(
                     view()
                         .w_full()
@@ -1100,13 +1150,13 @@ pub fn render_header_popover_overlay(
                         .bg(theme.border_subtle),
                 );
             }
-            if has_single_repo && snap.capabilities.ci_runs {
+            if has_single_repo && can_ci_runs {
                 let b_wf = bridge.clone();
                 menu = menu.child(menu_row(
                     locale.tr("Run Workflow", "手动触发工作流", "手動觸發工作流"),
                     icons::play_circle(),
                     false,
-                    snap.busy_action,
+                    busy_action,
                     theme,
                     move || {
                         header_popover.set(HeaderPopover::None);
@@ -1114,13 +1164,13 @@ pub fn render_header_popover_overlay(
                     },
                 ));
             }
-            if has_single_repo && snap.capabilities.releases {
+            if has_single_repo && can_releases {
                 let b_rel = bridge.clone();
                 menu = menu.child(menu_row(
                     locale.tr("New Release Draft", "新建发布草稿", "新建發佈草稿"),
                     icons::tag(),
                     false,
-                    snap.busy_action,
+                    busy_action,
                     theme,
                     move || {
                         header_popover.set(HeaderPopover::None);

@@ -2603,13 +2603,41 @@ pub fn render_projects_detail(
 
     // Inline quick draft issue composer bar
     if adding_draft {
-        let draft_title_val = signals.draft_title.get();
-        let draft_body_val = signals.draft_body.get();
         let selected_opt = signals.draft_column_opt.get();
-        let can_create_draft = !snap.busy_action && !draft_title_val.trim().is_empty();
+        let busy_action = snap.busy_action;
         let b_create = bridge.clone();
         let board_id_create = board_id.clone();
         let status_field_create = status_field_id.clone();
+        let add_draft_btn_slot = dynamic(move || {
+            let can_create_draft = !busy_action && !signals.draft_title.get().trim().is_empty();
+            let b_create = b_create.clone();
+            let board_id_create = board_id_create.clone();
+            let status_field_create = status_field_create.clone();
+            primary_btn(
+                locale.tr("Add", "添加", "新增"),
+                Some(icons::plus()),
+                !can_create_draft,
+                theme,
+                move || {
+                    let title = signals.draft_title.get_untracked().trim().to_string();
+                    if !title.is_empty() {
+                        let body = signals.draft_body.get_untracked();
+                        let col_opt = signals.draft_column_opt.get_untracked();
+                        signals.adding_draft.set(false);
+                        signals.draft_title.set(String::new());
+                        signals.draft_body.set(String::new());
+                        b_create.send(ForgeHubCommand::CreateProjectDraftIssue {
+                            board_id: board_id_create.clone(),
+                            title,
+                            body,
+                            status_field_id: status_field_create.clone(),
+                            status_option_id: col_opt,
+                        });
+                    }
+                },
+            )
+            .into_element()
+        });
 
         let mut col_pills = view()
             .flex_row()
@@ -2686,7 +2714,7 @@ pub fn render_projects_detail(
                             .child(
                                 input()
                                     .w_full()
-                                    .value(draft_title_val)
+                                    .value(move || signals.draft_title.get())
                                     .placeholder(locale.tr(
                                         "Draft issue title",
                                         "输入草稿事项标题",
@@ -2714,7 +2742,7 @@ pub fn render_projects_detail(
                             .child(
                                 input()
                                     .w_full()
-                                    .value(draft_body_val)
+                                    .value(move || signals.draft_body.get())
                                     .placeholder(locale.tr(
                                         "Optional note",
                                         "可选备注说明",
@@ -2741,29 +2769,7 @@ pub fn render_projects_detail(
                             signals.draft_body.set(String::new());
                         },
                     ))
-                    .child(primary_btn(
-                        locale.tr("Add", "添加", "新增"),
-                        Some(icons::plus()),
-                        !can_create_draft,
-                        theme,
-                        move || {
-                            let title = signals.draft_title.get_untracked().trim().to_string();
-                            if !title.is_empty() {
-                                let body = signals.draft_body.get_untracked();
-                                let col_opt = signals.draft_column_opt.get_untracked();
-                                signals.adding_draft.set(false);
-                                signals.draft_title.set(String::new());
-                                signals.draft_body.set(String::new());
-                                b_create.send(ForgeHubCommand::CreateProjectDraftIssue {
-                                    board_id: board_id_create.clone(),
-                                    title,
-                                    body,
-                                    status_field_id: status_field_create.clone(),
-                                    status_option_id: col_opt,
-                                });
-                            }
-                        },
-                    )),
+                    .child(add_draft_btn_slot),
             );
 
         if status_field_id.is_some() && board.columns.iter().any(|c| c.option_id.is_some()) {

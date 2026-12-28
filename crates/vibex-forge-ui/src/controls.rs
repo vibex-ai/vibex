@@ -1104,9 +1104,25 @@ pub fn inline_entity_description_editor(
     on_cancel: impl Fn() + 'static,
     on_save: impl Fn(String, String) + 'static,
 ) -> View {
-    let title_val = title_draft.get();
-    let body_val = body_draft.get();
-    let can_save = !busy && !title_val.trim().is_empty();
+    let on_save = Arc::new(on_save);
+    let save_btn_slot = dynamic(move || {
+        let can_save = !busy && !title_draft.get().trim().is_empty();
+        let on_save = on_save.clone();
+        primary_btn(
+            locale.tr("Save", "保存修改", "儲存變更"),
+            Some(icons::check()),
+            !can_save,
+            theme,
+            move || {
+                let next_title = title_draft.get_untracked().trim().to_string();
+                if !next_title.is_empty() {
+                    let next_body = body_draft.get_untracked();
+                    on_save(next_title, next_body);
+                }
+            },
+        )
+        .into_element()
+    });
 
     view()
         .w_full()
@@ -1136,7 +1152,7 @@ pub fn inline_entity_description_editor(
                         .child(
                             input()
                                 .w_full()
-                                .value(title_val)
+                                .value(move || title_draft.get())
                                 .placeholder(locale.tr("Enter title", "输入标题", "輸入標題"))
                                 .placeholder_color(theme.fg_muted)
                                 .caret_color(theme.fg)
@@ -1175,7 +1191,7 @@ pub fn inline_entity_description_editor(
                                 .w_full()
                                 .multiline(true)
                                 .min_h(px(140.0))
-                                .value(body_val)
+                                .value(move || body_draft.get())
                                 .placeholder(locale.tr(
                                     "Write description in Markdown",
                                     "输入正文内容（支持 Markdown）",
@@ -1205,19 +1221,7 @@ pub fn inline_entity_description_editor(
                     theme,
                     on_cancel,
                 ))
-                .child(primary_btn(
-                    locale.tr("Save", "保存修改", "儲存變更"),
-                    Some(icons::check()),
-                    !can_save,
-                    theme,
-                    move || {
-                        let next_title = title_draft.get_untracked().trim().to_string();
-                        if !next_title.is_empty() {
-                            let next_body = body_draft.get_untracked();
-                            on_save(next_title, next_body);
-                        }
-                    },
-                )),
+                .child(save_btn_slot),
         )
 }
 
@@ -1325,9 +1329,26 @@ pub fn inspector_assignees_editor(
     }
 
     if adding_open.get() {
-        let draft_val = input_draft.get();
-        let can_add = !busy && !parse_comma_tokens(&draft_val).is_empty();
         let add_submit = on_add.clone();
+        let add_btn_slot = dynamic(move || {
+            let can_add = !busy && !parse_comma_tokens(&input_draft.get()).is_empty();
+            let add_submit = add_submit.clone();
+            secondary_btn(
+                locale.tr("Add", "添加", "新增"),
+                None,
+                !can_add,
+                theme,
+                move || {
+                    let tokens = parse_comma_tokens(&input_draft.get_untracked());
+                    if !tokens.is_empty() {
+                        input_draft.set(String::new());
+                        adding_open.set(false);
+                        add_submit(tokens);
+                    }
+                },
+            )
+            .into_element()
+        });
 
         let mut add_box = view().w_full().pt(px(2.0)).flex_col().gap(px(6.0)).child(
             view()
@@ -1348,7 +1369,7 @@ pub fn inspector_assignees_editor(
                         .child(
                             input()
                                 .w_full()
-                                .value(draft_val)
+                                .value(move || input_draft.get())
                                 .placeholder(locale.tr(
                                     "GitHub login",
                                     "输入 GitHub 用户名",
@@ -1361,20 +1382,7 @@ pub fn inspector_assignees_editor(
                                 .on_change(move |v: &str| input_draft.set(v.to_string())),
                         ),
                 )
-                .child(secondary_btn(
-                    locale.tr("Add", "添加", "新增"),
-                    None,
-                    !can_add,
-                    theme,
-                    move || {
-                        let tokens = parse_comma_tokens(&input_draft.get_untracked());
-                        if !tokens.is_empty() {
-                            input_draft.set(String::new());
-                            adding_open.set(false);
-                            add_submit(tokens);
-                        }
-                    },
-                )),
+                .child(add_btn_slot),
         );
 
         let quick_picks: Vec<String> = suggested_logins
@@ -1499,9 +1507,26 @@ pub fn inspector_labels_editor(
     }
 
     if adding_open.get() {
-        let draft_val = input_draft.get();
-        let can_add = !busy && !parse_comma_tokens(&draft_val).is_empty();
         let add_submit = on_add.clone();
+        let add_btn_slot = dynamic(move || {
+            let can_add = !busy && !parse_comma_tokens(&input_draft.get()).is_empty();
+            let add_submit = add_submit.clone();
+            secondary_btn(
+                locale.tr("Add", "添加", "新增"),
+                None,
+                !can_add,
+                theme,
+                move || {
+                    let tokens = parse_comma_tokens(&input_draft.get_untracked());
+                    if !tokens.is_empty() {
+                        input_draft.set(String::new());
+                        adding_open.set(false);
+                        add_submit(tokens);
+                    }
+                },
+            )
+            .into_element()
+        });
 
         let mut add_box = view().w_full().pt(px(2.0)).flex_col().gap(px(6.0)).child(
             view()
@@ -1522,7 +1547,7 @@ pub fn inspector_labels_editor(
                         .child(
                             input()
                                 .w_full()
-                                .value(draft_val)
+                                .value(move || input_draft.get())
                                 .placeholder(locale.tr(
                                     "Add labels (comma separated)",
                                     "输入标签（逗号分隔）",
@@ -1535,20 +1560,7 @@ pub fn inspector_labels_editor(
                                 .on_change(move |v: &str| input_draft.set(v.to_string())),
                         ),
                 )
-                .child(secondary_btn(
-                    locale.tr("Add", "添加", "新增"),
-                    None,
-                    !can_add,
-                    theme,
-                    move || {
-                        let tokens = parse_comma_tokens(&input_draft.get_untracked());
-                        if !tokens.is_empty() {
-                            input_draft.set(String::new());
-                            adding_open.set(false);
-                            add_submit(tokens);
-                        }
-                    },
-                )),
+                .child(add_btn_slot),
         );
 
         if !suggested_labels.is_empty() {

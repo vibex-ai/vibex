@@ -314,23 +314,6 @@ pub fn render_color_picker_panel(
 ) -> impl IntoElement {
     sig.sync_from_color(cur_color, theme.dark);
 
-    let cur_h = sig.hue.get();
-    let cur_s = sig.sat.get();
-    let cur_v = sig.val.get();
-    let cur_code = sig.code_text.get();
-    let cur_code_err = sig.code_error.get();
-    let cur_r_text = sig.r_text.get();
-    let cur_g_text = sig.g_text.get();
-    let cur_b_text = sig.b_text.get();
-
-    let (pr, pg, pb) = hsv_to_rgb(cur_h, 1.0, 1.0);
-    let pure_hue_hsla = rgb_hsla(pr, pg, pb);
-    let (cr, cg, cb) = hsv_to_rgb(cur_h, cur_s, cur_v);
-    let current_hsla = rgb_hsla(cr, cg, cb);
-
-    let (sv_w, sv_h) = sig.sv_size.with(|sz| *sz);
-    let hue_w = sig.hue_width.with(|w| *w);
-
     let on_pick: Arc<dyn Fn(BotAvatarColor) + 'static> = Arc::new(on_pick);
 
     // 1. 2D Saturation × Brightness area
@@ -345,16 +328,16 @@ pub fn render_color_picker_panel(
         cb_pick(picked);
     };
 
-    let sv_thumb_x = (cur_s * sv_w - 7.0).clamp(-3.0, (sv_w - 11.0).max(-3.0));
-    let sv_thumb_y = ((1.0 - cur_v) * sv_h - 7.0).clamp(-3.0, (sv_h - 11.0).max(-3.0));
-
     let sv_area = view()
         .relative()
         .w_full()
         .h(px(144.0))
         .rounded(px(10.0))
         .overflow_hidden()
-        .bg(pure_hue_hsla)
+        .bg(move || {
+            let (pr, pg, pb) = hsv_to_rgb(sig.hue.get(), 1.0, 1.0);
+            rgb_hsla(pr, pg, pb)
+        })
         .cursor_pointer()
         .on_layout(move |bounds: &Bounds<Points>| {
             let w = bounds.size.width.0.max(40.0);
@@ -403,15 +386,31 @@ pub fn render_color_picker_panel(
         .child(
             view()
                 .absolute()
-                .left(px(sv_thumb_x))
-                .top(px(sv_thumb_y))
-                .size(px(14.0))
-                .rounded_full()
-                .bg(current_hsla)
-                .border_2()
-                .border_color(rgb(0xFFFFFF))
-                .shadow_sm()
-                .pointer_events(PointerEvents::None),
+                .inset_0()
+                .pointer_events(PointerEvents::None)
+                .child(dynamic(move || {
+                    let cur_h = sig.hue.get();
+                    let cur_s = sig.sat.get();
+                    let cur_v = sig.val.get();
+                    let (cr, cg, cb) = hsv_to_rgb(cur_h, cur_s, cur_v);
+                    let current_hsla = rgb_hsla(cr, cg, cb);
+                    let (sv_w, sv_h) = sig.sv_size.with(|sz| *sz);
+                    let sv_thumb_x = (cur_s * sv_w - 7.0).clamp(-3.0, (sv_w - 11.0).max(-3.0));
+                    let sv_thumb_y =
+                        ((1.0 - cur_v) * sv_h - 7.0).clamp(-3.0, (sv_h - 11.0).max(-3.0));
+                    view()
+                        .absolute()
+                        .left(px(sv_thumb_x))
+                        .top(px(sv_thumb_y))
+                        .size(px(14.0))
+                        .rounded_full()
+                        .bg(current_hsla)
+                        .border_2()
+                        .border_color(rgb(0xFFFFFF))
+                        .shadow_sm()
+                        .pointer_events(PointerEvents::None)
+                        .into_element()
+                })),
         );
 
     // 2. Full-spectrum Hue rainbow slider
@@ -433,8 +432,6 @@ pub fn render_color_picker_panel(
         let picked = sig.apply_hsv(h, eff_s, eff_v);
         cb_pick(picked);
     };
-
-    let hue_thumb_x = ((cur_h / 360.0) * hue_w - 8.0).clamp(0.0, (hue_w - 16.0).max(0.0));
 
     let hue_bar = view()
         .relative()
@@ -515,15 +512,28 @@ pub fn render_color_picker_panel(
         .child(
             view()
                 .absolute()
-                .left(px(hue_thumb_x))
-                .top(px(0.0))
-                .size(px(16.0))
-                .rounded_full()
-                .bg(pure_hue_hsla)
-                .border_2()
-                .border_color(rgb(0xFFFFFF))
-                .shadow_sm()
-                .pointer_events(PointerEvents::None),
+                .inset_0()
+                .pointer_events(PointerEvents::None)
+                .child(dynamic(move || {
+                    let cur_h = sig.hue.get();
+                    let (pr, pg, pb) = hsv_to_rgb(cur_h, 1.0, 1.0);
+                    let pure_hue_hsla = rgb_hsla(pr, pg, pb);
+                    let hue_w = sig.hue_width.with(|w| *w);
+                    let hue_thumb_x =
+                        ((cur_h / 360.0) * hue_w - 8.0).clamp(0.0, (hue_w - 16.0).max(0.0));
+                    view()
+                        .absolute()
+                        .left(px(hue_thumb_x))
+                        .top(px(0.0))
+                        .size(px(16.0))
+                        .rounded_full()
+                        .bg(pure_hue_hsla)
+                        .border_2()
+                        .border_color(rgb(0xFFFFFF))
+                        .shadow_sm()
+                        .pointer_events(PointerEvents::None)
+                        .into_element()
+                })),
         );
 
     // 3. Unified Hex / RGB code row + preview swatch + close button
@@ -538,7 +548,10 @@ pub fn render_color_picker_panel(
                 .size(px(28.0))
                 .flex_shrink_0()
                 .rounded(px(8.0))
-                .bg(current_hsla),
+                .bg(move || {
+                    let (cr, cg, cb) = hsv_to_rgb(sig.hue.get(), sig.sat.get(), sig.val.get());
+                    rgb_hsla(cr, cg, cb)
+                }),
         )
         .child(
             view()
@@ -549,16 +562,18 @@ pub fn render_color_picker_panel(
                 .rounded(px(8.0))
                 .bg(theme.input_bg)
                 .border_1()
-                .border_color(if cur_code_err {
-                    theme.danger
-                } else {
-                    theme.border
+                .border_color(move || {
+                    if sig.code_error.get() {
+                        theme.danger
+                    } else {
+                        theme.border
+                    }
                 })
                 .justify_center()
                 .child(
                     input()
                         .w_full()
-                        .value(cur_code)
+                        .value(move || sig.code_text.get())
                         .placeholder(locale.tr(
                             "#FF6B9D or rgb(255, 107, 157)",
                             "#FF6B9D 或 rgb(255, 107, 157)",
@@ -592,7 +607,7 @@ pub fn render_color_picker_panel(
         ));
 
     // 4. Individual R / G / B numeric channel inputs
-    let rgb_field = |label: &'static str, value: String, channel: usize| {
+    let rgb_field = |label: &'static str, value_sig: Signal<String>, channel: usize| {
         let on_pick_ch = Arc::clone(&on_pick);
         view()
             .flex_1()
@@ -616,7 +631,7 @@ pub fn render_color_picker_panel(
                 input()
                     .flex_1()
                     .min_w(px(0.0))
-                    .value(value)
+                    .value(move || value_sig.get())
                     .caret_color(theme.fg)
                     .font_family(move || {
                         nsh_base::theme()
@@ -639,9 +654,9 @@ pub fn render_color_picker_panel(
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .child(rgb_field("R", cur_r_text, 0))
-        .child(rgb_field("G", cur_g_text, 1))
-        .child(rgb_field("B", cur_b_text, 2));
+        .child(rgb_field("R", sig.r_text, 0))
+        .child(rgb_field("G", sig.g_text, 1))
+        .child(rgb_field("B", sig.b_text, 2));
 
     view()
         .w_full()

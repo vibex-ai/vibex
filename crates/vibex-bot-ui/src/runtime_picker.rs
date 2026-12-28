@@ -844,18 +844,48 @@ fn render_feature_control(
         }
         SessionRuntimeFeatureKind::String => {
             let fid_read = feature.id.clone();
-            let draft_val = sig
-                .string_drafts
-                .get()
-                .get(&fid_read)
-                .cloned()
-                .unwrap_or_else(|| current_raw.clone());
             let fid_change = feature.id.clone();
             let fid_apply = feature.id.clone();
             let sel_apply = active_selection.clone();
             let on_sel_apply = on_select.clone();
-            let draft_apply = draft_val.clone();
-            let can_apply = !draft_val.trim().is_empty() && draft_val.trim() != current_raw;
+            let current_for_val = current_raw.clone();
+            let current_for_btn = current_raw.clone();
+            let fid_btn = feature.id.clone();
+
+            let apply_btn_slot = dynamic(move || {
+                let draft_val = sig
+                    .string_drafts
+                    .get()
+                    .get(&fid_btn)
+                    .cloned()
+                    .unwrap_or_else(|| current_for_btn.clone());
+                let can_apply = !draft_val.trim().is_empty() && draft_val.trim() != current_for_btn;
+                let fid_apply = fid_apply.clone();
+                let sel_apply = sel_apply.clone();
+                let on_sel_apply = on_sel_apply.clone();
+                pill_button(
+                    locale.tr("Apply", "应用", "套用"),
+                    None,
+                    if can_apply {
+                        soft_tint
+                    } else {
+                        theme.surface_subtle
+                    },
+                    theme.surface_hover,
+                    if can_apply { accent } else { theme.fg_muted },
+                    None,
+                    move || {
+                        let trimmed = draft_val.trim();
+                        if !trimmed.is_empty() {
+                            let mut next = sel_apply.clone();
+                            next.config_values
+                                .insert(fid_apply.clone(), trimmed.to_string());
+                            on_sel_apply(next);
+                        }
+                    },
+                )
+                .into_element()
+            });
 
             view().w_full().gap(px(5.0)).child(header).child(
                 view()
@@ -876,40 +906,26 @@ fn render_feature_control(
                             .child(
                                 input()
                                     .w_full()
-                                    .value(draft_val)
+                                    .value(move || {
+                                        sig.string_drafts
+                                            .get()
+                                            .get(&fid_read)
+                                            .cloned()
+                                            .unwrap_or_else(|| current_for_val.clone())
+                                    })
                                     .placeholder(feature.label.clone())
                                     .placeholder_color(theme.fg_muted)
                                     .caret_color(accent)
                                     .text_size(px(12.0))
                                     .text_color(theme.fg)
                                     .on_change(move |v: &str| {
-                                        let mut map = sig.string_drafts.get();
+                                        let mut map = sig.string_drafts.get_untracked();
                                         map.insert(fid_change.clone(), v.to_string());
                                         sig.string_drafts.set(map);
                                     }),
                             ),
                     )
-                    .child(pill_button(
-                        locale.tr("Apply", "应用", "套用"),
-                        None,
-                        if can_apply {
-                            soft_tint
-                        } else {
-                            theme.surface_subtle
-                        },
-                        theme.surface_hover,
-                        if can_apply { accent } else { theme.fg_muted },
-                        None,
-                        move || {
-                            let trimmed = draft_apply.trim();
-                            if !trimmed.is_empty() {
-                                let mut next = sel_apply.clone();
-                                next.config_values
-                                    .insert(fid_apply.clone(), trimmed.to_string());
-                                on_sel_apply(next);
-                            }
-                        },
-                    )),
+                    .child(apply_btn_slot),
             )
         }
     }

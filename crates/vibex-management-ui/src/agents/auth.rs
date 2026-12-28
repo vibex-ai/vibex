@@ -917,7 +917,7 @@ fn render_browser_handoff_tile(
                     .gap(px(8.0))
                     .child(
                         view().flex_1().min_w(px(0.0)).child(text_field(
-                            cb_sig.get(),
+                            cb_sig,
                             "http://localhost:.../callback?code=...",
                             true,
                             false,

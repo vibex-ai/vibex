@@ -10,8 +10,7 @@ use vibex_core::{ForgeKind, ForgeReadiness, MergeMethod};
 
 use crate::{
     bridge::{
-        CreateComposerMode, ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot,
-        PendingForkPreviewConfirmation, PendingMergeConfirmation,
+        CreateComposerMode, ForgeHubBridge, ForgeHubCommand, ForgeHubLocale, ForgeHubSnapshot,
     },
     controls::{danger_btn, icon_btn, primary_btn, secondary_btn, toggle_switch},
     icons,
@@ -263,19 +262,26 @@ pub fn render_readiness_setup(
 }
 
 /// Modal dialog for creating a new PR or Issue (replaces full-pane inline takeover).
+///
+/// The outer modal shell and text inputs stay mounted for the entire open
+/// session while dynamic hints and footer busy states update in fine-grained
+/// inner slots so keystrokes and background snapshot refreshes never replay the
+/// entrance animation or drop input focus.
+#[allow(clippy::too_many_arguments)]
 pub fn render_create_modal(
-    snap: &ForgeHubSnapshot,
+    create_mode: CreateComposerMode,
+    snapshot: Signal<ForgeHubSnapshot>,
+    locale: ForgeHubLocale,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
     title_draft: Signal<String>,
     body_draft: Signal<String>,
 ) -> AnyElement {
-    if snap.create_mode == CreateComposerMode::None {
-        return view().into_element();
+    if create_mode == CreateComposerMode::None {
+        return view().size(px(0.0)).into_element();
     }
 
-    let locale = snap.locale;
-    let is_pr = snap.create_mode == CreateComposerMode::CreatePr;
+    let is_pr = create_mode == CreateComposerMode::CreatePr;
     let heading = if is_pr {
         locale.tr("New Pull Request", "创建 Pull Request", "建立 Pull Request")
     } else {
@@ -284,30 +290,206 @@ pub fn render_create_modal(
 
     let b_close_bg = bridge.clone();
     let b_close_btn = bridge.clone();
-    let b_cancel = bridge.clone();
-    let b_submit = bridge.clone();
-    let b_draft = bridge.clone();
+    let b_footer = bridge;
 
-    let convention_hint: Option<String> =
-        if is_pr && !snap.conventions.suggested_reviewers.is_empty() {
-            Some(locale.tr_fmt(
-                "Suggested reviewers from CODEOWNERS: {list}",
-                "CODEOWNERS 建议审阅人：{list}",
-                "CODEOWNERS 建議審閱人：{list}",
-                &[("list", snap.conventions.suggested_reviewers.join(", "))],
-            ))
-        } else if !is_pr && !snap.conventions.issue_templates.is_empty() {
-            Some(locale.tr_fmt(
-                "Issue templates detected: {list}",
-                "检测到 Issue 模板：{list}",
-                "偵測到 Issue 範本：{list}",
-                &[("list", snap.conventions.issue_templates.join(", "))],
-            ))
+    let convention_hint_slot = dynamic(move || {
+        let hint: Option<String> = snapshot.with(|snap| {
+            if is_pr && !snap.conventions.suggested_reviewers.is_empty() {
+                Some(locale.tr_fmt(
+                    "Suggested reviewers from CODEOWNERS: {list}",
+                    "CODEOWNERS 建议审阅人：{list}",
+                    "CODEOWNERS 建議審閱人：{list}",
+                    &[("list", snap.conventions.suggested_reviewers.join(", "))],
+                ))
+            } else if !is_pr && !snap.conventions.issue_templates.is_empty() {
+                Some(locale.tr_fmt(
+                    "Issue templates detected: {list}",
+                    "检测到 Issue 模板：{list}",
+                    "偵測到 Issue 範本：{list}",
+                    &[("list", snap.conventions.issue_templates.join(", "))],
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some(hint) = hint {
+            text(hint)
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted)
+                .into_element()
         } else {
-            None
-        };
+            view().size(px(0.0)).into_element()
+        }
+    });
 
-    let mut modal = view()
+    let form_body = view()
+        .w_full()
+        .p(px(20.0))
+        .flex_col()
+        .gap(px(14.0))
+        .child(
+            view()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    text(locale.tr("Title", "标题", "標題"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_secondary),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(theme.input_bg)
+                        .border(px(1.0))
+                        .border_color(theme.border)
+                        .child(
+                            input()
+                                .w_full()
+                                .value(move || title_draft.get())
+                                .placeholder(locale.tr(
+                                    "Concise summary of the change",
+                                    "简明扼要地概括本次变更",
+                                    "簡明扼要地概括本次變更",
+                                ))
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.fg)
+                                .text_size(px(13.5))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| title_draft.set(v.to_string())),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    text(locale.tr("Description", "描述", "描述"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_secondary),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(9.0))
+                        .bg(theme.input_bg)
+                        .border(px(1.0))
+                        .border_color(theme.border)
+                        .child(
+                            input()
+                                .w_full()
+                                .multiline(true)
+                                .min_h(px(150.0))
+                                .value(move || body_draft.get())
+                                .placeholder(locale.tr(
+                                    "Context, motivation, and testing notes (Markdown supported)",
+                                    "补充背景、动机与验证方式（支持 Markdown）",
+                                    "補充背景、動機與驗證方式（支援 Markdown）",
+                                ))
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.fg)
+                                .text_size(px(13.0))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| body_draft.set(v.to_string())),
+                        ),
+                ),
+        )
+        .child(convention_hint_slot);
+
+    let footer_state_memo =
+        computed(move || snapshot.with(|s| (s.busy_action, s.ai_draft_running)));
+    let footer_slot = dynamic(move || {
+        let (busy_action, ai_draft_running) = footer_state_memo.get();
+        let b_cancel = b_footer.clone();
+        let b_draft = b_footer.clone();
+        let b_submit = b_footer.clone();
+
+        let mut footer_right = view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(secondary_btn(
+                locale.tr("Cancel", "取消", "取消"),
+                None,
+                busy_action,
+                theme,
+                move || b_cancel.send(ForgeHubCommand::CloseCreateModal),
+            ));
+
+        if is_pr {
+            footer_right = footer_right.child(secondary_btn(
+                locale.tr("Create Draft", "创建为草稿", "建立為草稿"),
+                None,
+                busy_action,
+                theme,
+                move || {
+                    b_draft.send(ForgeHubCommand::SubmitCreate {
+                        title: title_draft.get_untracked(),
+                        body: body_draft.get_untracked(),
+                        draft: true,
+                    });
+                },
+            ));
+        }
+
+        footer_right = footer_right.child(primary_btn(
+            if is_pr {
+                locale.tr("Create PR", "创建 PR", "建立 PR")
+            } else {
+                locale.tr("Create Issue", "创建 Issue", "建立 Issue")
+            },
+            None,
+            busy_action,
+            theme,
+            move || {
+                b_submit.send(ForgeHubCommand::SubmitCreate {
+                    title: title_draft.get_untracked(),
+                    body: body_draft.get_untracked(),
+                    draft: false,
+                });
+            },
+        ));
+
+        let mut footer_row = view()
+            .w_full()
+            .px(px(20.0))
+            .py(px(14.0))
+            .border_t(px(1.0))
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0));
+
+        if is_pr {
+            let b_ai_draft = b_footer.clone();
+            let ai_label = if ai_draft_running {
+                locale.tr("Drafting", "起草中", "起草中")
+            } else {
+                locale.tr("AI Draft", "AI 起草", "AI 起草")
+            };
+            footer_row = footer_row.child(secondary_btn(
+                ai_label,
+                Some(icons::sparkles()),
+                busy_action || ai_draft_running,
+                theme,
+                move || b_ai_draft.send(ForgeHubCommand::DraftPrWithAi),
+            ));
+        } else {
+            footer_row = footer_row.child(view());
+        }
+
+        footer_row.child(footer_right).into_element()
+    });
+
+    let modal = view()
         .w(px(560.0))
         .max_w(px(620.0))
         .rounded(px(16.0))
@@ -360,170 +542,9 @@ pub fn render_create_modal(
                     theme,
                     move || b_close_btn.send(ForgeHubCommand::CloseCreateModal),
                 )),
-        );
-
-    let mut form_body = view()
-        .w_full()
-        .p(px(20.0))
-        .flex_col()
-        .gap(px(14.0))
-        .child(
-            view()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    text(locale.tr("Title", "标题", "標題"))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg_secondary),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(9.0))
-                        .bg(theme.input_bg)
-                        .border(px(1.0))
-                        .border_color(theme.border)
-                        .child(
-                            input()
-                                .w_full()
-                                .value(title_draft.get())
-                                .placeholder(locale.tr(
-                                    "Concise summary of the change",
-                                    "简明扼要地概括本次变更",
-                                    "簡明扼要地概括本次變更",
-                                ))
-                                .placeholder_color(theme.fg_muted)
-                                .caret_color(theme.fg)
-                                .text_size(px(13.5))
-                                .text_color(theme.fg)
-                                .on_change(move |v: &str| title_draft.set(v.to_string())),
-                        ),
-                ),
         )
-        .child(
-            view()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    text(locale.tr("Description", "描述", "描述"))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg_secondary),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .rounded(px(9.0))
-                        .bg(theme.input_bg)
-                        .border(px(1.0))
-                        .border_color(theme.border)
-                        .child(
-                            input()
-                                .w_full()
-                                .multiline(true)
-                                .min_h(px(150.0))
-                                .value(body_draft.get())
-                                .placeholder(locale.tr(
-                                    "Context, motivation, and testing notes (Markdown supported)",
-                                    "补充背景、动机与验证方式（支持 Markdown）",
-                                    "補充背景、動機與驗證方式（支援 Markdown）",
-                                ))
-                                .placeholder_color(theme.fg_muted)
-                                .caret_color(theme.fg)
-                                .text_size(px(13.0))
-                                .text_color(theme.fg)
-                                .on_change(move |v: &str| body_draft.set(v.to_string())),
-                        ),
-                ),
-        );
-
-    if let Some(hint) = convention_hint {
-        form_body = form_body.child(text(hint).text_size(px(11.5)).text_color(theme.fg_muted));
-    }
-
-    let mut footer_right = view()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .child(secondary_btn(
-            locale.tr("Cancel", "取消", "取消"),
-            None,
-            snap.busy_action,
-            theme,
-            move || b_cancel.send(ForgeHubCommand::CloseCreateModal),
-        ));
-
-    if is_pr {
-        footer_right = footer_right.child(secondary_btn(
-            locale.tr("Create Draft", "创建为草稿", "建立為草稿"),
-            None,
-            snap.busy_action,
-            theme,
-            move || {
-                b_draft.send(ForgeHubCommand::SubmitCreate {
-                    title: title_draft.get_untracked(),
-                    body: body_draft.get_untracked(),
-                    draft: true,
-                });
-            },
-        ));
-    }
-
-    footer_right = footer_right.child(primary_btn(
-        if is_pr {
-            locale.tr("Create PR", "创建 PR", "建立 PR")
-        } else {
-            locale.tr("Create Issue", "创建 Issue", "建立 Issue")
-        },
-        None,
-        snap.busy_action,
-        theme,
-        move || {
-            b_submit.send(ForgeHubCommand::SubmitCreate {
-                title: title_draft.get_untracked(),
-                body: body_draft.get_untracked(),
-                draft: false,
-            });
-        },
-    ));
-
-    let mut footer_row = view()
-        .w_full()
-        .px(px(20.0))
-        .py(px(14.0))
-        .border_t(px(1.0))
-        .border_color(theme.border_subtle)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0));
-
-    if is_pr {
-        let b_ai_draft = bridge.clone();
-        let ai_label = if snap.ai_draft_running {
-            locale.tr("Drafting", "起草中", "起草中")
-        } else {
-            locale.tr("AI Draft", "AI 起草", "AI 起草")
-        };
-        footer_row = footer_row.child(secondary_btn(
-            ai_label,
-            Some(icons::sparkles()),
-            snap.busy_action || snap.ai_draft_running,
-            theme,
-            move || b_ai_draft.send(ForgeHubCommand::DraftPrWithAi),
-        ));
-    } else {
-        footer_row = footer_row.child(view());
-    }
-
-    footer_row = footer_row.child(footer_right);
-
-    modal = modal.child(form_body).child(footer_row);
+        .child(form_body)
+        .child(footer_slot);
 
     modal_scrim(theme, modal, move || {
         b_close_bg.send(ForgeHubCommand::CloseCreateModal)
@@ -533,73 +554,153 @@ pub fn render_create_modal(
 
 /// Modal dialog for confirming PR merge with pinned `head_sha`, merge method, and delete-branch toggle.
 pub fn render_merge_modal(
-    confirm: &PendingMergeConfirmation,
-    snap: &ForgeHubSnapshot,
+    snapshot: Signal<ForgeHubSnapshot>,
+    locale: ForgeHubLocale,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
-) -> impl IntoElement {
-    let locale = snap.locale;
-    let short_sha: String = confirm.head_sha.chars().take(8).collect();
+) -> AnyElement {
+    let Some(initial) = snapshot.with_untracked(|s| s.pending_merge.clone()) else {
+        return view().size(px(0.0)).into_element();
+    };
+    let short_sha: String = initial.head_sha.chars().take(8).collect();
     let b_bg = bridge.clone();
     let b_close = bridge.clone();
-    let b_cancel = bridge.clone();
-    let b_confirm = bridge.clone();
-    let b_del = bridge.clone();
-    let del_branch = confirm.delete_branch;
+    let b_controls = bridge.clone();
+    let b_footer = bridge;
 
-    let methods = [
-        (
-            MergeMethod::Squash,
-            locale.tr("Squash", "压缩合并", "壓縮合併"),
-        ),
-        (
-            MergeMethod::Merge,
-            locale.tr("Merge Commit", "合并提交", "合併提交"),
-        ),
-        (
-            MergeMethod::Rebase,
-            locale.tr("Rebase", "变基合并", "變基合併"),
-        ),
-    ];
+    let merge_controls_slot = dynamic(move || {
+        let Some((current_method, del_branch)) = snapshot.with(|s| {
+            s.pending_merge
+                .as_ref()
+                .map(|m| (m.method, m.delete_branch))
+        }) else {
+            return view().size(px(0.0)).into_element();
+        };
 
-    let mut method_row = view()
-        .w_full()
-        .p(px(3.0))
-        .rounded(px(9.0))
-        .bg(theme.pill_track)
-        .flex_row()
-        .gap(px(3.0));
+        let methods = [
+            (
+                MergeMethod::Squash,
+                locale.tr("Squash", "压缩合并", "壓縮合併"),
+            ),
+            (
+                MergeMethod::Merge,
+                locale.tr("Merge Commit", "合并提交", "合併提交"),
+            ),
+            (
+                MergeMethod::Rebase,
+                locale.tr("Rebase", "变基合并", "變基合併"),
+            ),
+        ];
 
-    for (method, label) in methods {
-        let active = confirm.method == method;
-        let b_m = bridge.clone();
-        let mut btn = button()
-            .on_press(move || b_m.send(ForgeHubCommand::SetMergeMethod(method)))
-            .flex_1()
-            .h(px(28.0))
-            .rounded(px(7.0))
-            .items_center()
-            .justify_center()
-            .bg(if active {
-                theme.surface_card
-            } else {
-                rgba(0x00000000).into()
-            })
-            .child(
-                text(label)
-                    .text_size(px(12.0))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if active { theme.fg } else { theme.fg_muted }),
-            );
-        if active {
-            btn = btn.shadow_xs();
+        let mut method_row = view()
+            .w_full()
+            .p(px(3.0))
+            .rounded(px(9.0))
+            .bg(theme.pill_track)
+            .flex_row()
+            .gap(px(3.0));
+
+        for (method, label) in methods {
+            let active = current_method == method;
+            let b_m = b_controls.clone();
+            let mut btn = button()
+                .on_press(move || b_m.send(ForgeHubCommand::SetMergeMethod(method)))
+                .flex_1()
+                .h(px(28.0))
+                .rounded(px(7.0))
+                .items_center()
+                .justify_center()
+                .bg(if active {
+                    theme.surface_card
+                } else {
+                    rgba(0x00000000).into()
+                })
+                .child(
+                    text(label)
+                        .text_size(px(12.0))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if active { theme.fg } else { theme.fg_muted }),
+                );
+            if active {
+                btn = btn.shadow_xs();
+            }
+            method_row = method_row.child(btn);
         }
-        method_row = method_row.child(btn);
-    }
+
+        let b_del = b_controls.clone();
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        text(locale.tr("Merge Strategy", "合并策略", "合併策略"))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_secondary),
+                    )
+                    .child(method_row),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(locale.tr(
+                            "Delete source branch after merge",
+                            "合并后删除源分支",
+                            "合併後刪除來源分支",
+                        ))
+                        .text_size(px(12.5))
+                        .text_color(theme.fg_secondary),
+                    )
+                    .child(toggle_switch(del_branch, theme, move || {
+                        b_del.send(ForgeHubCommand::SetMergeDeleteBranch(!del_branch));
+                    })),
+            )
+            .into_element()
+    });
+
+    let busy_memo = computed(move || snapshot.with(|s| s.busy_action));
+    let footer_slot = dynamic(move || {
+        let busy_action = busy_memo.get();
+        let b_cancel = b_footer.clone();
+        let b_confirm = b_footer.clone();
+        view()
+            .w_full()
+            .px(px(20.0))
+            .py(px(14.0))
+            .border_t(px(1.0))
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(secondary_btn(
+                locale.tr("Cancel", "取消", "取消"),
+                None,
+                busy_action,
+                theme,
+                move || b_cancel.send(ForgeHubCommand::CancelMergeModal),
+            ))
+            .child(primary_btn(
+                locale.tr("Confirm Merge", "确认合并", "確認合併"),
+                Some(icons::git_merge()),
+                busy_action,
+                theme,
+                move || b_confirm.send(ForgeHubCommand::ConfirmMergePr),
+            ))
+            .into_element()
+    });
 
     let modal = view()
         .w(px(460.0))
@@ -636,7 +737,7 @@ pub fn render_merge_modal(
                                 "Merge Pull Request #{num}",
                                 "合并 Pull Request #{num}",
                                 "合併 Pull Request #{num}",
-                                &[("num", confirm.pr_number.to_string())],
+                                &[("num", initial.pr_number.to_string())],
                             ))
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -668,7 +769,7 @@ pub fn render_merge_modal(
                         .flex_col()
                         .gap(px(4.0))
                         .child(
-                            text(confirm.title.clone())
+                            text(initial.title)
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.fg),
@@ -684,81 +785,63 @@ pub fn render_merge_modal(
                             .text_color(theme.fg_muted),
                         ),
                 )
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            text(locale.tr("Merge Strategy", "合并策略", "合併策略"))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.fg_secondary),
-                        )
-                        .child(method_row),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            text(locale.tr(
-                                "Delete source branch after merge",
-                                "合并后删除源分支",
-                                "合併後刪除來源分支",
-                            ))
-                            .text_size(px(12.5))
-                            .text_color(theme.fg_secondary),
-                        )
-                        .child(toggle_switch(del_branch, theme, move || {
-                            b_del.send(ForgeHubCommand::SetMergeDeleteBranch(!del_branch));
-                        })),
-                ),
+                .child(merge_controls_slot),
         )
-        .child(
-            view()
-                .w_full()
-                .px(px(20.0))
-                .py(px(14.0))
-                .border_t(px(1.0))
-                .border_color(theme.border_subtle)
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(secondary_btn(
-                    locale.tr("Cancel", "取消", "取消"),
-                    None,
-                    snap.busy_action,
-                    theme,
-                    move || b_cancel.send(ForgeHubCommand::CancelMergeModal),
-                ))
-                .child(primary_btn(
-                    locale.tr("Confirm Merge", "确认合并", "確認合併"),
-                    Some(icons::git_merge()),
-                    snap.busy_action,
-                    theme,
-                    move || b_confirm.send(ForgeHubCommand::ConfirmMergePr),
-                )),
-        );
+        .child(footer_slot);
 
     modal_scrim(theme, modal, move || {
         b_bg.send(ForgeHubCommand::CancelMergeModal)
     })
+    .into_element()
 }
 
 /// Security confirmation modal before checking out and running an untrusted external fork PR.
 pub fn render_fork_preview_modal(
-    guard: &PendingForkPreviewConfirmation,
-    snap: &ForgeHubSnapshot,
+    snapshot: Signal<ForgeHubSnapshot>,
+    locale: ForgeHubLocale,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
-) -> impl IntoElement {
-    let locale = snap.locale;
+) -> AnyElement {
+    let Some(guard) = snapshot.with_untracked(|s| s.pending_fork_preview.clone()) else {
+        return view().size(px(0.0)).into_element();
+    };
     let b_bg = bridge.clone();
-    let b_cancel = bridge.clone();
-    let b_confirm = bridge.clone();
+    let b_footer = bridge;
+
+    let busy_memo = computed(move || snapshot.with(|s| s.busy_action));
+    let footer_slot = dynamic(move || {
+        let busy_action = busy_memo.get();
+        let b_cancel = b_footer.clone();
+        let b_confirm = b_footer.clone();
+        view()
+            .w_full()
+            .px(px(20.0))
+            .py(px(14.0))
+            .border_t(px(1.0))
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(secondary_btn(
+                locale.tr("Cancel", "取消", "取消"),
+                None,
+                busy_action,
+                theme,
+                move || b_cancel.send(ForgeHubCommand::CancelForkPreviewModal),
+            ))
+            .child(danger_btn(
+                locale.tr("Confirm Preview", "确认并创建预览", "確認並建立預覽"),
+                busy_action,
+                theme,
+                move || {
+                    b_confirm.send(ForgeHubCommand::StartPrPreview {
+                        confirmed_external_fork: true,
+                    });
+                },
+            ))
+            .into_element()
+    });
 
     let modal = view()
         .w(px(440.0))
@@ -829,39 +912,12 @@ pub fn render_fork_preview_modal(
                     .text_color(theme.fg_secondary),
                 ),
         )
-        .child(
-            view()
-                .w_full()
-                .px(px(20.0))
-                .py(px(14.0))
-                .border_t(px(1.0))
-                .border_color(theme.border_subtle)
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(secondary_btn(
-                    locale.tr("Cancel", "取消", "取消"),
-                    None,
-                    snap.busy_action,
-                    theme,
-                    move || b_cancel.send(ForgeHubCommand::CancelForkPreviewModal),
-                ))
-                .child(danger_btn(
-                    locale.tr("Confirm Preview", "确认并创建预览", "確認並建立預覽"),
-                    snap.busy_action,
-                    theme,
-                    move || {
-                        b_confirm.send(ForgeHubCommand::StartPrPreview {
-                            confirmed_external_fork: true,
-                        });
-                    },
-                )),
-        );
+        .child(footer_slot);
 
     modal_scrim(theme, modal, move || {
         b_bg.send(ForgeHubCommand::CancelForkPreviewModal)
     })
+    .into_element()
 }
 
 /// Parse `key=value` lines for manual `workflow_dispatch` inputs.
@@ -884,29 +940,28 @@ pub fn parse_workflow_dispatch_inputs(raw: &str) -> std::collections::BTreeMap<S
 }
 
 /// Modal dialog for manually triggering a GitHub Actions `workflow_dispatch` run.
+#[allow(clippy::too_many_arguments)]
 pub fn render_dispatch_workflow_modal(
-    snap: &ForgeHubSnapshot,
+    snapshot: Signal<ForgeHubSnapshot>,
+    locale: ForgeHubLocale,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
     selected_workflow_id: Signal<String>,
     git_ref_draft: Signal<String>,
     inputs_draft: Signal<String>,
-) -> impl IntoElement {
-    let locale = snap.locale;
+) -> AnyElement {
     let b_bg = bridge.clone();
     let b_close = bridge.clone();
-    let b_cancel = bridge.clone();
-    let b_run = bridge.clone();
+    let b_footer = bridge;
 
-    let current_wf_id = {
-        let cur = selected_workflow_id.get();
+    let resolve_workflow_id = move |snap: &ForgeHubSnapshot, cur: &str| -> String {
         if !cur.trim().is_empty()
             && snap
                 .ci_workflows
                 .iter()
                 .any(|w| w.id.to_string() == cur || w.path == cur)
         {
-            cur
+            cur.to_string()
         } else {
             snap.ci_workflows
                 .first()
@@ -914,133 +969,204 @@ pub fn render_dispatch_workflow_modal(
                 .unwrap_or_default()
         }
     };
-    let current_ref = git_ref_draft.get();
-    let current_inputs = inputs_draft.get();
-    let parsed_input_count = parse_workflow_dispatch_inputs(&current_inputs).len();
-    let can_submit =
-        !snap.busy_action && !current_wf_id.trim().is_empty() && !current_ref.trim().is_empty();
 
-    let mut wf_list = view().w_full().flex_col().gap(px(6.0));
-    if snap.ci_workflows.is_empty() {
-        wf_list = wf_list.child(
-            view()
-                .w_full()
-                .px(px(12.0))
-                .py(px(14.0))
-                .rounded(px(9.0))
-                .bg(theme.surface_subtle)
-                .border(px(1.0))
-                .border_color(theme.border_subtle)
-                .child(
-                    text(if snap.loading || snap.refreshing {
-                        locale.tr(
-                            "Loading repository workflows",
-                            "正在加载仓库工作流定义",
-                            "正在載入倉庫工作流定義",
-                        )
-                    } else {
-                        locale.tr(
-                            "No active workflows found in this repository.",
-                            "当前仓库未发现可手动触发的活跃工作流。",
-                            "目前倉庫未發現可手動觸發的活躍工作流。",
-                        )
-                    })
-                    .text_size(px(12.5))
-                    .text_color(theme.fg_muted),
-                ),
-        );
-    } else {
-        for wf in &snap.ci_workflows {
-            let wf_id = wf.id.to_string();
-            let is_selected = wf_id == current_wf_id || wf.path == current_wf_id;
-            let wf_id_click = wf_id.clone();
-            let border_c = if is_selected {
-                theme.primary
-            } else {
-                theme.border_subtle
-            };
-            let bg_c = if is_selected {
-                with_alpha(theme.primary, if theme.dark { 0.14 } else { 0.08 })
-            } else {
-                theme.surface_card
-            };
-            let hover_c = theme.surface_hover;
+    let wf_list_slot = dynamic(move || {
+        let cur = selected_workflow_id.get();
+        let (workflows, loading_or_refreshing, current_wf_id) = snapshot.with(|snap| {
+            let resolved = resolve_workflow_id(snap, &cur);
+            (
+                snap.ci_workflows.clone(),
+                snap.loading || snap.refreshing,
+                resolved,
+            )
+        });
 
+        let mut wf_list = view().w_full().flex_col().gap(px(6.0));
+        if workflows.is_empty() {
             wf_list = wf_list.child(
-                button()
+                view()
                     .w_full()
                     .px(px(12.0))
-                    .py(px(9.0))
+                    .py(px(14.0))
                     .rounded(px(9.0))
-                    .bg(bg_c)
+                    .bg(theme.surface_subtle)
                     .border(px(1.0))
-                    .border_color(border_c)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .hover(move |s| s.bg(if is_selected { bg_c } else { hover_c }))
-                    .on_press(move || selected_workflow_id.set(wf_id_click.clone()))
+                    .border_color(theme.border_subtle)
                     .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                text(wf.name.clone())
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.fg)
-                                    .truncate(),
+                        text(if loading_or_refreshing {
+                            locale.tr(
+                                "Loading repository workflows",
+                                "正在加载仓库工作流定义",
+                                "正在載入倉庫工作流定義",
                             )
-                            .child(
-                                text(wf.path.clone())
-                                    .text_size(px(11.5))
-                                    .text_color(theme.fg_muted)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .size(px(14.0))
-                            .rounded_full()
-                            .border(px(1.5))
-                            .border_color(if is_selected {
-                                theme.primary
-                            } else {
-                                theme.border_strong
-                            })
-                            .items_center()
-                            .justify_center()
-                            .child(view().size(px(6.5)).rounded_full().bg(if is_selected {
-                                theme.primary
-                            } else {
-                                rgba(0x00000000).into()
-                            })),
+                        } else {
+                            locale.tr(
+                                "No active workflows found in this repository.",
+                                "当前仓库未发现可手动触发的活跃工作流。",
+                                "目前倉庫未發現可手動觸發的活躍工作流。",
+                            )
+                        })
+                        .text_size(px(12.5))
+                        .text_color(theme.fg_muted),
                     ),
             );
+        } else {
+            for wf in &workflows {
+                let wf_id = wf.id.to_string();
+                let is_selected = wf_id == current_wf_id || wf.path == current_wf_id;
+                let wf_id_click = wf_id.clone();
+                let border_c = if is_selected {
+                    theme.primary
+                } else {
+                    theme.border_subtle
+                };
+                let bg_c = if is_selected {
+                    with_alpha(theme.primary, if theme.dark { 0.14 } else { 0.08 })
+                } else {
+                    theme.surface_card
+                };
+                let hover_c = theme.surface_hover;
+
+                wf_list = wf_list.child(
+                    button()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(9.0))
+                        .bg(bg_c)
+                        .border(px(1.0))
+                        .border_color(border_c)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .hover(move |s| s.bg(if is_selected { bg_c } else { hover_c }))
+                        .on_press(move || selected_workflow_id.set(wf_id_click.clone()))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    text(wf.name.clone())
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(wf.path.clone())
+                                        .text_size(px(11.5))
+                                        .text_color(theme.fg_muted)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .size(px(14.0))
+                                .rounded_full()
+                                .border(px(1.5))
+                                .border_color(if is_selected {
+                                    theme.primary
+                                } else {
+                                    theme.border_strong
+                                })
+                                .items_center()
+                                .justify_center()
+                                .child(view().size(px(6.5)).rounded_full().bg(if is_selected {
+                                    theme.primary
+                                } else {
+                                    rgba(0x00000000).into()
+                                })),
+                        ),
+                );
+            }
         }
-    }
+        wf_list.into_element()
+    });
 
-    let inputs_label = if parsed_input_count > 0 {
-        locale.tr_fmt(
-            "Inputs (optional · {count} parsed)",
-            "输入参数（可选 · 已解析 {count} 项）",
-            "輸入參數（可選 · 已解析 {count} 項）",
-            &[("count", parsed_input_count.to_string())],
-        )
-    } else {
-        locale
-            .tr(
-                "Inputs (optional, key=value per line)",
-                "输入参数（可选，每行 key=value）",
-                "輸入參數（可選，每行 key=value）",
+    let inputs_label_slot = dynamic(move || {
+        let parsed_input_count = parse_workflow_dispatch_inputs(&inputs_draft.get()).len();
+        let inputs_label = if parsed_input_count > 0 {
+            locale.tr_fmt(
+                "Inputs (optional · {count} parsed)",
+                "输入参数（可选 · 已解析 {count} 项）",
+                "輸入參數（可選 · 已解析 {count} 項）",
+                &[("count", parsed_input_count.to_string())],
             )
-            .to_string()
-    };
+        } else {
+            locale
+                .tr(
+                    "Inputs (optional, key=value per line)",
+                    "输入参数（可选，每行 key=value）",
+                    "輸入參數（可選，每行 key=value）",
+                )
+                .to_string()
+        };
+        text(inputs_label)
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.fg_secondary)
+            .into_element()
+    });
 
-    let submit_wf_id = current_wf_id.clone();
+    let footer_state_memo = computed(move || {
+        let cur = selected_workflow_id.get();
+        let has_ref = git_ref_draft.with(|s| !s.trim().is_empty());
+        let (busy_action, has_wf) = snapshot.with(|snap| {
+            (
+                snap.busy_action,
+                !resolve_workflow_id(snap, &cur).trim().is_empty(),
+            )
+        });
+        (busy_action, !busy_action && has_wf && has_ref)
+    });
+    let footer_slot = dynamic(move || {
+        let (busy_action, can_submit) = footer_state_memo.get();
+        let b_cancel = b_footer.clone();
+        let b_run = b_footer.clone();
+
+        view()
+            .w_full()
+            .px(px(20.0))
+            .py(px(14.0))
+            .border_t(px(1.0))
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(secondary_btn(
+                locale.tr("Cancel", "取消", "取消"),
+                None,
+                busy_action,
+                theme,
+                move || b_cancel.send(ForgeHubCommand::CloseDispatchWorkflowModal),
+            ))
+            .child(primary_btn(
+                locale.tr("Run Workflow", "触发工作流", "觸發工作流"),
+                Some(icons::play_circle()),
+                !can_submit,
+                theme,
+                move || {
+                    let cur = selected_workflow_id.get_untracked();
+                    let submit_wf_id =
+                        snapshot.with_untracked(|snap| resolve_workflow_id(snap, &cur));
+                    let git_ref = git_ref_draft.get_untracked().trim().to_string();
+                    let inputs = parse_workflow_dispatch_inputs(&inputs_draft.get_untracked());
+                    if !submit_wf_id.is_empty() && !git_ref.is_empty() {
+                        b_run.send(ForgeHubCommand::DispatchWorkflow {
+                            workflow_id: submit_wf_id,
+                            git_ref,
+                            inputs,
+                        });
+                    }
+                },
+            ))
+            .into_element()
+    });
+
     let modal = view()
         .w(px(520.0))
         .max_w(px(580.0))
@@ -1107,7 +1233,7 @@ pub fn render_dispatch_workflow_modal(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.fg_secondary),
                         )
-                        .child(scroll().max_h(px(200.0)).w_full().child(wf_list)),
+                        .child(scroll().max_h(px(200.0)).w_full().child(wf_list_slot)),
                 )
                 .child(
                     view()
@@ -1132,7 +1258,7 @@ pub fn render_dispatch_workflow_modal(
                                 .child(
                                     input()
                                         .w_full()
-                                        .value(current_ref)
+                                        .value(move || git_ref_draft.get())
                                         .placeholder("main")
                                         .placeholder_color(theme.fg_muted)
                                         .caret_color(theme.fg)
@@ -1147,12 +1273,7 @@ pub fn render_dispatch_workflow_modal(
                         .w_full()
                         .flex_col()
                         .gap(px(6.0))
-                        .child(
-                            text(inputs_label)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.fg_secondary),
-                        )
+                        .child(inputs_label_slot)
                         .child(
                             view()
                                 .w_full()
@@ -1167,7 +1288,7 @@ pub fn render_dispatch_workflow_modal(
                                         .w_full()
                                         .multiline(true)
                                         .min_h(px(72.0))
-                                        .value(current_inputs)
+                                        .value(move || inputs_draft.get())
                                         .placeholder("environment=staging\ndry_run=true")
                                         .placeholder_color(theme.fg_muted)
                                         .caret_color(theme.fg)
@@ -1178,52 +1299,19 @@ pub fn render_dispatch_workflow_modal(
                         ),
                 ),
         )
-        .child(
-            view()
-                .w_full()
-                .px(px(20.0))
-                .py(px(14.0))
-                .border_t(px(1.0))
-                .border_color(theme.border_subtle)
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(secondary_btn(
-                    locale.tr("Cancel", "取消", "取消"),
-                    None,
-                    snap.busy_action,
-                    theme,
-                    move || b_cancel.send(ForgeHubCommand::CloseDispatchWorkflowModal),
-                ))
-                .child(primary_btn(
-                    locale.tr("Run Workflow", "触发工作流", "觸發工作流"),
-                    Some(icons::play_circle()),
-                    !can_submit,
-                    theme,
-                    move || {
-                        let git_ref = git_ref_draft.get_untracked().trim().to_string();
-                        let inputs = parse_workflow_dispatch_inputs(&inputs_draft.get_untracked());
-                        if !submit_wf_id.is_empty() && !git_ref.is_empty() {
-                            b_run.send(ForgeHubCommand::DispatchWorkflow {
-                                workflow_id: submit_wf_id.clone(),
-                                git_ref,
-                                inputs,
-                            });
-                        }
-                    },
-                )),
-        );
+        .child(footer_slot);
 
     modal_scrim(theme, modal, move || {
         b_bg.send(ForgeHubCommand::CloseDispatchWorkflowModal)
     })
+    .into_element()
 }
 
 /// Modal dialog for creating a new GitHub Release Draft (always saves as draft).
 #[allow(clippy::too_many_arguments)]
 pub fn render_create_release_draft_modal(
-    snap: &ForgeHubSnapshot,
+    snapshot: Signal<ForgeHubSnapshot>,
+    locale: ForgeHubLocale,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
     tag_draft: Signal<String>,
@@ -1231,25 +1319,80 @@ pub fn render_create_release_draft_modal(
     title_draft: Signal<String>,
     notes_draft: Signal<String>,
     prerelease_draft: Signal<bool>,
-) -> impl IntoElement {
-    let locale = snap.locale;
+) -> AnyElement {
     let b_bg = bridge.clone();
     let b_close = bridge.clone();
-    let b_cancel = bridge.clone();
-    let b_submit = bridge.clone();
+    let b_footer = bridge;
 
-    let tag_val = tag_draft.get();
-    let target_val = target_draft.get();
-    let title_val = title_draft.get();
-    let notes_val = notes_draft.get();
-    let is_prerelease = prerelease_draft.get();
-    let can_submit = !snap.busy_action && !tag_val.trim().is_empty();
+    let repo_label = snapshot.with_untracked(|snap| {
+        snap.repo
+            .as_ref()
+            .map(|r| format!("{}/{}", r.owner, r.name))
+            .unwrap_or_default()
+    });
 
-    let repo_label = snap
-        .repo
-        .as_ref()
-        .map(|r| format!("{}/{}", r.owner, r.name))
-        .unwrap_or_default();
+    let prerelease_toggle_slot = dynamic(move || {
+        let is_prerelease = prerelease_draft.get();
+        toggle_switch(is_prerelease, theme, move || {
+            prerelease_draft.set(!prerelease_draft.get_untracked());
+        })
+        .into_element()
+    });
+
+    let footer_state_memo = computed(move || {
+        let busy_action = snapshot.with(|s| s.busy_action);
+        let has_tag = tag_draft.with(|s| !s.trim().is_empty());
+        (busy_action, !busy_action && has_tag)
+    });
+    let footer_slot = dynamic(move || {
+        let (busy_action, can_submit) = footer_state_memo.get();
+        let b_cancel = b_footer.clone();
+        let b_submit = b_footer.clone();
+        view()
+            .w_full()
+            .px(px(20.0))
+            .py(px(14.0))
+            .border_t(px(1.0))
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(secondary_btn(
+                locale.tr("Cancel", "取消", "取消"),
+                None,
+                busy_action,
+                theme,
+                move || b_cancel.send(ForgeHubCommand::CloseCreateReleaseDraftModal),
+            ))
+            .child(primary_btn(
+                locale.tr("Create Draft", "创建发布草稿", "建立發佈草稿"),
+                Some(icons::tag()),
+                !can_submit,
+                theme,
+                move || {
+                    let tag_name = tag_draft.get_untracked().trim().to_string();
+                    if tag_name.is_empty() {
+                        return;
+                    }
+                    let target_raw = target_draft.get_untracked();
+                    let target_trimmed = target_raw.trim();
+                    let target_commitish = if target_trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(target_trimmed.to_string())
+                    };
+                    b_submit.send(ForgeHubCommand::CreateReleaseDraft {
+                        tag_name,
+                        target_commitish,
+                        title: title_draft.get_untracked(),
+                        notes: notes_draft.get_untracked(),
+                        prerelease: prerelease_draft.get_untracked(),
+                    });
+                },
+            ))
+            .into_element()
+    });
 
     let modal = view()
         .w(px(560.0))
@@ -1349,7 +1492,7 @@ pub fn render_create_release_draft_modal(
                                         .child(
                                             input()
                                                 .w_full()
-                                                .value(tag_val)
+                                                .value(move || tag_draft.get())
                                                 .placeholder("v0.1.18")
                                                 .placeholder_color(theme.fg_muted)
                                                 .caret_color(theme.fg)
@@ -1389,7 +1532,7 @@ pub fn render_create_release_draft_modal(
                                         .child(
                                             input()
                                                 .w_full()
-                                                .value(target_val)
+                                                .value(move || target_draft.get())
                                                 .placeholder("main")
                                                 .placeholder_color(theme.fg_muted)
                                                 .caret_color(theme.fg)
@@ -1430,7 +1573,7 @@ pub fn render_create_release_draft_modal(
                                 .child(
                                     input()
                                         .w_full()
-                                        .value(title_val)
+                                        .value(move || title_draft.get())
                                         .placeholder(locale.tr(
                                             "Defaults to tag name if left empty",
                                             "留空时默认使用版本标签",
@@ -1470,7 +1613,7 @@ pub fn render_create_release_draft_modal(
                                         .w_full()
                                         .multiline(true)
                                         .min_h(px(130.0))
-                                        .value(notes_val)
+                                        .value(move || notes_draft.get())
                                         .placeholder(locale.tr(
                                             "Highlights, fixes, and upgrade notes (Markdown supported)",
                                             "填写主要变更、修复与升级说明（支持 Markdown）",
@@ -1524,9 +1667,7 @@ pub fn render_create_release_draft_modal(
                                     .text_color(theme.fg_muted),
                                 ),
                         )
-                        .child(toggle_switch(is_prerelease, theme, move || {
-                            prerelease_draft.set(!prerelease_draft.get_untracked());
-                        })),
+                        .child(prerelease_toggle_slot),
                 )
                 // Safe draft-only notice
                 .child(
@@ -1558,92 +1699,91 @@ pub fn render_create_release_draft_modal(
                         ),
                 ),
         )
-        .child(
-            view()
-                .w_full()
-                .px(px(20.0))
-                .py(px(14.0))
-                .border_t(px(1.0))
-                .border_color(theme.border_subtle)
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(secondary_btn(
-                    locale.tr("Cancel", "取消", "取消"),
-                    None,
-                    snap.busy_action,
-                    theme,
-                    move || b_cancel.send(ForgeHubCommand::CloseCreateReleaseDraftModal),
-                ))
-                .child(primary_btn(
-                    locale.tr("Create Draft", "创建发布草稿", "建立發佈草稿"),
-                    Some(icons::tag()),
-                    !can_submit,
-                    theme,
-                    move || {
-                        let tag_name = tag_draft.get_untracked().trim().to_string();
-                        if tag_name.is_empty() {
-                            return;
-                        }
-                        let target_raw = target_draft.get_untracked();
-                        let target_trimmed = target_raw.trim();
-                        let target_commitish = if target_trimmed.is_empty() {
-                            None
-                        } else {
-                            Some(target_trimmed.to_string())
-                        };
-                        b_submit.send(ForgeHubCommand::CreateReleaseDraft {
-                            tag_name,
-                            target_commitish,
-                            title: title_draft.get_untracked(),
-                            notes: notes_draft.get_untracked(),
-                            prerelease: prerelease_draft.get_untracked(),
-                        });
-                    },
-                )),
-        );
+        .child(footer_slot);
 
     modal_scrim(theme, modal, move || {
         b_bg.send(ForgeHubCommand::CloseCreateReleaseDraftModal)
     })
+    .into_element()
 }
 
 /// Modal dialog for verifying and storing a GitHub App identity (`<slug>[bot]`)
 /// for Repo Steward automation. Private keys are stored exclusively in the host
 /// secret store (OS Keychain / host secret file) and never persisted in SQLite.
+///
+/// The modal shell and all four inputs stay stably mounted for the entire open
+/// session while error state, saving status, and submit availability update in
+/// localized inner `dynamic` slots — eliminating entrance-animation flicker and
+/// focus/caret disruption on every keystroke or background snapshot refresh.
 #[allow(clippy::too_many_arguments)]
 pub fn render_github_app_modal(
-    snap: &ForgeHubSnapshot,
+    snapshot: Signal<ForgeHubSnapshot>,
+    locale: ForgeHubLocale,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
     host_draft: Signal<String>,
     app_id_draft: Signal<String>,
     pem_path_draft: Signal<String>,
     pem_draft: Signal<String>,
-) -> impl IntoElement {
-    let locale = snap.locale;
+) -> AnyElement {
     let b_close = bridge.clone();
-    let b_cancel = bridge.clone();
-    let b_submit = bridge.clone();
+    let b_footer = bridge.clone();
     let b_bg = bridge;
 
-    let host_val = host_draft.get();
-    let app_id_val = app_id_draft.get();
-    let pem_path_val = pem_path_draft.get();
-    let pem_val = pem_draft.get();
-    let parsed_app_id = app_id_val.trim().parse::<u64>().ok().filter(|id| *id > 0);
-    let has_key_material = !pem_path_val.trim().is_empty() || !pem_val.trim().is_empty();
-    let saving = snap.github_app_saving;
-    let can_submit = !saving && parsed_app_id.is_some() && has_key_material;
+    let repo_label = snapshot.with_untracked(|snap| {
+        snap.repo
+            .as_ref()
+            .map(|r| format!("{}/{}", r.owner, r.name))
+            .unwrap_or_default()
+    });
 
-    let repo_label = snap
-        .repo
-        .as_ref()
-        .map(|r| format!("{}/{}", r.owner, r.name))
-        .unwrap_or_default();
+    let error_memo = computed(move || {
+        snapshot.with(|snap| {
+            snap.github_app_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    });
+    let error_slot = dynamic(move || {
+        let Some(err) = error_memo.get() else {
+            return view().size(px(0.0)).into_element();
+        };
+        view()
+            .w_full()
+            .px(px(12.0))
+            .py(px(9.0))
+            .rounded(px(9.0))
+            .bg(with_alpha(
+                theme.danger,
+                if theme.dark { 0.16 } else { 0.09 },
+            ))
+            .border(px(1.0))
+            .border_color(with_alpha(
+                theme.danger,
+                if theme.dark { 0.38 } else { 0.26 },
+            ))
+            .flex_row()
+            .items_start()
+            .gap(px(8.0))
+            .child(
+                svg(icons::shield_alert())
+                    .size(px(14.5))
+                    .flex_shrink_0()
+                    .text_color(theme.danger),
+            )
+            .child(
+                text(err)
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
+                    .text_color(theme.fg)
+                    .flex_1(),
+            )
+            .into_element()
+    });
 
-    let mut body = view()
+    let body = view()
         .w_full()
         .p(px(20.0))
         .flex_col()
@@ -1679,7 +1819,7 @@ pub fn render_github_app_modal(
                                 .child(
                                     input()
                                         .w_full()
-                                        .value(host_val)
+                                        .value(move || host_draft.get())
                                         .placeholder("github.com")
                                         .placeholder_color(theme.fg_muted)
                                         .caret_color(theme.fg)
@@ -1713,7 +1853,7 @@ pub fn render_github_app_modal(
                                 .child(
                                     input()
                                         .w_full()
-                                        .value(app_id_val)
+                                        .value(move || app_id_draft.get())
                                         .placeholder("1234567")
                                         .placeholder_color(theme.fg_muted)
                                         .caret_color(theme.fg)
@@ -1754,7 +1894,7 @@ pub fn render_github_app_modal(
                         .child(
                             input()
                                 .w_full()
-                                .value(pem_path_val)
+                                .value(move || pem_path_draft.get())
                                 .placeholder("~/Downloads/vibex-ai.private-key.pem")
                                 .placeholder_color(theme.fg_muted)
                                 .caret_color(theme.fg)
@@ -1794,7 +1934,7 @@ pub fn render_github_app_modal(
                                 .w_full()
                                 .multiline(true)
                                 .min_h(px(108.0))
-                                .value(pem_val)
+                                .value(move || pem_draft.get())
                                 .placeholder("-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----")
                                 .placeholder_color(theme.fg_muted)
                                 .caret_color(theme.fg)
@@ -1840,47 +1980,95 @@ pub fn render_github_app_modal(
                     .text_color(theme.fg_secondary)
                     .flex_1(),
                 ),
-        );
+        )
+        .child(error_slot);
 
-    if let Some(err) = snap
-        .github_app_error
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        body = body.child(
-            view()
-                .w_full()
-                .px(px(12.0))
-                .py(px(9.0))
-                .rounded(px(9.0))
-                .bg(with_alpha(
-                    theme.danger,
-                    if theme.dark { 0.16 } else { 0.09 },
-                ))
-                .border(px(1.0))
-                .border_color(with_alpha(
-                    theme.danger,
-                    if theme.dark { 0.38 } else { 0.26 },
-                ))
-                .flex_row()
-                .items_start()
-                .gap(px(8.0))
-                .child(
-                    svg(icons::shield_alert())
-                        .size(px(14.5))
-                        .flex_shrink_0()
-                        .text_color(theme.danger),
-                )
-                .child(
-                    text(err.to_string())
-                        .text_size(px(12.0))
-                        .line_height(px(17.0))
-                        .text_color(theme.fg)
-                        .flex_1(),
-                ),
-        );
-    }
+    let saving_memo = computed(move || snapshot.with(|s| s.github_app_saving));
+    let close_btn_slot = dynamic(move || {
+        let saving = saving_memo.get();
+        let b_close = b_close.clone();
+        icon_btn(
+            icons::x_mark(),
+            26.0,
+            14.0,
+            theme.fg_muted,
+            None,
+            saving,
+            theme,
+            move || b_close.send(ForgeHubCommand::CloseGitHubAppModal),
+        )
+        .into_element()
+    });
+
+    let footer_state_memo = computed(move || {
+        let saving = saving_memo.get();
+        let valid_app_id =
+            app_id_draft.with(|raw| raw.trim().parse::<u64>().ok().is_some_and(|id| id > 0));
+        let has_key_material = pem_path_draft.with(|s| !s.trim().is_empty())
+            || pem_draft.with(|s| !s.trim().is_empty());
+        (saving, !saving && valid_app_id && has_key_material)
+    });
+    let footer_slot = dynamic(move || {
+        let (saving, can_submit) = footer_state_memo.get();
+        let b_cancel = b_footer.clone();
+        let b_submit = b_footer.clone();
+
+        view()
+            .w_full()
+            .px(px(20.0))
+            .py(px(14.0))
+            .border_t(px(1.0))
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(secondary_btn(
+                locale.tr("Cancel", "取消", "取消"),
+                None,
+                saving,
+                theme,
+                move || b_cancel.send(ForgeHubCommand::CloseGitHubAppModal),
+            ))
+            .child(primary_btn(
+                if saving {
+                    locale.tr("Verifying", "正在验证", "正在驗證")
+                } else {
+                    locale.tr("Verify & Connect", "验证并连接", "驗證並連接")
+                },
+                Some(icons::shield_check()),
+                !can_submit,
+                theme,
+                move || {
+                    let Some(app_id) = app_id_draft
+                        .get_untracked()
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|id| *id > 0)
+                    else {
+                        return;
+                    };
+                    let host = host_draft.get_untracked().trim().to_string();
+                    let path_raw = pem_path_draft.get_untracked();
+                    let pem_raw = pem_draft.get_untracked();
+                    let private_key_path =
+                        (!path_raw.trim().is_empty()).then(|| path_raw.trim().to_string());
+                    let private_key_pem =
+                        (!pem_raw.trim().is_empty()).then(|| pem_raw.trim().to_string());
+                    if private_key_path.is_none() && private_key_pem.is_none() {
+                        return;
+                    }
+                    b_submit.send(ForgeHubCommand::SaveGitHubAppProfile {
+                        host,
+                        app_id,
+                        private_key_path,
+                        private_key_pem,
+                    });
+                },
+            ))
+            .into_element()
+    });
 
     let modal = view()
         .w(px(560.0))
@@ -1932,98 +2120,23 @@ pub fn render_github_app_modal(
                             view().into_element()
                         }),
                 )
-                .child(icon_btn(
-                    icons::x_mark(),
-                    26.0,
-                    14.0,
-                    theme.fg_muted,
-                    None,
-                    saving,
-                    theme,
-                    move || b_close.send(ForgeHubCommand::CloseGitHubAppModal),
-                )),
+                .child(close_btn_slot),
         )
         .child(body)
-        .child(
-            view()
-                .w_full()
-                .px(px(20.0))
-                .py(px(14.0))
-                .border_t(px(1.0))
-                .border_color(theme.border_subtle)
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(secondary_btn(
-                    locale.tr("Cancel", "取消", "取消"),
-                    None,
-                    saving,
-                    theme,
-                    move || b_cancel.send(ForgeHubCommand::CloseGitHubAppModal),
-                ))
-                .child(primary_btn(
-                    if saving {
-                        locale.tr("Verifying", "正在验证", "正在驗證")
-                    } else {
-                        locale.tr("Verify & Connect", "验证并连接", "驗證並連接")
-                    },
-                    Some(icons::shield_check()),
-                    !can_submit,
-                    theme,
-                    move || {
-                        let Some(app_id) = app_id_draft
-                            .get_untracked()
-                            .trim()
-                            .parse::<u64>()
-                            .ok()
-                            .filter(|id| *id > 0)
-                        else {
-                            return;
-                        };
-                        let host = host_draft.get_untracked().trim().to_string();
-                        let path_raw = pem_path_draft.get_untracked();
-                        let pem_raw = pem_draft.get_untracked();
-                        let private_key_path =
-                            (!path_raw.trim().is_empty()).then(|| path_raw.trim().to_string());
-                        let private_key_pem =
-                            (!pem_raw.trim().is_empty()).then(|| pem_raw.trim().to_string());
-                        if private_key_path.is_none() && private_key_pem.is_none() {
-                            return;
-                        }
-                        b_submit.send(ForgeHubCommand::SaveGitHubAppProfile {
-                            host,
-                            app_id,
-                            private_key_path,
-                            private_key_pem,
-                        });
-                    },
-                )),
-        );
+        .child(footer_slot);
 
     modal_scrim(theme, modal, move || {
-        if !saving {
+        if !snapshot.with_untracked(|s| s.github_app_saving) {
             b_bg.send(ForgeHubCommand::CloseGitHubAppModal);
         }
     })
+    .into_element()
 }
 
 fn modal_scrim(theme: ForgeTheme, modal: View, on_dismiss: impl Fn() + 'static) -> View {
     use nsh_core::animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec};
 
-    let scrim_motion = motion().entering(
-        MotionSpec::new(KeyframeTiming::new(180.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
-            .values(MotionChannel::Opacity, [0.0, 1.0]),
-    );
-    let card_motion = motion().entering(
-        MotionSpec::new(KeyframeTiming::new(220.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
-            .values(MotionChannel::Opacity, [0.0, 1.0])
-            .values(MotionChannel::ScaleX, [0.98, 1.0])
-            .values(MotionChannel::ScaleY, [0.98, 1.0])
-            .values(MotionChannel::TranslateY, [-6.0, 0.0]),
-    );
-
-    view()
+    let mut scrim = view()
         .absolute()
         .inset(px(0.0))
         .z_index(45)
@@ -2031,9 +2144,30 @@ fn modal_scrim(theme: ForgeTheme, modal: View, on_dismiss: impl Fn() + 'static) 
         .items_center()
         .justify_center()
         .p(px(24.0))
-        .bind_motion(&scrim_motion)
-        .on_press(on_dismiss)
-        .child(modal.bind_motion(&card_motion))
+        .on_press(on_dismiss);
+
+    let mut card = modal;
+    if !reduce_motion() {
+        let scrim_motion = motion().entering(
+            MotionSpec::new(
+                KeyframeTiming::new(180.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)),
+            )
+            .values(MotionChannel::Opacity, [0.0, 1.0]),
+        );
+        let card_motion = motion().entering(
+            MotionSpec::new(
+                KeyframeTiming::new(220.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)),
+            )
+            .values(MotionChannel::Opacity, [0.0, 1.0])
+            .values(MotionChannel::ScaleX, [0.98, 1.0])
+            .values(MotionChannel::ScaleY, [0.98, 1.0])
+            .values(MotionChannel::TranslateY, [-6.0, 0.0]),
+        );
+        scrim = scrim.bind_motion(&scrim_motion);
+        card = card.bind_motion(&card_motion);
+    }
+
+    scrim.child(card)
 }
 
 #[cfg(test)]

@@ -647,30 +647,42 @@ fn render_keys_tab(
                     theme,
                 ),
             ))
-            .child(view().w_full().flex_row().justify_end().child(primary_btn(
-                locale.tr("Add key", "添加密钥", "新增金鑰"),
-                Some(icons::plus()),
-                busy || local.key_add_secret.get().trim().is_empty(),
-                30.0,
-                theme,
-                move || {
-                    let secret = local.key_add_secret.get_untracked().trim().to_string();
-                    if secret.is_empty() {
-                        return;
-                    }
-                    let name = {
-                        let n = local.key_add_name.get_untracked().trim().to_string();
-                        (!n.is_empty()).then_some(n)
-                    };
-                    local.key_add_secret.set(String::new());
-                    local.key_add_name.set(String::new());
-                    b_add.send(ManagementCommand::AddProviderKey {
-                        profile_id: pid_add.clone(),
-                        secret,
-                        display_name: name,
-                    });
-                },
-            )))
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .justify_end()
+                    .child(dynamic(move || {
+                        let b_add = b_add.clone();
+                        let pid_add = pid_add.clone();
+                        primary_btn(
+                            locale.tr("Add key", "添加密钥", "新增金鑰"),
+                            Some(icons::plus()),
+                            busy || local.key_add_secret.get().trim().is_empty(),
+                            30.0,
+                            theme,
+                            move || {
+                                let secret =
+                                    local.key_add_secret.get_untracked().trim().to_string();
+                                if secret.is_empty() {
+                                    return;
+                                }
+                                let name = {
+                                    let n = local.key_add_name.get_untracked().trim().to_string();
+                                    (!n.is_empty()).then_some(n)
+                                };
+                                local.key_add_secret.set(String::new());
+                                local.key_add_name.set(String::new());
+                                b_add.send(ManagementCommand::AddProviderKey {
+                                    profile_id: pid_add.clone(),
+                                    secret,
+                                    display_name: name,
+                                });
+                            },
+                        )
+                        .into_element()
+                    })),
+            )
             .into_element()
     } else {
         view()
@@ -691,8 +703,10 @@ fn render_keys_tab(
                 theme,
                 move |v| local.key_batch_textarea.set(v),
             ))
-            .child(
-                view().w_full().flex_row().justify_end().child(primary_btn(
+            .child(view().w_full().flex_row().justify_end().child(dynamic(move || {
+                let b_add = b_add.clone();
+                let pid_add = pid_add.clone();
+                primary_btn(
                     locale.tr("Add keys", "批量添加", "批次新增"),
                     Some(icons::plus()),
                     busy || local.key_batch_textarea.get().trim().is_empty(),
@@ -715,8 +729,9 @@ fn render_keys_tab(
                             });
                         }
                     },
-                )),
-            )
+                )
+                .into_element()
+            })))
             .into_element()
     };
 
@@ -1040,25 +1055,31 @@ fn render_credential_row(
                     theme,
                     move || local.key_replace_target.set(None),
                 ))
-                .child(primary_btn(
-                    locale.tr("Save", "保存", "儲存"),
-                    None,
-                    busy || local.key_replace_value.get().trim().is_empty(),
-                    28.0,
-                    theme,
-                    move || {
-                        let secret = local.key_replace_value.get_untracked().trim().to_string();
-                        local.key_replace_target.set(None);
-                        local.key_replace_value.set(String::new());
-                        if !secret.is_empty() {
-                            b_s.send(ManagementCommand::ReplaceProviderKey {
-                                profile_id: pid_s.clone(),
-                                credential_id: cid_s.clone(),
-                                secret,
-                            });
-                        }
-                    },
-                )),
+                .child(dynamic(move || {
+                    let b_s = b_s.clone();
+                    let pid_s = pid_s.clone();
+                    let cid_s = cid_s.clone();
+                    primary_btn(
+                        locale.tr("Save", "保存", "儲存"),
+                        None,
+                        busy || local.key_replace_value.get().trim().is_empty(),
+                        28.0,
+                        theme,
+                        move || {
+                            let secret = local.key_replace_value.get_untracked().trim().to_string();
+                            local.key_replace_target.set(None);
+                            local.key_replace_value.set(String::new());
+                            if !secret.is_empty() {
+                                b_s.send(ManagementCommand::ReplaceProviderKey {
+                                    profile_id: pid_s.clone(),
+                                    credential_id: cid_s.clone(),
+                                    secret,
+                                });
+                            }
+                        },
+                    )
+                    .into_element()
+                })),
         );
     }
 
@@ -1637,24 +1658,29 @@ fn render_models_tab(
             theme,
             move |v| local.model_custom_id.set(v),
         )))
-        .child(primary_btn(
-            locale.tr("Add model", "添加模型", "新增模型"),
-            Some(icons::plus()),
-            busy || local.model_custom_id.get().trim().is_empty(),
-            32.0,
-            theme,
-            move || {
-                let id = local.model_custom_id.get_untracked().trim().to_string();
-                if id.is_empty() {
-                    return;
-                }
-                local.model_custom_id.set(String::new());
-                b_custom.send(ManagementCommand::AddCustomProviderModel {
-                    profile_id: pid_custom.clone(),
-                    model_id: id,
-                });
-            },
-        ));
+        .child(dynamic(move || {
+            let b_custom = b_custom.clone();
+            let pid_custom = pid_custom.clone();
+            primary_btn(
+                locale.tr("Add model", "添加模型", "新增模型"),
+                Some(icons::plus()),
+                busy || local.model_custom_id.get().trim().is_empty(),
+                32.0,
+                theme,
+                move || {
+                    let id = local.model_custom_id.get_untracked().trim().to_string();
+                    if id.is_empty() {
+                        return;
+                    }
+                    local.model_custom_id.set(String::new());
+                    b_custom.send(ManagementCommand::AddCustomProviderModel {
+                        profile_id: pid_custom.clone(),
+                        model_id: id,
+                    });
+                },
+            )
+            .into_element()
+        }));
 
     view()
         .size_full()

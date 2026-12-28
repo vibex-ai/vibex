@@ -13,23 +13,22 @@ use nsh_base::button;
 use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_core::{
     InstalledPlugin, PluginCategory, PluginCheckSeverity, PluginLifecycleState, PluginMarketEntry,
-    PluginSourceKind, PluginThemeSwatch, PluginTrustTier, PluginUpdateCandidate, PluginVisibility,
+    PluginSourceKind, PluginThemeSwatch, PluginTrustTier, PluginVisibility,
 };
 use vibex_nsh_ui::{
     FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, bind_card_grid_reveal_slot,
-    callout_banner, card_grid, card_grid_columns, centered_stage, danger_btn, empty_state,
-    format_bytes, format_compact_number, ghost_btn, icon_btn, icons, modal_dialog_custom,
-    muted_pill, outline_action_btn, pill_filter_bar, search_bar, search_bar_submit, secondary_btn,
-    section_card, segmented_control, status_badge, status_pill, text_field, toggle_switch,
-    tonal_tile, tonal_tooltip, with_alpha,
+    callout_banner, card_grid, card_grid_columns, centered_stage, contrast_fg, danger_btn,
+    empty_state, format_bytes, format_compact_number, ghost_btn, icon_btn, icons,
+    modal_dialog_custom, muted_pill, outline_action_btn, pill_filter_bar, search_bar,
+    search_bar_submit, secondary_btn, section_card, segmented_control, skeleton_bar, status_badge,
+    status_pill, text_field, toggle_switch, tonal_tile, tonal_tooltip, with_alpha,
 };
 
 use crate::{
     bridge::{
-        ManagementBridge, ManagementCommand, ManagementSnapshot, PendingPluginInstallReview,
-        PluginCreateStarterTemplate, PluginDetailTab, PluginMarketSort, PluginPermissionRiskTier,
-        PluginsSubView, classify_plugin_permission_tier, group_installed_plugins,
-        parse_safe_external_link_host,
+        ManagementBridge, ManagementCommand, ManagementSnapshot, PluginCreateStarterTemplate,
+        PluginDetailTab, PluginMarketSort, PluginPermissionRiskTier, PluginsSubView,
+        classify_plugin_permission_tier, group_installed_plugins, parse_safe_external_link_host,
     },
     i18n,
     shared::{
@@ -245,6 +244,21 @@ impl PluginsLocalState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PluginModalKey {
+    DeviceAuth(String),
+    PublishModal,
+    CreateAi,
+    InstallReview(u64),
+    UpdateReview(String),
+    Import,
+    IdleReview,
+    UninstallConfirm(String, String),
+    WithdrawConfirm(String, String, String),
+    ExternalLink(String),
+    ScreenshotLightbox(Vec<(String, Option<String>)>, usize),
+}
+
 /// Live-snapshot Plugins workbench mounted inside Config Center.
 #[allow(clippy::too_many_arguments)]
 pub fn render_plugins_workbench_live(
@@ -283,100 +297,130 @@ pub fn render_plugins_workbench_live(
             ));
         }
 
-        // Modal overlays owned by the Plugins surface.
-        if let Some(auth) = snap.plugins.device_auth.as_ref() {
-            root = root.child(publish::render_device_auth_modal(
-                auth,
-                local,
-                locale,
-                theme,
-                b_body.clone(),
-            ));
-        } else if let Some(pub_modal) = snap.plugins.publish_modal.as_ref() {
-            root = root.child(publish::render_publish_confirmation_modal(
-                &snap,
-                pub_modal,
-                local,
-                locale,
-                theme,
-                b_body.clone(),
-            ));
-        } else if snap.plugins.create_ai_modal_open {
-            root = root.child(publish::render_create_with_ai_modal(
-                &snap.plugins,
-                local,
-                locale,
-                theme,
-                b_body.clone(),
-            ));
-        } else if let Some(review) = snap.plugins.pending_install_review.as_ref() {
-            root = root.child(render_install_permission_modal(
-                review,
-                local,
-                locale,
-                theme,
-                b_body.clone(),
-            ));
-        } else if let Some(candidate) = snap.plugins.pending_update_review.as_ref() {
-            root = root.child(render_update_delta_modal(
-                candidate,
-                locale,
-                theme,
-                b_body.clone(),
-            ));
-        } else if snap.plugins.import_modal_open {
-            root = root.child(render_import_modal(
-                &snap,
-                local,
-                locale,
-                theme,
-                b_body.clone(),
-            ));
-        } else if local.idle_review_open.get() {
-            root = root.child(render_idle_review_modal(
-                &snap,
-                local,
-                locale,
-                theme,
-                b_body.clone(),
-            ));
-        } else if let Some((plugin_id, display_name)) = local.uninstall_confirm.get() {
-            root = root.child(render_uninstall_confirm_modal(
-                plugin_id,
-                display_name,
-                local,
-                locale,
-                theme,
-                b_body.clone(),
-            ));
-        } else if let Some((plugin_id, display_name, version)) = local.withdraw_confirm.get() {
-            root = root.child(render_withdraw_confirm_modal(
-                plugin_id,
-                display_name,
-                version,
-                local,
-                locale,
-                theme,
-                b_body.clone(),
-            ));
-        } else if let Some(url) = local.external_link_confirm.get() {
-            root = root.child(render_external_link_guard_modal(
-                url,
-                local,
-                locale,
-                theme,
-                b_body.clone(),
-            ));
-        } else if let Some((items, active_idx)) = local.screenshot_lightbox.get() {
-            root = root.child(render_screenshot_lightbox_modal(
-                items, active_idx, local, locale, theme,
-            ));
-        }
-
         root.into_element()
     });
 
-    bind_card_grid_reveal_slot(view().size_full().child(main_surface), 0).into_element()
+    // Keep plugin modals outside `main_surface` and keyed ONLY on modal
+    // identity so typing, toggling permissions, validation refreshes, and
+    // background snapshot ticks never rebuild the Plugins workbench or remount
+    // the open modal shell / focused inputs.
+    let active_modal_key = computed(move || {
+        let snap_modal = snap_sig.with(|snap| {
+            if let Some(auth) = snap.plugins.device_auth.as_ref() {
+                Some(PluginModalKey::DeviceAuth(auth.device_code_id.clone()))
+            } else if snap.plugins.publish_modal.is_some() {
+                Some(PluginModalKey::PublishModal)
+            } else if snap.plugins.create_ai_modal_open {
+                Some(PluginModalKey::CreateAi)
+            } else if let Some(review) = snap.plugins.pending_install_review.as_ref() {
+                Some(PluginModalKey::InstallReview(review.review_nonce))
+            } else if let Some(candidate) = snap.plugins.pending_update_review.as_ref() {
+                Some(PluginModalKey::UpdateReview(
+                    candidate.plugin_id.as_str().to_owned(),
+                ))
+            } else if snap.plugins.import_modal_open {
+                Some(PluginModalKey::Import)
+            } else {
+                None
+            }
+        });
+        if snap_modal.is_some() {
+            return snap_modal;
+        }
+        if local.idle_review_open.get() {
+            Some(PluginModalKey::IdleReview)
+        } else if let Some((plugin_id, display_name)) = local.uninstall_confirm.get() {
+            Some(PluginModalKey::UninstallConfirm(plugin_id, display_name))
+        } else if let Some((plugin_id, display_name, version)) = local.withdraw_confirm.get() {
+            Some(PluginModalKey::WithdrawConfirm(
+                plugin_id,
+                display_name,
+                version,
+            ))
+        } else if let Some(url) = local.external_link_confirm.get() {
+            Some(PluginModalKey::ExternalLink(url))
+        } else {
+            local
+                .screenshot_lightbox
+                .get()
+                .map(|(items, active_idx)| PluginModalKey::ScreenshotLightbox(items, active_idx))
+        }
+    });
+
+    let b_modal = bridge;
+    let modal_layer = dynamic(move || {
+        let Some(key) = active_modal_key.get() else {
+            return view().size(px(0.0)).into_element();
+        };
+        match key {
+            PluginModalKey::DeviceAuth(_) => {
+                publish::render_device_auth_modal(snap_sig, local, locale, theme, b_modal.clone())
+            }
+            PluginModalKey::PublishModal => publish::render_publish_confirmation_modal(
+                snap_sig,
+                local,
+                locale,
+                theme,
+                b_modal.clone(),
+            ),
+            PluginModalKey::CreateAi => publish::render_create_with_ai_modal(
+                snap_sig,
+                local,
+                locale,
+                theme,
+                b_modal.clone(),
+            ),
+            PluginModalKey::InstallReview(_) => {
+                render_install_permission_modal(snap_sig, local, locale, theme, b_modal.clone())
+            }
+            PluginModalKey::UpdateReview(_) => {
+                render_update_delta_modal(snap_sig, locale, theme, b_modal.clone())
+            }
+            PluginModalKey::Import => {
+                render_import_modal(snap_sig, local, locale, theme, b_modal.clone())
+            }
+            PluginModalKey::IdleReview => {
+                render_idle_review_modal(snap_sig, local, locale, theme, b_modal.clone())
+            }
+            PluginModalKey::UninstallConfirm(plugin_id, display_name) => {
+                render_uninstall_confirm_modal(
+                    plugin_id,
+                    display_name,
+                    local,
+                    locale,
+                    theme,
+                    b_modal.clone(),
+                )
+            }
+            PluginModalKey::WithdrawConfirm(plugin_id, display_name, version) => {
+                render_withdraw_confirm_modal(
+                    plugin_id,
+                    display_name,
+                    version,
+                    local,
+                    locale,
+                    theme,
+                    b_modal.clone(),
+                )
+            }
+            PluginModalKey::ExternalLink(url) => {
+                render_external_link_guard_modal(url, local, locale, theme, b_modal.clone())
+            }
+            PluginModalKey::ScreenshotLightbox(items, active_idx) => {
+                render_screenshot_lightbox_modal(items, active_idx, local, locale, theme)
+            }
+        }
+    });
+
+    bind_card_grid_reveal_slot(
+        view()
+            .relative()
+            .size_full()
+            .child(main_surface)
+            .child(modal_layer),
+        0,
+    )
+    .into_element()
 }
 
 fn render_plugins_overview(
@@ -653,7 +697,7 @@ fn render_discover_view(
         locale.tr("Official & Verified", "官方与认证", "官方與認證"),
         Some(icons::shield_check()),
         cur_official,
-        false,
+        plugins.market_loading,
         28.0,
         theme,
         move || {
@@ -676,7 +720,7 @@ fn render_discover_view(
         sort_label,
         Some(icons::arrow_up_down()),
         false,
-        false,
+        plugins.market_loading,
         28.0,
         theme,
         move || {
@@ -695,14 +739,12 @@ fn render_discover_view(
     );
 
     let b_refresh = bridge.clone();
-    let refresh_btn = ghost_btn(
-        if plugins.market_loading {
-            locale.tr("Refreshing...", "刷新中...", "重新整理中...")
-        } else {
-            locale.tr("Refresh", "刷新", "重新整理")
-        },
+    let refresh_btn = loading_ghost_btn(
+        locale.tr("Refresh", "刷新", "重新整理"),
+        locale.tr("Refreshing...", "刷新中...", "重新整理中..."),
         Some(icons::refresh()),
         false,
+        plugins.market_loading,
         plugins.market_loading,
         28.0,
         theme,
@@ -816,9 +858,11 @@ fn render_discover_view(
             icons::alert_triangle(),
             err,
             theme.warning,
-            Some(secondary_btn(
+            Some(loading_secondary_btn(
                 locale.tr("Retry", "重试", "重試"),
+                locale.tr("Retrying...", "重试中...", "重試中..."),
                 Some(icons::refresh()),
+                plugins.market_loading,
                 plugins.market_loading,
                 false,
                 26.0,
@@ -852,13 +896,11 @@ fn render_discover_view(
             icons::info(),
             stale_message,
             theme.warning,
-            Some(secondary_btn(
-                if plugins.market_loading {
-                    locale.tr("Refreshing...", "刷新中...", "重新整理中...")
-                } else {
-                    locale.tr("Refresh catalog", "刷新目录", "重新整理目錄")
-                },
+            Some(loading_secondary_btn(
+                locale.tr("Refresh catalog", "刷新目录", "重新整理目錄"),
+                locale.tr("Refreshing...", "刷新中...", "重新整理中..."),
                 Some(icons::refresh()),
+                plugins.market_loading,
                 plugins.market_loading,
                 false,
                 26.0,
@@ -996,13 +1038,11 @@ fn render_discover_view(
                 .pt(px(8.0))
                 .flex_row()
                 .justify_center()
-                .child(secondary_btn(
-                    if plugins.market_loading_more {
-                        locale.tr("Loading", "加载中", "載入中")
-                    } else {
-                        locale.tr("Load more", "加载更多", "載入更多")
-                    },
+                .child(loading_secondary_btn(
+                    locale.tr("Load more", "加载更多", "載入更多"),
+                    locale.tr("Loading...", "加载中...", "載入中..."),
                     None,
+                    plugins.market_loading_more,
                     plugins.market_loading_more,
                     false,
                     30.0,
@@ -1205,15 +1245,18 @@ fn render_discover_card(
     let b_action = bridge.clone();
 
     let any_busy = snap.plugins.busy_action.is_some();
-    let this_busy = is_plugin_busy(&snap.plugins, &plugin_id_str);
+    let this_inspecting = is_plugin_action_busy(&snap.plugins, &plugin_id_str, "inspect");
     let this_installing = is_plugin_action_busy(&snap.plugins, &plugin_id_str, "install")
         || is_plugin_action_busy(&snap.plugins, &plugin_id_str, "install_apply");
+    let this_updating = is_plugin_action_busy(&snap.plugins, &plugin_id_str, "update");
     let this_trying = is_plugin_action_busy(&snap.plugins, &plugin_id_str, "try");
 
     let primary_action = if pending_update.is_some() {
-        accent_cta_btn(
+        loading_accent_cta_btn(
             locale.tr("Update", "更新", "更新"),
+            locale.tr("Updating...", "更新中...", "更新中..."),
             None,
+            this_updating,
             any_busy,
             26.0,
             theme,
@@ -1235,13 +1278,17 @@ fn render_discover_card(
             },
         )
     } else {
-        outline_action_btn(
-            if this_installing {
-                locale.tr("Installing...", "安装中...", "安裝中...")
-            } else {
-                locale.tr("Install", "安装", "安裝")
-            },
-            this_installing.then(icons::refresh),
+        let install_loading = this_inspecting || this_installing;
+        let install_loading_label = if this_inspecting {
+            locale.tr("Checking...", "检查中...", "檢查中...")
+        } else {
+            locale.tr("Installing...", "安装中...", "安裝中...")
+        };
+        loading_outline_action_btn(
+            locale.tr("Install", "安装", "安裝"),
+            install_loading_label,
+            None,
+            install_loading,
             any_busy,
             26.0,
             theme,
@@ -1264,14 +1311,12 @@ fn render_discover_card(
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .child(ghost_btn(
-                if this_trying {
-                    locale.tr("Loading...", "加载中...", "載入中...")
-                } else {
-                    locale.tr("Try theme", "试穿主题", "試套主題")
-                },
-                this_trying.then(icons::refresh),
-                this_busy,
+            .child(loading_ghost_btn(
+                locale.tr("Try theme", "试穿主题", "試套主題"),
+                locale.tr("Loading...", "加载中...", "載入中..."),
+                None,
+                this_trying,
+                this_trying,
                 any_busy,
                 26.0,
                 theme,
@@ -1356,6 +1401,8 @@ fn render_installed_view(
 
     let b_check = bridge.clone();
     let update_count = plugins.update_candidates.len();
+    let any_busy = plugins.busy_action.is_some();
+    let checking_updates = plugins.busy_action.as_deref() == Some("updates");
     let update_btn = if update_count > 0 {
         let first_id = plugins.update_candidates[0].plugin_id.as_str().to_string();
         accent_cta_btn(
@@ -1366,7 +1413,7 @@ fn render_installed_view(
                 &[("n", update_count.to_string())],
             ),
             Some(icons::refresh()),
-            false,
+            any_busy,
             28.0,
             theme,
             move || {
@@ -1376,21 +1423,31 @@ fn render_installed_view(
             },
         )
     } else {
-        let checking = plugins.busy_action.as_deref() == Some("updates");
-        secondary_btn(
-            if checking {
-                locale.tr("Checking...", "检查中...", "檢查中...")
-            } else {
-                locale.tr("Check updates", "检查更新", "檢查更新")
-            },
+        loading_secondary_btn(
+            locale.tr("Check updates", "检查更新", "檢查更新"),
+            locale.tr("Checking...", "检查中...", "檢查中..."),
             Some(icons::refresh()),
-            plugins.busy_action.is_some(),
+            checking_updates,
+            any_busy,
             false,
             28.0,
             theme,
             move || b_check.send(ManagementCommand::CheckPluginUpdates),
         )
     };
+
+    let b_refresh_installed = bridge.clone();
+    let refresh_installed_btn = loading_ghost_btn(
+        locale.tr("Refresh", "刷新", "重新整理"),
+        locale.tr("Refreshing...", "刷新中...", "重新整理中..."),
+        Some(icons::refresh()),
+        false,
+        plugins.loading,
+        plugins.loading || any_busy,
+        28.0,
+        theme,
+        move || b_refresh_installed.send(ManagementCommand::RefreshPluginsInstalled),
+    );
 
     let left_controls = view()
         .flex_row()
@@ -1401,6 +1458,7 @@ fn render_installed_view(
         .child(toolbar_divider(theme))
         .child(favorites_toggle)
         .child(update_btn)
+        .child(refresh_installed_btn)
         .into_element();
 
     let search_ctrl = view()
@@ -1486,11 +1544,14 @@ fn render_installed_view(
                 move || local.external_link_confirm.set(Some(url.clone())),
             ));
         }
-        actions = actions.child(danger_btn(
+        let uninstalling = is_plugin_action_busy(plugins, &pid_del, "uninstall");
+        actions = actions.child(loading_danger_btn(
             locale.tr("Uninstall plugin", "卸载插件", "解除安裝外掛"),
+            locale.tr("Uninstalling...", "卸载中...", "解除安裝中..."),
             Some(icons::trash()),
             false,
-            false,
+            uninstalling,
+            any_busy,
             26.0,
             theme,
             move || {
@@ -1544,10 +1605,12 @@ fn render_installed_view(
             )
         };
         let b_check = bridge.clone();
-        let check_action = secondary_btn(
+        let check_action = loading_secondary_btn(
             locale.tr("Check compatible updates", "检查适配更新", "檢查適配更新"),
+            locale.tr("Checking...", "检查中...", "檢查中..."),
             Some(icons::refresh()),
-            false,
+            checking_updates,
+            any_busy,
             false,
             26.0,
             theme,
@@ -1593,6 +1656,33 @@ fn render_installed_view(
             )),
             theme,
         ));
+    }
+
+    if plugins.loading && plugins.installed.is_empty() {
+        let skel_rows: Vec<AnyElement> = (0..3)
+            .map(|_| {
+                view()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(14.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(skeleton_bar(Some(180.0), 14.0, theme))
+                            .child(skeleton_bar(Some(320.0), 11.0, theme)),
+                    )
+                    .child(skeleton_bar(Some(88.0), 24.0, theme))
+                    .into_element()
+            })
+            .collect();
+        body = body.child(section_card(None, None, None, skel_rows, theme));
+        return body.into_element();
     }
 
     // Filter installed list.
@@ -1825,6 +1915,10 @@ fn render_installed_row(
     let has_tools = !plugin.manifest.contributes.mcp_servers.is_empty()
         || !plugin.manifest.contributes.agent_tools.is_empty();
 
+    let any_busy = snap.plugins.busy_action.is_some();
+    let tools_busy = is_plugin_action_busy(&snap.plugins, &pid, "tools_exposed");
+    let toggle_busy = is_plugin_action_busy(&snap.plugins, &pid, "toggle");
+
     let mut trailing = view()
         .flex_row()
         .items_center()
@@ -1834,19 +1928,21 @@ fn render_installed_row(
         let pid_tools = pid.clone();
         let next_expose = !plugin.expose_tools_to_agents;
         let b_tools = bridge.clone();
-        trailing = trailing.child(ghost_btn(
+        trailing = trailing.child(loading_ghost_btn(
             if plugin.expose_tools_to_agents {
                 locale.tr("Tools for Agents", "对 Agent 开放工具", "對 Agent 開放工具")
             } else {
                 locale.tr("Tools hidden", "已对 Agent 隐藏", "已對 Agent 隱藏")
             },
+            locale.tr("Saving...", "保存中...", "儲存中..."),
             Some(if plugin.expose_tools_to_agents {
                 icons::eye()
             } else {
                 icons::eye_off()
             }),
             plugin.expose_tools_to_agents,
-            false,
+            tools_busy,
+            any_busy,
             26.0,
             theme,
             move || {
@@ -1913,10 +2009,27 @@ fn render_installed_row(
 
     let pid_toggle = pid.clone();
     let b_toggle = bridge.clone();
-    let row_busy = is_plugin_busy(&snap.plugins, &pid);
+    if toggle_busy {
+        trailing = trailing.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(spinning_refresh_svg(12.5, theme.primary))
+                .child(
+                    text(if is_enabled {
+                        locale.tr("Disabling...", "停用中...", "停用中...")
+                    } else {
+                        locale.tr("Enabling...", "启用中...", "啟用中...")
+                    })
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted),
+                ),
+        );
+    }
     trailing = trailing.child(toggle_switch(
         is_enabled,
-        is_blocked || row_busy,
+        is_blocked || any_busy,
         theme,
         move || {
             b_toggle.send(ManagementCommand::SetPluginEnabled {
@@ -2016,14 +2129,6 @@ fn render_published_view(
 // Shared Busy Helpers & Floating Live Theme Preview Pill
 // ---------------------------------------------------------------------------
 
-pub(super) fn is_plugin_busy(plugins: &crate::bridge::PluginsSlice, plugin_id: &str) -> bool {
-    plugins.busy_action.is_some()
-        && plugins
-            .busy_plugin_id
-            .as_deref()
-            .is_some_and(|id| id == plugin_id)
-}
-
 pub(super) fn is_plugin_action_busy(
     plugins: &crate::bridge::PluginsSlice,
     plugin_id: &str,
@@ -2036,15 +2141,237 @@ pub(super) fn is_plugin_action_busy(
             .is_some_and(|id| id == plugin_id)
 }
 
-pub(super) fn render_busy_progress_banner(message: &str, theme: NshTheme) -> AnyElement {
-    let mut spinner = svg(icons::refresh())
-        .size(px(14.0))
+pub(super) fn spinning_refresh_svg(size_px: f32, color: Hsla) -> AnyElement {
+    let mut glyph = svg(icons::refresh())
+        .size(px(size_px))
         .flex_shrink_0()
-        .text_color(theme.primary);
+        .text_color(color);
     if !reduce_motion() {
-        spinner = spinner.animation(KeyframeAnimation::new(Keyframes::Spin).duration(1000.0));
+        glyph = glyph.animation(KeyframeAnimation::new(Keyframes::Spin).duration(1000.0));
     }
+    glyph.into_element()
+}
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn loading_accent_cta_btn(
+    label: impl Into<String>,
+    loading_label: impl Into<String>,
+    icon: Option<ImageSrc>,
+    loading: bool,
+    disabled: bool,
+    height_px: f32,
+    theme: NshTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    if !loading {
+        return accent_cta_btn(label, icon, disabled, height_px, theme, on_press);
+    }
+    let fg = theme.accent_cta_fg();
+    button()
+        .disabled(true)
+        .on_press(|| {})
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .h(px(height_px))
+        .px(px(14.0))
+        .rounded(px(8.0))
+        .flex_shrink_0()
+        .bg(theme.accent_cta_bg())
+        .border_1()
+        .border_color(theme.accent_cta_border())
+        .opacity(0.78)
+        .child(spinning_refresh_svg(14.0, fg))
+        .child(
+            text(loading_label.into())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .truncate(),
+        )
+        .into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn loading_secondary_btn(
+    label: impl Into<String>,
+    loading_label: impl Into<String>,
+    icon: Option<ImageSrc>,
+    loading: bool,
+    disabled: bool,
+    elevated: bool,
+    height_px: f32,
+    theme: NshTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    if !loading {
+        return secondary_btn(label, icon, disabled, elevated, height_px, theme, on_press);
+    }
+    let base_bg = if elevated {
+        theme.tile_surface
+    } else {
+        theme.card_surface
+    };
+    button()
+        .disabled(true)
+        .on_press(|| {})
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .h(px(height_px))
+        .px(px(10.0))
+        .rounded(px(8.0))
+        .flex_shrink_0()
+        .bg(base_bg)
+        .border_1()
+        .border_color(theme.control_border)
+        .opacity(0.78)
+        .child(spinning_refresh_svg(14.0, theme.fg_secondary))
+        .child(
+            text(loading_label.into())
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg)
+                .truncate(),
+        )
+        .into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn loading_ghost_btn(
+    label: impl Into<String>,
+    loading_label: impl Into<String>,
+    icon: Option<ImageSrc>,
+    active: bool,
+    loading: bool,
+    disabled: bool,
+    height_px: f32,
+    theme: NshTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    if !loading {
+        return ghost_btn(label, icon, active, disabled, height_px, theme, on_press);
+    }
+    let bg = if active {
+        theme.surface_active
+    } else {
+        rgba(0x00000000).into()
+    };
+    let fg = if active { theme.fg } else { theme.fg_secondary };
+    button()
+        .disabled(true)
+        .on_press(|| {})
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .h(px(height_px))
+        .px(px(8.0))
+        .rounded(px(7.0))
+        .flex_shrink_0()
+        .bg(bg)
+        .opacity(0.78)
+        .child(spinning_refresh_svg(14.0, fg))
+        .child(
+            text(loading_label.into())
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .truncate(),
+        )
+        .into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn loading_danger_btn(
+    label: impl Into<String>,
+    loading_label: impl Into<String>,
+    icon: Option<ImageSrc>,
+    solid: bool,
+    loading: bool,
+    disabled: bool,
+    height_px: f32,
+    theme: NshTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    if !loading {
+        return danger_btn(label, icon, solid, disabled, height_px, theme, on_press);
+    }
+    let (bg, fg) = if solid {
+        (theme.danger, contrast_fg(theme.danger))
+    } else {
+        (
+            with_alpha(theme.danger, if theme.dark { 0.16 } else { 0.11 }),
+            theme.danger,
+        )
+    };
+    button()
+        .disabled(true)
+        .on_press(|| {})
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .h(px(height_px))
+        .px(px(10.0))
+        .rounded(px(8.0))
+        .flex_shrink_0()
+        .bg(bg)
+        .opacity(0.78)
+        .child(spinning_refresh_svg(14.0, fg))
+        .child(
+            text(loading_label.into())
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .truncate(),
+        )
+        .into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn loading_outline_action_btn(
+    label: impl Into<String>,
+    loading_label: impl Into<String>,
+    icon: Option<ImageSrc>,
+    loading: bool,
+    disabled: bool,
+    height_px: f32,
+    theme: NshTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    if !loading {
+        return outline_action_btn(label, icon, disabled, height_px, theme, on_press);
+    }
+    button()
+        .disabled(true)
+        .on_press(|| {})
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .h(px(height_px))
+        .px(px(10.0))
+        .rounded(px(7.0))
+        .flex_shrink_0()
+        .bg(theme.tile_surface)
+        .border_1()
+        .border_color(theme.control_border)
+        .opacity(0.78)
+        .child(spinning_refresh_svg(12.5, theme.fg_secondary))
+        .child(
+            text(loading_label.into())
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg)
+                .truncate(),
+        )
+        .into_element()
+}
+
+pub(super) fn render_busy_progress_banner(message: &str, theme: NshTheme) -> AnyElement {
     view()
         .w_full()
         .px(px(12.0))
@@ -2054,7 +2381,7 @@ pub(super) fn render_busy_progress_banner(message: &str, theme: NshTheme) -> Any
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .child(spinner)
+        .child(spinning_refresh_svg(14.0, theme.primary))
         .child(
             text(message.to_owned())
                 .text_size(px(12.5))
@@ -2076,22 +2403,26 @@ fn render_theme_preview_pill(
     let b_primary = bridge;
     let pid = preview.plugin_id.clone();
     let any_busy = plugins.busy_action.is_some();
+    let inspecting = is_plugin_action_busy(plugins, &preview.plugin_id, "inspect");
     let installing = is_plugin_action_busy(plugins, &preview.plugin_id, "install_apply")
         || is_plugin_action_busy(plugins, &preview.plugin_id, "install");
+    let action_loading = inspecting || installing;
 
     let mut actions = view().flex_row().items_center().gap(px(8.0));
     if !preview.installed {
-        actions = actions.child(accent_cta_btn(
-            if installing {
+        actions = actions.child(loading_accent_cta_btn(
+            locale.tr("Install & apply", "安装并应用", "安裝並套用"),
+            if inspecting {
+                locale.tr("Checking...", "检查中...", "檢查中...")
+            } else {
                 locale.tr(
                     "Installing & applying...",
                     "安装并应用中...",
                     "安裝並套用中...",
                 )
-            } else {
-                locale.tr("Install & apply", "安装并应用", "安裝並套用")
             },
-            installing.then(icons::refresh),
+            None,
+            action_loading,
             any_busy,
             26.0,
             theme,
@@ -2128,17 +2459,14 @@ fn render_theme_preview_pill(
         move || b_revert.send(ManagementCommand::RevertPluginThemePreview),
     ));
 
-    let mut leading_icon = svg(if installing {
-        icons::refresh()
+    let leading_icon = if action_loading {
+        spinning_refresh_svg(15.0, theme.primary)
     } else {
-        icons::palette()
-    })
-    .size(px(15.0))
-    .text_color(theme.primary);
-    if installing && !reduce_motion() {
-        leading_icon =
-            leading_icon.animation(KeyframeAnimation::new(Keyframes::Spin).duration(1000.0));
-    }
+        svg(icons::palette())
+            .size(px(15.0))
+            .text_color(theme.primary)
+            .into_element()
+    };
 
     view()
         .absolute()
@@ -2163,7 +2491,14 @@ fn render_theme_preview_pill(
                 .gap(px(12.0))
                 .child(leading_icon)
                 .child(
-                    text(if installing {
+                    text(if inspecting {
+                        locale.tr_fmt(
+                            "Checking \"{name}\"...",
+                            "正在检查“{name}”...",
+                            "正在檢查「{name}」...",
+                            &[("name", preview.theme_name.clone())],
+                        )
+                    } else if installing {
                         locale.tr_fmt(
                             "Installing \"{name}\"...",
                             "正在安装并应用“{name}”...",
@@ -2188,88 +2523,91 @@ fn render_theme_preview_pill(
 }
 
 fn render_import_modal(
-    snap: &ManagementSnapshot,
+    snap_sig: Signal<ManagementSnapshot>,
     local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
-    let is_local = snap.plugins.is_local_authority;
+    let is_local = snap_sig.with_untracked(|s| s.plugins.is_local_authority);
     let b_close = bridge.clone();
     let b_folder = bridge.clone();
     let b_archive = bridge.clone();
-    let b_check = bridge.clone();
-    let b_install = bridge.clone();
+    let b_footer = bridge;
 
-    let mut body = view().w_full().flex_col().gap(px(12.0)).child(
-        text(if is_local {
+    let picker_row = dynamic(move || {
+        let busy = snap_sig.with(|s| s.plugins.busy_action.is_some());
+        let b_folder = b_folder.clone();
+        let b_archive = b_archive.clone();
+        let mut row = view().flex_row().items_center().gap(px(8.0));
+        if is_local {
+            row = row.child(secondary_btn(
+                locale.tr("Load local folder", "选择本地目录", "選擇本機資料夾"),
+                Some(icons::folder()),
+                busy,
+                true,
+                28.0,
+                theme,
+                move || b_folder.send(ManagementCommand::PickLocalPluginFolder),
+            ));
+        }
+        row = row.child(secondary_btn(
             locale.tr(
-                "Load a local plugin directory, a .vbxpkg package archive, or a public https:// release URL.",
-                "加载本地插件目录、.vbxpkg 压缩包，或粘贴公开 https:// 发布链接。",
-                "載入本機外掛資料夾、.vbxpkg 壓縮檔，或貼上公開 https:// 發佈連結。",
-            )
-        } else {
-            locale.tr(
-                "Connected to a remote runtime. Select a local .vbxpkg archive to upload, or paste a public https:// release URL to install on the host.",
-                "当前连接的是远程运行时：可选择本机 .vbxpkg 压缩包上传安装，或粘贴公开 https:// 发布链接（不支持直接挂载宿主机本地目录）。",
-                "目前連線的是遠端執行階段：可選擇本機 .vbxpkg 壓縮檔上傳安裝，或貼上公開 https:// 發佈連結（不支援直接掛載主機本機資料夾）。",
-            )
-        })
-        .text_size(px(12.5))
-        .text_color(theme.fg_secondary),
-    );
-
-    let mut picker_row = view().flex_row().items_center().gap(px(8.0));
-    if is_local {
-        picker_row = picker_row.child(secondary_btn(
-            locale.tr("Load local folder", "选择本地目录", "選擇本機資料夾"),
-            Some(icons::folder()),
-            false,
+                "Select .vbxpkg archive",
+                "选择 .vbxpkg 压缩包",
+                "選擇 .vbxpkg 壓縮檔",
+            ),
+            Some(icons::archive()),
+            busy,
             true,
             28.0,
             theme,
-            move || b_folder.send(ManagementCommand::PickLocalPluginFolder),
+            move || b_archive.send(ManagementCommand::PickLocalPluginArchive),
         ));
-    }
-    picker_row = picker_row.child(secondary_btn(
-        locale.tr(
-            "Select .vbxpkg archive",
-            "选择 .vbxpkg 压缩包",
-            "選擇 .vbxpkg 壓縮檔",
-        ),
-        Some(icons::archive()),
-        false,
-        true,
-        28.0,
-        theme,
-        move || b_archive.send(ManagementCommand::PickLocalPluginArchive),
-    ));
-    body = body.child(picker_row);
+        row.into_element()
+    });
 
-    body = body.child(text_field(
-        local.import_path_input,
-        if is_local {
-            locale.tr(
-                "/path/to/plugin-dir or https://.../plugin-1.0.0.vbxpkg",
-                "/本地/插件路径 或 https://.../plugin-1.0.0.vbxpkg",
-                "/本機/外掛路徑 或 https://.../plugin-1.0.0.vbxpkg",
+    let status_slot = dynamic(move || {
+        let (busy_action, busy_msg, err) = snap_sig.with(|s| {
+            (
+                s.plugins.busy_action.clone(),
+                s.plugins.busy_message.clone(),
+                s.plugins.error.clone(),
             )
-        } else {
-            locale.tr(
-                "/path/to/plugin.vbxpkg or https://.../plugin-1.0.0.vbxpkg",
-                "/本机/plugin.vbxpkg 或 https://.../plugin-1.0.0.vbxpkg",
-                "/本機/plugin.vbxpkg 或 https://.../plugin-1.0.0.vbxpkg",
-            )
-        },
-        true,
-        false,
-        true,
-        None,
-        theme,
-        move |val| local.import_path_input.set(val),
-    ));
+        });
+        let import_busy = matches!(
+            busy_action.as_deref(),
+            Some("check" | "inspect" | "install" | "install_apply" | "attach")
+        );
+        if import_busy {
+            let msg = busy_msg.unwrap_or_else(|| {
+                if busy_action.as_deref() == Some("check") {
+                    locale
+                        .tr(
+                            "Validating plugin package...",
+                            "正在校验插件包...",
+                            "正在驗證外掛包...",
+                        )
+                        .to_owned()
+                } else {
+                    locale
+                        .tr("Installing plugin...", "正在安装插件...", "正在安裝外掛...")
+                        .to_owned()
+                }
+            });
+            return render_busy_progress_banner(&msg, theme);
+        }
+        if let Some(err) = err {
+            return callout_banner(icons::alert_triangle(), err, theme.danger, None, theme);
+        }
+        view().size(px(0.0)).into_element()
+    });
 
-    if let Some(report) = snap.plugins.import_report.as_ref() {
+    let report_slot = dynamic(move || {
+        let report = snap_sig.with(|s| s.plugins.import_report.clone());
+        let Some(report) = report else {
+            return view().size(px(0.0)).into_element();
+        };
         let mut rep_col = view().w_full().flex_col().gap(px(6.0)).child(
             view()
                 .flex_row()
@@ -2319,95 +2657,161 @@ fn render_import_modal(
                     .text_color(color),
             );
         }
-        body = body.child(tonal_tile(theme).p(px(12.0)).child(rep_col));
-    }
+        tonal_tile(theme).p(px(12.0)).child(rep_col).into_element()
+    });
 
-    let path_trimmed = local.import_path_input.get().trim().to_string();
-    let lower_path = path_trimmed.to_ascii_lowercase();
-    let looks_like_upload_archive = !path_trimmed.is_empty()
-        && !lower_path.starts_with("http://")
-        && !lower_path.starts_with("https://")
-        && !lower_path.starts_with("file://")
-        && (lower_path.ends_with(".vbxpkg")
-            || lower_path.ends_with(".vbx")
-            || lower_path.ends_with(".zip")
-            || lower_path.ends_with(".tar.gz")
-            || lower_path.ends_with(".tgz"));
-    let can_submit = if is_local {
-        !path_trimmed.is_empty()
-    } else {
-        vibex_core::is_valid_plugin_public_https_url(&path_trimmed) || looks_like_upload_archive
-    };
-    let b_cancel = bridge;
-    let footer_leading = if is_local {
-        secondary_btn(
-            locale.tr("Validate package", "运行校验", "執行驗證"),
-            Some(icons::shield_check()),
-            !can_submit,
-            true,
-            30.0,
-            theme,
-            move || {
-                let dir = local.import_path_input.get_untracked().trim().to_string();
-                if !dir.is_empty() {
-                    b_check.send(ManagementCommand::CheckLocalPlugin { directory: dir });
-                }
-            },
-        )
-    } else {
-        view().into_element()
-    };
-    let footer = view()
+    let body = view()
         .w_full()
-        .flex_shrink_0()
-        .px(px(20.0))
-        .py(px(14.0))
-        .border_t_1()
-        .border_color(theme.divider_border)
-        .bg(theme.footer_bg())
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(footer_leading)
+        .flex_col()
+        .gap(px(12.0))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(ghost_btn(
-                    locale.tr("Cancel", "取消", "取消"),
-                    None,
-                    false,
-                    false,
-                    30.0,
-                    theme,
-                    move || b_cancel.send(ManagementCommand::ClosePluginImportModal),
-                ))
-                .child(accent_cta_btn(
-                    if snap.plugins.busy_action.as_deref() == Some("install") {
-                        locale.tr("Installing...", "安装中...", "安裝中...")
-                    } else {
-                        locale.tr("Install plugin", "安装插件", "安裝外掛")
-                    },
-                    None,
-                    !can_submit || snap.plugins.busy_action.is_some(),
-                    30.0,
-                    theme,
-                    move || {
-                        let source = local.import_path_input.get_untracked().trim().to_string();
-                        if !source.is_empty() {
-                            b_install.send(ManagementCommand::RequestPluginInstall {
-                                plugin_id: None,
-                                version: None,
-                                source_uri: Some(source),
-                                apply_theme: false,
-                            });
-                        }
-                    },
-                )),
+            text(if is_local {
+                locale.tr(
+                    "Load a local plugin directory, a .vbxpkg package archive, or a public https:// release URL.",
+                    "加载本地插件目录、.vbxpkg 压缩包，或粘贴公开 https:// 发布链接。",
+                    "載入本機外掛資料夾、.vbxpkg 壓縮檔，或貼上公開 https:// 發佈連結。",
+                )
+            } else {
+                locale.tr(
+                    "Connected to a remote runtime. Select a local .vbxpkg archive to upload, or paste a public https:// release URL to install on the host.",
+                    "当前连接的是远程运行时：可选择本机 .vbxpkg 压缩包上传安装，或粘贴公开 https:// 发布链接（不支持直接挂载宿主机本地目录）。",
+                    "目前連線的是遠端執行階段：可選擇本機 .vbxpkg 壓縮檔上傳安裝，或貼上公開 https:// 發佈連結（不支援直接掛載主機本機資料夾）。",
+                )
+            })
+            .text_size(px(12.5))
+            .text_color(theme.fg_secondary),
         )
-        .into_element();
+        .child(picker_row)
+        .child(text_field(
+            local.import_path_input,
+            if is_local {
+                locale.tr(
+                    "/path/to/plugin-dir or https://.../plugin-1.0.0.vbxpkg",
+                    "/本地/插件路径 或 https://.../plugin-1.0.0.vbxpkg",
+                    "/本機/外掛路徑 或 https://.../plugin-1.0.0.vbxpkg",
+                )
+            } else {
+                locale.tr(
+                    "/path/to/plugin.vbxpkg or https://.../plugin-1.0.0.vbxpkg",
+                    "/本机/plugin.vbxpkg 或 https://.../plugin-1.0.0.vbxpkg",
+                    "/本機/plugin.vbxpkg 或 https://.../plugin-1.0.0.vbxpkg",
+                )
+            },
+            true,
+            false,
+            true,
+            None,
+            theme,
+            move |val| local.import_path_input.set(val),
+        ))
+        .child(status_slot)
+        .child(report_slot);
+
+    let footer = dynamic(move || {
+        let busy_action = snap_sig.with(|s| s.plugins.busy_action.clone());
+        let any_busy = busy_action.is_some();
+        let checking = busy_action.as_deref() == Some("check");
+        let inspecting = busy_action.as_deref() == Some("inspect");
+        let installing = matches!(
+            busy_action.as_deref(),
+            Some("install" | "install_apply" | "attach")
+        );
+        let path_trimmed = local.import_path_input.get().trim().to_string();
+        let lower_path = path_trimmed.to_ascii_lowercase();
+        let looks_like_upload_archive = !path_trimmed.is_empty()
+            && !lower_path.starts_with("http://")
+            && !lower_path.starts_with("https://")
+            && !lower_path.starts_with("file://")
+            && (lower_path.ends_with(".vbxpkg")
+                || lower_path.ends_with(".vbx")
+                || lower_path.ends_with(".zip")
+                || lower_path.ends_with(".tar.gz")
+                || lower_path.ends_with(".tgz"));
+        let can_submit = if is_local {
+            !path_trimmed.is_empty()
+        } else {
+            vibex_core::is_valid_plugin_public_https_url(&path_trimmed) || looks_like_upload_archive
+        };
+        let b_check = b_footer.clone();
+        let b_cancel = b_footer.clone();
+        let b_install = b_footer.clone();
+
+        let footer_leading = if is_local {
+            loading_secondary_btn(
+                locale.tr("Validate package", "运行校验", "執行驗證"),
+                locale.tr("Validating...", "校验中...", "驗證中..."),
+                Some(icons::shield_check()),
+                checking,
+                !can_submit || any_busy,
+                true,
+                30.0,
+                theme,
+                move || {
+                    let dir = local.import_path_input.get_untracked().trim().to_string();
+                    if !dir.is_empty() {
+                        b_check.send(ManagementCommand::CheckLocalPlugin { directory: dir });
+                    }
+                },
+            )
+        } else {
+            view().into_element()
+        };
+
+        view()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(20.0))
+            .py(px(14.0))
+            .border_t_1()
+            .border_color(theme.divider_border)
+            .bg(theme.footer_bg())
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(footer_leading)
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(ghost_btn(
+                        locale.tr("Cancel", "取消", "取消"),
+                        None,
+                        false,
+                        false,
+                        30.0,
+                        theme,
+                        move || b_cancel.send(ManagementCommand::ClosePluginImportModal),
+                    ))
+                    .child(loading_accent_cta_btn(
+                        locale.tr("Install plugin", "安装插件", "安裝外掛"),
+                        if inspecting {
+                            locale.tr("Checking...", "检查中...", "檢查中...")
+                        } else {
+                            locale.tr("Installing...", "安装中...", "安裝中...")
+                        },
+                        None,
+                        inspecting || installing,
+                        !can_submit || any_busy,
+                        30.0,
+                        theme,
+                        move || {
+                            let source = local.import_path_input.get_untracked().trim().to_string();
+                            if !source.is_empty() {
+                                b_install.send(ManagementCommand::RequestPluginInstall {
+                                    plugin_id: None,
+                                    version: None,
+                                    source_uri: Some(source),
+                                    apply_theme: false,
+                                });
+                            }
+                        },
+                    )),
+            )
+            .into_element()
+    })
+    .into_element();
 
     modal_dialog_custom(
         text(locale.tr("Import plugin", "导入插件", "匯入外掛"))
@@ -2424,15 +2828,19 @@ fn render_import_modal(
 }
 
 fn render_install_permission_modal(
-    review: &PendingPluginInstallReview,
+    snap_sig: Signal<ManagementSnapshot>,
     local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
-    let plan = &review.plan;
-    let manifest = &plan.manifest;
-    let selected = local.install_approved_perms.get();
+    let Some(review) = snap_sig.with_untracked(|s| s.plugins.pending_install_review.clone()) else {
+        return view().size(px(0.0)).into_element();
+    };
+    let plan = review.plan;
+    let manifest = plan.manifest;
+    let has_advisories = !plan.advisories.is_empty();
+    let requested_permissions = plan.requested_permissions;
 
     let trust_color = match plan.trust_tier {
         PluginTrustTier::Official => theme.info,
@@ -2464,7 +2872,6 @@ fn render_install_permission_modal(
             .child(muted_pill(format!("@{}", manifest.publisher), false, theme)),
     );
 
-    let has_advisories = !plan.advisories.is_empty();
     if has_advisories {
         for adv in &plan.advisories {
             body = body.child(callout_banner(
@@ -2500,140 +2907,158 @@ fn render_install_permission_modal(
         );
     }
 
-    let mut read_rows: Vec<AnyElement> = Vec::new();
-    let mut modify_rows: Vec<AnyElement> = Vec::new();
-    let mut operate_rows: Vec<AnyElement> = Vec::new();
+    let perms_slot = dynamic(move || {
+        let selected = local.install_approved_perms.get();
+        let mut read_rows: Vec<AnyElement> = Vec::new();
+        let mut modify_rows: Vec<AnyElement> = Vec::new();
+        let mut operate_rows: Vec<AnyElement> = Vec::new();
 
-    for perm in &plan.requested_permissions {
-        let checked = selected.contains(perm);
-        let perm_key = perm.clone();
-        let row = view()
-            .w_full()
-            .px(px(10.0))
-            .py(px(7.0))
-            .rounded(px(8.0))
-            .bg(theme.tile_surface)
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                text(perm.clone())
-                    .text_size(px(12.0))
-                    .font_family(SharedString::from("monospace"))
-                    .text_color(theme.fg)
-                    .truncate(),
-            )
-            .child(toggle_switch(checked, has_advisories, theme, move || {
-                let mut next = local.install_approved_perms.get_untracked();
-                if next.contains(&perm_key) {
-                    next.remove(&perm_key);
-                } else {
-                    next.insert(perm_key.clone());
-                }
-                local.install_approved_perms.set(next);
-            }))
-            .into_element();
-        match classify_plugin_permission_tier(perm) {
-            PluginPermissionRiskTier::Read => read_rows.push(row),
-            PluginPermissionRiskTier::Modify => modify_rows.push(row),
-            PluginPermissionRiskTier::Operate => operate_rows.push(row),
+        for perm in &requested_permissions {
+            let checked = selected.contains(perm);
+            let perm_key = perm.clone();
+            let row = view()
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .bg(theme.tile_surface)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(perm.clone())
+                        .text_size(px(12.0))
+                        .font_family(SharedString::from("monospace"))
+                        .text_color(theme.fg)
+                        .truncate(),
+                )
+                .child(toggle_switch(checked, has_advisories, theme, move || {
+                    let mut next = local.install_approved_perms.get_untracked();
+                    if next.contains(&perm_key) {
+                        next.remove(&perm_key);
+                    } else {
+                        next.insert(perm_key.clone());
+                    }
+                    local.install_approved_perms.set(next);
+                }))
+                .into_element();
+            match classify_plugin_permission_tier(perm) {
+                PluginPermissionRiskTier::Read => read_rows.push(row),
+                PluginPermissionRiskTier::Modify => modify_rows.push(row),
+                PluginPermissionRiskTier::Operate => operate_rows.push(row),
+            }
         }
-    }
 
-    let push_group =
-        |mut parent: View, title: &'static str, title_color: Hsla, rows: Vec<AnyElement>| {
-            if rows.is_empty() {
-                return parent;
-            }
-            let mut group = view().w_full().flex_col().gap(px(6.0)).child(
-                text(title)
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(title_color),
-            );
-            for row in rows {
-                group = group.child(row);
-            }
-            parent = parent.child(group);
-            parent
-        };
+        let push_group =
+            |mut parent: View, title: &'static str, title_color: Hsla, rows: Vec<AnyElement>| {
+                if rows.is_empty() {
+                    return parent;
+                }
+                let mut group = view().w_full().flex_col().gap(px(6.0)).child(
+                    text(title)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(title_color),
+                );
+                for row in rows {
+                    group = group.child(row);
+                }
+                parent = parent.child(group);
+                parent
+            };
 
-    body = push_group(
-        body,
-        locale.tr("Read", "只读权限", "唯讀權限"),
-        theme.fg_muted,
-        read_rows,
-    );
-    body = push_group(
-        body,
-        locale.tr("Modify", "可修改权限", "可修改權限"),
-        theme.warning,
-        modify_rows,
-    );
-    body = push_group(
-        body,
-        locale.tr("Operate & network", "可操作与网络权限", "可操作與網路權限"),
-        theme.danger,
-        operate_rows,
-    );
+        let mut wrap = view().w_full().flex_col().gap(px(12.0));
+        wrap = push_group(
+            wrap,
+            locale.tr("Read", "只读权限", "唯讀權限"),
+            theme.fg_muted,
+            read_rows,
+        );
+        wrap = push_group(
+            wrap,
+            locale.tr("Modify", "可修改权限", "可修改權限"),
+            theme.warning,
+            modify_rows,
+        );
+        wrap = push_group(
+            wrap,
+            locale.tr("Operate & network", "可操作与网络权限", "可操作與網路權限"),
+            theme.danger,
+            operate_rows,
+        );
+        wrap.into_element()
+    });
+    body = body.child(perms_slot);
 
     let b_close = bridge.clone();
-    let b_cancel = bridge.clone();
-    let b_confirm = bridge;
+    let b_footer = bridge;
     let plugin_id = review.plugin_id.clone();
     let version = review.version.clone();
     let source_uri = review.source_uri.clone();
     let apply_theme = review.apply_theme;
     let blocked = has_advisories || !plan.compatible;
 
-    let footer = view()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(20.0))
-        .py(px(14.0))
-        .border_t_1()
-        .border_color(theme.divider_border)
-        .bg(theme.footer_bg())
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .gap(px(8.0))
-        .child(ghost_btn(
-            locale.tr("Cancel", "取消", "取消"),
-            None,
-            false,
-            false,
-            30.0,
-            theme,
-            move || b_cancel.send(ManagementCommand::ClosePluginInstallReview),
-        ))
-        .child(accent_cta_btn(
-            if apply_theme {
-                locale.tr("Approve & apply", "同意并安装应用", "同意並安裝套用")
-            } else {
-                locale.tr("Approve & install", "同意并安装", "同意並安裝")
-            },
-            Some(icons::shield_check()),
-            blocked,
-            30.0,
-            theme,
-            move || {
-                let approved: Vec<String> = local
-                    .install_approved_perms
-                    .get_untracked()
-                    .into_iter()
-                    .collect();
-                b_confirm.send(ManagementCommand::InstallPlugin {
-                    plugin_id: plugin_id.clone(),
-                    version: version.clone(),
-                    source_uri: source_uri.clone(),
-                    approved_permissions: approved,
-                    apply_theme,
-                });
-            },
-        ))
-        .into_element();
+    let footer = dynamic(move || {
+        let busy_action = snap_sig.with(|s| s.plugins.busy_action.clone());
+        let any_busy = busy_action.is_some();
+        let installing = matches!(busy_action.as_deref(), Some("install" | "install_apply"));
+        let b_cancel = b_footer.clone();
+        let b_confirm = b_footer.clone();
+        let plugin_id = plugin_id.clone();
+        let version = version.clone();
+        let source_uri = source_uri.clone();
+        view()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(20.0))
+            .py(px(14.0))
+            .border_t_1()
+            .border_color(theme.divider_border)
+            .bg(theme.footer_bg())
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(ghost_btn(
+                locale.tr("Cancel", "取消", "取消"),
+                None,
+                false,
+                any_busy,
+                30.0,
+                theme,
+                move || b_cancel.send(ManagementCommand::ClosePluginInstallReview),
+            ))
+            .child(loading_accent_cta_btn(
+                if apply_theme {
+                    locale.tr("Approve & apply", "同意并安装应用", "同意並安裝套用")
+                } else {
+                    locale.tr("Approve & install", "同意并安装", "同意並安裝")
+                },
+                locale.tr("Installing...", "安装中...", "安裝中..."),
+                Some(icons::shield_check()),
+                installing,
+                blocked || any_busy,
+                30.0,
+                theme,
+                move || {
+                    let approved: Vec<String> = local
+                        .install_approved_perms
+                        .get_untracked()
+                        .into_iter()
+                        .collect();
+                    b_confirm.send(ManagementCommand::InstallPlugin {
+                        plugin_id: plugin_id.clone(),
+                        version: version.clone(),
+                        source_uri: source_uri.clone(),
+                        approved_permissions: approved,
+                        apply_theme,
+                    });
+                },
+            ))
+            .into_element()
+    })
+    .into_element();
 
     modal_dialog_custom(
         text(locale.tr(
@@ -2654,15 +3079,18 @@ fn render_install_permission_modal(
 }
 
 fn render_update_delta_modal(
-    candidate: &PluginUpdateCandidate,
+    snap_sig: Signal<ManagementSnapshot>,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
+    let Some(candidate) = snap_sig.with_untracked(|s| s.plugins.pending_update_review.clone())
+    else {
+        return view().size(px(0.0)).into_element();
+    };
     let delta = &candidate.delta;
     let b_close = bridge.clone();
-    let b_cancel = bridge.clone();
-    let b_apply = bridge;
+    let b_footer = bridge;
     let pid = candidate.plugin_id.as_str().to_string();
     let target_ver = candidate.target_version.clone();
 
@@ -2777,42 +3205,84 @@ fn render_update_delta_modal(
         body = body.child(tonal_tile(theme).p(px(12.0)).child(col));
     }
 
-    let footer = view()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(20.0))
-        .py(px(14.0))
-        .border_t_1()
-        .border_color(theme.divider_border)
-        .bg(theme.footer_bg())
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .gap(px(8.0))
-        .child(ghost_btn(
-            locale.tr("Cancel", "取消", "取消"),
-            None,
-            false,
-            false,
-            30.0,
-            theme,
-            move || b_cancel.send(ManagementCommand::ClosePluginUpdateReview),
-        ))
-        .child(accent_cta_btn(
-            locale.tr("Approve & update", "确认并更新", "確認並更新"),
-            Some(icons::check()),
-            false,
-            30.0,
-            theme,
-            move || {
-                b_apply.send(ManagementCommand::ApplyPluginUpdate {
-                    plugin_id: pid.clone(),
-                    target_version: Some(target_ver.clone()),
-                    approved_new_permissions: true,
-                })
-            },
-        ))
-        .into_element();
+    let update_status_slot = dynamic(move || {
+        let (busy_action, busy_msg, err) = snap_sig.with(|s| {
+            (
+                s.plugins.busy_action.clone(),
+                s.plugins.busy_message.clone(),
+                s.plugins.error.clone(),
+            )
+        });
+        if busy_action.as_deref() == Some("update") {
+            let msg = busy_msg.unwrap_or_else(|| {
+                locale
+                    .tr(
+                        "Downloading & updating plugin...",
+                        "正在下载并更新插件...",
+                        "正在下載並更新外掛...",
+                    )
+                    .to_owned()
+            });
+            return render_busy_progress_banner(&msg, theme);
+        }
+        if let Some(err) = err {
+            return callout_banner(icons::alert_triangle(), err, theme.danger, None, theme);
+        }
+        view().size(px(0.0)).into_element()
+    });
+    body = body.child(update_status_slot);
+
+    let footer = dynamic(move || {
+        let (any_busy, updating) = snap_sig.with(|s| {
+            (
+                s.plugins.busy_action.is_some(),
+                s.plugins.busy_action.as_deref() == Some("update"),
+            )
+        });
+        let b_cancel = b_footer.clone();
+        let b_apply = b_footer.clone();
+        let pid = pid.clone();
+        let target_ver = target_ver.clone();
+        view()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(20.0))
+            .py(px(14.0))
+            .border_t_1()
+            .border_color(theme.divider_border)
+            .bg(theme.footer_bg())
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(ghost_btn(
+                locale.tr("Cancel", "取消", "取消"),
+                None,
+                false,
+                updating,
+                30.0,
+                theme,
+                move || b_cancel.send(ManagementCommand::ClosePluginUpdateReview),
+            ))
+            .child(loading_accent_cta_btn(
+                locale.tr("Approve & update", "确认并更新", "確認並更新"),
+                locale.tr("Updating...", "更新中...", "更新中..."),
+                Some(icons::check()),
+                updating,
+                any_busy,
+                30.0,
+                theme,
+                move || {
+                    b_apply.send(ManagementCommand::ApplyPluginUpdate {
+                        plugin_id: pid.clone(),
+                        target_version: Some(target_ver.clone()),
+                        approved_new_permissions: true,
+                    })
+                },
+            ))
+            .into_element()
+    })
+    .into_element();
 
     modal_dialog_custom(
         text(locale.tr("Review plugin update", "审核插件更新", "審核外掛更新"))
@@ -2829,125 +3299,137 @@ fn render_update_delta_modal(
 }
 
 fn render_idle_review_modal(
-    snap: &ManagementSnapshot,
+    snap_sig: Signal<ManagementSnapshot>,
     local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
-    let selected = local.idle_selected_ids.get();
-    let idle_plugins: Vec<&InstalledPlugin> = snap
-        .plugins
-        .installed
-        .iter()
-        .filter(|p| snap.plugins.idle_plugin_ids.contains(&p.plugin_id))
-        .collect();
+    let rows = dynamic(move || {
+        let selected = local.idle_selected_ids.get();
+        let idle_plugins: Vec<InstalledPlugin> = snap_sig.with(|snap| {
+            snap.plugins
+                .installed
+                .iter()
+                .filter(|p| snap.plugins.idle_plugin_ids.contains(&p.plugin_id))
+                .cloned()
+                .collect()
+        });
 
-    let mut rows = view().w_full().flex_col().gap(px(6.0));
-    for plugin in &idle_plugins {
-        let pid = plugin.plugin_id.as_str().to_string();
-        let checked = selected.contains(&pid);
-        let pid_toggle = pid.clone();
-        rows = rows.child(
-            view()
-                .w_full()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(8.0))
-                .bg(theme.tile_surface)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(format!(
-                        "{} (v{})",
-                        plugin.display_name, plugin.installed_version
+        let mut rows = view().w_full().flex_col().gap(px(6.0));
+        for plugin in &idle_plugins {
+            let pid = plugin.plugin_id.as_str().to_string();
+            let checked = selected.contains(&pid);
+            let pid_toggle = pid.clone();
+            rows = rows.child(
+                view()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme.tile_surface)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(format!(
+                            "{} (v{})",
+                            plugin.display_name, plugin.installed_version
+                        ))
+                        .text_size(px(12.5))
+                        .text_color(theme.fg),
+                    )
+                    .child(toggle_switch(checked, false, theme, move || {
+                        let mut next = local.idle_selected_ids.get_untracked();
+                        if next.contains(&pid_toggle) {
+                            next.remove(&pid_toggle);
+                        } else {
+                            next.insert(pid_toggle.clone());
+                        }
+                        local.idle_selected_ids.set(next);
+                    })),
+            );
+        }
+        rows.into_element()
+    });
+
+    let b_footer = bridge;
+    let footer = dynamic(move || {
+        let any_busy = snap_sig.with(|s| s.plugins.busy_action.is_some());
+        let selected = local.idle_selected_ids.get();
+        let selected_vec: Vec<String> = selected.iter().cloned().collect();
+        let has_sel = !selected_vec.is_empty();
+        let disabled = !has_sel || any_busy;
+        let ids_keep = selected_vec.clone();
+        let ids_disable = selected_vec.clone();
+        let ids_uninstall = selected_vec;
+        let b_keep = b_footer.clone();
+        let b_disable = b_footer.clone();
+        let b_uninstall = b_footer.clone();
+
+        view()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(20.0))
+            .py(px(14.0))
+            .border_t_1()
+            .border_color(theme.divider_border)
+            .bg(theme.footer_bg())
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(secondary_btn(
+                locale.tr("Keep forever", "永久保留", "永久保留"),
+                None,
+                disabled,
+                true,
+                28.0,
+                theme,
+                move || {
+                    b_keep.send(ManagementCommand::MarkPluginsKept {
+                        plugin_ids: ids_keep.clone(),
+                    });
+                    local.idle_review_open.set(false);
+                },
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(secondary_btn(
+                        locale.tr("Disable selected", "停用所选", "停用所選"),
+                        None,
+                        disabled,
+                        true,
+                        28.0,
+                        theme,
+                        move || {
+                            b_disable.send(ManagementCommand::BatchDisablePlugins {
+                                plugin_ids: ids_disable.clone(),
+                            });
+                            local.idle_review_open.set(false);
+                        },
                     ))
-                    .text_size(px(12.5))
-                    .text_color(theme.fg),
-                )
-                .child(toggle_switch(checked, false, theme, move || {
-                    let mut next = local.idle_selected_ids.get_untracked();
-                    if next.contains(&pid_toggle) {
-                        next.remove(&pid_toggle);
-                    } else {
-                        next.insert(pid_toggle.clone());
-                    }
-                    local.idle_selected_ids.set(next);
-                })),
-        );
-    }
-
-    let selected_vec: Vec<String> = selected.iter().cloned().collect();
-    let has_sel = !selected_vec.is_empty();
-    let ids_keep = selected_vec.clone();
-    let ids_disable = selected_vec.clone();
-    let ids_uninstall = selected_vec;
-    let b_keep = bridge.clone();
-    let b_disable = bridge.clone();
-    let b_uninstall = bridge;
-
-    let footer = view()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(20.0))
-        .py(px(14.0))
-        .border_t_1()
-        .border_color(theme.divider_border)
-        .bg(theme.footer_bg())
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(secondary_btn(
-            locale.tr("Keep forever", "永久保留", "永久保留"),
-            None,
-            !has_sel,
-            true,
-            28.0,
-            theme,
-            move || {
-                b_keep.send(ManagementCommand::MarkPluginsKept {
-                    plugin_ids: ids_keep.clone(),
-                });
-                local.idle_review_open.set(false);
-            },
-        ))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(secondary_btn(
-                    locale.tr("Disable selected", "停用所选", "停用所選"),
-                    None,
-                    !has_sel,
-                    true,
-                    28.0,
-                    theme,
-                    move || {
-                        b_disable.send(ManagementCommand::BatchDisablePlugins {
-                            plugin_ids: ids_disable.clone(),
-                        });
-                        local.idle_review_open.set(false);
-                    },
-                ))
-                .child(danger_btn(
-                    locale.tr("Uninstall selected", "卸载所选", "解除安裝所選"),
-                    Some(icons::trash()),
-                    true,
-                    !has_sel,
-                    28.0,
-                    theme,
-                    move || {
-                        b_uninstall.send(ManagementCommand::BatchUninstallPlugins {
-                            plugin_ids: ids_uninstall.clone(),
-                        });
-                        local.idle_review_open.set(false);
-                    },
-                )),
-        )
-        .into_element();
+                    .child(danger_btn(
+                        locale.tr("Uninstall selected", "卸载所选", "解除安裝所選"),
+                        Some(icons::trash()),
+                        true,
+                        disabled,
+                        28.0,
+                        theme,
+                        move || {
+                            b_uninstall.send(ManagementCommand::BatchUninstallPlugins {
+                                plugin_ids: ids_uninstall.clone(),
+                            });
+                            local.idle_review_open.set(false);
+                        },
+                    )),
+            )
+            .into_element()
+    })
+    .into_element();
 
     modal_dialog_custom(
         text(locale.tr(

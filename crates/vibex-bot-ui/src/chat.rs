@@ -17772,8 +17772,6 @@ pub fn render_new_group_composer(
     let total_selected = selected.len() + selected_remotes.len();
     let query_raw = filter_query.get();
     let query = query_raw.trim().to_ascii_lowercase();
-    let title_raw = group_title.get();
-    let is_title_focused = title_focused.get();
     let cur_reply_mode = reply_mode.get();
     let is_linked_expanded = linked_expanded.get() || !query.is_empty();
 
@@ -17900,26 +17898,8 @@ pub fn render_new_group_composer(
     };
 
     // Centered studio-style underline title input with focus-aware centered placeholder
-    let mut title_input_wrap = view()
-        .relative()
-        .w_full()
-        .min_h(px(34.0))
-        .justify_center()
-        .child(
-            input()
-                .w_full()
-                .value(title_raw.clone())
-                .caret_color(theme.fg)
-                .text_size(px(19.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.fg)
-                .text_center()
-                .on_focus(move || title_focused.set(true))
-                .on_blur(move || title_focused.set(false))
-                .on_change(move |v: &str| group_title.set(v.to_string())),
-        );
-    if title_raw.is_empty() && !is_title_focused {
-        title_input_wrap = title_input_wrap.child(
+    let title_placeholder_slot = dynamic(move || {
+        if group_title.get().is_empty() && !title_focused.get() {
             view()
                 .absolute()
                 .inset_0()
@@ -17934,18 +17914,42 @@ pub fn render_new_group_composer(
                     ))
                     .text_size(px(16.0))
                     .text_color(with_alpha(theme.fg_muted, 0.65)),
-                ),
-        );
-    }
+                )
+                .into_element()
+        } else {
+            view().size(px(0.0)).into_element()
+        }
+    });
+    let title_input_wrap = view()
+        .relative()
+        .w_full()
+        .min_h(px(34.0))
+        .justify_center()
+        .child(
+            input()
+                .w_full()
+                .value(move || group_title.get())
+                .caret_color(theme.fg)
+                .text_size(px(19.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg)
+                .text_center()
+                .on_focus(move || title_focused.set(true))
+                .on_blur(move || title_focused.set(false))
+                .on_change(move |v: &str| group_title.set(v.to_string())),
+        )
+        .child(title_placeholder_slot);
     let title_row = view()
         .w_full()
         .max_w(px(360.0))
         .pb(px(6.0))
         .border_b_1()
-        .border_color(if is_title_focused {
-            theme.border_strong
-        } else {
-            theme.border
+        .border_color(move || {
+            if title_focused.get() {
+                theme.border_strong
+            } else {
+                theme.border
+            }
         })
         .child(title_input_wrap);
 
@@ -18660,7 +18664,6 @@ pub fn render_new_group_composer(
         refs.extend(selected_remotes.iter().cloned());
         Some(refs)
     };
-    let title_for_create = title_raw;
     let cta_label = if total_selected == 0 {
         locale
             .tr("Create Group", "创建群聊", "建立群聊")
@@ -18678,7 +18681,7 @@ pub fn render_new_group_composer(
         .on_press(move || {
             let lead = selected_for_create.first().cloned();
             b_create.send(BotSpaceCommand::CreateRoom {
-                title: title_for_create.trim().to_string(),
+                title: group_title.get_untracked().trim().to_string(),
                 member_bot_ids: selected_for_create.clone(),
                 member_refs: member_refs_for_create.clone(),
                 lead_bot_id: lead,
