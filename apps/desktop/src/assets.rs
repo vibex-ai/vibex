@@ -15,43 +15,46 @@ use sha2::{Digest, Sha256};
 use vibex_desktop_model::FileIconKind;
 
 const INTER_PACKAGE_ROOT: &str = "../../../node_modules/.pnpm/@fontsource-variable+inter@5.2.8/node_modules/@fontsource-variable/inter";
-const INTER_LATIN: &[u8] = include_bytes!(concat!(
+// Keep every embedded font and icon blob in a `static` rather than a `const`:
+// Rust inlines `const` slices at each referencing codegen unit, which emitted
+// duplicate multi-megabyte copies (such as `wqy-microhei.ttc`) in `.rodata`.
+static INTER_LATIN: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../node_modules/.pnpm/@fontsource-variable+inter@5.2.8/node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2"
 ));
-const INTER_LATIN_EXT: &[u8] = include_bytes!(concat!(
+static INTER_LATIN_EXT: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../node_modules/.pnpm/@fontsource-variable+inter@5.2.8/node_modules/@fontsource-variable/inter/files/inter-latin-ext-wght-normal.woff2"
 ));
-pub(crate) const IBM_PLEX_SANS_REGULAR: &[u8] = include_bytes!(concat!(
+pub(crate) static IBM_PLEX_SANS_REGULAR: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
 ));
-pub(crate) const IBM_PLEX_SANS_ITALIC: &[u8] = include_bytes!(concat!(
+pub(crate) static IBM_PLEX_SANS_ITALIC: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"
 ));
-pub(crate) const IBM_PLEX_SANS_SEMIBOLD: &[u8] = include_bytes!(concat!(
+pub(crate) static IBM_PLEX_SANS_SEMIBOLD: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"
 ));
-pub(crate) const IBM_PLEX_SANS_SEMIBOLD_ITALIC: &[u8] = include_bytes!(concat!(
+pub(crate) static IBM_PLEX_SANS_SEMIBOLD_ITALIC: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf"
 ));
-pub(crate) const LILEX_REGULAR: &[u8] = include_bytes!(concat!(
+pub(crate) static LILEX_REGULAR: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/fonts/lilex/Lilex-Regular.ttf"
 ));
-pub(crate) const LILEX_ITALIC: &[u8] = include_bytes!(concat!(
+pub(crate) static LILEX_ITALIC: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/fonts/lilex/Lilex-Italic.ttf"
 ));
-pub(crate) const LILEX_BOLD: &[u8] = include_bytes!(concat!(
+pub(crate) static LILEX_BOLD: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/fonts/lilex/Lilex-Bold.ttf"
 ));
-pub(crate) const LILEX_BOLD_ITALIC: &[u8] = include_bytes!(concat!(
+pub(crate) static LILEX_BOLD_ITALIC: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/fonts/lilex/Lilex-BoldItalic.ttf"
 ));
@@ -72,9 +75,9 @@ pub const BUNDLED_CODE_FAMILY: &str = "Lilex";
 /// The bundled CJK family.
 ///
 /// Shared with the image editor, which parses it with its own font database:
-/// the same bytes embedded twice cost 5 MB in the binary and another copy on
-/// the heap the first time the editor opened.
-pub(crate) const WQY_MICROHEI: &[u8] =
+/// kept as a `static` so every module points at the same `.rodata` bytes
+/// instead of emitting duplicate 5 MB copies across codegen units.
+pub(crate) static WQY_MICROHEI: &[u8] =
     include_bytes!("../assets/fonts/wqy-microhei/wqy-microhei.ttc");
 /// The bundled symbol family, used by the terminal and the code workbench.
 ///
@@ -85,38 +88,40 @@ pub(crate) const WQY_MICROHEI: &[u8] =
 /// cannot steal ordinary text from the code font; it is loaded on every
 /// platform because it is not something a user is expected to have installed.
 pub const BUNDLED_SYMBOL_FAMILY: &str = "Symbols Nerd Font Mono";
-pub(crate) const SYMBOLS_NERD_FONT: &[u8] = include_bytes!(concat!(
+pub(crate) static SYMBOLS_NERD_FONT: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/fonts/nerd-symbols/SymbolsNerdFontMono-Regular.ttf"
 ));
-const BUNDLED_GPUI_FONT_ASSETS: &[(&str, &[u8])] = &[
-    (
-        "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf",
-        IBM_PLEX_SANS_REGULAR,
-    ),
-    (
-        "fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf",
-        IBM_PLEX_SANS_ITALIC,
-    ),
-    (
-        "fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf",
-        IBM_PLEX_SANS_SEMIBOLD,
-    ),
-    (
-        "fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf",
-        IBM_PLEX_SANS_SEMIBOLD_ITALIC,
-    ),
-    ("fonts/lilex/Lilex-Regular.ttf", LILEX_REGULAR),
-    ("fonts/lilex/Lilex-Italic.ttf", LILEX_ITALIC),
-    ("fonts/lilex/Lilex-Bold.ttf", LILEX_BOLD),
-    ("fonts/lilex/Lilex-BoldItalic.ttf", LILEX_BOLD_ITALIC),
-    ("fonts/wqy-microhei/wqy-microhei.ttc", WQY_MICROHEI),
-    (
-        "fonts/nerd-symbols/SymbolsNerdFontMono-Regular.ttf",
-        SYMBOLS_NERD_FONT,
-    ),
-];
-const APP_ICON: &[u8] = include_bytes!(concat!(
+fn bundled_gpui_font_assets() -> [(&'static str, &'static [u8]); 10] {
+    [
+        (
+            "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf",
+            IBM_PLEX_SANS_REGULAR,
+        ),
+        (
+            "fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf",
+            IBM_PLEX_SANS_ITALIC,
+        ),
+        (
+            "fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf",
+            IBM_PLEX_SANS_SEMIBOLD,
+        ),
+        (
+            "fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf",
+            IBM_PLEX_SANS_SEMIBOLD_ITALIC,
+        ),
+        ("fonts/lilex/Lilex-Regular.ttf", LILEX_REGULAR),
+        ("fonts/lilex/Lilex-Italic.ttf", LILEX_ITALIC),
+        ("fonts/lilex/Lilex-Bold.ttf", LILEX_BOLD),
+        ("fonts/lilex/Lilex-BoldItalic.ttf", LILEX_BOLD_ITALIC),
+        ("fonts/wqy-microhei/wqy-microhei.ttc", WQY_MICROHEI),
+        (
+            "fonts/nerd-symbols/SymbolsNerdFontMono-Regular.ttf",
+            SYMBOLS_NERD_FONT,
+        ),
+    ]
+}
+static APP_ICON: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/app-icons/icon.png"
 ));
@@ -135,7 +140,7 @@ pub fn window_icon() -> Result<Arc<image::RgbaImage>, String> {
         .clone()
 }
 
-const VIBEX_ASSETS: &[(&str, &[u8])] = &[
+static VIBEX_ASSETS: &[(&str, &[u8])] = &[
     (
         "icons/vibex/settings.svg",
         include_bytes!(concat!(
@@ -926,7 +931,7 @@ macro_rules! bundled_icon_asset {
     };
 }
 
-const PROJECT_LOGO_ASSETS: &[(&str, &[u8])] = &[
+static PROJECT_LOGO_ASSETS: &[(&str, &[u8])] = &[
     bundled_icon_asset!("folder.svg"),
     bundled_icon_asset!("briefcase.svg"),
     bundled_icon_asset!("box.svg"),
@@ -945,7 +950,7 @@ const PROJECT_LOGO_ASSETS: &[(&str, &[u8])] = &[
     bundled_icon_asset!("package.svg"),
 ];
 
-const FILE_INTEGRATION_ASSETS: &[(&str, &[u8])] = &[
+static FILE_INTEGRATION_ASSETS: &[(&str, &[u8])] = &[
     bundled_icon_asset!("audio-lines.svg"),
     bundled_icon_asset!("clipboard-paste.svg"),
     bundled_icon_asset!("coffee.svg"),
@@ -979,7 +984,7 @@ const FILE_INTEGRATION_ASSETS: &[(&str, &[u8])] = &[
     bundled_icon_asset!("open-tools/zed.svg"),
 ];
 
-const AGENT_BRAND_ASSETS: &[(&str, &[u8])] = &[
+static AGENT_BRAND_ASSETS: &[(&str, &[u8])] = &[
     bundled_icon_asset!("agents/aider.svg"),
     bundled_icon_asset!("agents/amp-acp.svg"),
     bundled_icon_asset!("agents/antigravity.svg"),
@@ -2133,7 +2138,7 @@ macro_rules! bundled_model_provider_asset {
     };
 }
 
-const MODEL_PROVIDER_ASSETS: &[(&str, &[u8])] = &[
+static MODEL_PROVIDER_ASSETS: &[(&str, &[u8])] = &[
     bundled_model_provider_asset!("aion-labs.svg"),
     bundled_model_provider_asset!("alibaba.svg"),
     bundled_model_provider_asset!("amazon.svg"),
@@ -2866,14 +2871,14 @@ impl AssetSource for VibexAssets {
         if let Some(bytes) = crate::plugin_theme_visuals::load_dynamic_asset(path) {
             return Ok(Some(bytes));
         }
-        if let Some((_, bytes)) = BUNDLED_GPUI_FONT_ASSETS
-            .iter()
-            .chain(VIBEX_ASSETS.iter())
-            .chain(PROJECT_LOGO_ASSETS.iter())
-            .chain(FILE_INTEGRATION_ASSETS.iter())
-            .chain(AGENT_BRAND_ASSETS.iter())
-            .chain(MODEL_PROVIDER_ASSETS.iter())
-            .chain(vibex_ui::BOT_SVG_ASSETS.iter())
+        if let Some((_, bytes)) = bundled_gpui_font_assets()
+            .into_iter()
+            .chain(VIBEX_ASSETS.iter().copied())
+            .chain(PROJECT_LOGO_ASSETS.iter().copied())
+            .chain(FILE_INTEGRATION_ASSETS.iter().copied())
+            .chain(AGENT_BRAND_ASSETS.iter().copied())
+            .chain(MODEL_PROVIDER_ASSETS.iter().copied())
+            .chain(vibex_ui::BOT_SVG_ASSETS.iter().copied())
             .find(|(asset_path, _)| *asset_path == path)
         {
             return Ok(Some(Cow::Borrowed(bytes)));
@@ -2884,16 +2889,16 @@ impl AssetSource for VibexAssets {
     fn list(&self, path: &str) -> GpuiResult<Vec<SharedString>> {
         let mut assets = ComponentAssets.list(path)?;
         assets.extend(
-            BUNDLED_GPUI_FONT_ASSETS
-                .iter()
-                .chain(VIBEX_ASSETS.iter())
-                .chain(PROJECT_LOGO_ASSETS.iter())
-                .chain(FILE_INTEGRATION_ASSETS.iter())
-                .chain(AGENT_BRAND_ASSETS.iter())
-                .chain(MODEL_PROVIDER_ASSETS.iter())
-                .chain(vibex_ui::BOT_SVG_ASSETS.iter())
+            bundled_gpui_font_assets()
+                .into_iter()
+                .chain(VIBEX_ASSETS.iter().copied())
+                .chain(PROJECT_LOGO_ASSETS.iter().copied())
+                .chain(FILE_INTEGRATION_ASSETS.iter().copied())
+                .chain(AGENT_BRAND_ASSETS.iter().copied())
+                .chain(MODEL_PROVIDER_ASSETS.iter().copied())
+                .chain(vibex_ui::BOT_SVG_ASSETS.iter().copied())
                 .filter(|(asset_path, _)| asset_path.starts_with(path))
-                .map(|(asset_path, _)| SharedString::from(*asset_path)),
+                .map(|(asset_path, _)| SharedString::from(asset_path)),
         );
         Ok(assets)
     }
@@ -3590,15 +3595,15 @@ mod tests {
     #[test]
     fn every_provider_mark_is_rendered_the_way_its_colours_require() {
         for (provider, asset) in OPENROUTER_PROVIDER_BRANDS {
-            let source = BUNDLED_GPUI_FONT_ASSETS
-                .iter()
-                .chain(VIBEX_ASSETS.iter())
-                .chain(PROJECT_LOGO_ASSETS.iter())
-                .chain(FILE_INTEGRATION_ASSETS.iter())
-                .chain(AGENT_BRAND_ASSETS.iter())
-                .chain(MODEL_PROVIDER_ASSETS.iter())
+            let source = bundled_gpui_font_assets()
+                .into_iter()
+                .chain(VIBEX_ASSETS.iter().copied())
+                .chain(PROJECT_LOGO_ASSETS.iter().copied())
+                .chain(FILE_INTEGRATION_ASSETS.iter().copied())
+                .chain(AGENT_BRAND_ASSETS.iter().copied())
+                .chain(MODEL_PROVIDER_ASSETS.iter().copied())
                 .find(|(path, _)| *path == asset.path)
-                .map(|(_, bytes)| *bytes)
+                .map(|(_, bytes)| bytes)
                 .unwrap_or_else(|| {
                     panic!("{provider} points at an unregistered asset {}", asset.path)
                 });
@@ -3656,15 +3661,15 @@ mod tests {
             if asset.uses_current_color {
                 continue;
             }
-            let source = BUNDLED_GPUI_FONT_ASSETS
-                .iter()
-                .chain(VIBEX_ASSETS.iter())
-                .chain(PROJECT_LOGO_ASSETS.iter())
-                .chain(FILE_INTEGRATION_ASSETS.iter())
-                .chain(AGENT_BRAND_ASSETS.iter())
-                .chain(MODEL_PROVIDER_ASSETS.iter())
+            let source = bundled_gpui_font_assets()
+                .into_iter()
+                .chain(VIBEX_ASSETS.iter().copied())
+                .chain(PROJECT_LOGO_ASSETS.iter().copied())
+                .chain(FILE_INTEGRATION_ASSETS.iter().copied())
+                .chain(AGENT_BRAND_ASSETS.iter().copied())
+                .chain(MODEL_PROVIDER_ASSETS.iter().copied())
                 .find(|(path, _)| *path == asset.path)
-                .map(|(_, bytes)| *bytes)
+                .map(|(_, bytes)| bytes)
                 .expect("a provider mark is registered");
             let source = std::str::from_utf8(source).expect("a provider mark is UTF-8");
 
@@ -3894,5 +3899,31 @@ mod tests {
             .expect("cached brand SVG should resolve after poison");
         assert!(first.contains("<svg"));
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn bundled_fonts_share_a_single_static_rodata_slice() {
+        let assets = VibexAssets;
+        for (path, expected) in [
+            ("fonts/wqy-microhei/wqy-microhei.ttc", WQY_MICROHEI),
+            (
+                "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf",
+                IBM_PLEX_SANS_REGULAR,
+            ),
+            ("fonts/lilex/Lilex-Regular.ttf", LILEX_REGULAR),
+            (
+                "fonts/nerd-symbols/SymbolsNerdFontMono-Regular.ttf",
+                SYMBOLS_NERD_FONT,
+            ),
+        ] {
+            let loaded = assets
+                .load(path)
+                .expect("font asset lookup should not fail")
+                .expect("bundled font should exist");
+            assert!(
+                std::ptr::eq(loaded.as_ptr(), expected.as_ptr()) && loaded.len() == expected.len(),
+                "{path} should borrow the same static slice as its backing symbol"
+            );
+        }
     }
 }
