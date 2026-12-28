@@ -1541,7 +1541,6 @@ impl PluginSlotManager {
         let title = mount.read(cx).view_title.clone();
         let plugin_name = mount.read(cx).plugin_name.clone();
         let reload_key = key.clone();
-        let close_key = key.clone();
         let header_menus: Vec<PluginMenuActionItem> = self
             .menus_for_location("rightRail/header")
             .into_iter()
@@ -1585,8 +1584,8 @@ impl PluginSlotManager {
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::Close))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.close_plugin_slot(&close_key, cx);
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_right_rail(cx);
                     })),
             );
 
@@ -2857,19 +2856,32 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn close_plugin_slot(&mut self, key: &PluginSlotKey, cx: &mut Context<Self>) {
-        if self.plugin_slots.active_right_rail.as_ref() == Some(key)
-            && self.plugin_right_rail_open()
-        {
-            self.plugin_slots.begin_right_rail_close(true);
-            self.set_right_rail_panel_visible(false, cx);
+        let is_right_rail = self.plugin_slots.active_right_rail.as_ref() == Some(key)
+            || self.plugin_slots.closing_right_rail.as_ref() == Some(key)
+            || self
+                .plugin_slots
+                .mounts
+                .get(key)
+                .is_some_and(|mount| mount.read(cx).slot == PluginSlotKind::RightRail);
+        if is_right_rail {
+            if self.plugin_slots.active_right_rail.as_ref() == Some(key)
+                && self.plugin_right_rail_open()
+            {
+                self.plugin_slots.begin_right_rail_close(false);
+                self.set_right_rail_panel_visible(false, cx);
+                cx.notify();
+                return;
+            }
+            if self.plugin_slots.active_right_rail.as_ref() == Some(key) {
+                self.plugin_slots.deactivate_right_rail(cx);
+                self.set_right_rail_panel_visible(false, cx);
+            } else if let Some(mount) = self.plugin_slots.mounts.get(key) {
+                mount.update(cx, |m, cx| m.set_visible(false, cx));
+            }
             cx.notify();
             return;
         }
-        let was_active_right_rail = self.plugin_slots.active_right_rail.as_ref() == Some(key);
         self.plugin_slots.dispose_slot_mount(key, cx);
-        if was_active_right_rail {
-            self.set_right_rail_panel_visible(false, cx);
-        }
         cx.notify();
     }
 
@@ -4907,5 +4919,55 @@ mod tests {
                 "icon behind symlinked directory escaping install_dir must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn right_rail_close_collapses_without_disposing_mount() {
+        let (mut mgr, _, _) = PluginSlotManager::new(None);
+        let pid = PluginId::parse("vibex-ai.focus-pomodoro").unwrap();
+        let key = PluginSlotKey::new(pid.clone(), "focus-studio");
+        mgr.active_right_rail = Some(key.clone());
+        mgr.status_badges
+            .insert(pid.as_str().to_owned(), "24:59".to_owned());
+
+        mgr.begin_right_rail_close(false);
+        assert!(mgr.active_right_rail.is_none());
+        assert_eq!(mgr.closing_right_rail.as_ref(), Some(&key));
+        assert!(!mgr.closing_dispose_right_rail);
+        assert_eq!(
+            mgr.status_badges.get(pid.as_str()).map(String::as_str),
+            Some("24:59")
+        );
+
+        let source = include_str!("plugin_slots.rs");
+        let render_panel = source
+            .split_once("    pub fn render_right_rail_panel(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    /// Renders compact status-bar plugin pills")
+            })
+            .map(|(body, _)| body)
+            .expect("render_right_rail_panel should remain inspectable");
+        assert!(
+            render_panel.contains("this.close_right_rail(cx)"),
+            "plugin-rail-close button must collapse via close_right_rail"
+        );
+        assert!(
+            !render_panel.contains("this.close_plugin_slot(&close_key, cx)"),
+            "plugin-rail-close button must not dispose the mount"
+        );
+
+        let close_slot = source
+            .split_once("    pub(crate) fn close_plugin_slot(")
+            .and_then(|(_, tail)| tail.split_once("\n    pub(crate) fn handle_plugin_mount_event("))
+            .map(|(body, _)| body)
+            .expect("close_plugin_slot should remain inspectable");
+        assert!(
+            close_slot.contains("self.plugin_slots.begin_right_rail_close(false)"),
+            "closing a RightRail slot must collapse without disposing the mount"
+        );
+        assert!(
+            !close_slot.contains("begin_right_rail_close(true)"),
+            "closing a RightRail slot must not schedule disposal"
+        );
     }
 }
