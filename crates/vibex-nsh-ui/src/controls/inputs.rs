@@ -127,7 +127,7 @@ pub fn text_field_interactive(
 /// Secret / API-key input with reveal/hide eye toggle and optional copy button.
 #[allow(clippy::too_many_arguments)]
 pub fn secret_field(
-    value: impl IntoReactive<String> + Clone + 'static,
+    value: impl IntoReactive<String>,
     placeholder: impl Into<String>,
     revealed: Signal<bool>,
     on_elevated: bool,
@@ -136,42 +136,48 @@ pub fn secret_field(
     on_change: impl Fn(String) + 'static,
     on_copy: Option<Box<dyn Fn() + 'static>>,
 ) -> AnyElement {
-    let placeholder_str = placeholder.into();
-    let on_change = Arc::new(on_change);
+    // Bind `masked` and the eye icon directly as reactive props instead of
+    // wrapping the input and toggle button in nested `dynamic(...)` regions.
+    // This preserves focus/caret across reveal toggles and avoids nested
+    // region teardown issues if an ancestor re-renders.
+    let inp = input()
+        .value(value)
+        .placeholder(placeholder.into())
+        .placeholder_color(theme.fg_muted)
+        .caret_color(theme.primary)
+        .font_family(SharedString::from("monospace"))
+        .text_size(px(12.5))
+        .text_color(theme.fg)
+        .masked(move || !revealed.get())
+        .w_full()
+        .on_change(move |v: &str| on_change(v.to_string()));
 
-    let input_slot = dynamic(move || {
-        let is_revealed = revealed.get();
-        let cb = on_change.clone();
-        input()
-            .value(value.clone())
-            .placeholder(placeholder_str.clone())
-            .placeholder_color(theme.fg_muted)
-            .caret_color(theme.primary)
-            .font_family(SharedString::from("monospace"))
-            .text_size(px(12.5))
-            .text_color(theme.fg)
-            .masked(!is_revealed)
-            .w_full()
-            .on_change(move |v: &str| cb(v.to_string()))
-            .into_element()
-    });
-
-    let toggle_btn = dynamic(move || {
-        let is_revealed = revealed.get();
-        icon_btn(
-            if is_revealed {
-                icons::eye_off()
-            } else {
-                icons::eye()
-            },
-            24.0,
-            14.0,
-            theme.fg_muted,
-            false,
-            theme,
-            move || revealed.set(!revealed.get_untracked()),
-        )
-    });
+    let hover = theme.surface_hover;
+    let toggle_btn = button()
+        .on_press(move || revealed.set(!revealed.get_untracked()))
+        .size(px(24.0))
+        .rounded(px(7.0))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .transition_all()
+        .duration(120.0)
+        .ease_bezier(0.2, 0.0, 0.0, 1.0)
+        .hover(move |s| s.bg(hover))
+        .active(|s| s.scale(0.94).opacity(0.84))
+        .child(
+            svg(move || {
+                if revealed.get() {
+                    icons::eye_off()
+                } else {
+                    icons::eye()
+                }
+            })
+            .size(px(14.0))
+            .flex_shrink_0()
+            .text_color(theme.fg_muted),
+        );
 
     let mut shell = view()
         .h(px(32.0))
@@ -184,7 +190,7 @@ pub fn secret_field(
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .child(view().flex_1().min_w(px(0.0)).child(input_slot))
+        .child(view().flex_1().min_w(px(0.0)).child(inp))
         .child(toggle_btn);
 
     if let Some(copy_cb) = on_copy {

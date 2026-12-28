@@ -1395,24 +1395,26 @@ fn render_settings_tab(
                             .to_string()
                     });
                 let scoped = scoped_setting_key(&pid, key);
+                let scoped_read = scoped.clone();
                 let scoped_change = scoped.clone();
                 let scoped_save = scoped.clone();
                 let k_save = key.clone();
                 let pid_sec = pid.clone();
                 let b_sec = bridge.clone();
-                let draft_val = local
-                    .secret_drafts
-                    .get()
-                    .get(&scoped)
-                    .cloned()
-                    .unwrap_or_default();
                 let reveal = local.secret_reveal_signal(&scoped);
                 let control = view()
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
                     .child(secret_field(
-                        draft_val,
+                        move || {
+                            local
+                                .secret_drafts
+                                .get()
+                                .get(&scoped_read)
+                                .cloned()
+                                .unwrap_or_default()
+                        },
                         hint,
                         reveal,
                         false,
@@ -1538,17 +1540,13 @@ fn render_settings_tab(
                 }
 
                 let scoped = scoped_setting_key(&pid, key);
-                let current_str = local
-                    .settings_drafts
-                    .get()
-                    .get(&scoped)
-                    .cloned()
-                    .unwrap_or_else(|| saved_str.clone());
-                let field_error = local.settings_errors.get().get(&scoped).cloned();
+                let scoped_read = scoped.clone();
+                let scoped_err = scoped.clone();
                 let scoped_change = scoped.clone();
                 let scoped_save = scoped.clone();
                 let k_save = key.clone();
                 let pid_s = pid.clone();
+                let saved_for_read = saved_str.clone();
                 let saved_fallback = saved_str;
                 let prop_schema = prop.clone();
                 let b_s = bridge.clone();
@@ -1557,7 +1555,14 @@ fn render_settings_tab(
                     .items_center()
                     .gap(px(6.0))
                     .child(text_field(
-                        current_str,
+                        move || {
+                            local
+                                .settings_drafts
+                                .get()
+                                .get(&scoped_read)
+                                .cloned()
+                                .unwrap_or_else(|| saved_for_read.clone())
+                        },
                         key.clone(),
                         prop_type == "integer" || prop_type == "number",
                         false,
@@ -1611,15 +1616,28 @@ fn render_settings_tab(
                             }
                         },
                     ));
-                let mut control_col = view()
+                let error_slot = dynamic(move || {
+                    local
+                        .settings_errors
+                        .get()
+                        .get(&scoped_err)
+                        .cloned()
+                        .map(|err_msg| {
+                            vec![
+                                text(err_msg)
+                                    .text_size(px(11.0))
+                                    .text_color(theme.danger)
+                                    .into_element(),
+                            ]
+                        })
+                        .unwrap_or_default()
+                });
+                let control_col = view()
                     .flex_col()
                     .items_end()
                     .gap(px(4.0))
-                    .child(row_controls);
-                if let Some(err_msg) = field_error {
-                    control_col = control_col
-                        .child(text(err_msg).text_size(px(11.0)).text_color(theme.danger));
-                }
+                    .child(row_controls)
+                    .child(error_slot);
                 form_rows.push(setting_row(
                     title,
                     desc,
