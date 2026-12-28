@@ -965,7 +965,7 @@ fn live_labels_keep_their_frame_gate_and_the_summary_reuses_its_projection() {
         "the gate is sampled with a caller-supplied clock"
     );
 
-    let source = include_str!("app.rs");
+    let source = crate::app::app_source();
     let page = source
         .split_once("    fn render_agent_workbench_for(")
         .and_then(|(_, tail)| tail.split_once("\n    fn "))
@@ -1130,7 +1130,7 @@ fn stacked_activity_details_scroll_independently_without_short_box_clamping_long
 
 #[test]
 fn repeated_detail_scroll_regions_key_scrollable_after_overflow_y_scrollbar() {
-    let app = include_str!("app.rs");
+    let app = crate::app::app_source();
     let management = include_str!("management.rs");
     for (source, name, anchor, expected_id_call) in [
         (

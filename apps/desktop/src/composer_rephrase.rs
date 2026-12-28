@@ -2659,7 +2659,7 @@ mod tests {
     /// the new-session home page.
     #[test]
     fn the_rephrase_control_sits_in_its_slots_across_all_composers() {
-        let source = include_str!("app.rs");
+        let source = crate::app::app_source();
         let composer = source
             .split_once("    fn render_composer(")
             .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_failure("))
@@ -3034,7 +3034,7 @@ mod tests {
     /// no change event — puts the rephraser back to rest itself.
     #[test]
     fn every_composer_clear_resets_the_rephraser() {
-        let source = include_str!("app.rs");
+        let source = crate::app::app_source();
         let body = |start: &str, end: &str| {
             source
                 .split_once(start)
@@ -3080,7 +3080,7 @@ mod tests {
     /// screen.
     #[test]
     fn the_shortcut_stays_out_of_terminals_and_the_bot_space() {
-        let source = include_str!("app.rs");
+        let source = crate::app::app_source();
         let handler = source
             .split_once("    fn on_rephrase_composer_draft(")
             .and_then(|(_, tail)| tail.split_once("\n    fn "))

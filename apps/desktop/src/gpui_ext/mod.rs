@@ -1090,7 +1090,7 @@ mod tests {
         ];
 
         let mut offenders = Vec::new();
-        for (name, source) in SCROLL_REGION_SOURCES {
+        for (name, source) in scroll_region_sources() {
             for (line, chain) in scroll_region_chains(source) {
                 if PADDED_BY_THEIR_CONTENT
                     .iter()
@@ -1114,32 +1114,34 @@ mod tests {
     }
 
     /// Source files that contain scroll regions.
-    const SCROLL_REGION_SOURCES: [(&str, &str); 12] = [
-        ("app.rs", include_str!("../app.rs")),
-        ("code_workbench.rs", include_str!("../code_workbench.rs")),
-        (
-            "directory_picker.rs",
-            include_str!("../directory_picker.rs"),
-        ),
-        (
-            "local_history_import.rs",
-            include_str!("../local_history_import.rs"),
-        ),
-        ("management.rs", include_str!("../management.rs")),
-        (
-            "management/provider_workspace/mod.rs",
-            include_str!("../management/provider_workspace/mod.rs"),
-        ),
-        ("native_content.rs", include_str!("../native_content.rs")),
-        ("office_surface.rs", include_str!("../office_surface.rs")),
-        ("pdf_surface.rs", include_str!("../pdf_surface.rs")),
-        ("usage.rs", include_str!("../usage.rs")),
-        (
-            "timeline_activity.rs",
-            include_str!("../timeline_activity.rs"),
-        ),
-        ("arena/mod.rs", include_str!("../arena/mod.rs")),
-    ];
+    fn scroll_region_sources() -> [(&'static str, &'static str); 12] {
+        [
+            ("app.rs", crate::app::app_source()),
+            ("code_workbench.rs", include_str!("../code_workbench.rs")),
+            (
+                "directory_picker.rs",
+                include_str!("../directory_picker.rs"),
+            ),
+            (
+                "local_history_import.rs",
+                include_str!("../local_history_import.rs"),
+            ),
+            ("management.rs", include_str!("../management.rs")),
+            (
+                "management/provider_workspace/mod.rs",
+                include_str!("../management/provider_workspace/mod.rs"),
+            ),
+            ("native_content.rs", include_str!("../native_content.rs")),
+            ("office_surface.rs", include_str!("../office_surface.rs")),
+            ("pdf_surface.rs", include_str!("../pdf_surface.rs")),
+            ("usage.rs", include_str!("../usage.rs")),
+            (
+                "timeline_activity.rs",
+                include_str!("../timeline_activity.rs"),
+            ),
+            ("arena/mod.rs", include_str!("../arena/mod.rs")),
+        ]
+    }
 
     /// Every vertical scroll region's builder chain, with its 1-based line.
     ///
@@ -1254,9 +1256,9 @@ mod tests {
     /// fine because `Scrollable` makes the bar a sibling of the scrolling area.
     #[test]
     fn scrollbars_are_never_inside_the_node_they_scroll() {
-        /// Every file that owns a scroll region.
-        const SOURCES: [(&str, &str); 11] = [
-            ("app.rs", include_str!("../app.rs")),
+        // Every file that owns a scroll region.
+        let sources: [(&str, &str); 11] = [
+            ("app.rs", crate::app::app_source()),
             ("code_workbench.rs", include_str!("../code_workbench.rs")),
             (
                 "directory_picker.rs",
@@ -1279,7 +1281,7 @@ mod tests {
         ];
 
         let mut offenders = Vec::new();
-        for (name, source) in SOURCES {
+        for (name, source) in sources {
             for needle in [
                 ".vertical_scrollbar(",
                 ".horizontal_scrollbar(",

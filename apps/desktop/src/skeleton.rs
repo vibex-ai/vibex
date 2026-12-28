@@ -35,7 +35,7 @@ mod tests {
     /// rather than leaving it to review.
     #[test]
     fn placeholders_are_gated_on_an_empty_first_load() {
-        let app = include_str!("app.rs");
+        let app = crate::app::app_source();
         // Global search indexes sessions in the background; the placeholder
         // stands in only while there are no matching sections to show yet.
         let topbar_search =

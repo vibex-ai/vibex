@@ -6216,7 +6216,7 @@ fn a_tab_dragged_from_another_host_is_refused_by_the_panes_in_front(cx: &mut Tes
 /// not.
 #[test]
 fn only_pane_tab_drops_compare_the_drags_host() {
-    let source = include_str!("app.rs");
+    let source = crate::app::app_source();
     let section = |start: &str, end: &str| {
         source
             .split_once(start)
@@ -7052,7 +7052,7 @@ fn a_hidden_session_does_not_enter_the_ad_hoc_split(cx: &mut TestAppContext) {
 /// handlers resolve the pointer with the very function a group pane uses.
 #[test]
 fn single_session_view_drops_resolve_through_the_group_pane_region() {
-    let source = include_str!("app.rs");
+    let source = crate::app::app_source();
     let section = |start: &str, end: &str| {
         source
             .split_once(start)
@@ -7462,7 +7462,7 @@ fn ad_hoc_pane_limit_disables_tab_split_suppresses_overlay_and_reports_sidebar_r
         );
     });
 
-    let source = include_str!("app.rs");
+    let source = crate::app::app_source();
     let pane_renderer = source
         .split_once("    fn render_session_group_pane(")
         .and_then(|(_, tail)| tail.split_once("\n    fn render_session_group_pane_content("))
@@ -7641,7 +7641,7 @@ fn ad_hoc_split_views_survive_group_release_until_dissolved(cx: &mut TestAppCont
 /// clicking it never initiates a window drag.
 #[test]
 fn title_bar_group_merge_button_stops_mouse_down_propagation() {
-    let source = include_str!("app.rs");
+    let source = crate::app::app_source();
     let merge_section = source
         .split_once("render_session_group_team_status(&group, cx)")
         .and_then(|(_, tail)| tail.split_once("Button::new(\"title-session-group-merge\")"))
@@ -8156,7 +8156,7 @@ async fn cold_side_chat_and_group_pane_placeholder_views_still_trigger_timeline_
 
     // Source-order contract: both pane renderers must queue the load before
     // stamping `self.timeline.session_id` on a fresh placeholder view.
-    let app_source = include_str!("app.rs");
+    let app_source = crate::app::app_source();
     let group_pane_body = app_source
         .split_once("    fn render_session_group_pane_content(")
         .and_then(|(_, tail)| tail.split_once("\n    fn session_group_pane_with_composer("))

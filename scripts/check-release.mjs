@@ -113,10 +113,26 @@ function validateAppImageGraphicsBoundary(configPath, config) {
   );
 }
 
+function readAppSource() {
+  const chunks = [source("apps/desktop/src/app.rs")];
+  const subDir = path("apps/desktop/src/app");
+  if (existsSync(subDir)) {
+    const entries = readdirSync(subDir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name)
+    );
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith(".rs")) {
+        chunks.push(readFileSync(join(subDir, entry.name), "utf8"));
+      }
+    }
+  }
+  return chunks.join("\n");
+}
+
 function validateStableIdentity() {
   assert(existsSync(path("apps/desktop/Cargo.toml")), "current desktop shell is missing");
   const runtime = source("crates/desktop-runtime/src/lib.rs");
-  const app = source("apps/desktop/src/app.rs");
+  const app = readAppSource();
   for (const value of [
     "dev.vibex.desktop",
     "dev.vibex.desktop.preview",

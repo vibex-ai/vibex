@@ -9031,7 +9031,7 @@ mod tests {
 
     #[test]
     fn archiving_or_deleting_bot_topic_never_exits_bot_mode_or_triggers_new_session() {
-        let app_source = include_str!("app.rs");
+        let app_source = crate::app::app_source();
 
         // Live archived snapshots of Bot direct topics must not tear down the open Bot view.
         let upsert = app_source
@@ -9132,9 +9132,9 @@ mod tests {
         assert!(shell.snapshot_stale_after_switch);
 
         // Guard against future regressions dropping Bot sidebar authority switching in `app.rs`.
-        let app_source = include_str!("app.rs");
+        let app_source = crate::app::app_source();
         let activate_body = app_source
-            .split_once("    fn activate_sidebar_authority(&mut self, authority: &str, cx: &mut Context<Self>) {")
+            .split_once("    fn activate_sidebar_authority(")
             .and_then(|(_, tail)| tail.split_once("\n        self.delegated_collapsed_ids ="))
             .map(|(body, _)| body)
             .expect("activate_sidebar_authority should remain inspectable");

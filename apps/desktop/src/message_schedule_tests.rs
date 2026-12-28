@@ -339,7 +339,7 @@ fn moving_a_scheduled_message_keeps_its_deadline_but_send_now_clears_it() {
     // message's deadline, leaving the other entries' moments untouched. The
     // gesture owns the clear, because the send may land only after the busy
     // turn it interrupts has settled.
-    let source = include_str!("app.rs");
+    let source = crate::app::app_source();
     let steer = source
         .split_once("    fn steer_composer_queue_message(")
         .and_then(|(_, tail)| tail.split_once("\n    fn toggle_composer_queue_send_mode("))
@@ -774,7 +774,7 @@ fn the_schedule_timer_releases_its_handle_where_it_stops() {
 /// the new tick update the workbench.
 #[test]
 fn reopening_a_window_takes_the_schedule_clock_over() {
-    let source = include_str!("app.rs");
+    let source = crate::app::app_source();
     let bind = source
         .split_once("    pub(crate) fn bind_to_window(")
         .and_then(|(_, tail)| tail.split_once("\n    pub(crate) fn prepare_for_window_close("))
@@ -805,7 +805,7 @@ fn reopening_a_window_takes_the_schedule_clock_over() {
 /// would leave the panel looking right and the queue still draining.
 #[test]
 fn the_queue_switches_a_client_sets_are_the_ones_the_dispatcher_reads() {
-    let source = include_str!("app.rs");
+    let source = crate::app::app_source();
     let dispatcher = source
         .split_once("    fn maybe_dispatch_next_composer_queue_message(")
         .and_then(|(_, tail)| tail.split_once("\n    /// "))
@@ -900,7 +900,7 @@ fn the_queue_switches_a_client_sets_are_the_ones_the_dispatcher_reads() {
 /// walks: a phone sending a prompt during a running turn.
 #[test]
 fn a_client_queue_mutation_never_re_enters_the_workbench() {
-    let source = include_str!("app.rs");
+    let source = crate::app::app_source();
     let serve = source
         .split_once("    fn serve_sidebar_organization(")
         .and_then(|(_, tail)| {
@@ -944,7 +944,7 @@ fn a_client_queue_mutation_never_re_enters_the_workbench() {
 
 #[test]
 fn ready_queues_flush_without_waiting_for_workbench_render() {
-    let source = include_str!("app.rs");
+    let source = crate::app::app_source();
 
     let flush_scheduler = source
         .split_once("    fn schedule_composer_queue_flush(")

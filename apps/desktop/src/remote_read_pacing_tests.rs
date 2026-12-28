@@ -686,7 +686,7 @@ async fn a_catalogue_delta_pass_reads_only_what_the_change_touched(cx: &mut Test
 /// subscription passes on).
 #[test]
 fn only_the_focal_pump_may_skip_held_sidebar_events() {
-    let source = include_str!("app.rs");
+    let source = crate::app::app_source();
     let body = |start: &str| {
         let tail = source
             .split_once(start)

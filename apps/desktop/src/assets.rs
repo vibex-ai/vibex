@@ -2990,7 +2990,7 @@ mod tests {
         let assets = VibexAssets;
         let mut checked = 0;
         for (module, source) in [
-            ("app.rs", include_str!("app.rs")),
+            ("app.rs", crate::app::app_source()),
             ("bot_wiring.rs", include_str!("bot_wiring.rs")),
             ("code_workbench.rs", include_str!("code_workbench.rs")),
             ("management.rs", include_str!("management.rs")),
