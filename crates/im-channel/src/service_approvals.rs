@@ -1337,6 +1337,55 @@ impl ImChannelService {
         Ok(delivered)
     }
 
+    /// Sends a concise Cloud Assistant proactive update or confirmation notice
+    /// to every active IM binding attached to `session_id`.
+    pub async fn send_cloud_assistant_notice(
+        &self,
+        session_id: &VibexSessionId,
+        heading: &str,
+        body: &str,
+    ) -> VibexResult<usize> {
+        let conn = self.open()?;
+        let bindings = ImBindingRepository::list_active_for_session(&conn, session_id)?;
+        let mut delivered = 0usize;
+        let text = if body.trim().is_empty() {
+            heading.trim().to_string()
+        } else {
+            format!("{}\n\n{}", heading.trim(), body.trim())
+        };
+        for binding in bindings {
+            let Some(runtime) = self
+                .inner
+                .channels
+                .read()
+                .await
+                .get(&binding.channel_id)
+                .cloned()
+            else {
+                continue;
+            };
+            let target = ImTarget {
+                chat_id: binding.external_chat_id.clone(),
+                thread_key: binding.thread_key.clone(),
+            };
+            if runtime
+                .outbox
+                .send(
+                    target,
+                    text.clone(),
+                    Vec::new(),
+                    false,
+                    OutboundPriority::Normal,
+                )
+                .await
+                .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+        Ok(delivered)
+    }
+
     /// Handles interactive Forge approval buttons (`forge:merge:approve`,
     /// `forge:comment:approve`, `forge:cleanup:approve`, `forge:cleanup:keep`,
     /// `forge:deny`) atomically through the Forge action ledger / cleanup offer store.

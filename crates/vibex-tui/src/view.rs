@@ -13747,6 +13747,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 100,
         }];

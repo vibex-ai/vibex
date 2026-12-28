@@ -567,6 +567,29 @@ fn map_bot_row(row: &Row<'_>) -> rusqlite::Result<BotRecord> {
         slug: row.get("slug")?,
         name: row.get("name")?,
         description: row.get("description")?,
+        backing_kind: row
+            .get::<_, Option<String>>("backing_kind")
+            .ok()
+            .flatten()
+            .as_deref()
+            .map(vibex_core::BotBackingKind::from_db_str)
+            .unwrap_or_default(),
+        cloud_assistant_account_id: row
+            .get::<_, Option<String>>("cloud_assistant_account_id")
+            .ok()
+            .flatten()
+            .map(vibex_core::CloudAssistantAccountId::parse)
+            .transpose()
+            .map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        err.to_string(),
+                    )),
+                )
+            })?,
         template_id,
         avatar: json_from_db_sql(row.get("avatar_json")?)?,
         reply_style: enum_from_db_sql(row.get("reply_style")?)?,
@@ -624,21 +647,27 @@ impl BotRepository {
         let accepted_offers_json = json_to_db(&bot.accepted_offers)?;
         conn.execute(
             "INSERT INTO bots (
-                id, slug, name, description, template_id, avatar_json, reply_style,
+                id, slug, name, description, backing_kind, cloud_assistant_account_id,
+                template_id, avatar_json, reply_style,
                 soul, soul_sha256, paused, first_look_completed, config_json,
                 accepted_offers_json, home_workspace_id, home_session_id,
                 peer_link_preset, created_at_ms, updated_at_ms, archived_at_ms
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                ?8, ?9, ?10, ?11, ?12,
-                ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21
             )",
             params![
                 bot.id.as_str(),
                 bot.slug,
                 bot.name,
                 bot.description,
+                bot.backing_kind.as_db_str(),
+                bot.cloud_assistant_account_id
+                    .as_ref()
+                    .map(vibex_core::CloudAssistantAccountId::as_str),
                 template_id,
                 avatar_json,
                 reply_style,
@@ -675,26 +704,32 @@ impl BotRepository {
                     slug = ?2,
                     name = ?3,
                     description = ?4,
-                    template_id = ?5,
-                    avatar_json = ?6,
-                    reply_style = ?7,
-                    soul = ?8,
-                    soul_sha256 = ?9,
-                    paused = ?10,
-                    first_look_completed = ?11,
-                    config_json = ?12,
-                    accepted_offers_json = ?13,
-                    home_workspace_id = ?14,
-                    home_session_id = ?15,
-                    peer_link_preset = ?16,
-                    updated_at_ms = ?17,
-                    archived_at_ms = ?18
+                    backing_kind = ?5,
+                    cloud_assistant_account_id = ?6,
+                    template_id = ?7,
+                    avatar_json = ?8,
+                    reply_style = ?9,
+                    soul = ?10,
+                    soul_sha256 = ?11,
+                    paused = ?12,
+                    first_look_completed = ?13,
+                    config_json = ?14,
+                    accepted_offers_json = ?15,
+                    home_workspace_id = ?16,
+                    home_session_id = ?17,
+                    peer_link_preset = ?18,
+                    updated_at_ms = ?19,
+                    archived_at_ms = ?20
                  WHERE id = ?1",
                 params![
                     bot.id.as_str(),
                     bot.slug,
                     bot.name,
                     bot.description,
+                    bot.backing_kind.as_db_str(),
+                    bot.cloud_assistant_account_id
+                        .as_ref()
+                        .map(vibex_core::CloudAssistantAccountId::as_str),
                     template_id,
                     avatar_json,
                     reply_style,
@@ -3608,6 +3643,8 @@ mod tests {
             slug: slug.to_string(),
             name: "Engineering Partner".to_string(),
             description: "Delegates code work".to_string(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: Some(BotTemplateId::EngineeringPartner),
             avatar: BotAvatar {
                 kind: vibex_core::BotAvatarKind::default(),

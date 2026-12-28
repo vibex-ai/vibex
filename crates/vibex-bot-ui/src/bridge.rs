@@ -795,6 +795,21 @@ pub struct BotSpaceSnapshot {
     /// Compact 1-step `Bot 互联` (`Bot Link`) dialog state hosted inside
     /// `BotMainRoot` and driven by the desktop runtime.
     pub colleague_link_dialog: BotColleagueLinkDialogState,
+    /// Available third-party Cloud Assistant connectors (e.g. `builtin:manus`).
+    pub cloud_assistant_connectors: Vec<vibex_core::CloudAssistantConnectorSummary>,
+    /// Connected Cloud Assistant accounts synced from the authoritative runtime.
+    pub cloud_assistant_accounts: Vec<vibex_core::CloudAssistantAccountView>,
+    /// Cached remote conversations keyed by `CloudAssistantAccountId`.
+    pub cloud_assistant_conversations: HashMap<
+        vibex_core::CloudAssistantAccountId,
+        Vec<vibex_core::CloudAssistantConversationView>,
+    >,
+    /// Active & recent cross-Bot Cloud Assistant handoff tickets.
+    pub cloud_assistant_handoffs: Vec<vibex_core::CloudAssistantHandoffRecord>,
+    /// Per-(local_bot, cloud_account) outbound delegation consent grants.
+    pub cloud_assistant_grants: Vec<vibex_core::CloudAssistantHandoffGrant>,
+    /// 1-step Connect / Reconnect Cloud Assistant dialog state.
+    pub cloud_assistant_dialog: BotCloudAssistantDialogState,
     /// Direct human-to-peer-Bot chat turns for the currently open
     /// `BotSpaceViewTarget::PeerBot` session.
     pub peer_direct_messages: Vec<PeerDirectChatMessage>,
@@ -968,6 +983,18 @@ pub struct BotColleagueLinkDialogState {
     pub lan_scanning: bool,
     pub lan_colleagues: Vec<BotLanNearbyColleague>,
     pub incoming_lan_requests: Vec<BotIncomingLanLinkRequest>,
+}
+
+/// 1-step Connect / Reconnect Cloud Assistant dialog state hosted inside
+/// `BotMainRoot` and driven by the desktop runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotCloudAssistantDialogState {
+    pub open: bool,
+    /// When `Some`, the dialog refreshes credentials for this existing account
+    /// instead of creating a new Cloud Assistant Bot.
+    pub reconnect_account_id: Option<vibex_core::CloudAssistantAccountId>,
+    pub busy: bool,
+    pub error: Option<String>,
 }
 
 /// Remote instance grant drafted during Bot creation before a `BotId` exists.
@@ -1261,6 +1288,12 @@ impl BotSpaceSnapshot {
             bot_peer_link_overrides: self.bot_peer_link_overrides.clone(),
             room_shared_items: self.room_shared_items.clone(),
             colleague_link_dialog: self.colleague_link_dialog.clone(),
+            cloud_assistant_connectors: self.cloud_assistant_connectors.clone(),
+            cloud_assistant_accounts: self.cloud_assistant_accounts.clone(),
+            cloud_assistant_conversations: self.cloud_assistant_conversations.clone(),
+            cloud_assistant_handoffs: self.cloud_assistant_handoffs.clone(),
+            cloud_assistant_grants: self.cloud_assistant_grants.clone(),
+            cloud_assistant_dialog: self.cloud_assistant_dialog.clone(),
             peer_direct_messages: self.peer_direct_messages.clone(),
             peer_direct_sending: self.peer_direct_sending,
             inbound_peer_links: self.inbound_peer_links.clone(),
@@ -1307,6 +1340,7 @@ impl BotSpaceSnapshot {
             target: self.target.clone(),
             peer_instances: self.peer_instances.clone(),
             remote_peer_bots: self.remote_peer_bots.clone(),
+            cloud_assistant_accounts: self.cloud_assistant_accounts.clone(),
             multi_instance_mode: self.multi_instance_mode,
             selected_runtime_id: self.selected_runtime_id.clone(),
             runtime_sections: self.runtime_sections.clone(),
@@ -1950,6 +1984,47 @@ pub enum BotSpaceCommand {
         room_id: String,
         item_id: String,
     },
+    /// Opens the 1-step Connect (or Reconnect) Cloud Assistant dialog.
+    OpenCloudAssistantDialog {
+        reconnect_account_id: Option<vibex_core::CloudAssistantAccountId>,
+    },
+    /// Closes the Connect / Reconnect Cloud Assistant dialog.
+    CloseCloudAssistantDialog,
+    /// Connects a third-party Cloud Assistant account (e.g. Manus API key).
+    ConnectCloudAssistant(vibex_core::CloudAssistantConnectRequest),
+    /// Refreshes credentials for an existing Cloud Assistant account.
+    ReconnectCloudAssistant(vibex_core::CloudAssistantReconnectRequest),
+    /// Disconnects a Cloud Assistant locally without deleting remote history.
+    DisconnectCloudAssistant {
+        account_id: vibex_core::CloudAssistantAccountId,
+    },
+    /// Updates display name, accent color, proactive alerts, or pause state.
+    UpdateCloudAssistantAccount(vibex_core::CloudAssistantAccountUpdateRequest),
+    /// Refreshes the remote conversation list for a Cloud Assistant account.
+    RefreshCloudAssistantConversations {
+        account_id: vibex_core::CloudAssistantAccountId,
+    },
+    /// Opens a remote conversation as a local `CloudMirror` session.
+    OpenCloudAssistantConversation(vibex_core::CloudAssistantOpenConversationRequest),
+    /// Resets sync backoff and immediately syncs a Cloud Assistant account.
+    RetryCloudAssistantSync {
+        account_id: vibex_core::CloudAssistantAccountId,
+    },
+    /// Requests cancellation of the active remote turn when supported.
+    CancelCloudAssistantTurn {
+        account_id: vibex_core::CloudAssistantAccountId,
+        session_id: Option<VibexSessionId>,
+    },
+    /// Resolves a pending Cloud Assistant approval ticket in `Needs you`.
+    ResolveCloudAssistantApproval(vibex_core::CloudAssistantResolveApprovalRequest),
+    /// Confirms, edits-and-sends, or declines an outbound handoff in `Needs you`.
+    ResolveCloudAssistantHandoffConsent(vibex_core::CloudAssistantResolveHandoffConsentRequest),
+    /// Cancels an active local-Bot -> Cloud Assistant handoff.
+    CancelCloudAssistantHandoff {
+        handoff_id: String,
+    },
+    /// Updates or revokes a per-(local_bot, cloud_account) delegation grant.
+    UpdateCloudAssistantHandoffGrant(vibex_core::CloudAssistantHandoffGrantRequest),
     HandOverWorkspace {
         bot_id: BotId,
         workspace_id: WorkspaceId,
@@ -2545,6 +2620,8 @@ mod tests {
                 slug: "alpha".to_string(),
                 name: "Alpha".to_string(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),

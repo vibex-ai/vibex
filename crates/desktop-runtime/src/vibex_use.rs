@@ -6798,6 +6798,10 @@ impl VibexUseToolHost for VibexUseService {
                     Box::pin(self.bot_message_peer(&actor, &arguments)).await
                 }
                 VibexUseTool::BotPeerList => Box::pin(self.bot_peer_list(&actor, &arguments)).await,
+                VibexUseTool::BotCloudAssistantList => self.bot_cloud_assistant_list(&actor),
+                VibexUseTool::BotCloudAssistantHandoff => {
+                    Box::pin(self.bot_cloud_assistant_handoff(&actor, &arguments)).await
+                }
                 VibexUseTool::BotPeerEscalateOwner => {
                     self.bot_peer_escalate_owner(&actor, &arguments)
                 }
@@ -7900,6 +7904,71 @@ impl VibexUseService {
             "homeSessionId": created.home_session_id.map(|id| id.to_string()),
             "messaged": messaged,
         }))
+    }
+
+    fn bot_cloud_assistant_list(&self, actor: &VibexUseActor) -> VibexResult<serde_json::Value> {
+        let (bots, _caller_bot) = self.require_bot_context(actor)?;
+        let cloud = bots.cloud_assistants().ok_or_else(|| {
+            VibexError::capability(
+                "cloud_assistant_unavailable",
+                "Cloud Assistant runtime is not attached",
+            )
+        })?;
+        let assistants = cloud.list_cloud_assistants_for_tool()?;
+        Ok(serde_json::json!({ "cloudAssistants": assistants }))
+    }
+
+    async fn bot_cloud_assistant_handoff(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, caller_bot) = self.require_bot_context(actor)?;
+        let cloud = bots.cloud_assistants().ok_or_else(|| {
+            VibexError::capability(
+                "cloud_assistant_unavailable",
+                "Cloud Assistant runtime is not attached",
+            )
+        })?;
+        let target_bot = required_string(arguments, "targetBot", 256)?;
+        let title = required_string(arguments, "title", 200)?;
+        let prompt = required_string(arguments, "prompt", 16384)?;
+        let context_summary =
+            optional_string(arguments, "contextSummary", 8192).unwrap_or_default();
+        let conversation_mode = match optional_string(arguments, "conversationMode", 32).as_deref()
+        {
+            Some("new_if_supported") => {
+                vibex_core::CloudAssistantHandoffConversationMode::NewIfSupported
+            }
+            _ => vibex_core::CloudAssistantHandoffConversationMode::Primary,
+        };
+        let idempotency_key = optional_string(arguments, "idempotencyKey", 128);
+        let (authority, _source_kind) = self.resolve_bot_turn_authority(bots, &actor.session_id);
+        let origin = match authority {
+            vibex_core::BotInputAuthority::OwnerRoutine => {
+                vibex_core::CloudAssistantHandoffOrigin::RoutineRun
+            }
+            _ => vibex_core::CloudAssistantHandoffOrigin::BotAutonomous,
+        };
+        let handoff = cloud
+            .initiate_handoff(
+                Some(caller_bot.id),
+                actor.session_id.clone(),
+                origin,
+                &target_bot,
+                title,
+                prompt,
+                context_summary,
+                conversation_mode,
+                idempotency_key,
+            )
+            .await?;
+        serde_json::to_value(handoff).map_err(|err| {
+            VibexError::storage(
+                "cloud_assistant_handoff_encode_failed",
+                format!("failed to encode handoff result: {err}"),
+            )
+        })
     }
 
     async fn bot_peer_list(

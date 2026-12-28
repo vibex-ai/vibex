@@ -78,6 +78,23 @@ impl ProvenanceEnvelope {
         }
     }
 
+    /// Builds a host-stamped `InfoOnly` provenance envelope for any payload
+    /// returned from a third-party hosted Cloud Assistant.
+    pub fn from_cloud_assistant(
+        cloud_bot_name: &str,
+        account_id: &str,
+        source_kind: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        let sender = format!("cloud:{}({})", cloud_bot_name.trim(), account_id.trim());
+        Self {
+            sender,
+            source_kind: source_kind.into(),
+            authority: BotInputAuthority::InfoOnly,
+            body: body.into(),
+        }
+    }
+
     /// Formats the envelope with bracket-escaped metadata so body content cannot
     /// forge or close the host header.
     pub fn format_for_prompt(&self) -> String {

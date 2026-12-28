@@ -2090,6 +2090,8 @@ mod tests {
             slug: slug.to_string(),
             name: slug.to_string(),
             description: String::new(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             avatar: vibex_core::BotAvatar {
                 kind: vibex_core::BotAvatarKind::default(),
                 tile_color: vibex_core::BotAvatarColor::Indigo,

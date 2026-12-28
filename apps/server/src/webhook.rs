@@ -81,6 +81,8 @@ mod tests {
                 slug: format!("demo-steward-{}", bot_id.as_str()),
                 name: "Demo Steward".to_string(),
                 description: "Steward instructions".to_string(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 avatar: BotAvatar {
                     kind: BotAvatarKind::default(),
                     tile_color: BotAvatarColor::Indigo,

@@ -7,6 +7,7 @@ pub mod avatar;
 pub mod bridge;
 pub mod carousel;
 pub mod chat;
+pub mod cloud_assistant;
 pub mod colleague_link;
 pub mod color_picker;
 pub mod composer_extras;
@@ -400,6 +401,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     let new_group_linked_expanded = signal(false);
     let selected_idle_bots = signal(Vec::<BotId>::new());
     let colleague_dialog_signals = colleague_link::ColleagueLinkDialogSignals::new();
+    let cloud_dialog_signals = cloud_assistant::CloudAssistantDialogSignals::new();
     let peer_direct_draft = signal(String::new());
     let avatar_clock = avatar::use_avatar_clock();
 
@@ -707,6 +709,8 @@ pub fn BotMainRoot() -> impl IntoElement {
         computed(move || snapshot.with(|snap| snap.idle_review_open && !snap.idle_bots.is_empty()));
     let has_colleague_link_dialog =
         computed(move || snapshot.with(|snap| snap.colleague_link_dialog.open));
+    let has_cloud_assistant_dialog =
+        computed(move || snapshot.with(|snap| snap.cloud_assistant_dialog.open));
 
     let bridge_stage = bridge.clone();
     let bridge_inspector_rt = bridge.clone();
@@ -715,6 +719,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     let bridge_toast = bridge.clone();
     let bridge_idle = bridge.clone();
     let bridge_colleague_dlg = bridge.clone();
+    let bridge_cloud_dlg = bridge.clone();
     let bridge_bubble_menu = bridge.clone();
     let bridge_dismiss_press = bridge.clone();
     let bridge_dismiss_ctx = bridge;
@@ -1003,6 +1008,7 @@ pub fn BotMainRoot() -> impl IntoElement {
         let (has_doc_editor, has_file_preview) =
             snapshot.with(|snap| (snap.doc_editor.is_some(), snap.file_preview.is_some()));
         let has_floating_overlay = has_colleague_link_dialog.get()
+            || has_cloud_assistant_dialog.get()
             || bubble_context_menu.with(|m| m.is_some())
             || history_menu_open.get()
             || renaming_topic.get()
@@ -1046,6 +1052,11 @@ pub fn BotMainRoot() -> impl IntoElement {
                     };
                     match action {
                         BotSpaceEscapeAction::CloseFloatingOverlay => {
+                            if has_cloud_assistant_dialog.get_untracked() {
+                                cloud_dialog_signals.reset();
+                                b_esc.send(BotSpaceCommand::CloseCloudAssistantDialog);
+                                return;
+                            }
                             if has_colleague_link_dialog.get_untracked() {
                                 b_esc.send(BotSpaceCommand::CloseColleagueLinkDialog);
                                 return;
@@ -1305,6 +1316,28 @@ pub fn BotMainRoot() -> impl IntoElement {
                             theme,
                             b_dlg.clone(),
                             colleague_dialog_signals,
+                        )
+                        .into_element()
+                    } else {
+                        view().into_element()
+                    }
+                })
+            },
+        ))
+        // 1-step Connect / Reconnect Cloud Assistant dialog
+        .child(when(
+            move || has_cloud_assistant_dialog.get(),
+            move || {
+                let b_dlg = bridge_cloud_dlg.clone();
+                dynamic(move || {
+                    let snap = snapshot.get();
+                    if snap.cloud_assistant_dialog.open {
+                        let theme = SpaceTheme::from_snapshot(&snap);
+                        cloud_assistant::render_cloud_assistant_connect_dialog(
+                            &snap,
+                            theme,
+                            b_dlg.clone(),
+                            cloud_dialog_signals,
                         )
                         .into_element()
                     } else {
@@ -1824,6 +1857,8 @@ mod tests {
                 slug: name.to_ascii_lowercase(),
                 name: name.to_string(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),

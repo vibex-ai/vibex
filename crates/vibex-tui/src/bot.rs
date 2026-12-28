@@ -346,6 +346,7 @@ pub fn collect_needs_you_entries_from_statuses(
                 peer_recipient_label: None,
                 peer_reply_draft: None,
                 peer_redaction_warning: None,
+                cloud_action: None,
                 unread: true,
                 created_at_ms: status.bot.updated_at_ms,
             });
@@ -626,6 +627,8 @@ mod tests {
             slug: name.to_lowercase(),
             name: name.to_string(),
             description: "TUI test bot".to_string(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar {
                 kind: BotAvatarKind::default(),
@@ -679,6 +682,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 100,
         }

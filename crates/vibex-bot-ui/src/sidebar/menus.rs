@@ -262,6 +262,21 @@ pub(crate) fn render_create_menu_overlay(
             },
         ));
 
+        let b_cloud = bridge.clone();
+        menu = menu.child(render_menu_row(
+            locale.tr("Connect Cloud Assistant", "接入云端助手", "接入雲端助手"),
+            Some(icons::cloud()),
+            false,
+            false,
+            theme,
+            move || {
+                signals.create_menu_open.set(false);
+                b_cloud.send(BotSpaceCommand::OpenCloudAssistantDialog {
+                    reconnect_account_id: None,
+                });
+            },
+        ));
+
         let supports_custom_groups = snap.runtime_sections.is_empty()
             || snap.multi_instance_mode != BotSidebarMultiInstanceMode::Grouped;
         if supports_custom_groups {
@@ -1595,6 +1610,8 @@ mod tests {
                 slug: "capsule".to_string(),
                 name: "胶囊".to_string(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),

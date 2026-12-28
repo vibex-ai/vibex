@@ -792,4 +792,175 @@ pub trait BotBackend: BackendBound {
             ))
         })
     }
+
+    // -------------------------------------------------------------------------
+    // Cloud Assistants
+    // -------------------------------------------------------------------------
+
+    fn list_cloud_assistant_connectors(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantConnectorSummary>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_cloud_assistant_accounts(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantAccountView>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn connect_cloud_assistant(
+        &self,
+        _request: vibex_core::CloudAssistantConnectRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantConnectResult> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "cloud_assistant_unavailable",
+                "Cloud Assistants are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn reconnect_cloud_assistant(
+        &self,
+        _request: vibex_core::CloudAssistantReconnectRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantAccountView> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "cloud_assistant_unavailable",
+                "Cloud Assistants are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn disconnect_cloud_assistant(
+        &self,
+        _account_id: vibex_core::CloudAssistantAccountId,
+    ) -> BackendFuture<'_, bool> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "cloud_assistant_unavailable",
+                "Cloud Assistants are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn update_cloud_assistant_account(
+        &self,
+        _request: vibex_core::CloudAssistantAccountUpdateRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantAccountView> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "cloud_assistant_unavailable",
+                "Cloud Assistants are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn list_cloud_assistant_conversations(
+        &self,
+        _account_id: vibex_core::CloudAssistantAccountId,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantConversationView>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn open_cloud_assistant_conversation(
+        &self,
+        _request: vibex_core::CloudAssistantOpenConversationRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantOpenConversationResult> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "cloud_assistant_unavailable",
+                "Cloud Assistants are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn retry_cloud_assistant_sync(
+        &self,
+        _account_id: vibex_core::CloudAssistantAccountId,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantAccountView> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "cloud_assistant_unavailable",
+                "Cloud Assistants are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn cancel_cloud_assistant_turn(
+        &self,
+        _account_id: vibex_core::CloudAssistantAccountId,
+        _session_id: Option<VibexSessionId>,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "cloud_assistant_unavailable",
+                "Cloud Assistants are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn list_cloud_assistant_handoffs(
+        &self,
+        _bot_id: Option<BotId>,
+        _active_only: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantHandoffRecord>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn resolve_cloud_assistant_approval(
+        &self,
+        _request: vibex_core::CloudAssistantResolveApprovalRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantApprovalTicket> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "cloud_assistant_unavailable",
+                "Cloud Assistants are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn resolve_cloud_assistant_handoff_consent(
+        &self,
+        _request: vibex_core::CloudAssistantResolveHandoffConsentRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantHandoffRecord> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "cloud_assistant_unavailable",
+                "Cloud Assistants are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn cancel_cloud_assistant_handoff(
+        &self,
+        _handoff_id: String,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantHandoffRecord> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "cloud_assistant_unavailable",
+                "Cloud Assistants are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn list_cloud_assistant_handoff_grants(
+        &self,
+        _target_account_id: Option<vibex_core::CloudAssistantAccountId>,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantHandoffGrant>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn update_cloud_assistant_handoff_grant(
+        &self,
+        _request: vibex_core::CloudAssistantHandoffGrantRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantHandoffGrant> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "cloud_assistant_unavailable",
+                "Cloud Assistants are unavailable on this backend",
+            ))
+        })
+    }
 }

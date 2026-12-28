@@ -128,6 +128,9 @@ pub fn resolve_bot_second_line_summary(
                 BotWaitKind::WatchPr => locale.tr("PR watch", "PR 监听", "PR 監聽"),
                 BotWaitKind::CheckBack => locale.tr("Check back", "定时回查", "定時回查"),
                 BotWaitKind::QuotaResume => locale.tr("Quota resume", "额度恢复", "額度恢復"),
+                BotWaitKind::CloudAssistantHandoff => {
+                    locale.tr("Cloud handoff", "云端委派", "雲端委派")
+                }
             }
             .to_string()
         });

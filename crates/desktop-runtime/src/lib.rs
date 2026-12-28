@@ -17,6 +17,7 @@ mod bot_live_agent;
 mod bounded_fs;
 mod browser;
 mod catalog;
+pub mod cloud_assistant;
 pub mod composer;
 mod composer_drafts;
 mod compute;
@@ -121,6 +122,7 @@ pub use agent_auth_context::AgentAuthContextService;
 pub use bot::BotHandle;
 pub use bot_live::BotLiveCoPilotRuntime;
 pub use browser::BrowserRuntime;
+pub use cloud_assistant::{CloudAssistantCallbacks, CloudAssistantConnector, CloudAssistantHandle};
 pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
     driver_install_pinned_command, driver_upgrade_command,
@@ -5605,6 +5607,7 @@ pub struct DesktopRuntime {
     speech: Arc<vibex_speech::SpeechService>,
     forge: ForgeHandle,
     peer_pool: PeerPoolHandle,
+    cloud_assistants: CloudAssistantHandle,
     /// Computer-use service, its engine helper and its loopback MCP endpoint.
     /// The helper owns the OS grants, so this runtime is the only thing that
     /// may start it.
@@ -6000,8 +6003,14 @@ impl DesktopRuntime {
         bots.set_isolated_test(config.is_isolated_test());
         let forge = ForgeHandle::new(db_path.clone());
         let peer_pool = PeerPoolHandle::new(db_path.clone());
+        let cloud_assistants =
+            CloudAssistantHandle::new(config.home_dir.clone(), db_path.clone(), manager.clone());
         bots.attach_forge(forge.clone());
         bots.attach_peer_pool(peer_pool.clone());
+        bots.attach_cloud_assistants(cloud_assistants.clone());
+        if !config.is_isolated_test() {
+            cloud_assistants.start_background_sync();
+        }
         let plugin_hook_dispatcher = PluginLifecycleHookDispatcher::new(
             config.home_dir.clone(),
             db_path.clone(),
@@ -6359,6 +6368,7 @@ impl DesktopRuntime {
             speech,
             forge,
             peer_pool,
+            cloud_assistants,
             providers,
             workspace: workspace_handle,
             files,
@@ -8038,6 +8048,73 @@ impl DesktopRuntime {
                             }
                         }
                     }
+                    Ok(vibex_core::BotEvent::CloudAssistantProactiveMessage {
+                        bot_id,
+                        session_id,
+                        preview,
+                        ..
+                    }) => {
+                        let bot_name = bots_for_im_items
+                            .get_bot(&bot_id)
+                            .ok()
+                            .map(|b| b.name)
+                            .unwrap_or_else(|| "Cloud Assistant".to_string());
+                        let _ = bot_im_channels
+                            .send_cloud_assistant_notice(
+                                &session_id,
+                                &format!("{bot_name} · Proactive update"),
+                                &preview,
+                            )
+                            .await;
+                    }
+                    Ok(vibex_core::BotEvent::CloudAssistantApprovalUpdated { ticket })
+                        if ticket.status.is_pending() =>
+                    {
+                        if let Ok(accounts) = bots_for_im_items
+                            .cloud_assistants()
+                            .ok_or(())
+                            .and_then(|c| c.list_accounts().map_err(|_| ()))
+                            && let Some(acc) =
+                                accounts.iter().find(|a| a.account_id == ticket.account_id)
+                            && let Ok(bot) = bots_for_im_items.get_bot(&acc.bot_id)
+                            && let Some(session_id) = bot.home_session_id
+                        {
+                            let detail = if ticket.options.is_empty() {
+                                format!(
+                                    "{}\nOpen {} to complete this action.",
+                                    ticket.title,
+                                    ticket
+                                        .external_url
+                                        .as_deref()
+                                        .unwrap_or(&acc.connector_display_name)
+                                )
+                            } else {
+                                format!(
+                                    "{}\nOpen Vibex Needs you to approve or deny.",
+                                    ticket.title
+                                )
+                            };
+                            let _ = bot_im_channels
+                                .send_cloud_assistant_notice(
+                                    &session_id,
+                                    &format!("{} · Action needs confirmation", bot.name),
+                                    &detail,
+                                )
+                                .await;
+                        }
+                    }
+                    Ok(vibex_core::BotEvent::CloudAssistantHandoffUpdated { handoff })
+                        if handoff.phase
+                            == vibex_core::CloudAssistantHandoffPhase::AwaitingConsent =>
+                    {
+                        let _ = bot_im_channels
+                            .send_cloud_assistant_notice(
+                                &handoff.source_session_id,
+                                &format!("Review cloud handoff · {}", handoff.title),
+                                "Open Vibex Needs you to review and confirm sending this request.",
+                            )
+                            .await;
+                    }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -8902,6 +8979,10 @@ impl DesktopRuntime {
     /// Bot cross-instance worker orchestration.
     pub fn peer_pool(&self) -> PeerPoolHandle {
         self.peer_pool.clone()
+    }
+
+    pub fn cloud_assistants(&self) -> CloudAssistantHandle {
+        self.cloud_assistants.clone()
     }
 
     /// Attaches a host-provided [`PeerRuntimePool`] (such as the desktop
@@ -9814,6 +9895,7 @@ impl DesktopRuntime {
         let mut first_error = None;
         self.agent_updates.shutdown();
         self.peer_pool.shutdown();
+        self.cloud_assistants.shutdown();
         self.operator.stop().await;
         self.im_channels.stop().await;
         let plugin_mcp_proxy = self

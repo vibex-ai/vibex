@@ -2568,6 +2568,118 @@ impl crate::BotBackend for DisconnectedBackend {
     ) -> BackendFuture<'_, bool> {
         disconnected_future!()
     }
+
+    fn list_cloud_assistant_connectors(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantConnectorSummary>> {
+        disconnected_future!()
+    }
+
+    fn list_cloud_assistant_accounts(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantAccountView>> {
+        disconnected_future!()
+    }
+
+    fn connect_cloud_assistant(
+        &self,
+        _request: vibex_core::CloudAssistantConnectRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantConnectResult> {
+        disconnected_future!()
+    }
+
+    fn reconnect_cloud_assistant(
+        &self,
+        _request: vibex_core::CloudAssistantReconnectRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantAccountView> {
+        disconnected_future!()
+    }
+
+    fn disconnect_cloud_assistant(
+        &self,
+        _account_id: vibex_core::CloudAssistantAccountId,
+    ) -> BackendFuture<'_, bool> {
+        disconnected_future!()
+    }
+
+    fn update_cloud_assistant_account(
+        &self,
+        _request: vibex_core::CloudAssistantAccountUpdateRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantAccountView> {
+        disconnected_future!()
+    }
+
+    fn list_cloud_assistant_conversations(
+        &self,
+        _account_id: vibex_core::CloudAssistantAccountId,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantConversationView>> {
+        disconnected_future!()
+    }
+
+    fn open_cloud_assistant_conversation(
+        &self,
+        _request: vibex_core::CloudAssistantOpenConversationRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantOpenConversationResult> {
+        disconnected_future!()
+    }
+
+    fn retry_cloud_assistant_sync(
+        &self,
+        _account_id: vibex_core::CloudAssistantAccountId,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantAccountView> {
+        disconnected_future!()
+    }
+
+    fn cancel_cloud_assistant_turn(
+        &self,
+        _account_id: vibex_core::CloudAssistantAccountId,
+        _session_id: Option<vibex_core::VibexSessionId>,
+    ) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+
+    fn list_cloud_assistant_handoffs(
+        &self,
+        _bot_id: Option<vibex_core::BotId>,
+        _active_only: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantHandoffRecord>> {
+        disconnected_future!()
+    }
+
+    fn resolve_cloud_assistant_approval(
+        &self,
+        _request: vibex_core::CloudAssistantResolveApprovalRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantApprovalTicket> {
+        disconnected_future!()
+    }
+
+    fn resolve_cloud_assistant_handoff_consent(
+        &self,
+        _request: vibex_core::CloudAssistantResolveHandoffConsentRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantHandoffRecord> {
+        disconnected_future!()
+    }
+
+    fn cancel_cloud_assistant_handoff(
+        &self,
+        _handoff_id: String,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantHandoffRecord> {
+        disconnected_future!()
+    }
+
+    fn list_cloud_assistant_handoff_grants(
+        &self,
+        _target_account_id: Option<vibex_core::CloudAssistantAccountId>,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantHandoffGrant>> {
+        disconnected_future!()
+    }
+
+    fn update_cloud_assistant_handoff_grant(
+        &self,
+        _request: vibex_core::CloudAssistantHandoffGrantRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantHandoffGrant> {
+        disconnected_future!()
+    }
 }
 
 impl crate::ForgeBackend for DisconnectedBackend {

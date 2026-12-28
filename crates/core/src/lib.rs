@@ -16,6 +16,7 @@ pub mod bot;
 pub mod bot_live;
 pub mod browser;
 pub mod canonical_json;
+pub mod cloud_assistant;
 pub mod compute_exec;
 pub mod computer;
 pub mod delegation;
@@ -189,6 +190,7 @@ pub use browser::{
     ledger_url, normalize_mcp_tool_arguments, normalize_origin, phone_mcp_session_token,
     url_host_redacted, verify_browser_mcp_session_token, verify_phone_mcp_session_token,
 };
+pub use cloud_assistant::*;
 
 pub use bot_live::{
     BOT_LIVE_DEFAULT_IDLE_TIMEOUT_SECS, BOT_LIVE_GATEWAY_AGENT, BOT_LIVE_MAX_DEMO_STEPS,
@@ -327,15 +329,15 @@ pub use ids::{
     AgentProviderProjectionDescriptorId, AgentRuntimeProbeId, AgentRuntimeProfileId,
     AutomationEdgeId, AutomationGraphId, AutomationNodeId, AutomationRunId, AutomationRunStepId,
     BotId, BotItemId, BotLiveSessionId, BotWaitId, BrowserSessionId, BrowserTabId, ChannelId,
-    ComputerSessionId, CorrelationId, DeviceId, EventId, HookId, ImActionId, ImBindingId,
-    ImChannelId, ImMessageId, ImPairingId, ImPrincipalId, McpServerId, MessageSubmissionId,
-    ModelProviderProfileId, ModelRouteId, ModelRouteMemberId, NativeStateHomeId, OperatorAuditId,
-    OperatorPrincipalId, OperatorTokenId, ProjectId, PromptId, ProviderProfileId,
-    RelayConnectionId, RelayFrameId, RelayPeerId, RelayRoomId, RelaySessionId, RequestId,
-    RuntimeBindingId, RuntimeClientId, RuntimeLeaseId, RuntimeProcessId, RuntimeStreamId,
-    RuntimeSwitchId, RuntimeSwitchOperationId, ScheduledTaskId, ScheduledTaskRunId, SessionGroupId,
-    SkillId, TerminalId, TimelineItemId, UiSurfaceId, UsageExecutionId, VibexExecutionId,
-    VibexOperationId, VibexSessionId, WorkspaceId,
+    CloudAssistantAccountId, ComputerSessionId, CorrelationId, DeviceId, EventId, HookId,
+    ImActionId, ImBindingId, ImChannelId, ImMessageId, ImPairingId, ImPrincipalId, McpServerId,
+    MessageSubmissionId, ModelProviderProfileId, ModelRouteId, ModelRouteMemberId,
+    NativeStateHomeId, OperatorAuditId, OperatorPrincipalId, OperatorTokenId, ProjectId, PromptId,
+    ProviderProfileId, RelayConnectionId, RelayFrameId, RelayPeerId, RelayRoomId, RelaySessionId,
+    RequestId, RuntimeBindingId, RuntimeClientId, RuntimeLeaseId, RuntimeProcessId,
+    RuntimeStreamId, RuntimeSwitchId, RuntimeSwitchOperationId, ScheduledTaskId,
+    ScheduledTaskRunId, SessionGroupId, SkillId, TerminalId, TimelineItemId, UiSurfaceId,
+    UsageExecutionId, VibexExecutionId, VibexOperationId, VibexSessionId, WorkspaceId,
 };
 pub use im::*;
 pub use local_history::{

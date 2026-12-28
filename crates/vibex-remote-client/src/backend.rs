@@ -14715,6 +14715,146 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
             default_preset,
         })
     }
+
+    fn list_cloud_assistant_connectors(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantConnectorSummary>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListCloudAssistantConnectors)
+    }
+
+    fn list_cloud_assistant_accounts(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantAccountView>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListCloudAssistantAccounts)
+    }
+
+    fn connect_cloud_assistant(
+        &self,
+        request: vibex_core::CloudAssistantConnectRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantConnectResult> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ConnectCloudAssistant(
+            Box::new(request),
+        ))
+    }
+
+    fn reconnect_cloud_assistant(
+        &self,
+        request: vibex_core::CloudAssistantReconnectRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantAccountView> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ReconnectCloudAssistant(
+            Box::new(request),
+        ))
+    }
+
+    fn disconnect_cloud_assistant(
+        &self,
+        account_id: vibex_core::CloudAssistantAccountId,
+    ) -> BackendFuture<'_, bool> {
+        self.bot_rpc(vibex_core::RemoteBotAction::DisconnectCloudAssistant { account_id })
+    }
+
+    fn update_cloud_assistant_account(
+        &self,
+        request: vibex_core::CloudAssistantAccountUpdateRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantAccountView> {
+        self.bot_rpc(vibex_core::RemoteBotAction::UpdateCloudAssistantAccount(
+            Box::new(request),
+        ))
+    }
+
+    fn list_cloud_assistant_conversations(
+        &self,
+        account_id: vibex_core::CloudAssistantAccountId,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantConversationView>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListCloudAssistantConversations { account_id })
+    }
+
+    fn open_cloud_assistant_conversation(
+        &self,
+        request: vibex_core::CloudAssistantOpenConversationRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantOpenConversationResult> {
+        self.bot_rpc(vibex_core::RemoteBotAction::OpenCloudAssistantConversation(
+            Box::new(request),
+        ))
+    }
+
+    fn retry_cloud_assistant_sync(
+        &self,
+        account_id: vibex_core::CloudAssistantAccountId,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantAccountView> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RetryCloudAssistantSync { account_id })
+    }
+
+    fn cancel_cloud_assistant_turn(
+        &self,
+        account_id: vibex_core::CloudAssistantAccountId,
+        session_id: Option<vibex_core::VibexSessionId>,
+    ) -> BackendFuture<'_, ()> {
+        let fut = self.bot_rpc::<serde_json::Value>(
+            vibex_core::RemoteBotAction::CancelCloudAssistantTurn {
+                account_id,
+                session_id,
+            },
+        );
+        Box::pin(async move {
+            let _ = fut.await?;
+            Ok(())
+        })
+    }
+
+    fn list_cloud_assistant_handoffs(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+        active_only: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantHandoffRecord>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListCloudAssistantHandoffs {
+            bot_id,
+            active_only,
+        })
+    }
+
+    fn resolve_cloud_assistant_approval(
+        &self,
+        request: vibex_core::CloudAssistantResolveApprovalRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantApprovalTicket> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ResolveCloudAssistantApproval(
+            Box::new(request),
+        ))
+    }
+
+    fn resolve_cloud_assistant_handoff_consent(
+        &self,
+        request: vibex_core::CloudAssistantResolveHandoffConsentRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantHandoffRecord> {
+        self.bot_rpc(
+            vibex_core::RemoteBotAction::ResolveCloudAssistantHandoffConsent(Box::new(request)),
+        )
+    }
+
+    fn cancel_cloud_assistant_handoff(
+        &self,
+        handoff_id: String,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantHandoffRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CancelCloudAssistantHandoff { handoff_id })
+    }
+
+    fn list_cloud_assistant_handoff_grants(
+        &self,
+        target_account_id: Option<vibex_core::CloudAssistantAccountId>,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantHandoffGrant>> {
+        self.bot_rpc(
+            vibex_core::RemoteBotAction::ListCloudAssistantHandoffGrants { target_account_id },
+        )
+    }
+
+    fn update_cloud_assistant_handoff_grant(
+        &self,
+        request: vibex_core::CloudAssistantHandoffGrantRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantHandoffGrant> {
+        self.bot_rpc(
+            vibex_core::RemoteBotAction::UpdateCloudAssistantHandoffGrant(Box::new(request)),
+        )
+    }
 }
 
 impl WebRemoteBackend {
@@ -18129,6 +18269,8 @@ mod tests {
             slug: "fangfang".to_string(),
             name: "方方".to_string(),
             description: String::new(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: vibex_core::BotAvatar::default(),
             reply_style: vibex_core::BotReplyStyle::Concise,

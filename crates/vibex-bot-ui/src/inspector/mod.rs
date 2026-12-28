@@ -484,6 +484,13 @@ pub fn render_bot_inspector(
         .unwrap_or("");
     sig.sync_for_bot(status, current_tag);
 
+    if status.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant {
+        return crate::cloud_assistant::render_cloud_assistant_inspector(
+            snap, status, theme, bridge,
+        )
+        .into_element();
+    }
+
     match sig.route.get() {
         BotInspectorRoute::SettingsRoot => {
             settings::render_bot_settings_view(snap, status, None, theme, bridge, sig, avatar_clock)
@@ -963,6 +970,8 @@ mod tests {
             slug: "nova".to_string(),
             name: "Nova".to_string(),
             description: String::new(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),

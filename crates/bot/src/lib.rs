@@ -9,6 +9,7 @@
 pub mod awake_clock;
 pub mod btw;
 pub mod bundle;
+pub mod cloud_assistant;
 pub mod collaboration;
 pub mod dream;
 pub mod first_look;
@@ -42,6 +43,12 @@ pub use btw::{
 pub use bundle::{
     BOT_BUNDLE_FORMAT_VERSION, ImportedBotBundle, export_bot_bundle, import_bot_bundle_bytes,
     import_bot_bundle_from_base64,
+};
+pub use cloud_assistant::{
+    CloudOutboundRedactionDecision, assert_not_cloud_assistant_coding_target,
+    build_cloud_handoff_timeline_event, evaluate_cloud_handoff_redaction,
+    format_cloud_handoff_return_wake_prompt, is_public_ip, narrow_cloud_approval_options,
+    normalize_cloud_echo_text_sha256, truncate_utf8_bytes, validate_public_https_url,
 };
 pub use collaboration::{
     BOT_STALL_MAX_IDENTICAL_ERRORS, BOT_STALL_MAX_ZERO_TOOL_CONTINUATIONS, BotPeerCallerRole,

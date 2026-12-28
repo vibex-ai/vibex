@@ -1,0 +1,1756 @@
+//! Third-party Cloud Assistant UI surfaces inside Vibex Bot Space:
+//! - 1-step Connect / Reconnect Cloud Assistant dialog
+//! - Capability-gated Direct Chat status & conversation switcher bar
+//! - Inline collapsible `CloudAssistantHandoffCard` for local Bot timelines
+//! - Unified `Needs you` decision cards (`ApproveHandoffSend`, `ApproveCloudAction`,
+//!   `ExternalAppRequired`)
+//! - Dedicated Cloud Assistant Inspector (Account & Sync, Delegation Grants, Disconnect)
+
+use std::sync::Arc;
+
+use nsh_base::{button, input};
+use nsh_core::prelude::*;
+use vibex_core::{
+    BotNeedsYouEntry, BotStatusSnapshot, CloudAssistantAccountUpdateRequest,
+    CloudAssistantAccountView, CloudAssistantConnectRequest, CloudAssistantConnectionState,
+    CloudAssistantConnectorId, CloudAssistantHandoffCardPayload,
+    CloudAssistantHandoffConsentDecision, CloudAssistantHandoffGrantRequest,
+    CloudAssistantHandoffPhase, CloudAssistantNeedsYouKind, CloudAssistantNeedsYouPayload,
+    CloudAssistantOpenConversationRequest, CloudAssistantReconnectRequest,
+    CloudAssistantResolveApprovalRequest, CloudAssistantResolveHandoffConsentRequest,
+    unix_timestamp_ms,
+};
+
+use crate::bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot};
+use crate::controls::{badge_pill, format_short_relative_time, pill_button, toggle_switch};
+use crate::icons;
+use crate::theme::{SpaceTheme, with_alpha};
+
+const MANUS_API_KEY_HELP_URL: &str = "https://manus.im/app#settings/developers";
+
+/// Local ephemeral state for the 1-step Connect / Reconnect Cloud Assistant dialog.
+#[derive(Clone, Copy)]
+pub struct CloudAssistantDialogSignals {
+    pub api_key: Signal<String>,
+    pub display_name: Signal<String>,
+    pub accent_color: Signal<String>,
+}
+
+impl Default for CloudAssistantDialogSignals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CloudAssistantDialogSignals {
+    pub fn new() -> Self {
+        Self {
+            api_key: signal(String::new()),
+            display_name: signal(String::new()),
+            accent_color: signal("teal".to_string()),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.api_key.set(String::new());
+        self.display_name.set(String::new());
+        self.accent_color.set("teal".to_string());
+    }
+}
+
+/// Human-readable status label and semantic tone color for a Cloud Assistant state.
+/// Always paired with text — never relies on color alone.
+pub fn connection_state_badge(
+    state: CloudAssistantConnectionState,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+) -> (&'static str, Hsla) {
+    match state {
+        CloudAssistantConnectionState::Ready => {
+            (locale.tr("Ready", "已连接", "已連線"), theme.success)
+        }
+        CloudAssistantConnectionState::SignedOut => (
+            locale.tr("Signed out", "需重新登录", "需重新登入"),
+            theme.warning,
+        ),
+        CloudAssistantConnectionState::Unreachable => (
+            locale.tr("Unreachable", "暂时不可达", "暫時無法連線"),
+            theme.danger,
+        ),
+        CloudAssistantConnectionState::Paused => {
+            (locale.tr("Paused", "已暂停", "已暫停"), theme.fg_muted)
+        }
+        CloudAssistantConnectionState::DisabledByAdvisory => {
+            (locale.tr("Disabled", "已停用", "已停用"), theme.danger)
+        }
+    }
+}
+
+/// Finds the Cloud Assistant account linked to a Bot, if any.
+pub fn account_for_bot<'a>(
+    snap: &'a BotSpaceSnapshot,
+    bot_id: &vibex_core::BotId,
+) -> Option<&'a CloudAssistantAccountView> {
+    snap.cloud_assistant_accounts
+        .iter()
+        .find(|acc| &acc.bot_id == bot_id)
+}
+
+/// Renders the 1-step Connect / Reconnect Cloud Assistant modal inside `BotMainRoot`.
+pub fn render_cloud_assistant_connect_dialog(
+    snap: &BotSpaceSnapshot,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    sig: CloudAssistantDialogSignals,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let dlg = &snap.cloud_assistant_dialog;
+    let reconnect_account = dlg.reconnect_account_id.as_ref().and_then(|id| {
+        snap.cloud_assistant_accounts
+            .iter()
+            .find(|acc| &acc.account_id == id)
+    });
+    let is_reconnect = reconnect_account.is_some();
+
+    let connector_summary = snap
+        .cloud_assistant_connectors
+        .iter()
+        .find(|c| c.connector_id == CloudAssistantConnectorId::builtin_manus())
+        .or_else(|| snap.cloud_assistant_connectors.first());
+    let service_name = connector_summary
+        .map(|c| c.display_name.clone())
+        .unwrap_or_else(|| "Manus".to_string());
+    let help_url = connector_summary
+        .and_then(|c| c.account_help_url.clone())
+        .unwrap_or_else(|| MANUS_API_KEY_HELP_URL.to_string());
+
+    let title = if is_reconnect {
+        locale.tr_fmt(
+            "Reconnect {service}",
+            "重新连接 {service}",
+            "重新連線 {service}",
+            &[("service", service_name.to_string())],
+        )
+    } else {
+        locale
+            .tr("Connect Cloud Assistant", "接入云端助手", "接入雲端助手")
+            .to_string()
+    };
+
+    let submit_label = if dlg.busy {
+        locale
+            .tr("Verifying credential", "正在验证凭证", "正在驗證憑證")
+            .to_string()
+    } else if is_reconnect {
+        locale.tr_fmt(
+            "Reconnect {service}",
+            "重新连接 {service}",
+            "重新連線 {service}",
+            &[("service", service_name.to_string())],
+        )
+    } else {
+        locale.tr_fmt(
+            "Connect {service}",
+            "连接 {service}",
+            "連線 {service}",
+            &[("service", service_name.to_string())],
+        )
+    };
+
+    let b_backdrop = bridge.clone();
+    let b_close = bridge.clone();
+    let b_help = bridge.clone();
+    let b_submit = bridge.clone();
+    let b_submit_enter = bridge.clone();
+    let busy = dlg.busy;
+    let reconnect_id = dlg.reconnect_account_id.clone();
+    let reconnect_id_enter = dlg.reconnect_account_id.clone();
+
+    let do_submit = move |b: &Arc<BotSpaceBridge>,
+                          reconnect: &Option<vibex_core::CloudAssistantAccountId>,
+                          raw_key: String| {
+        let key = raw_key.trim().to_string();
+        if busy || key.is_empty() {
+            return;
+        }
+        if let Some(account_id) = reconnect.clone() {
+            b.send(BotSpaceCommand::ReconnectCloudAssistant(
+                CloudAssistantReconnectRequest {
+                    account_id,
+                    api_key: Some(key),
+                },
+            ));
+        } else {
+            let name = sig.display_name.get_untracked().trim().to_string();
+            let color = sig.accent_color.get_untracked();
+            b.send(BotSpaceCommand::ConnectCloudAssistant(
+                CloudAssistantConnectRequest {
+                    connector_id: CloudAssistantConnectorId::builtin_manus(),
+                    api_key: Some(key),
+                    display_name: (!name.is_empty()).then_some(name),
+                    accent_color: Some(color),
+                },
+            ));
+        }
+    };
+
+    let header = view()
+        .w_full()
+        .px(px(20.0))
+        .py(px(14.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .border_b_1()
+        .border_color(theme.border_subtle)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    svg(icons::cloud())
+                        .size(px(16.0))
+                        .flex_shrink_0()
+                        .text_color(theme.primary),
+                )
+                .child(
+                    text(title)
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg),
+                ),
+        )
+        .child(
+            button()
+                .on_press(move || {
+                    sig.reset();
+                    b_close.send(BotSpaceCommand::CloseCloudAssistantDialog);
+                })
+                .size(px(26.0))
+                .rounded(px(6.0))
+                .items_center()
+                .justify_center()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .child(
+                    svg(icons::x_mark())
+                        .size(px(14.0))
+                        .text_color(theme.fg_muted),
+                ),
+        );
+
+    let mut body = view().w_full().gap(px(14.0));
+
+    // Built-in service preset pill
+    body = body.child(
+        view()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(theme.surface_card)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap(px(2.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                text(service_name.clone())
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg),
+                            )
+                            .child(badge_pill(
+                                locale.tr("Built-in", "官方内置", "官方內建"),
+                                with_alpha(theme.primary, 0.12),
+                                theme.primary,
+                            )),
+                    )
+                    .child(
+                        text(locale.tr(
+                            "Sync conversations, subtasks, and approvals via Manus Open API v2.",
+                            "通过 Manus Open API v2 同步会话、子任务与确认请求。",
+                            "透過 Manus Open API v2 同步對話、子任務與確認請求。",
+                        ))
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted),
+                    ),
+            )
+            .child(
+                button()
+                    .on_press(move || {
+                        b_help.send(BotSpaceCommand::OpenExternalUrl(help_url.clone()));
+                    })
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        text(locale.tr("Get API key", "获取 API Key", "取得 API Key"))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary),
+                    )
+                    .child(
+                        svg(icons::external_link())
+                            .size(px(11.0))
+                            .text_color(theme.primary),
+                    ),
+            ),
+    );
+
+    // API Key input
+    body = body.child(
+        view()
+            .w_full()
+            .gap(px(5.0))
+            .child(
+                text(locale.tr("API Key", "API Key", "API Key"))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .h(px(36.0))
+                    .px(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme.input_bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .justify_center()
+                    .child(
+                        input()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .value(move || sig.api_key.get())
+                            .placeholder(locale.tr(
+                                "Paste your Manus API key",
+                                "粘贴你的 Manus API Key",
+                                "貼上你的 Manus API Key",
+                            ))
+                            .placeholder_color(theme.fg_muted)
+                            .caret_color(theme.primary)
+                            .text_size(px(12.5))
+                            .text_color(theme.fg)
+                            .on_change(move |v: &str| sig.api_key.set(v.to_string()))
+                            .on_submit(move |v: &str| {
+                                do_submit(&b_submit_enter, &reconnect_id_enter, v.to_string());
+                            }),
+                    ),
+            ),
+    );
+
+    // Optional display name & accent color (only on fresh connect)
+    if !is_reconnect {
+        let color_options: &[(&str, &str)] = &[
+            ("teal", "Teal"),
+            ("indigo", "Indigo"),
+            ("sky", "Sky"),
+            ("emerald", "Emerald"),
+            ("amber", "Amber"),
+            ("coral", "Coral"),
+        ];
+        let mut color_row = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+        let active_color = sig.accent_color.get();
+        for (key, label) in color_options {
+            let key_owned = (*key).to_string();
+            let selected = active_color == *key;
+            color_row = color_row.child(
+                button()
+                    .on_press(move || sig.accent_color.set(key_owned.clone()))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(999.0))
+                    .bg(if selected {
+                        with_alpha(theme.primary, 0.14)
+                    } else {
+                        theme.surface_card
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        theme.primary
+                    } else {
+                        theme.border_subtle
+                    })
+                    .child(
+                        text(*label)
+                            .text_size(px(11.0))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if selected {
+                                theme.primary
+                            } else {
+                                theme.fg_secondary
+                            }),
+                    ),
+            );
+        }
+
+        body = body.child(
+            view()
+                .w_full()
+                .gap(px(5.0))
+                .child(
+                    text(locale.tr(
+                        "Display name (optional)",
+                        "显示名称（可选）",
+                        "顯示名稱（選填）",
+                    ))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(34.0))
+                        .px(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(theme.input_bg)
+                        .border_1()
+                        .border_color(theme.border)
+                        .justify_center()
+                        .child(
+                            input()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .value(move || sig.display_name.get())
+                                .placeholder(service_name.clone())
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.primary)
+                                .text_size(px(12.0))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| sig.display_name.set(v.to_string())),
+                        ),
+                )
+                .child(view().pt(px(4.0)).child(color_row)),
+        );
+    }
+
+    // Calm local-isolation reassurance
+    body = body.child(
+        view()
+            .w_full()
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .bg(with_alpha(theme.primary, if theme.dark { 0.10 } else { 0.06 }))
+            .border_1()
+            .border_color(with_alpha(theme.primary, 0.20))
+            .flex_row()
+            .items_start()
+            .gap(px(8.0))
+            .child(
+                svg(icons::shield_alert())
+                    .size(px(14.0))
+                    .flex_shrink_0()
+                    .text_color(theme.primary),
+            )
+            .child(
+                text(locale.tr(
+                    "Only messages you explicitly send are shared with this Cloud Assistant. Your local workspaces, Git repositories, terminal, and model credentials are never exposed.",
+                    "仅你主动发送的消息会传给该云端助手；本地代码仓库、终端、MCP 工具与模型密钥绝不会暴露给外部服务。",
+                    "僅你主動發送的訊息會傳給該雲端助手；本地程式碼倉庫、終端、MCP 工具與模型金鑰絕不會暴露給外部服務。",
+                ))
+                .text_size(px(11.5))
+                .text_color(theme.fg_secondary),
+            ),
+    );
+
+    if let Some(ref err) = dlg.error {
+        body = body.child(
+            view()
+                .w_full()
+                .p(px(9.0))
+                .rounded(px(8.0))
+                .bg(with_alpha(theme.danger, 0.12))
+                .border_1()
+                .border_color(with_alpha(theme.danger, 0.30))
+                .child(
+                    text(err.clone())
+                        .text_size(px(11.5))
+                        .text_color(theme.danger),
+                ),
+        );
+    }
+
+    let b_cancel = bridge.clone();
+    let can_submit = !busy && !sig.api_key.get().trim().is_empty();
+    let footer = view()
+        .w_full()
+        .pt(px(4.0))
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0))
+        .child(pill_button(
+            locale.tr("Cancel", "取消", "取消"),
+            None,
+            theme.surface_card,
+            theme.border,
+            theme.fg,
+            None,
+            move || {
+                sig.reset();
+                b_cancel.send(BotSpaceCommand::CloseCloudAssistantDialog);
+            },
+        ))
+        .child(pill_button(
+            submit_label,
+            Some(icons::cloud()),
+            if can_submit {
+                theme.primary
+            } else {
+                with_alpha(theme.primary, 0.45)
+            },
+            if can_submit {
+                theme.primary
+            } else {
+                with_alpha(theme.primary, 0.45)
+            },
+            theme.primary_fg,
+            None,
+            move || {
+                do_submit(&b_submit, &reconnect_id, sig.api_key.get_untracked());
+            },
+        ));
+    body = body.child(footer);
+
+    let dialog_card = view()
+        .w(px(460.0))
+        .max_w(relative(0.92))
+        .rounded(px(14.0))
+        .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_xl()
+        .overflow_hidden()
+        .on_press_down(|_ev: &PressEvent| {})
+        .on_press(|_ev: &PressEvent| {})
+        .child(header)
+        .child(view().w_full().px(px(20.0)).py(px(16.0)).child(body));
+
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .z_index(46)
+        .bg(theme.scrim)
+        .items_center()
+        .justify_center()
+        .on_press_down(move |_ev: &PressEvent| {
+            sig.reset();
+            b_backdrop.send(BotSpaceCommand::CloseCloudAssistantDialog);
+        })
+        .child(dialog_card)
+}
+
+/// Renders the capability-gated status, recovery, and conversation switcher bar
+/// at the top of a Cloud Assistant direct chat.
+pub fn render_cloud_chat_status_bar(
+    snap: &BotSpaceSnapshot,
+    account: &CloudAssistantAccountView,
+    active_session_id: Option<&vibex_core::VibexSessionId>,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let (state_label, state_color) =
+        connection_state_badge(account.connection_state, locale, theme);
+    let convs = snap
+        .cloud_assistant_conversations
+        .get(&account.account_id)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut root = view()
+        .w_full()
+        .px(px(16.0))
+        .py(px(8.0))
+        .bg(theme.surface_card)
+        .border_b_1()
+        .border_color(theme.border_subtle)
+        .gap(px(8.0));
+
+    let mut top_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0));
+
+    // Left: service pill + state dot & label
+    let mut left = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .min_w(px(0.0))
+        .child(badge_pill(
+            account.connector_display_name.clone(),
+            with_alpha(theme.primary, 0.12),
+            theme.primary,
+        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(view().size(px(7.0)).rounded_full().bg(state_color))
+                .child(
+                    text(state_label)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(state_color),
+                ),
+        );
+
+    if let Some(ts) = account.last_synced_at_ms {
+        let rel = format_short_relative_time(ts, unix_timestamp_ms(), locale);
+        left = left.child(
+            text(locale.tr_fmt(
+                "Synced {time}",
+                "同步于 {time}",
+                "同步於 {time}",
+                &[("time", rel)],
+            ))
+            .text_size(px(11.0))
+            .text_color(theme.fg_muted),
+        );
+    }
+
+    let mut right = view().flex_row().items_center().gap(px(6.0));
+    let acc_sync = account.account_id.clone();
+    let b_sync = bridge.clone();
+    right = right.child(pill_button(
+        locale.tr("Sync now", "立即同步", "立即同步"),
+        Some(icons::refresh_cw()),
+        theme.surface_elevated,
+        theme.border,
+        theme.fg_secondary,
+        None,
+        move || {
+            b_sync.send(BotSpaceCommand::RetryCloudAssistantSync {
+                account_id: acc_sync.clone(),
+            });
+        },
+    ));
+
+    if let Some(ref home_url) = account.service_home_url {
+        let url_open = home_url.clone();
+        let b_open = bridge.clone();
+        let svc_name = account.connector_display_name.clone();
+        right = right.child(pill_button(
+            locale.tr_fmt(
+                "Open in {service}",
+                "在 {service} 中打开",
+                "在 {service} 中開啟",
+                &[("service", svc_name)],
+            ),
+            Some(icons::external_link()),
+            theme.surface_elevated,
+            theme.border,
+            theme.primary,
+            None,
+            move || b_open.send(BotSpaceCommand::OpenExternalUrl(url_open.clone())),
+        ));
+    }
+
+    top_row = top_row.child(left).child(right);
+    root = root.child(top_row);
+
+    // Non-ready recovery banner
+    if account.connection_state != CloudAssistantConnectionState::Ready {
+        let acc_rec = account.account_id.clone();
+        let b_rec = bridge.clone();
+        let acc_retry = account.account_id.clone();
+        let b_retry = bridge.clone();
+        let detail = account.state_detail.clone().unwrap_or_else(|| {
+            match account.connection_state {
+                CloudAssistantConnectionState::SignedOut => locale.tr(
+                    "Your credential expired or was revoked. Reconnect to resume syncing.",
+                    "登录凭证已失效或被撤销，重新登录后即可恢复同步。",
+                    "登入憑證已失效或被撤銷，重新登入後即可恢復同步。",
+                ),
+                CloudAssistantConnectionState::Paused => locale.tr(
+                    "Sync is paused. Resume from the Inspector to continue messaging.",
+                    "当前已暂停同步，可在右侧栏恢复连接。",
+                    "目前已暫停同步，可在右側欄恢復連線。",
+                ),
+                _ => locale.tr(
+                    "Cannot reach the cloud service right now. Vibex will retry with backoff.",
+                    "当前暂时无法连接云端服务，Vibex 将自动退避重试。",
+                    "目前暫時無法連線至雲端服務，Vibex 將自動退避重試。",
+                ),
+            }
+            .to_string()
+        });
+        let mut banner = view()
+            .w_full()
+            .p(px(9.0))
+            .rounded(px(8.0))
+            .bg(with_alpha(state_color, 0.12))
+            .border_1()
+            .border_color(with_alpha(state_color, 0.30))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                text(detail)
+                    .flex_1()
+                    .text_size(px(11.5))
+                    .text_color(theme.fg),
+            );
+        if account.connection_state == CloudAssistantConnectionState::SignedOut {
+            banner = banner.child(pill_button(
+                locale.tr("Reconnect", "重新登录", "重新登入"),
+                Some(icons::refresh_cw()),
+                theme.warning,
+                theme.warning,
+                theme.primary_fg,
+                None,
+                move || {
+                    b_rec.send(BotSpaceCommand::OpenCloudAssistantDialog {
+                        reconnect_account_id: Some(acc_rec.clone()),
+                    });
+                },
+            ));
+        } else if account.connection_state == CloudAssistantConnectionState::Unreachable {
+            banner = banner.child(pill_button(
+                locale.tr("Retry sync", "重试同步", "重試同步"),
+                Some(icons::refresh_cw()),
+                theme.surface_elevated,
+                theme.border,
+                theme.fg,
+                None,
+                move || {
+                    b_retry.send(BotSpaceCommand::RetryCloudAssistantSync {
+                        account_id: acc_retry.clone(),
+                    });
+                },
+            ));
+        }
+        root = root.child(banner);
+    }
+
+    // Remote conversation switcher chips (only when capability is true and > 1 conversation)
+    if account.capabilities.list_conversations && convs.len() > 1 {
+        let mut conv_row = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0));
+        for conv in convs.iter().take(6) {
+            let is_active =
+                active_session_id.is_some() && conv.session_id.as_ref() == active_session_id;
+            let label = if conv.title.trim().is_empty() {
+                conv.remote_conversation_id.clone()
+            } else {
+                conv.title.clone()
+            };
+            let req = CloudAssistantOpenConversationRequest {
+                account_id: account.account_id.clone(),
+                remote_conversation_id: Some(conv.remote_conversation_id.clone()),
+                title: Some(label.clone()),
+            };
+            let b_conv = bridge.clone();
+            conv_row = conv_row.child(
+                button()
+                    .on_press(move || {
+                        b_conv.send(BotSpaceCommand::OpenCloudAssistantConversation(req.clone()));
+                    })
+                    .px(px(9.0))
+                    .py(px(3.5))
+                    .rounded(px(999.0))
+                    .bg(if is_active {
+                        with_alpha(theme.primary, 0.14)
+                    } else {
+                        theme.surface_elevated
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        theme.primary
+                    } else {
+                        theme.border_subtle
+                    })
+                    .child(
+                        text(label)
+                            .text_size(px(11.0))
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_active {
+                                theme.primary
+                            } else {
+                                theme.fg_secondary
+                            }),
+                    ),
+            );
+        }
+        root = root.child(conv_row);
+    }
+
+    root
+}
+
+/// Renders a unified `Needs you` Cloud Assistant decision card inside Inspector
+/// Item Detail or Activity tab.
+pub fn render_cloud_needs_you_card(
+    entry: &BotNeedsYouEntry,
+    payload: &CloudAssistantNeedsYouPayload,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let mut card = view()
+        .w_full()
+        .p(px(12.0))
+        .rounded(px(11.0))
+        .bg(with_alpha(
+            theme.warning,
+            if theme.dark { 0.12 } else { 0.08 },
+        ))
+        .border_1()
+        .border_color(with_alpha(theme.warning, 0.30))
+        .gap(px(8.0));
+
+    match payload.kind {
+        CloudAssistantNeedsYouKind::ApproveHandoffSend => {
+            let handoff_id = payload.handoff_id.clone().unwrap_or_default();
+            let draft_sig = signal(
+                payload
+                    .outbound_draft
+                    .clone()
+                    .unwrap_or_else(|| entry.detail.clone()),
+            );
+
+            let banner = locale.tr_fmt(
+                "Will send to {name} ({service})",
+                "将发给外部云端助手 {name}（{service}）",
+                "將發給外部雲端助手 {name}（{service}）",
+                &[
+                    ("name", payload.cloud_bot_name.clone()),
+                    ("service", payload.connector_display_name.clone()),
+                ],
+            );
+
+            card = card.child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(svg(icons::cloud()).size(px(14.0)).text_color(theme.warning))
+                    .child(
+                        text(banner)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                    ),
+            );
+
+            if payload.redaction_warning {
+                card = card.child(
+                    view()
+                        .w_full()
+                        .p(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(with_alpha(theme.danger, 0.12))
+                        .border_1()
+                        .border_color(with_alpha(theme.danger, 0.32))
+                        .flex_row()
+                        .items_start()
+                        .gap(px(6.0))
+                        .child(
+                            svg(icons::shield_alert())
+                                .size(px(13.0))
+                                .flex_shrink_0()
+                                .text_color(theme.danger),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Potential secrets were detected and masked. Review the draft before sending.",
+                                "检测到疑似密钥或敏感凭证并已预脱敏，请仔细核对后再发送。",
+                                "偵測到疑似金鑰或敏感憑證並已預脫敏，請仔細核對後再發送。",
+                            ))
+                            .text_size(px(11.0))
+                            .text_color(theme.danger),
+                        ),
+                );
+            }
+
+            // Editable outbound prompt draft
+            card = card.child(
+                view()
+                    .w_full()
+                    .p(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme.input_bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        input()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .value(move || draft_sig.get())
+                            .placeholder_color(theme.fg_muted)
+                            .caret_color(theme.primary)
+                            .text_size(px(12.0))
+                            .text_color(theme.fg)
+                            .on_change(move |v: &str| draft_sig.set(v.to_string())),
+                    ),
+            );
+
+            let hid_send = handoff_id.clone();
+            let b_send = bridge.clone();
+            let hid_always = handoff_id.clone();
+            let b_always = bridge.clone();
+            let hid_decline = handoff_id;
+            let b_decline = bridge.clone();
+
+            let mut actions = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+            actions = actions.child(pill_button(
+                locale.tr_fmt(
+                    "Send to {name}",
+                    "发给 {name}",
+                    "發給 {name}",
+                    &[("name", payload.cloud_bot_name.clone())],
+                ),
+                Some(icons::check()),
+                theme.primary,
+                theme.primary,
+                theme.primary_fg,
+                None,
+                move || {
+                    b_send.send(BotSpaceCommand::ResolveCloudAssistantHandoffConsent(
+                        CloudAssistantResolveHandoffConsentRequest {
+                            handoff_id: hid_send.clone(),
+                            decision: CloudAssistantHandoffConsentDecision::SendOnce,
+                            edited_prompt: Some(draft_sig.get_untracked()),
+                        },
+                    ));
+                },
+            ));
+
+            if !payload.redaction_warning {
+                actions = actions.child(pill_button(
+                    locale.tr(
+                        "Send and remember grant",
+                        "发送并记住此授权",
+                        "發送並記住此授權",
+                    ),
+                    None,
+                    theme.surface_elevated,
+                    theme.border,
+                    theme.fg,
+                    None,
+                    move || {
+                        b_always.send(BotSpaceCommand::ResolveCloudAssistantHandoffConsent(
+                            CloudAssistantResolveHandoffConsentRequest {
+                                handoff_id: hid_always.clone(),
+                                decision: CloudAssistantHandoffConsentDecision::SendAndAlwaysAllow,
+                                edited_prompt: Some(draft_sig.get_untracked()),
+                            },
+                        ));
+                    },
+                ));
+            }
+
+            actions = actions.child(pill_button(
+                locale.tr("Cancel handoff", "取消委派", "取消委派"),
+                Some(icons::x_mark()),
+                theme.surface_elevated,
+                theme.border,
+                theme.fg_muted,
+                None,
+                move || {
+                    b_decline.send(BotSpaceCommand::ResolveCloudAssistantHandoffConsent(
+                        CloudAssistantResolveHandoffConsentRequest {
+                            handoff_id: hid_decline.clone(),
+                            decision: CloudAssistantHandoffConsentDecision::Decline,
+                            edited_prompt: None,
+                        },
+                    ));
+                },
+            ));
+            card = card.child(actions);
+        }
+        CloudAssistantNeedsYouKind::ApproveCloudAction => {
+            let ticket_id = payload.ticket_id.clone().unwrap_or_default();
+            let subtitle = locale.tr_fmt(
+                "From {name} · Will run in your external account",
+                "来自 {name} · 将在你的外部账号中执行",
+                "來自 {name} · 將在你的外部帳號中執行",
+                &[("name", payload.cloud_bot_name.clone())],
+            );
+            card = card
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            text(subtitle)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg),
+                        )
+                        .child(when(
+                            {
+                                let once = payload.once_only;
+                                move || once
+                            },
+                            move || {
+                                badge_pill(
+                                    locale.tr("Once only", "仅本次有效", "僅本次有效"),
+                                    with_alpha(theme.warning, 0.16),
+                                    theme.warning,
+                                )
+                            },
+                        )),
+                )
+                .child(
+                    text(entry.title.clone())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
+                );
+
+            let mut actions = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+            for opt in &payload.approval_options {
+                let tid = ticket_id.clone();
+                let oid = opt.id.clone();
+                let b_opt = bridge.clone();
+                let is_allow = opt.kind.is_allow();
+                let label = opt.label.clone().unwrap_or_else(|| {
+                    if is_allow {
+                        locale.tr("Allow once", "允许本次", "允許本次").to_string()
+                    } else {
+                        locale.tr("Deny", "拒绝", "拒絕").to_string()
+                    }
+                });
+                actions = actions.child(pill_button(
+                    label,
+                    Some(if is_allow {
+                        icons::check()
+                    } else {
+                        icons::x_mark()
+                    }),
+                    if is_allow {
+                        theme.primary
+                    } else {
+                        theme.surface_elevated
+                    },
+                    if is_allow {
+                        theme.primary
+                    } else {
+                        theme.border
+                    },
+                    if is_allow {
+                        theme.primary_fg
+                    } else {
+                        theme.fg_secondary
+                    },
+                    None,
+                    move || {
+                        b_opt.send(BotSpaceCommand::ResolveCloudAssistantApproval(
+                            CloudAssistantResolveApprovalRequest {
+                                ticket_id: tid.clone(),
+                                option_id: oid.clone(),
+                            },
+                        ));
+                    },
+                ));
+            }
+            card = card.child(actions);
+        }
+        CloudAssistantNeedsYouKind::ExternalAppRequired => {
+            let ticket_id = payload.ticket_id.clone().unwrap_or_default();
+            card = card
+                .child(
+                    text(locale.tr_fmt(
+                        "Complete in {service}",
+                        "需前往 {service} 处理",
+                        "需前往 {service} 處理",
+                        &[("service", payload.connector_display_name.clone())],
+                    ))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg),
+                )
+                .child(
+                    text(entry.title.clone())
+                        .text_size(px(12.0))
+                        .text_color(theme.fg_secondary),
+                );
+            let mut actions = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+            if let Some(ref url) = payload.external_url {
+                let url_owned = url.clone();
+                let b_open = bridge.clone();
+                actions = actions.child(pill_button(
+                    locale.tr_fmt(
+                        "Open in {service}",
+                        "去 {service} 处理",
+                        "前往 {service} 處理",
+                        &[("service", payload.connector_display_name.clone())],
+                    ),
+                    Some(icons::external_link()),
+                    theme.primary,
+                    theme.primary,
+                    theme.primary_fg,
+                    None,
+                    move || b_open.send(BotSpaceCommand::OpenExternalUrl(url_owned.clone())),
+                ));
+            }
+            let b_dismiss = bridge.clone();
+            actions = actions.child(pill_button(
+                locale.tr("Dismiss", "忽略", "忽略"),
+                None,
+                theme.surface_elevated,
+                theme.border,
+                theme.fg_muted,
+                None,
+                move || {
+                    b_dismiss.send(BotSpaceCommand::ResolveCloudAssistantApproval(
+                        CloudAssistantResolveApprovalRequest {
+                            ticket_id: ticket_id.clone(),
+                            option_id: "dismiss".to_string(),
+                        },
+                    ));
+                },
+            ));
+            card = card.child(actions);
+        }
+    }
+
+    card
+}
+
+/// Renders an inline collapsible Cloud Assistant Handoff Card in a local Bot timeline.
+pub fn render_cloud_handoff_timeline_card(
+    card: &CloudAssistantHandoffCardPayload,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let expanded = signal(false);
+    let (phase_label, phase_color) = match card.phase {
+        CloudAssistantHandoffPhase::AwaitingConsent => (
+            locale.tr("Awaiting confirmation", "等待确认发送", "等待確認發送"),
+            theme.warning,
+        ),
+        CloudAssistantHandoffPhase::Dispatching | CloudAssistantHandoffPhase::Running => (
+            locale.tr("Running in cloud", "云端执行中", "雲端執行中"),
+            theme.primary,
+        ),
+        CloudAssistantHandoffPhase::AwaitingApproval => (
+            locale.tr("Needs approval", "等待外部确认", "等待外部確認"),
+            theme.warning,
+        ),
+        CloudAssistantHandoffPhase::Completed => {
+            (locale.tr("Completed", "已完成", "已完成"), theme.success)
+        }
+        CloudAssistantHandoffPhase::Declined => {
+            (locale.tr("Declined", "已拒绝", "已拒絕"), theme.fg_muted)
+        }
+        CloudAssistantHandoffPhase::Canceled => {
+            (locale.tr("Canceled", "已取消", "已取消"), theme.fg_muted)
+        }
+        CloudAssistantHandoffPhase::Expired => {
+            (locale.tr("Expired", "已超时", "已逾時"), theme.danger)
+        }
+        CloudAssistantHandoffPhase::Failed => (locale.tr("Failed", "失败", "失敗"), theme.danger),
+    };
+
+    let target_bot_id = card.target_bot_id.clone();
+    let b_open = bridge.clone();
+    let handoff_id_cancel = card.handoff_id.clone();
+    let b_cancel = bridge.clone();
+    let is_active = !card.phase.is_terminal();
+
+    let header = button()
+        .on_press(move || expanded.set(!expanded.get_untracked()))
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    svg(icons::cloud())
+                        .size(px(14.0))
+                        .flex_shrink_0()
+                        .text_color(phase_color),
+                )
+                .child(
+                    text(format!("{} · {}", card.target_bot_name, card.title))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg)
+                        .truncate(),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(badge_pill(
+                    phase_label,
+                    with_alpha(phase_color, 0.14),
+                    phase_color,
+                ))
+                .child(
+                    svg(if expanded.get() {
+                        icons::chevron_up()
+                    } else {
+                        icons::chevron_down()
+                    })
+                    .size(px(12.0))
+                    .text_color(theme.fg_muted),
+                ),
+        );
+
+    let prompt_copy = card.outbound_prompt.clone();
+    let result_copy = card.result_summary.clone();
+    let failure_copy = card.failure_message.clone();
+    let target_name = card.target_bot_name.clone();
+
+    view()
+        .w_full()
+        .p(px(11.0))
+        .rounded(px(11.0))
+        .bg(theme.surface_card)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .gap(px(8.0))
+        .child(header)
+        .child(when(
+            move || expanded.get(),
+            move || {
+                let mut detail = view()
+                    .w_full()
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .gap(px(7.0))
+                    .child(
+                        text(prompt_copy.clone())
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_secondary),
+                    );
+                if let Some(ref res) = result_copy {
+                    detail = detail.child(
+                        view()
+                            .w_full()
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(theme.surface_elevated)
+                            .child(text(res.clone()).text_size(px(12.0)).text_color(theme.fg)),
+                    );
+                }
+                if let Some(ref err) = failure_copy {
+                    detail = detail.child(
+                        text(err.clone())
+                            .text_size(px(11.5))
+                            .text_color(theme.danger),
+                    );
+                }
+                let mut actions = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+                let tid = target_bot_id.clone();
+                let bo = b_open.clone();
+                actions = actions.child(pill_button(
+                    locale.tr_fmt(
+                        "Open {name}",
+                        "打开 {name}",
+                        "開啟 {name}",
+                        &[("name", target_name.clone())],
+                    ),
+                    Some(icons::message_circle()),
+                    theme.surface_elevated,
+                    theme.border,
+                    theme.primary,
+                    None,
+                    move || bo.send(BotSpaceCommand::SelectBot(tid.clone())),
+                ));
+                if is_active {
+                    let hid = handoff_id_cancel.clone();
+                    let bc = b_cancel.clone();
+                    actions = actions.child(pill_button(
+                        locale.tr("Cancel handoff", "取消委派", "取消委派"),
+                        Some(icons::x_mark()),
+                        theme.surface_elevated,
+                        theme.border,
+                        theme.fg_muted,
+                        None,
+                        move || {
+                            bc.send(BotSpaceCommand::CancelCloudAssistantHandoff {
+                                handoff_id: hid.clone(),
+                            });
+                        },
+                    ));
+                }
+                detail.child(actions)
+            },
+        ))
+}
+
+/// Renders the dedicated Cloud Assistant Inspector panel (hiding local-only
+/// `SOUL.md`, `MEMORY.md`, Workspace, ACP Runtime, and `Bot Link` settings).
+pub fn render_cloud_assistant_inspector(
+    snap: &BotSpaceSnapshot,
+    status: &BotStatusSnapshot,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let confirm_disconnect = signal(false);
+    let account = account_for_bot(snap, &status.bot.id);
+
+    let mut content = view().w_full().p(px(14.0)).gap(px(12.0));
+
+    // Hero card
+    let (state_label, state_color) = account
+        .map(|acc| connection_state_badge(acc.connection_state, locale, theme))
+        .unwrap_or_else(|| {
+            (
+                locale.tr("Disconnected", "未连接", "未連線"),
+                theme.fg_muted,
+            )
+        });
+
+    let mut hero = view()
+        .w_full()
+        .p(px(12.0))
+        .rounded(px(11.0))
+        .bg(theme.surface_card)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .gap(px(8.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w(px(0.0))
+                        .child(svg(icons::cloud()).size(px(18.0)).text_color(theme.primary))
+                        .child(
+                            text(status.bot.name.clone())
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        ),
+                )
+                .child(badge_pill(
+                    state_label,
+                    with_alpha(state_color, 0.14),
+                    state_color,
+                )),
+        );
+
+    if let Some(acc) = account {
+        let meta = match acc.account_email.as_deref() {
+            Some(email) => format!("{} · {email}", acc.connector_display_name),
+            None => acc.connector_display_name.clone(),
+        };
+        hero = hero.child(text(meta).text_size(px(11.5)).text_color(theme.fg_muted));
+    }
+    content = content.child(hero);
+
+    // Pending Needs You cards for this Cloud Assistant
+    let cloud_needs: Vec<&BotNeedsYouEntry> = status
+        .needs_you
+        .iter()
+        .filter(|e| e.cloud_action.is_some())
+        .collect();
+    if !cloud_needs.is_empty() {
+        let mut ny_col = view().w_full().gap(px(8.0)).child(
+            text(locale.tr("Needs you", "待你确认", "待你確認"))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg_secondary),
+        );
+        for entry in cloud_needs {
+            if let Some(ref payload) = entry.cloud_action {
+                ny_col = ny_col.child(render_cloud_needs_you_card(
+                    entry,
+                    payload,
+                    locale,
+                    theme,
+                    bridge.clone(),
+                ));
+            }
+        }
+        content = content.child(ny_col);
+    }
+
+    if let Some(acc) = account {
+        // Account & Sync card
+        let acc_sync = acc.account_id.clone();
+        let b_sync = bridge.clone();
+        let acc_rec = acc.account_id.clone();
+        let b_rec = bridge.clone();
+        let acc_proactive = acc.account_id.clone();
+        let b_proactive = bridge.clone();
+        let receive_proactive = acc.receive_proactive;
+        let acc_pause = acc.account_id.clone();
+        let b_pause = bridge.clone();
+        let is_paused = acc.connection_state == CloudAssistantConnectionState::Paused;
+
+        let last_sync_text = acc
+            .last_synced_at_ms
+            .map(|ts| format_short_relative_time(ts, unix_timestamp_ms(), locale))
+            .unwrap_or_else(|| {
+                locale
+                    .tr("Not yet synced", "尚未同步", "尚未同步")
+                    .to_string()
+            });
+
+        let sync_card = view()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(11.0))
+            .bg(theme.surface_card)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .gap(px(10.0))
+            .child(
+                text(locale.tr("Account & Sync", "账号与同步", "帳號與同步"))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(locale.tr("Last synced", "上次同步", "上次同步"))
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        text(last_sync_text)
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_secondary),
+                    ),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        text(locale.tr(
+                            "Receive proactive updates",
+                            "接收主动消息提醒",
+                            "接收主動訊息提醒",
+                        ))
+                        .text_size(px(12.0))
+                        .text_color(theme.fg),
+                    )
+                    .child(toggle_switch(
+                        receive_proactive,
+                        theme.primary,
+                        theme,
+                        move || {
+                            b_proactive.send(BotSpaceCommand::UpdateCloudAssistantAccount(
+                                CloudAssistantAccountUpdateRequest {
+                                    account_id: acc_proactive.clone(),
+                                    display_name: None,
+                                    accent_color: None,
+                                    receive_proactive: Some(!receive_proactive),
+                                    paused: None,
+                                },
+                            ));
+                        },
+                    )),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(pill_button(
+                        locale.tr("Sync now", "立即同步", "立即同步"),
+                        Some(icons::refresh_cw()),
+                        theme.surface_elevated,
+                        theme.border,
+                        theme.fg,
+                        None,
+                        move || {
+                            b_sync.send(BotSpaceCommand::RetryCloudAssistantSync {
+                                account_id: acc_sync.clone(),
+                            });
+                        },
+                    ))
+                    .child(pill_button(
+                        locale.tr("Reconnect", "重新登录", "重新登入"),
+                        None,
+                        theme.surface_elevated,
+                        theme.border,
+                        theme.fg,
+                        None,
+                        move || {
+                            b_rec.send(BotSpaceCommand::OpenCloudAssistantDialog {
+                                reconnect_account_id: Some(acc_rec.clone()),
+                            });
+                        },
+                    ))
+                    .child(pill_button(
+                        if is_paused {
+                            locale.tr("Resume sync", "恢复同步", "恢復同步")
+                        } else {
+                            locale.tr("Pause sync", "暂停同步", "暫停同步")
+                        },
+                        Some(if is_paused {
+                            icons::play()
+                        } else {
+                            icons::pause()
+                        }),
+                        theme.surface_elevated,
+                        theme.border,
+                        theme.fg_secondary,
+                        None,
+                        move || {
+                            b_pause.send(BotSpaceCommand::UpdateCloudAssistantAccount(
+                                CloudAssistantAccountUpdateRequest {
+                                    account_id: acc_pause.clone(),
+                                    display_name: None,
+                                    accent_color: None,
+                                    receive_proactive: None,
+                                    paused: Some(!is_paused),
+                                },
+                            ));
+                        },
+                    )),
+            );
+        content = content.child(sync_card);
+
+        // Local Bot Delegation Grants card
+        let grants: Vec<_> = snap
+            .cloud_assistant_grants
+            .iter()
+            .filter(|g| g.target_account_id == acc.account_id)
+            .collect();
+        let mut grants_card = view()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(11.0))
+            .bg(theme.surface_card)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .gap(px(8.0))
+            .child(
+                text(locale.tr(
+                    "Local Bot delegation grants",
+                    "本地 Bot 委派授权",
+                    "本地 Bot 委派授權",
+                ))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg),
+            );
+        if grants.is_empty() {
+            grants_card = grants_card.child(
+                text(locale.tr(
+                    "No local Bots are pre-authorized yet. Every autonomous handoff will ask for your confirmation first.",
+                    "尚无免确认授权的本地 Bot；每次自主委派都会先向你确认。",
+                    "尚無免確認授權的本地 Bot；每次自主委派都會先向你確認。",
+                ))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+            );
+        } else {
+            for grant in grants {
+                let bot_name = snap
+                    .statuses
+                    .iter()
+                    .find(|s| s.bot.id == grant.source_bot_id)
+                    .map(|s| s.bot.name.clone())
+                    .unwrap_or_else(|| grant.source_bot_id.as_str().to_string());
+                let src_id = grant.source_bot_id.clone();
+                let tgt_id = grant.target_account_id.clone();
+                let auto = grant.auto_approve_handoff;
+                let allow_routines = grant.allow_in_routines;
+                let max_runs = grant.max_routine_runs_day;
+                let b_grant = bridge.clone();
+                grants_card = grants_card.child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    text(bot_name)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg),
+                                )
+                                .child(
+                                    text(if auto {
+                                        locale.tr(
+                                            "Auto-send non-sensitive handoffs",
+                                            "允许免确认发送非敏感委派",
+                                            "允許免確認發送非敏感委派",
+                                        )
+                                    } else {
+                                        locale.tr(
+                                            "Ask before sending",
+                                            "每次发送前确认",
+                                            "每次發送前確認",
+                                        )
+                                    })
+                                    .text_size(px(11.0))
+                                    .text_color(theme.fg_muted),
+                                ),
+                        )
+                        .child(toggle_switch(auto, theme.primary, theme, move || {
+                            b_grant.send(BotSpaceCommand::UpdateCloudAssistantHandoffGrant(
+                                CloudAssistantHandoffGrantRequest {
+                                    source_bot_id: src_id.clone(),
+                                    target_account_id: tgt_id.clone(),
+                                    auto_approve_handoff: !auto,
+                                    allow_in_routines: allow_routines,
+                                    max_routine_runs_day: max_runs,
+                                },
+                            ));
+                        })),
+                );
+            }
+        }
+        content = content.child(grants_card);
+
+        // Danger Zone: Disconnect account (local only)
+        let acc_disc = acc.account_id.clone();
+        let b_disc = bridge.clone();
+        let danger_card = view()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(11.0))
+            .bg(with_alpha(theme.danger, if theme.dark { 0.08 } else { 0.05 }))
+            .border_1()
+            .border_color(with_alpha(theme.danger, 0.25))
+            .gap(px(8.0))
+            .child(
+                text(locale.tr("Disconnect account", "断开账号", "中斷帳號"))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.danger),
+            )
+            .child(
+                text(locale.tr(
+                    "Removes this Cloud Assistant and its saved credential from Vibex. Your remote conversation history stays untouched.",
+                    "仅移除 Vibex 本地的连接与凭证，不会删除你在外部云端服务中的任何历史会话。",
+                    "僅移除 Vibex 本地的連線與憑證，不會刪除你在外部雲端服務中的任何歷史對話。",
+                ))
+                .text_size(px(11.5))
+                .text_color(theme.fg_secondary),
+            )
+            .child(
+                view().w_full().flex_row().gap(px(6.0)).child(when(
+                    move || !confirm_disconnect.get(),
+                    move || {
+                        pill_button(
+                            locale.tr("Disconnect account", "断开账号", "中斷帳號"),
+                            Some(icons::trash()),
+                            theme.surface_elevated,
+                            with_alpha(theme.danger, 0.40),
+                            theme.danger,
+                            None,
+                            move || confirm_disconnect.set(true),
+                        )
+                    },
+                ))
+                .child(when(
+                    move || confirm_disconnect.get(),
+                    move || {
+                        let acc_c = acc_disc.clone();
+                        let b_c = b_disc.clone();
+                        view()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .child(pill_button(
+                                locale.tr("Confirm disconnect", "确认断开", "確認中斷"),
+                                Some(icons::trash()),
+                                theme.danger,
+                                theme.danger,
+                                theme.primary_fg,
+                                None,
+                                move || {
+                                    b_c.send(BotSpaceCommand::DisconnectCloudAssistant {
+                                        account_id: acc_c.clone(),
+                                    });
+                                },
+                            ))
+                            .child(pill_button(
+                                locale.tr("Cancel", "取消", "取消"),
+                                None,
+                                theme.surface_elevated,
+                                theme.border,
+                                theme.fg_muted,
+                                None,
+                                move || confirm_disconnect.set(false),
+                            ))
+                    },
+                )),
+            );
+        content = content.child(danger_card);
+    }
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .h_full()
+        .bg(theme.inspector_bg)
+        .border_l_1()
+        .border_color(theme.border_subtle)
+        .child(scroll().flex_1().min_h(px(0.0)).child(content))
+}

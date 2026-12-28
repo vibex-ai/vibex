@@ -1937,6 +1937,8 @@ mod tests {
             slug: "steward-test".to_string(),
             name: "Steward Test".to_string(),
             description: "Repo steward".to_string(),
+            backing_kind: vibex_core::BotBackingKind::LocalRuntime,
+            cloud_assistant_account_id: None,
             avatar: BotAvatar {
                 kind: BotAvatarKind::default(),
                 tile_color: BotAvatarColor::Indigo,

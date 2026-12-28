@@ -202,6 +202,7 @@ pub struct BotSidebarSignals {
     pub sidebar_size: Signal<(f32, f32)>,
     pub hover_seq: Signal<u64>,
     pub colleagues_collapsed: Signal<bool>,
+    pub cloud_assistants_collapsed: Signal<bool>,
     pub colleague_disconnect_armed: Signal<Option<String>>,
 }
 
@@ -257,6 +258,7 @@ impl BotSidebarSignals {
             sidebar_size: signal((260.0_f32, 680.0_f32)),
             hover_seq: signal(0u64),
             colleagues_collapsed: signal(false),
+            cloud_assistants_collapsed: signal(false),
             colleague_disconnect_armed: signal(None),
         }
     }
@@ -1608,8 +1610,11 @@ fn render_single_instance_body(
     let valid_group_ids: HashSet<&str> = snap.custom_groups.iter().map(|g| g.id.as_str()).collect();
     let mut bots_by_group: HashMap<&str, Vec<&BotStatusSnapshot>> = HashMap::new();
     let mut ungrouped_bots: Vec<&BotStatusSnapshot> = Vec::new();
+    let mut cloud_assistant_bots: Vec<&BotStatusSnapshot> = Vec::new();
     for s in &matching_bots {
-        if let Some(gid) = snap
+        if s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant {
+            cloud_assistant_bots.push(s);
+        } else if let Some(gid) = snap
             .bot_group_assignments
             .get(&s.bot.id)
             .map(|g| g.as_str())
@@ -1630,6 +1635,9 @@ fn render_single_instance_body(
         }
     }
     for s in &ungrouped_bots {
+        visible_order_vec.push(s.bot.id.clone());
+    }
+    for s in &cloud_assistant_bots {
         visible_order_vec.push(s.bot.id.clone());
     }
     let visible_bot_order = Arc::new(visible_order_vec);
@@ -1991,10 +1999,154 @@ fn render_single_instance_body(
         }
     }
 
+    let cloud_section = render_cloud_assistants_section(
+        &cloud_assistant_bots,
+        snap,
+        now_ms,
+        visible_bot_order.clone(),
+        &valid_group_ids,
+        multi_select_active,
+        &selected_set,
+        &highlighted_hit,
+        locale,
+        theme,
+        bridge.clone(),
+        signals,
+        avatar_clock,
+    );
+
     let colleagues_section =
         render_linked_colleagues_section(snap, locale, theme, bridge, signals, avatar_clock);
 
-    view().w_full().child(list_col).child(colleagues_section)
+    view()
+        .w_full()
+        .child(list_col)
+        .child(cloud_section)
+        .child(colleagues_section)
+}
+
+/// Renders the collapsible `云端助手` (`Cloud Assistants`) section in the sidebar.
+/// Hidden completely until at least one Cloud Assistant account is connected.
+#[allow(clippy::too_many_arguments)]
+fn render_cloud_assistants_section(
+    cloud_bots: &[&BotStatusSnapshot],
+    snap: &BotSpaceSnapshot,
+    now_ms: i64,
+    visible_bot_order: Arc<Vec<BotId>>,
+    valid_group_ids: &HashSet<&str>,
+    multi_select_active: bool,
+    selected_set: &HashSet<&BotId>,
+    highlighted_hit: &Option<SidebarSearchHit>,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    signals: BotSidebarSignals,
+    avatar_clock: AvatarLiveClock,
+) -> AnyElement {
+    if cloud_bots.is_empty() {
+        return view().into_element();
+    }
+    let collapsed = signals.cloud_assistants_collapsed.get();
+    let header_title = locale.tr_fmt(
+        "Cloud Assistants · {count}",
+        "云端助手 · {count}",
+        "雲端助手 · {count}",
+        &[("count", cloud_bots.len().to_string())],
+    );
+    let b_add = bridge.clone();
+    let mut section = view()
+        .w_full()
+        .px(px(8.0))
+        .pt(px(6.0))
+        .pb(px(6.0))
+        .gap(px(2.0))
+        .child(
+            view()
+                .w_full()
+                .px(px(4.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .child(
+                    button()
+                        .on_press(move || {
+                            signals.cloud_assistants_collapsed.set(!collapsed);
+                        })
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(24.0))
+                        .px(px(4.0))
+                        .rounded(px(6.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.sidebar_hover_surface()))
+                        .child(
+                            svg(if collapsed {
+                                icons::chevron_right()
+                            } else {
+                                icons::chevron_down()
+                            })
+                            .size(px(11.0))
+                            .text_color(theme.fg_muted),
+                        )
+                        .child(svg(icons::cloud()).size(px(11.5)).text_color(theme.primary))
+                        .child(
+                            text(header_title)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            b_add.send(BotSpaceCommand::OpenCloudAssistantDialog {
+                                reconnect_account_id: None,
+                            });
+                        })
+                        .size(px(22.0))
+                        .rounded(px(6.0))
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.sidebar_hover_surface()))
+                        .child(svg(icons::plus()).size(px(11.5)).text_color(theme.fg_muted)),
+                ),
+        );
+
+    if !collapsed {
+        for s in cloud_bots {
+            let is_search_hl = matches!(
+                highlighted_hit,
+                Some(SidebarSearchHit::Bot {
+                    runtime_id: None,
+                    bot_id,
+                }) if bot_id == &s.bot.id
+            );
+            section = section.child(bot_row::render_bot_row(
+                s,
+                snap,
+                now_ms,
+                visible_bot_order.clone(),
+                valid_group_ids,
+                multi_select_active,
+                selected_set,
+                is_search_hl,
+                false,
+                locale,
+                theme,
+                bridge.clone(),
+                signals,
+                avatar_clock,
+            ));
+        }
+    }
+
+    section.into_element()
 }
 
 /// Renders the collapsible `互联联系人` (`Linked Colleagues`) section at the
@@ -3171,6 +3323,8 @@ mod tests {
             slug: format!("bot-{id}"),
             name: name.to_string(),
             description: String::new(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),
@@ -3575,6 +3729,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 2_000,
         });
@@ -3704,6 +3859,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 1_000,
         });
@@ -3768,6 +3924,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 2_000,
         });

@@ -5014,6 +5014,8 @@ mod tests {
             slug: "ownership-bot".to_string(),
             name: "Ownership Bot".to_string(),
             description: "Tests Bot-to-project ownership detachment".to_string(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: Some(vibex_core::BotTemplateId::EngineeringPartner),
             avatar: vibex_core::BotAvatar {
                 kind: vibex_core::BotAvatarKind::default(),

@@ -864,6 +864,33 @@ impl Default for BotLookAroundConfig {
     }
 }
 
+/// Execution backing for a persistent Bot in Vibex Bot Space.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotBackingKind {
+    /// Local Bot backed by an ACP coding Agent runtime and worktree engine.
+    #[default]
+    LocalRuntime,
+    /// Third-party hosted Cloud Assistant Bot backed by a connected cloud account.
+    CloudAssistant,
+}
+
+impl BotBackingKind {
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::LocalRuntime => "local_runtime",
+            Self::CloudAssistant => "cloud_assistant",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Self {
+        match value.trim() {
+            "cloud_assistant" => Self::CloudAssistant,
+            _ => Self::LocalRuntime,
+        }
+    }
+}
+
 /// Authoritative record for a persistent Vibex Bot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -872,6 +899,10 @@ pub struct BotRecord {
     pub slug: String,
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub backing_kind: BotBackingKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_assistant_account_id: Option<crate::CloudAssistantAccountId>,
     #[serde(default)]
     pub template_id: Option<BotTemplateId>,
     #[serde(default)]
@@ -929,6 +960,8 @@ pub enum BotSessionKind {
     /// Isolated read-only session created for inbound colleague peer consults
     /// and negotiations so external requests never bleed into `home_session_id`.
     PeerConsult,
+    /// Local append-only mirror of a remote third-party Cloud Assistant conversation.
+    CloudMirror,
 }
 
 /// Association between a Bot and an underlying `AgentSession`.
@@ -1092,6 +1125,8 @@ pub enum BotWaitKind {
     CheckBack,
     WatchPr,
     QuotaResume,
+    /// Durable multi-day reconciliation wait for an in-flight Cloud Assistant handoff.
+    CloudAssistantHandoff,
 }
 
 /// Lifecycle state of a `BotWait`.
@@ -1296,6 +1331,8 @@ pub struct BotNeedsYouEntry {
     pub peer_reply_draft: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_redaction_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_action: Option<crate::CloudAssistantNeedsYouPayload>,
     pub unread: bool,
     pub created_at_ms: i64,
 }
@@ -1612,6 +1649,25 @@ pub enum BotEvent {
     /// `bot_events.v1` and filtered by `target_origin_instance_id` at the gateway.
     PeerCollaborationUpdated {
         event: Box<crate::PeerCollaborationUpdatedEvent>,
+    },
+    /// Same-owner Cloud Assistant account reachability or preference update.
+    CloudAssistantAccountUpdated {
+        account: Box<crate::CloudAssistantAccountView>,
+    },
+    /// Same-owner local Bot -> Cloud Assistant handoff status update.
+    CloudAssistantHandoffUpdated {
+        handoff: Box<crate::CloudAssistantHandoffRecord>,
+    },
+    /// Same-owner Cloud Assistant remote approval ticket update.
+    CloudAssistantApprovalUpdated {
+        ticket: Box<crate::CloudAssistantApprovalTicket>,
+    },
+    /// Unsolicited proactive message received from a connected Cloud Assistant.
+    CloudAssistantProactiveMessage {
+        bot_id: BotId,
+        account_id: crate::CloudAssistantAccountId,
+        session_id: VibexSessionId,
+        preview: String,
     },
 }
 
@@ -2174,6 +2230,7 @@ pub enum BotTimelineEventKind {
     UpdatedAvatar,
     ContextReset,
     PeerCollaborationCard,
+    CloudAssistantHandoffCard,
 }
 
 /// Structured JSON payload carried by `SystemNoticePayload.message` when the
@@ -2773,6 +2830,58 @@ pub enum RemoteBotAction {
         #[serde(default)]
         default_preset: crate::BotPeerLinkPreset,
     },
+    /// Lists available Cloud Assistant connectors (built-in official connectors).
+    ListCloudAssistantConnectors,
+    /// Lists connected Cloud Assistant accounts (metadata only, never secrets).
+    ListCloudAssistantAccounts,
+    /// Connects a Cloud Assistant account (verifies credentials and creates/refreshes its Bot).
+    ConnectCloudAssistant(Box<crate::CloudAssistantConnectRequest>),
+    /// Refreshes credentials for an existing Cloud Assistant account.
+    ReconnectCloudAssistant(Box<crate::CloudAssistantReconnectRequest>),
+    /// Disconnects a Cloud Assistant account locally (never deletes remote history).
+    DisconnectCloudAssistant {
+        account_id: crate::CloudAssistantAccountId,
+    },
+    /// Updates display name, accent color, pause, or proactive delivery settings.
+    UpdateCloudAssistantAccount(Box<crate::CloudAssistantAccountUpdateRequest>),
+    /// Lists remote conversations for a connected Cloud Assistant account.
+    ListCloudAssistantConversations {
+        account_id: crate::CloudAssistantAccountId,
+    },
+    /// Opens an existing remote conversation (or creates one when supported) as a local mirror session.
+    OpenCloudAssistantConversation(Box<crate::CloudAssistantOpenConversationRequest>),
+    /// Triggers an immediate sync/retry for a connected Cloud Assistant account.
+    RetryCloudAssistantSync {
+        account_id: crate::CloudAssistantAccountId,
+    },
+    /// Cancels an active turn on a mirrored Cloud Assistant session when supported.
+    CancelCloudAssistantTurn {
+        account_id: crate::CloudAssistantAccountId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<VibexSessionId>,
+    },
+    /// Lists durable local Bot -> Cloud Assistant handoff tickets.
+    ListCloudAssistantHandoffs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<BotId>,
+        #[serde(default)]
+        active_only: bool,
+    },
+    /// Resolves a pending remote Cloud Assistant approval ticket from `Needs you`.
+    ResolveCloudAssistantApproval(Box<crate::CloudAssistantResolveApprovalRequest>),
+    /// Confirms, edits-and-sends, or declines an outbound `AwaitingConsent` cloud handoff.
+    ResolveCloudAssistantHandoffConsent(Box<crate::CloudAssistantResolveHandoffConsentRequest>),
+    /// Cancels an active outbound Cloud Assistant handoff ticket.
+    CancelCloudAssistantHandoff {
+        handoff_id: String,
+    },
+    /// Lists per-(local_bot, cloud_account) outbound delegation grants.
+    ListCloudAssistantHandoffGrants {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_account_id: Option<crate::CloudAssistantAccountId>,
+    },
+    /// Updates or revokes a per-(local_bot, cloud_account) outbound delegation grant.
+    UpdateCloudAssistantHandoffGrant(Box<crate::CloudAssistantHandoffGrantRequest>),
 }
 
 impl RemoteBotAction {
@@ -2812,6 +2921,11 @@ impl RemoteBotAction {
                 | Self::ListBotWorkspaceFiles { .. }
                 | Self::ReadBotWorkspaceFile { .. }
                 | Self::ReadBotDoc { .. }
+                | Self::ListCloudAssistantConnectors
+                | Self::ListCloudAssistantAccounts
+                | Self::ListCloudAssistantConversations { .. }
+                | Self::ListCloudAssistantHandoffs { .. }
+                | Self::ListCloudAssistantHandoffGrants { .. }
                 | Self::RunDreamDistillation {
                     apply_immediately: false,
                     ..
@@ -2861,6 +2975,11 @@ impl RemoteBotAction {
                 | Self::ReadBotDoc { .. }
                 | Self::ListPeerDirectMessages { .. }
                 | Self::ListInboundPeerLinks
+                | Self::ListCloudAssistantConnectors
+                | Self::ListCloudAssistantAccounts
+                | Self::ListCloudAssistantConversations { .. }
+                | Self::ListCloudAssistantHandoffs { .. }
+                | Self::ListCloudAssistantHandoffGrants { .. }
         )
     }
 
@@ -2998,6 +3117,8 @@ mod tests {
             slug: "engineering-partner".to_string(),
             name: "Engineering Partner".to_string(),
             description: "Handles multi-repo worktree delegation".to_string(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: Some(BotTemplateId::EngineeringPartner),
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::Concise,

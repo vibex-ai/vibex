@@ -692,8 +692,18 @@ pub(crate) fn render_bot_item_detail_view(
         body = body.child(chip_row);
     }
 
-    // 4. Highlighted Needs You Q&A / Approval / Colleague Peer Decision card
-    if let Some(peer_entry) = linked_needs_you
+    // 4. Highlighted Needs You Q&A / Approval / Cloud Assistant / Colleague Peer Decision card
+    if let Some(cloud_entry) = linked_needs_you
+        && let Some(ref cloud_payload) = cloud_entry.cloud_action
+    {
+        body = body.child(crate::cloud_assistant::render_cloud_needs_you_card(
+            cloud_entry,
+            cloud_payload,
+            locale,
+            theme,
+            bridge.clone(),
+        ));
+    } else if let Some(peer_entry) = linked_needs_you
         && let Some(collab_id) = peer_entry.peer_collaboration_id.clone()
     {
         let recipient = crate::colleague_link::readable_peer_recipient_label(

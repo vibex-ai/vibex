@@ -6063,6 +6063,9 @@ fn resolve_bot_second_line_summary(
                 vibex_core::BotWaitKind::QuotaResume => {
                     locale.text("Quota resume", "额度恢复", "額度恢復")
                 }
+                vibex_core::BotWaitKind::CloudAssistantHandoff => {
+                    locale.text("Cloud handoff", "云端委派", "雲端委派")
+                }
             }
             .to_owned()
         });
@@ -6669,6 +6672,8 @@ mod tests {
             slug: "nova".to_owned(),
             name: "Nova".to_owned(),
             description: "Release coordinator".to_owned(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar {
                 kind: vibex_core::BotAvatarKind::default(),
@@ -7365,6 +7370,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 100,
         };
@@ -7389,6 +7395,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 200,
         };

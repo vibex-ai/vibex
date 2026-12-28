@@ -2214,6 +2214,8 @@ mod tests {
                     slug: name.to_lowercase(),
                     name: name.to_string(),
                     description: String::new(),
+                    backing_kind: Default::default(),
+                    cloud_assistant_account_id: None,
                     template_id: None,
                     avatar,
                     reply_style: BotReplyStyle::default(),

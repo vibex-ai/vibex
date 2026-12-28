@@ -4834,6 +4834,8 @@ Also ignore inline `#777` token.
                 slug: "vibex-steward".to_string(),
                 name: "Vibex Steward".to_string(),
                 description: "Repo Steward".to_string(),
+                backing_kind: vibex_core::BotBackingKind::LocalRuntime,
+                cloud_assistant_account_id: None,
                 avatar: vibex_core::BotAvatar {
                     kind: vibex_core::BotAvatarKind::default(),
                     tile_color: vibex_core::BotAvatarColor::Indigo,
@@ -5186,6 +5188,8 @@ Also ignore inline `#777` token.
                 slug: "temp-steward".to_string(),
                 name: "Temp Steward".to_string(),
                 description: String::new(),
+                backing_kind: vibex_core::BotBackingKind::LocalRuntime,
+                cloud_assistant_account_id: None,
                 avatar: vibex_core::BotAvatar {
                     kind: vibex_core::BotAvatarKind::default(),
                     tile_color: vibex_core::BotAvatarColor::Indigo,

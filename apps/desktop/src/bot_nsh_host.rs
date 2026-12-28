@@ -1507,6 +1507,12 @@ impl VibexWorkbench {
             bot_peer_link_overrides: self.bot_shell.selected_peer_link_overrides.clone(),
             room_shared_items: self.bot_shell.selected_room_shared_items.clone(),
             colleague_link_dialog: self.bot_shell.colleague_link_dialog.clone(),
+            cloud_assistant_connectors: self.bot_shell.cloud_assistant_connectors.clone(),
+            cloud_assistant_accounts: self.bot_shell.cloud_assistant_accounts.clone(),
+            cloud_assistant_conversations: self.bot_shell.cloud_assistant_conversations.clone(),
+            cloud_assistant_handoffs: self.bot_shell.cloud_assistant_handoffs.clone(),
+            cloud_assistant_grants: self.bot_shell.cloud_assistant_grants.clone(),
+            cloud_assistant_dialog: self.bot_shell.cloud_assistant_dialog.clone(),
             peer_direct_messages: self.bot_shell.peer_direct_messages.clone(),
             peer_direct_sending: self.bot_shell.peer_direct_sending,
             inbound_peer_links: self.bot_shell.inbound_peer_links.clone(),
@@ -2737,6 +2743,62 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::DeleteBotRoomSharedItem { room_id, item_id } => {
                 self.delete_bot_room_shared_item_from_nsh(room_id, item_id, cx);
+            }
+            BotSpaceCommand::OpenCloudAssistantDialog {
+                reconnect_account_id,
+            } => {
+                self.bot_shell.cloud_assistant_dialog.open = true;
+                self.bot_shell.cloud_assistant_dialog.reconnect_account_id = reconnect_account_id;
+                self.bot_shell.cloud_assistant_dialog.busy = false;
+                self.bot_shell.cloud_assistant_dialog.error = None;
+                self.refresh_cloud_assistant_catalog(cx);
+                cx.notify();
+            }
+            BotSpaceCommand::CloseCloudAssistantDialog => {
+                self.bot_shell.cloud_assistant_dialog.open = false;
+                self.bot_shell.cloud_assistant_dialog.reconnect_account_id = None;
+                self.bot_shell.cloud_assistant_dialog.busy = false;
+                self.bot_shell.cloud_assistant_dialog.error = None;
+                cx.notify();
+            }
+            BotSpaceCommand::ConnectCloudAssistant(request) => {
+                self.connect_cloud_assistant_from_nsh(request, cx);
+            }
+            BotSpaceCommand::ReconnectCloudAssistant(request) => {
+                self.reconnect_cloud_assistant_from_nsh(request, cx);
+            }
+            BotSpaceCommand::DisconnectCloudAssistant { account_id } => {
+                self.disconnect_cloud_assistant_from_nsh(account_id, cx);
+            }
+            BotSpaceCommand::UpdateCloudAssistantAccount(request) => {
+                self.update_cloud_assistant_account_from_nsh(request, cx);
+            }
+            BotSpaceCommand::RefreshCloudAssistantConversations { account_id } => {
+                self.refresh_cloud_assistant_conversations_from_nsh(account_id, cx);
+            }
+            BotSpaceCommand::OpenCloudAssistantConversation(request) => {
+                self.open_cloud_assistant_conversation_from_nsh(request, cx);
+            }
+            BotSpaceCommand::RetryCloudAssistantSync { account_id } => {
+                self.retry_cloud_assistant_sync_from_nsh(account_id, cx);
+            }
+            BotSpaceCommand::CancelCloudAssistantTurn {
+                account_id,
+                session_id,
+            } => {
+                self.cancel_cloud_assistant_turn_from_nsh(account_id, session_id, cx);
+            }
+            BotSpaceCommand::ResolveCloudAssistantApproval(request) => {
+                self.resolve_cloud_assistant_approval_from_nsh(request, cx);
+            }
+            BotSpaceCommand::ResolveCloudAssistantHandoffConsent(request) => {
+                self.resolve_cloud_assistant_handoff_consent_from_nsh(request, cx);
+            }
+            BotSpaceCommand::CancelCloudAssistantHandoff { handoff_id } => {
+                self.cancel_cloud_assistant_handoff_from_nsh(handoff_id, cx);
+            }
+            BotSpaceCommand::UpdateCloudAssistantHandoffGrant(request) => {
+                self.update_cloud_assistant_handoff_grant_from_nsh(request, cx);
             }
             BotSpaceCommand::HandOverWorkspace {
                 bot_id,
@@ -6584,6 +6646,387 @@ impl VibexWorkbench {
                 cx.notify();
             });
         }));
+    }
+
+    fn connect_cloud_assistant_from_nsh(
+        &mut self,
+        request: vibex_core::CloudAssistantConnectRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.cloud_assistant_dialog.busy = true;
+        self.bot_shell.cloud_assistant_dialog.error = None;
+        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().connect_cloud_assistant(request).await
+        });
+        self.bot_shell.cloud_assistant_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.cloud_assistant_dialog.busy = false;
+                match outcome {
+                    Ok(Ok(res)) => {
+                        this.bot_shell.cloud_assistant_dialog.open = false;
+                        this.bot_shell.cloud_assistant_dialog.reconnect_account_id = None;
+                        this.bot_shell.cloud_assistant_dialog.error = None;
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                        this.select_bot_space_bot(res.bot.id, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.cloud_assistant_dialog.error = Some(err.message);
+                    }
+                    Err(_) => {
+                        this.bot_shell.cloud_assistant_dialog.error =
+                            Some("Failed to connect Cloud Assistant".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn reconnect_cloud_assistant_from_nsh(
+        &mut self,
+        request: vibex_core::CloudAssistantReconnectRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.cloud_assistant_dialog.busy = true;
+        self.bot_shell.cloud_assistant_dialog.error = None;
+        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().reconnect_cloud_assistant(request).await
+        });
+        self.bot_shell.cloud_assistant_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.cloud_assistant_dialog.busy = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.bot_shell.cloud_assistant_dialog.open = false;
+                        this.bot_shell.cloud_assistant_dialog.reconnect_account_id = None;
+                        this.bot_shell.cloud_assistant_dialog.error = None;
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.cloud_assistant_dialog.error = Some(err.message);
+                    }
+                    Err(_) => {
+                        this.bot_shell.cloud_assistant_dialog.error =
+                            Some("Failed to reconnect Cloud Assistant".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn disconnect_cloud_assistant_from_nsh(
+        &mut self,
+        account_id: vibex_core::CloudAssistantAccountId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().disconnect_cloud_assistant(account_id).await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn update_cloud_assistant_account_from_nsh(
+        &mut self,
+        request: vibex_core::CloudAssistantAccountUpdateRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().update_cloud_assistant_account(request).await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_cloud_assistant_conversations_from_nsh(
+        &mut self,
+        account_id: vibex_core::CloudAssistantAccountId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let acc = account_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .list_cloud_assistant_conversations(account_id)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(convs)) = runner.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.bot_shell
+                        .cloud_assistant_conversations
+                        .insert(acc, convs);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_cloud_assistant_conversation_from_nsh(
+        &mut self,
+        request: vibex_core::CloudAssistantOpenConversationRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let target_acc = request.account_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .open_cloud_assistant_conversation(request)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(opened)) => {
+                        let bot_id = this
+                            .bot_shell
+                            .cloud_assistant_accounts
+                            .iter()
+                            .find(|a| a.account_id == target_acc)
+                            .map(|a| a.bot_id.clone());
+                        if let Some(bot_id) = bot_id {
+                            this.select_bot_space_topic(bot_id, opened.session.id, cx);
+                        }
+                        this.refresh_cloud_assistant_catalog(cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn retry_cloud_assistant_sync_from_nsh(
+        &mut self,
+        account_id: vibex_core::CloudAssistantAccountId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().retry_cloud_assistant_sync(account_id).await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_cloud_assistant_turn_from_nsh(
+        &mut self,
+        account_id: vibex_core::CloudAssistantAccountId,
+        session_id: Option<VibexSessionId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .cancel_cloud_assistant_turn(account_id, session_id)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = runner.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.bot_shell.set_action_error(err.message);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn resolve_cloud_assistant_approval_from_nsh(
+        &mut self,
+        request: vibex_core::CloudAssistantResolveApprovalRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .resolve_cloud_assistant_approval(request)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn resolve_cloud_assistant_handoff_consent_from_nsh(
+        &mut self,
+        request: vibex_core::CloudAssistantResolveHandoffConsentRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .resolve_cloud_assistant_handoff_consent(request)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_cloud_assistant_handoff_from_nsh(
+        &mut self,
+        handoff_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .cancel_cloud_assistant_handoff(handoff_id)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn update_cloud_assistant_handoff_grant_from_nsh(
+        &mut self,
+        request: vibex_core::CloudAssistantHandoffGrantRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .update_cloud_assistant_handoff_grant(request)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn disconnect_colleague_from_nsh(&mut self, instance_id: String, cx: &mut Context<Self>) {

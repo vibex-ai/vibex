@@ -466,6 +466,8 @@ mod tests {
             slug: name.to_lowercase().replace(' ', "-"),
             name: name.to_string(),
             description: "Test Bot".to_string(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::Concise,
@@ -519,6 +521,7 @@ mod tests {
                 peer_recipient_label: None,
                 peer_reply_draft: None,
                 peer_redaction_warning: None,
+                cloud_action: None,
                 unread: true,
                 created_at_ms: idx as i64,
             })

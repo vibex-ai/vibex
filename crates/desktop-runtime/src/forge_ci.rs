@@ -763,6 +763,8 @@ mod tests {
             slug: "ci-steward-test".to_string(),
             name: "CI Steward".to_string(),
             description: "CI ops".to_string(),
+            backing_kind: vibex_core::BotBackingKind::LocalRuntime,
+            cloud_assistant_account_id: None,
             avatar: BotAvatar {
                 kind: BotAvatarKind::default(),
                 tile_color: BotAvatarColor::Indigo,

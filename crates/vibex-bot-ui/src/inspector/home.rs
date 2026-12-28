@@ -1738,6 +1738,7 @@ fn render_compact_wait_row(
         BotWaitKind::WatchPr => icons::git_branch(),
         BotWaitKind::CheckBack => icons::clock(),
         BotWaitKind::QuotaResume => icons::zap(),
+        BotWaitKind::CloudAssistantHandoff => icons::cloud(),
     };
     let icon_color = if row.is_due_now {
         theme.warning
@@ -2610,6 +2611,9 @@ pub(crate) fn render_bot_waits_card_with_limit(
             BotWaitKind::CheckBack => locale.tr("Check back", "定时回查", "定時回查"),
             BotWaitKind::WatchPr => locale.tr("PR watch", "PR 监听", "PR 監聽"),
             BotWaitKind::QuotaResume => locale.tr("Quota resume", "配额恢复", "配額恢復"),
+            BotWaitKind::CloudAssistantHandoff => {
+                locale.tr("Cloud handoff", "云端委派", "雲端委派")
+            }
         };
 
         let mut meta_badges = view()

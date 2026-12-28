@@ -2172,6 +2172,8 @@ mod tests {
             slug: slug.to_string(),
             name: "Routine Bot".to_string(),
             description: "Routine test bot".to_string(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: vibex_core::BotAvatar {
                 kind: vibex_core::BotAvatarKind::default(),

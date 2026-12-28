@@ -60,6 +60,13 @@ pub enum BotMentionCandidate {
         bot_name: String,
         online: bool,
     },
+    CloudAssistant {
+        bot_id: BotId,
+        name: String,
+        slug: String,
+        service_name: String,
+        ready: bool,
+    },
     Session {
         id: VibexSessionId,
         title: String,
@@ -232,9 +239,11 @@ pub fn filter_mention_candidates(
         }
     }
 
-    // Remaining active Bots
+    // Remaining active local Bots
     for status in &snap.statuses {
-        if status.bot.archived_at_ms.is_some() {
+        if status.bot.archived_at_ms.is_some()
+            || status.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+        {
             continue;
         }
         if room_member_ids.is_some_and(|m| m.contains(&status.bot.id)) {
@@ -247,6 +256,32 @@ pub fn filter_mention_candidates(
                 slug: status.bot.slug.clone(),
                 avatar: status.bot.avatar.clone(),
                 is_room_member: false,
+            });
+        }
+    }
+
+    // Connected Cloud Assistants (`Cloud Assistants` dedicated mention group)
+    for status in &snap.statuses {
+        if status.bot.archived_at_ms.is_some()
+            || status.bot.backing_kind != vibex_core::BotBackingKind::CloudAssistant
+        {
+            continue;
+        }
+        let account = crate::cloud_assistant::account_for_bot(snap, &status.bot.id);
+        let service_name = account
+            .map(|a| a.connector_display_name.clone())
+            .unwrap_or_else(|| "Cloud".to_string());
+        let ready = account.is_some_and(|a| a.connection_state.accepts_dispatch());
+        if matches_query(
+            &needle,
+            &[&status.bot.name, &status.bot.slug, &service_name],
+        ) {
+            out.push(BotMentionCandidate::CloudAssistant {
+                bot_id: status.bot.id.clone(),
+                name: status.bot.name.clone(),
+                slug: status.bot.slug.clone(),
+                service_name,
+                ready,
             });
         }
     }
@@ -432,6 +467,7 @@ pub fn apply_mention_insertion(
         BotMentionCandidate::Everyone => "@everyone ".to_string(),
         BotMentionCandidate::Bot { name, .. } => format!("@{name} "),
         BotMentionCandidate::ColleagueBot { bot_name, .. } => format!("@{bot_name} "),
+        BotMentionCandidate::CloudAssistant { name, .. } => format!("@{name} "),
         BotMentionCandidate::Session { id, .. } => format!("vibex://session/{} ", id.as_str()),
     };
     format!("{prefix}{inserted}")
@@ -2467,8 +2503,31 @@ pub fn render_mention_popover_card(
     let inactive_bg = with_alpha(theme.surface_hover, 0.0);
 
     let mut rows = view().w_full().gap(px(POPOVER_ROW_GAP_PX));
+    let mut rendered_cloud_header = false;
     let mut rendered_colleague_header = false;
     for (idx, cand) in candidates.iter().enumerate() {
+        if matches!(cand, BotMentionCandidate::CloudAssistant { .. }) && !rendered_cloud_header {
+            rendered_cloud_header = true;
+            let header_measure = measure.clone();
+            rows = rows.child(
+                view()
+                    .w_full()
+                    .px(px(8.0))
+                    .pt(px(5.0))
+                    .pb(px(2.0))
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .on_layout(move |bounds: &Bounds<Points>| {
+                        header_measure.record_section_header_height(bounds.size.height.0);
+                    })
+                    .child(
+                        text(locale.tr("Cloud Assistants", "云端助手", "雲端助手"))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted),
+                    ),
+            );
+        }
         if matches!(cand, BotMentionCandidate::ColleagueBot { .. }) && !rendered_colleague_header {
             rendered_colleague_header = true;
             let header_measure = measure.clone();
@@ -2565,6 +2624,56 @@ pub fn render_mention_popover_card(
                     .text_color(theme.fg_muted),
                 );
                 inner.into_element()
+            }
+            BotMentionCandidate::CloudAssistant {
+                name,
+                service_name,
+                ready,
+                ..
+            } => {
+                let status_label = if *ready {
+                    service_name.clone()
+                } else {
+                    locale
+                        .tr("Attention needed", "需检查", "需檢查")
+                        .to_string()
+                };
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .size(px(22.0))
+                            .rounded_full()
+                            .bg(theme.surface_subtle)
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(svg(icons::cloud()).size(px(12.0)).text_color(theme.primary)),
+                    )
+                    .child(
+                        text(format!("@{name}"))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg)
+                            .truncate(),
+                    )
+                    .child(
+                        text(status_label)
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(if *ready {
+                                theme.fg_muted
+                            } else {
+                                theme.warning
+                            }),
+                    )
+                    .into_element()
             }
             BotMentionCandidate::ColleagueBot {
                 instance_label,

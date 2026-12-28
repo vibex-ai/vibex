@@ -3038,6 +3038,8 @@ mod tests {
             slug: "orchestrator".to_string(),
             name: "Orchestrator".to_string(),
             description: String::new(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),

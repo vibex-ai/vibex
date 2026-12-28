@@ -1611,6 +1611,8 @@ mod tests {
             slug: format!("steward-{}", binding.bot_id.as_str()),
             name: "Repo Steward".to_string(),
             description: "Manage repo".to_string(),
+            backing_kind: vibex_core::BotBackingKind::LocalRuntime,
+            cloud_assistant_account_id: None,
             avatar: BotAvatar {
                 kind: BotAvatarKind::default(),
                 tile_color: BotAvatarColor::Indigo,

@@ -9574,6 +9574,237 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn list_cloud_assistant_connectors(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantConnectorSummary>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.cloud_assistants().list_connectors())
+        })
+    }
+
+    fn list_cloud_assistant_accounts(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantAccountView>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .list_accounts()
+                .map_err(Into::into)
+        })
+    }
+
+    fn connect_cloud_assistant(
+        &self,
+        request: vibex_core::CloudAssistantConnectRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantConnectResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .connect_account(request)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn reconnect_cloud_assistant(
+        &self,
+        request: vibex_core::CloudAssistantReconnectRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantAccountView> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .reconnect_account(request)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn disconnect_cloud_assistant(
+        &self,
+        account_id: vibex_core::CloudAssistantAccountId,
+    ) -> BackendFuture<'_, bool> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .disconnect_account(&account_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn update_cloud_assistant_account(
+        &self,
+        request: vibex_core::CloudAssistantAccountUpdateRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantAccountView> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .update_account(request)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_cloud_assistant_conversations(
+        &self,
+        account_id: vibex_core::CloudAssistantAccountId,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantConversationView>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .list_conversations(&account_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn open_cloud_assistant_conversation(
+        &self,
+        request: vibex_core::CloudAssistantOpenConversationRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantOpenConversationResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .open_conversation(request)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn retry_cloud_assistant_sync(
+        &self,
+        account_id: vibex_core::CloudAssistantAccountId,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantAccountView> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .retry_sync(&account_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn cancel_cloud_assistant_turn(
+        &self,
+        account_id: vibex_core::CloudAssistantAccountId,
+        session_id: Option<vibex_core::VibexSessionId>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .cancel_turn(&account_id, session_id.as_ref())
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_cloud_assistant_handoffs(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+        active_only: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantHandoffRecord>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .list_handoffs(bot_id.as_ref(), active_only)
+                .map_err(Into::into)
+        })
+    }
+
+    fn resolve_cloud_assistant_approval(
+        &self,
+        request: vibex_core::CloudAssistantResolveApprovalRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantApprovalTicket> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .resolve_approval(request)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn resolve_cloud_assistant_handoff_consent(
+        &self,
+        request: vibex_core::CloudAssistantResolveHandoffConsentRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantHandoffRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .resolve_handoff_consent(request)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn cancel_cloud_assistant_handoff(
+        &self,
+        handoff_id: String,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantHandoffRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .cancel_handoff(&handoff_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_cloud_assistant_handoff_grants(
+        &self,
+        target_account_id: Option<vibex_core::CloudAssistantAccountId>,
+    ) -> BackendFuture<'_, Vec<vibex_core::CloudAssistantHandoffGrant>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .list_handoff_grants(target_account_id.as_ref())
+                .map_err(Into::into)
+        })
+    }
+
+    fn update_cloud_assistant_handoff_grant(
+        &self,
+        request: vibex_core::CloudAssistantHandoffGrantRequest,
+    ) -> BackendFuture<'_, vibex_core::CloudAssistantHandoffGrant> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .cloud_assistants()
+                .update_handoff_grant(request)
+                .map_err(Into::into)
+        })
+    }
+
     fn subscribe_bot_live_events(&self) -> BackendResult<Box<dyn crate::BotLiveEventSubscription>> {
         self.runtime.ensure_accepting_actions()?;
         Ok(Box::new(NativeBotLiveEventSubscription {

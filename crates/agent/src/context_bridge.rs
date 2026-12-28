@@ -1058,6 +1058,8 @@ mod tests {
             slug: "bridge-reset-bot".to_string(),
             name: "Bridge Reset Bot".to_string(),
             description: String::new(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::Concise,

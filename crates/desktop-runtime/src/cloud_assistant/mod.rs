@@ -1,0 +1,4081 @@
+//! Cloud Assistant runtime service, connector abstraction, and sync engine.
+//!
+//! Cloud Assistants (`BotBackingKind::CloudAssistant`) connect external hosted
+//! personal/work assistants into Vibex Bot Space without ever exposing local
+//! workspaces, Git repos, terminals, local MCP servers, or Model Provider keys.
+
+pub mod manus;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
+use vibex_agent::AgentManager;
+use vibex_bot::{
+    BotHomeFs, build_cloud_handoff_timeline_event, evaluate_cloud_handoff_redaction,
+    format_cloud_handoff_return_wake_prompt, narrow_cloud_approval_options,
+    normalize_cloud_echo_text_sha256, truncate_utf8_bytes, validate_public_https_url,
+};
+#[cfg(not(test))]
+use vibex_config_switch::secrets::{
+    delete_cloud_assistant_secret, resolve_cloud_assistant_secret, store_cloud_assistant_secret,
+};
+use vibex_core::{
+    AgentId, AgentMessagePayload, AgentSession, AgentSessionSafety, AgentSessionState,
+    BOT_TIMELINE_EVENT_CORRELATION_PREFIX, BotAutonomyPreset, BotAvatar, BotAvatarColor,
+    BotAvatarKind, BotBackingKind, BotEvent, BotExecutionPolicy, BotId, BotInboxMarkState,
+    BotLookAroundConfig, BotMemoryConfig, BotNeedsYouEntry, BotPeerLinkPreset, BotRecord,
+    BotReplyStyle, BotSessionKind, BotSessionLink, BotWait, BotWaitId, BotWaitKind, BotWaitStatus,
+    CLOUD_ASSISTANT_DEFAULT_HANDOFF_TTL_MS, CLOUD_ASSISTANT_MAX_ATTACHMENT_BYTES,
+    CLOUD_ASSISTANT_MAX_HANDOFF_PROMPT_BYTES, CLOUD_ASSISTANT_MAX_HANDOFF_RESULT_BYTES,
+    CLOUD_ASSISTANT_MAX_HANDOFF_SUMMARY_BYTES, CLOUD_ASSISTANT_PENDING_ECHO_TTL_MS,
+    CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID, CloudAssistantAccountId, CloudAssistantAccountRecord,
+    CloudAssistantAccountUpdateRequest, CloudAssistantAccountView, CloudAssistantApprovalOption,
+    CloudAssistantApprovalTicket, CloudAssistantApprovalTicketStatus, CloudAssistantCapabilities,
+    CloudAssistantConnectRequest, CloudAssistantConnectResult, CloudAssistantConnectionState,
+    CloudAssistantConnectorId, CloudAssistantConnectorSummary, CloudAssistantConversationRecord,
+    CloudAssistantConversationView, CloudAssistantHandoffConsentDecision,
+    CloudAssistantHandoffConversationMode, CloudAssistantHandoffGrant,
+    CloudAssistantHandoffGrantRequest, CloudAssistantHandoffOrigin, CloudAssistantHandoffPhase,
+    CloudAssistantHandoffRecord, CloudAssistantMessageOrigin, CloudAssistantNeedsYouKind,
+    CloudAssistantNeedsYouPayload, CloudAssistantOpenConversationRequest,
+    CloudAssistantOpenConversationResult, CloudAssistantPollProfile,
+    CloudAssistantReconnectRequest, CloudAssistantResolveApprovalRequest,
+    CloudAssistantResolveHandoffConsentRequest, CloudAssistantSubtask, CloudAssistantSubtaskStatus,
+    ErrorCategory, MessageAttachment, MessageProvenance, ReasoningPayload, SessionToolSettings,
+    SystemNoticeLevel, SystemNoticePayload, TimelineErrorPayload, TimelineItem, TimelineItemId,
+    TimelinePayload, TimelineRedactionState, TimelineSource, ToolCallPayload, ToolCallStatus,
+    UserMessageDelivery, UserMessagePayload, VibexError, VibexResult, VibexSessionId,
+    WorkspaceMode, encode_cloud_message_correlation, unix_timestamp_ms,
+};
+use vibex_db::{
+    BotRepository, BotWaitRepository, CloudAssistantPendingEchoRecord, CloudAssistantRepository,
+    SessionRepository, TimelineRepository, WorkspaceRepository, open_database,
+};
+
+const CLOUD_ASSISTANT_AGENT_ID: &str = "cloud-assistant";
+const INITIAL_SYNC_LIMIT: usize = 200;
+const INCREMENTAL_SYNC_LIMIT: usize = 50;
+const IDLE_WATCH_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+const IDLE_WATCH_MAX_CONVERSATIONS: usize = 6;
+const MIN_BACKOFF_MS: u64 = 10_000;
+const MAX_BACKOFF_MS: u64 = 300_000;
+const LONG_TURN_POLL_MS: u64 = 10_000;
+const MAX_TURN_FOLLOW_DURATION: Duration = Duration::from_secs(30 * 60);
+const CLOUD_HANDOFF_MAX_TITLE_CHARS: usize = 160;
+
+/// Per-call runtime credentials and opaque connector metadata.
+#[derive(Debug, Clone)]
+pub struct CloudConnectorContext {
+    pub account_id: CloudAssistantAccountId,
+    pub api_key: Option<String>,
+    pub meta_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudRemoteAccountInfo {
+    pub remote_account_id: String,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudRemoteConversation {
+    pub remote_conversation_id: String,
+    pub title: String,
+    pub updated_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudAttachment {
+    pub name: String,
+    pub mime_type: String,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudNormalizedMessageKind {
+    User {
+        text: String,
+        attachments: Vec<CloudAttachment>,
+        client_ref: Option<String>,
+    },
+    Assistant {
+        text: String,
+        attachments: Vec<CloudAttachment>,
+        streaming: bool,
+        proactive: bool,
+    },
+    Thought {
+        text: String,
+    },
+    Step {
+        title: String,
+        detail: String,
+        status: CloudAssistantSubtaskStatus,
+    },
+    Subtask(CloudAssistantSubtask),
+    Error {
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudNormalizedMessage {
+    pub remote_message_id: String,
+    pub at_ms: Option<i64>,
+    pub kind: CloudNormalizedMessageKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudPendingApproval {
+    pub remote_ask_id: String,
+    pub remote_ask_kind: String,
+    pub title: String,
+    pub detail: String,
+    pub options: Vec<CloudAssistantApprovalOption>,
+    pub external_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloudConversationRead {
+    pub messages: Vec<CloudNormalizedMessage>,
+    pub working: Option<bool>,
+    pub approvals: Vec<CloudPendingApproval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudOutboundImage {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudOutboundMessage {
+    pub text: String,
+    pub images: Vec<CloudOutboundImage>,
+    pub client_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudSendReceipt {
+    pub remote_conversation_id: String,
+    pub remote_message_id: Option<String>,
+    pub client_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudApprovalDecision {
+    pub option_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudConnectorError {
+    SignedOut(String),
+    Unreachable(String),
+    RateLimited(String),
+    UnknownOutcome(String),
+    NotFound(String),
+    Refused(String),
+    SsrfBlocked(String),
+    Unsupported(String),
+}
+
+impl CloudConnectorError {
+    pub fn into_vibex_error(self) -> VibexError {
+        match self {
+            Self::SignedOut(msg) => VibexError::permission("cloud_assistant_signed_out", msg),
+            Self::Unreachable(msg) => {
+                VibexError::new(ErrorCategory::Remote, "cloud_assistant_unreachable", msg)
+            }
+            Self::RateLimited(msg) => {
+                VibexError::new(ErrorCategory::Remote, "cloud_assistant_rate_limited", msg)
+            }
+            Self::UnknownOutcome(msg) => VibexError::new(
+                ErrorCategory::Remote,
+                "cloud_assistant_send_unknown_outcome",
+                msg,
+            ),
+            Self::NotFound(msg) => VibexError::storage("cloud_assistant_not_found", msg),
+            Self::Refused(msg) => VibexError::validation("cloud_assistant_refused", msg),
+            Self::SsrfBlocked(msg) => VibexError::permission("cloud_assistant_ssrf_blocked", msg),
+            Self::Unsupported(msg) => VibexError::capability("cloud_assistant_unsupported", msg),
+        }
+    }
+}
+
+/// Connector protocol implemented by built-in and plugin-contributed Cloud Assistants.
+#[async_trait]
+pub trait CloudAssistantConnector: Send + Sync {
+    fn summary(&self) -> CloudAssistantConnectorSummary;
+    fn capabilities(&self) -> CloudAssistantCapabilities;
+    fn poll_profile(&self) -> CloudAssistantPollProfile;
+
+    async fn verify_account(
+        &self,
+        ctx: &CloudConnectorContext,
+    ) -> Result<CloudRemoteAccountInfo, CloudConnectorError>;
+
+    async fn list_conversations(
+        &self,
+        ctx: &CloudConnectorContext,
+    ) -> Result<Vec<CloudRemoteConversation>, CloudConnectorError>;
+
+    async fn read_conversation(
+        &self,
+        ctx: &CloudConnectorContext,
+        remote_conversation_id: &str,
+        limit: usize,
+    ) -> Result<CloudConversationRead, CloudConnectorError>;
+
+    async fn send_message(
+        &self,
+        ctx: &CloudConnectorContext,
+        remote_conversation_id: Option<&str>,
+        payload: CloudOutboundMessage,
+    ) -> Result<CloudSendReceipt, CloudConnectorError>;
+
+    async fn cancel_turn(
+        &self,
+        _ctx: &CloudConnectorContext,
+        _remote_conversation_id: &str,
+    ) -> Result<(), CloudConnectorError> {
+        Err(CloudConnectorError::Unsupported(
+            "This Cloud Assistant does not support canceling an in-flight turn".to_string(),
+        ))
+    }
+
+    async fn resolve_approval(
+        &self,
+        _ctx: &CloudConnectorContext,
+        _remote_conversation_id: &str,
+        _remote_ask_id: &str,
+        _remote_ask_kind: &str,
+        _decision: CloudApprovalDecision,
+    ) -> Result<(), CloudConnectorError> {
+        Err(CloudConnectorError::Unsupported(
+            "This Cloud Assistant does not support in-app approvals".to_string(),
+        ))
+    }
+
+    async fn fetch_attachment(
+        &self,
+        _ctx: &CloudConnectorContext,
+        _source: &str,
+        _max_bytes: usize,
+    ) -> Result<Vec<u8>, CloudConnectorError> {
+        Err(CloudConnectorError::Unsupported(
+            "This Cloud Assistant does not support attachment downloads".to_string(),
+        ))
+    }
+
+    /// Optional anti-wake probe for connectors whose remote environments scale
+    /// to zero on HTTP reads. Returning `Ok(true)` skips background polling.
+    async fn check_asleep(
+        &self,
+        _ctx: &CloudConnectorContext,
+    ) -> Result<bool, CloudConnectorError> {
+        Ok(false)
+    }
+}
+
+/// Host callbacks attached by `BotHandle` to avoid circular runtime locks.
+pub struct CloudAssistantCallbacks {
+    pub emit_bot_event: Arc<dyn Fn(BotEvent) + Send + Sync>,
+    pub wake_bot_info_only: Arc<dyn Fn(BotId, VibexSessionId, String) + Send + Sync>,
+}
+
+#[derive(Default)]
+struct AccountSyncBackoff {
+    failures: u32,
+    next_allowed_at_ms: i64,
+}
+
+#[derive(Clone)]
+pub struct CloudAssistantHandle {
+    service: Arc<CloudAssistantService>,
+}
+
+struct CloudAssistantService {
+    home_fs: BotHomeFs,
+    db_path: PathBuf,
+    manager: Arc<AgentManager>,
+    connectors: RwLock<HashMap<CloudAssistantConnectorId, Arc<dyn CloudAssistantConnector>>>,
+    callbacks: RwLock<Option<CloudAssistantCallbacks>>,
+    backoff: Mutex<HashMap<CloudAssistantAccountId, AccountSyncBackoff>>,
+    active_turn_pollers: Mutex<HashSet<(CloudAssistantAccountId, String)>>,
+    #[cfg(test)]
+    test_secrets: Mutex<HashMap<String, String>>,
+    bg_started: AtomicBool,
+    shutting_down: AtomicBool,
+    shutdown_notify: Notify,
+}
+
+impl CloudAssistantHandle {
+    pub fn new(home_dir: PathBuf, db_path: PathBuf, manager: Arc<AgentManager>) -> Self {
+        let mut connectors: HashMap<CloudAssistantConnectorId, Arc<dyn CloudAssistantConnector>> =
+            HashMap::new();
+        let manus: Arc<dyn CloudAssistantConnector> = Arc::new(manus::ManusConnector::new());
+        connectors.insert(manus.summary().connector_id, manus);
+
+        Self {
+            service: Arc::new(CloudAssistantService {
+                home_fs: BotHomeFs::new(home_dir),
+                db_path,
+                manager,
+                connectors: RwLock::new(connectors),
+                callbacks: RwLock::new(None),
+                backoff: Mutex::new(HashMap::new()),
+                active_turn_pollers: Mutex::new(HashSet::new()),
+                #[cfg(test)]
+                test_secrets: Mutex::new(HashMap::new()),
+                bg_started: AtomicBool::new(false),
+                shutting_down: AtomicBool::new(false),
+                shutdown_notify: Notify::new(),
+            }),
+        }
+    }
+
+    pub fn attach_callbacks(&self, callbacks: CloudAssistantCallbacks) {
+        let mut guard = self
+            .service
+            .callbacks
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = Some(callbacks);
+    }
+
+    pub fn register_connector(&self, connector: Arc<dyn CloudAssistantConnector>) {
+        let id = connector.summary().connector_id;
+        let mut guard = self
+            .service
+            .connectors
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.insert(id, connector);
+    }
+
+    /// Starts the background idle poll & handoff-expiry loop (offline-safe:
+    /// never blocks boot or performs network calls synchronously on startup).
+    pub fn start_background_sync(&self) {
+        if self
+            .service
+            .bg_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let service = Arc::clone(&self.service);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                service.background_idle_loop().await;
+            });
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.service.shutting_down.store(true, Ordering::Release);
+        self.service.shutdown_notify.notify_waiters();
+    }
+
+    pub fn list_connectors(&self) -> Vec<CloudAssistantConnectorSummary> {
+        self.service.list_connectors()
+    }
+
+    pub fn list_accounts(&self) -> VibexResult<Vec<CloudAssistantAccountView>> {
+        self.service.list_accounts()
+    }
+
+    pub async fn connect_account(
+        &self,
+        request: CloudAssistantConnectRequest,
+    ) -> VibexResult<CloudAssistantConnectResult> {
+        self.service.connect_account(request).await
+    }
+
+    pub async fn reconnect_account(
+        &self,
+        request: CloudAssistantReconnectRequest,
+    ) -> VibexResult<CloudAssistantAccountView> {
+        self.service.reconnect_account(request).await
+    }
+
+    pub async fn disconnect_account(
+        &self,
+        account_id: &CloudAssistantAccountId,
+    ) -> VibexResult<bool> {
+        self.service.disconnect_account(account_id).await
+    }
+
+    pub fn update_account(
+        &self,
+        request: CloudAssistantAccountUpdateRequest,
+    ) -> VibexResult<CloudAssistantAccountView> {
+        self.service.update_account(request)
+    }
+
+    pub async fn list_conversations(
+        &self,
+        account_id: &CloudAssistantAccountId,
+    ) -> VibexResult<Vec<CloudAssistantConversationView>> {
+        self.service.list_conversations(account_id).await
+    }
+
+    pub async fn open_conversation(
+        &self,
+        request: CloudAssistantOpenConversationRequest,
+    ) -> VibexResult<CloudAssistantOpenConversationResult> {
+        self.service.open_conversation(request).await
+    }
+
+    pub async fn retry_sync(
+        &self,
+        account_id: &CloudAssistantAccountId,
+    ) -> VibexResult<CloudAssistantAccountView> {
+        self.service.retry_sync(account_id).await
+    }
+
+    pub async fn cancel_turn(
+        &self,
+        account_id: &CloudAssistantAccountId,
+        session_id: Option<&VibexSessionId>,
+    ) -> VibexResult<()> {
+        self.service.cancel_turn(account_id, session_id).await
+    }
+
+    pub fn list_handoffs(
+        &self,
+        bot_id: Option<&BotId>,
+        active_only: bool,
+    ) -> VibexResult<Vec<CloudAssistantHandoffRecord>> {
+        let conn = self.service.open()?;
+        CloudAssistantRepository::list_handoffs(&conn, bot_id, active_only)
+    }
+
+    pub async fn resolve_approval(
+        &self,
+        request: CloudAssistantResolveApprovalRequest,
+    ) -> VibexResult<CloudAssistantApprovalTicket> {
+        self.service.resolve_approval(request).await
+    }
+
+    pub async fn resolve_handoff_consent(
+        &self,
+        request: CloudAssistantResolveHandoffConsentRequest,
+    ) -> VibexResult<CloudAssistantHandoffRecord> {
+        self.service.resolve_handoff_consent(request).await
+    }
+
+    pub async fn cancel_handoff(
+        &self,
+        handoff_id: &str,
+    ) -> VibexResult<CloudAssistantHandoffRecord> {
+        self.service.cancel_handoff(handoff_id).await
+    }
+
+    pub fn list_handoff_grants(
+        &self,
+        target_account_id: Option<&CloudAssistantAccountId>,
+    ) -> VibexResult<Vec<CloudAssistantHandoffGrant>> {
+        let conn = self.service.open()?;
+        CloudAssistantRepository::list_handoff_grants(&conn, target_account_id)
+    }
+
+    pub fn update_handoff_grant(
+        &self,
+        request: CloudAssistantHandoffGrantRequest,
+    ) -> VibexResult<CloudAssistantHandoffGrant> {
+        let mut conn = self.service.open()?;
+        let now = unix_timestamp_ms();
+        let grant = CloudAssistantHandoffGrant {
+            source_bot_id: request.source_bot_id,
+            target_account_id: request.target_account_id,
+            auto_approve_handoff: request.auto_approve_handoff,
+            allow_in_routines: request.allow_in_routines,
+            max_routine_runs_day: request.max_routine_runs_day.clamp(1, 50),
+            granted_at_ms: now,
+            updated_at_ms: now,
+        };
+        CloudAssistantRepository::upsert_handoff_grant(&mut conn, &grant)
+    }
+
+    pub async fn send_direct_message(
+        &self,
+        bot_id: &BotId,
+        session_id: Option<VibexSessionId>,
+        text: String,
+        attachments: Vec<MessageAttachment>,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        self.service
+            .send_direct_message(bot_id, session_id, text, attachments)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn initiate_handoff(
+        &self,
+        source_bot_id: Option<BotId>,
+        source_session_id: VibexSessionId,
+        source_origin: CloudAssistantHandoffOrigin,
+        target_bot_ref: &str,
+        title: String,
+        prompt: String,
+        context_summary: String,
+        conversation_mode: CloudAssistantHandoffConversationMode,
+        idempotency_key: Option<String>,
+    ) -> VibexResult<CloudAssistantHandoffRecord> {
+        self.service
+            .initiate_handoff(
+                source_bot_id,
+                source_session_id,
+                source_origin,
+                target_bot_ref,
+                title,
+                prompt,
+                context_summary,
+                conversation_mode,
+                idempotency_key,
+            )
+            .await
+    }
+
+    pub fn list_cloud_assistants_for_tool(&self) -> VibexResult<Vec<serde_json::Value>> {
+        self.service.list_cloud_assistants_for_tool()
+    }
+
+    pub fn build_cloud_assistants_prompt_section(&self) -> String {
+        self.service.build_cloud_assistants_prompt_section()
+    }
+
+    pub fn list_needs_you_entries(
+        &self,
+        bot_id_filter: Option<&BotId>,
+        marks: &HashMap<String, BotInboxMarkState>,
+    ) -> VibexResult<Vec<BotNeedsYouEntry>> {
+        self.service.list_needs_you_entries(bot_id_filter, marks)
+    }
+
+    pub async fn reconcile_handoff_wait(&self, wait: &BotWait) -> VibexResult<()> {
+        self.service.reconcile_handoff_wait(wait).await
+    }
+
+    pub fn cleanup_deleted_cloud_bot(&self, bot: &BotRecord) {
+        self.service.cleanup_deleted_cloud_bot(bot);
+    }
+
+    pub async fn sync_conversation_once(
+        &self,
+        account_id: &CloudAssistantAccountId,
+        remote_conversation_id: &str,
+        during_turn: bool,
+    ) -> VibexResult<bool> {
+        self.service
+            .sync_conversation(account_id, remote_conversation_id, during_turn)
+            .await
+    }
+
+    pub async fn poll_idle_tick_once(&self) -> VibexResult<usize> {
+        self.service.poll_idle_tick().await
+    }
+}
+
+impl CloudAssistantService {
+    fn open(&self) -> VibexResult<rusqlite::Connection> {
+        open_database(&self.db_path)
+    }
+
+    fn emit(&self, event: BotEvent) {
+        let cb = self
+            .callbacks
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|c| Arc::clone(&c.emit_bot_event));
+        if let Some(emit) = cb {
+            emit(event);
+        }
+    }
+
+    fn wake_bot_info_only(&self, bot_id: BotId, session_id: VibexSessionId, prompt: String) {
+        let cb = self
+            .callbacks
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|c| Arc::clone(&c.wake_bot_info_only));
+        if let Some(wake) = cb {
+            wake(bot_id, session_id, prompt);
+        }
+    }
+
+    fn get_connector(
+        &self,
+        connector_id: &CloudAssistantConnectorId,
+    ) -> VibexResult<Arc<dyn CloudAssistantConnector>> {
+        self.connectors
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(connector_id)
+            .cloned()
+            .ok_or_else(|| {
+                VibexError::capability(
+                    "cloud_assistant_connector_not_found",
+                    format!("Cloud Assistant connector '{connector_id}' is not registered"),
+                )
+            })
+    }
+
+    fn list_connectors(&self) -> Vec<CloudAssistantConnectorSummary> {
+        let mut out: Vec<CloudAssistantConnectorSummary> = self
+            .connectors
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .map(|c| c.summary())
+            .collect();
+        out.sort_by(|a, b| a.connector_id.cmp(&b.connector_id));
+        out
+    }
+
+    fn build_account_view(
+        &self,
+        conn: &rusqlite::Connection,
+        record: &CloudAssistantAccountRecord,
+    ) -> CloudAssistantAccountView {
+        let summary = self
+            .connectors
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&record.connector_id)
+            .map(|c| c.summary());
+        let active_handoff_count =
+            CloudAssistantRepository::count_active_handoffs_for_account(conn, &record.account_id)
+                .unwrap_or(0);
+        let pending_approval_count =
+            CloudAssistantRepository::count_pending_approvals_for_account(conn, &record.account_id)
+                .unwrap_or(0);
+        CloudAssistantAccountView {
+            account_id: record.account_id.clone(),
+            connector_id: record.connector_id.clone(),
+            connector_display_name: summary
+                .as_ref()
+                .map(|s| s.display_name.clone())
+                .unwrap_or_else(|| record.connector_id.to_string()),
+            bot_id: record.bot_id.clone(),
+            remote_account_id: record.remote_account_id.clone(),
+            display_name: record.display_name.clone(),
+            account_email: record.account_email.clone(),
+            accent_color: record.accent_color.clone(),
+            connection_state: record.connection_state,
+            state_detail: record.state_detail.clone(),
+            receive_proactive: record.receive_proactive,
+            last_synced_at_ms: record.last_synced_at_ms,
+            capabilities: summary.as_ref().map(|s| s.capabilities).unwrap_or_default(),
+            service_home_url: summary.and_then(|s| s.service_home_url),
+            active_handoff_count,
+            pending_approval_count,
+            created_at_ms: record.created_at_ms,
+            updated_at_ms: record.updated_at_ms,
+        }
+    }
+
+    fn list_accounts(&self) -> VibexResult<Vec<CloudAssistantAccountView>> {
+        let conn = self.open()?;
+        let accounts = CloudAssistantRepository::list_accounts(&conn)?;
+        Ok(accounts
+            .iter()
+            .map(|acc| self.build_account_view(&conn, acc))
+            .collect())
+    }
+
+    fn store_secret(&self, secret_ref: &str, secret: &str) -> VibexResult<()> {
+        #[cfg(test)]
+        {
+            self.test_secrets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(secret_ref.to_string(), secret.to_string());
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            store_cloud_assistant_secret(secret_ref, secret).map_err(|err| {
+                VibexError::storage(
+                    "cloud_assistant_secret_store_failed",
+                    format!("failed to save Cloud Assistant credential: {err}"),
+                )
+            })
+        }
+    }
+
+    fn resolve_secret(&self, secret_ref: &str) -> VibexResult<Option<String>> {
+        #[cfg(test)]
+        {
+            Ok(self
+                .test_secrets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(secret_ref)
+                .cloned())
+        }
+        #[cfg(not(test))]
+        {
+            resolve_cloud_assistant_secret(secret_ref).map_err(|err| {
+                VibexError::storage(
+                    "cloud_assistant_secret_read_failed",
+                    format!("failed to read saved Cloud Assistant credential: {err}"),
+                )
+            })
+        }
+    }
+
+    fn delete_secret(&self, secret_ref: &str) {
+        #[cfg(test)]
+        {
+            self.test_secrets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(secret_ref);
+        }
+        #[cfg(not(test))]
+        {
+            let _ = delete_cloud_assistant_secret(secret_ref);
+        }
+    }
+
+    fn load_connector_context(
+        &self,
+        account: &CloudAssistantAccountRecord,
+    ) -> VibexResult<CloudConnectorContext> {
+        let secret = match account.secret_ref.as_deref() {
+            Some(secret_ref) => self.resolve_secret(secret_ref)?,
+            None => None,
+        };
+        Ok(CloudConnectorContext {
+            account_id: account.account_id.clone(),
+            api_key: secret,
+            meta_json: account.connector_meta_json.clone(),
+        })
+    }
+
+    fn allocate_unique_slug(&self, conn: &rusqlite::Connection, name: &str) -> VibexResult<String> {
+        let base: String = name
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let base = if base.is_empty() {
+            "cloud-assistant".to_string()
+        } else {
+            base
+        };
+        let existing: HashSet<String> = BotRepository::list(conn, true)?
+            .into_iter()
+            .map(|b| b.slug)
+            .collect();
+        if !existing.contains(&base) {
+            return Ok(base);
+        }
+        for idx in 2..1000 {
+            let candidate = format!("{base}-{idx}");
+            if !existing.contains(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        Ok(format!(
+            "{base}-{}",
+            CloudAssistantAccountId::new().as_str()
+        ))
+    }
+
+    fn create_cloud_mirror_session(
+        &self,
+        conn: &mut rusqlite::Connection,
+        bot: &BotRecord,
+        account_id: &CloudAssistantAccountId,
+        remote_conversation_id: &str,
+        title: &str,
+        is_primary: bool,
+    ) -> VibexResult<(AgentSession, CloudAssistantConversationRecord)> {
+        let now = unix_timestamp_ms();
+        let (project, workspace) = WorkspaceRepository::get(conn, &bot.home_workspace_id)?
+            .ok_or_else(|| {
+                VibexError::storage(
+                    "cloud_assistant_workspace_missing",
+                    "cloud assistant home workspace not found",
+                )
+            })?;
+        let session_id = VibexSessionId::new();
+        let clean_title = if title.trim().is_empty() {
+            format!("{} ({remote_conversation_id})", bot.name)
+        } else {
+            title.trim().to_string()
+        };
+        let session = AgentSession {
+            id: session_id.clone(),
+            title: clean_title.clone(),
+            project_id: project.id,
+            workspace_id: workspace.id,
+            workspace_root: workspace.root_path,
+            workspace_mode: workspace.mode,
+            agent_id: AgentId::parse(CLOUD_ASSISTANT_AGENT_ID)?,
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: SessionToolSettings::default(),
+            transport: Default::default(),
+            terminal: None,
+        };
+        let bot_link = BotSessionLink {
+            bot_id: bot.id.clone(),
+            session_id: session_id.clone(),
+            kind: BotSessionKind::CloudMirror,
+            external_ref: Some(remote_conversation_id.to_string()),
+            is_home: is_primary,
+            created_at_ms: now,
+        };
+        TimelineRepository::insert_session_with_bot_link_and_append_many(
+            conn,
+            &session,
+            Some(&bot_link),
+            &[],
+        )?;
+        let conv = CloudAssistantConversationRecord {
+            account_id: account_id.clone(),
+            remote_conversation_id: remote_conversation_id.to_string(),
+            session_id,
+            title: clean_title,
+            is_primary,
+            initial_imported: false,
+            asking_in_flight: false,
+            active_handoff_id: None,
+            remote_cursor: None,
+            last_used_at_ms: now,
+            last_polled_at_ms: None,
+            archived: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        CloudAssistantRepository::upsert_conversation(conn, &conv)?;
+        Ok((session, conv))
+    }
+
+    async fn connect_account(
+        self: &Arc<Self>,
+        request: CloudAssistantConnectRequest,
+    ) -> VibexResult<CloudAssistantConnectResult> {
+        let connector = self.get_connector(&request.connector_id)?;
+        let summary = connector.summary();
+        let api_key = request
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "cloud_assistant_api_key_required",
+                    format!("Please enter your {} API key", summary.display_name),
+                )
+            })?;
+
+        let probe_id = CloudAssistantAccountId::new();
+        let verify_ctx = CloudConnectorContext {
+            account_id: probe_id.clone(),
+            api_key: Some(api_key.clone()),
+            meta_json: "{}".to_string(),
+        };
+        let remote_info = connector
+            .verify_account(&verify_ctx)
+            .await
+            .map_err(CloudConnectorError::into_vibex_error)?;
+
+        // Duplicate account reconnect path.
+        let existing = {
+            let conn = self.open()?;
+            CloudAssistantRepository::find_account_by_remote(
+                &conn,
+                &request.connector_id,
+                &remote_info.remote_account_id,
+            )?
+        };
+        if let Some(mut account) = existing {
+            let secret_ref = account
+                .secret_ref
+                .clone()
+                .unwrap_or_else(|| account.account_id.as_str().to_string());
+            self.store_secret(&secret_ref, &api_key)?;
+            account.secret_ref = Some(secret_ref);
+            account.connection_state = CloudAssistantConnectionState::Ready;
+            account.state_detail = None;
+            if let Some(name) = request
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                account.display_name = Some(name.to_string());
+            }
+            if let Some(color) = request
+                .accent_color
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                account.accent_color = Some(color.to_string());
+            }
+            if remote_info.email.is_some() {
+                account.account_email = remote_info.email;
+            }
+            account.updated_at_ms = unix_timestamp_ms();
+
+            let (view, bot) = {
+                let mut conn = self.open()?;
+                CloudAssistantRepository::update_account(&mut conn, &account)?;
+                let mut bot = BotRepository::get(&conn, &account.bot_id)?.ok_or_else(|| {
+                    VibexError::storage("bot_not_found", "linked Cloud Assistant Bot not found")
+                })?;
+                if let Some(ref name) = account.display_name
+                    && bot.name != *name
+                {
+                    bot.name = name.clone();
+                    bot.updated_at_ms = account.updated_at_ms;
+                    BotRepository::update(&conn, &bot)?;
+                }
+                let view = self.build_account_view(&conn, &account);
+                (view, bot)
+            };
+            self.reset_backoff(&account.account_id);
+            self.emit(BotEvent::BotUpdated { bot: bot.clone() });
+            self.emit(BotEvent::CloudAssistantAccountUpdated {
+                account: Box::new(view.clone()),
+            });
+            self.spawn_initial_sync(account.account_id.clone());
+            return Ok(CloudAssistantConnectResult {
+                account: view,
+                bot,
+                duplicate_reconnected: true,
+            });
+        }
+
+        // New Cloud Assistant account + dedicated Bot Space entry.
+        let now = unix_timestamp_ms();
+        let account_id = probe_id;
+        let secret_ref = account_id.as_str().to_string();
+        self.store_secret(&secret_ref, &api_key)?;
+
+        let display_name = request
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| remote_info.display_name.clone())
+            .unwrap_or_else(|| summary.display_name.clone());
+        let accent_color = request
+            .accent_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let tile_color = parse_avatar_color(accent_color.as_deref());
+
+        let (view, bot) = {
+            let mut conn = self.open()?;
+            let slug = self.allocate_unique_slug(&conn, &display_name)?;
+            let paths = self.home_fs.ensure_bot_layout(&slug, &display_name, "")?;
+            let (_project, home_workspace) = WorkspaceRepository::ensure(
+                &conn,
+                &paths.home_dir,
+                WorkspaceMode::CurrentCheckout,
+            )?;
+
+            let bot_id = BotId::new();
+            let mut bot = BotRecord {
+                id: bot_id.clone(),
+                slug,
+                name: display_name.clone(),
+                description: format!("Connected {} Cloud Assistant", summary.display_name),
+                backing_kind: BotBackingKind::CloudAssistant,
+                cloud_assistant_account_id: Some(account_id.clone()),
+                template_id: None,
+                avatar: BotAvatar {
+                    kind: BotAvatarKind::default(),
+                    tile_color,
+                    outfit: None,
+                    revision: 1,
+                },
+                reply_style: BotReplyStyle::Concise,
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::Cautious,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: home_workspace.id,
+                home_session_id: None,
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                peer_link_preset: BotPeerLinkPreset::Off,
+                created_at_ms: now,
+                updated_at_ms: now,
+                archived_at_ms: None,
+            };
+            BotRepository::insert(&conn, &bot)?;
+
+            let account = CloudAssistantAccountRecord {
+                account_id: account_id.clone(),
+                connector_id: request.connector_id,
+                bot_id: bot.id.clone(),
+                remote_account_id: remote_info.remote_account_id,
+                display_name: Some(display_name.clone()),
+                account_email: remote_info.email,
+                accent_color,
+                secret_ref: Some(secret_ref.clone()),
+                connection_state: CloudAssistantConnectionState::Ready,
+                state_detail: None,
+                receive_proactive: true,
+                last_synced_at_ms: None,
+                connector_meta_json: "{}".to_string(),
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            if let Err(err) = CloudAssistantRepository::insert_account(&mut conn, &account) {
+                self.delete_secret(&secret_ref);
+                let _ = BotRepository::delete(&conn, &bot.id);
+                return Err(err);
+            }
+
+            let (primary_session, _conv) = self.create_cloud_mirror_session(
+                &mut conn,
+                &bot,
+                &account_id,
+                CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+                &display_name,
+                true,
+            )?;
+            BotRepository::set_home_session(&conn, &bot.id, Some(&primary_session.id))?;
+            bot.home_session_id = Some(primary_session.id);
+
+            let view = self.build_account_view(&conn, &account);
+            (view, bot)
+        };
+
+        self.emit(BotEvent::BotCreated { bot: bot.clone() });
+        self.emit(BotEvent::CloudAssistantAccountUpdated {
+            account: Box::new(view.clone()),
+        });
+        self.spawn_initial_sync(account_id);
+        Ok(CloudAssistantConnectResult {
+            account: view,
+            bot,
+            duplicate_reconnected: false,
+        })
+    }
+
+    fn spawn_initial_sync(self: &Arc<Self>, account_id: CloudAssistantAccountId) {
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let svc = Arc::clone(self);
+            rt.spawn(async move {
+                let _ = svc
+                    .sync_conversation(&account_id, CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID, false)
+                    .await;
+            });
+        }
+    }
+
+    async fn reconnect_account(
+        self: &Arc<Self>,
+        request: CloudAssistantReconnectRequest,
+    ) -> VibexResult<CloudAssistantAccountView> {
+        let mut account = {
+            let conn = self.open()?;
+            CloudAssistantRepository::get_account(&conn, &request.account_id)?.ok_or_else(|| {
+                VibexError::storage(
+                    "cloud_assistant_account_not_found",
+                    "Cloud Assistant account not found",
+                )
+            })?
+        };
+        let connector = self.get_connector(&account.connector_id)?;
+        let api_key = request
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "cloud_assistant_api_key_required",
+                    "Please enter an API key to reconnect",
+                )
+            })?;
+
+        let verify_ctx = CloudConnectorContext {
+            account_id: account.account_id.clone(),
+            api_key: Some(api_key.clone()),
+            meta_json: account.connector_meta_json.clone(),
+        };
+        let info = connector
+            .verify_account(&verify_ctx)
+            .await
+            .map_err(CloudConnectorError::into_vibex_error)?;
+
+        if info.remote_account_id != account.remote_account_id {
+            return Err(VibexError::conflict(
+                "cloud_assistant_account_mismatch",
+                "This API key belongs to a different remote account. Connect it as a new Cloud Assistant instead.",
+            ));
+        }
+
+        let secret_ref = account
+            .secret_ref
+            .clone()
+            .unwrap_or_else(|| account.account_id.as_str().to_string());
+        self.store_secret(&secret_ref, &api_key)?;
+        account.secret_ref = Some(secret_ref);
+        account.connection_state = CloudAssistantConnectionState::Ready;
+        account.state_detail = None;
+        if info.email.is_some() {
+            account.account_email = info.email;
+        }
+        account.updated_at_ms = unix_timestamp_ms();
+
+        let view = {
+            let mut conn = self.open()?;
+            CloudAssistantRepository::update_account(&mut conn, &account)?;
+            self.build_account_view(&conn, &account)
+        };
+        self.reset_backoff(&account.account_id);
+        self.emit(BotEvent::CloudAssistantAccountUpdated {
+            account: Box::new(view.clone()),
+        });
+        self.spawn_initial_sync(account.account_id);
+        Ok(view)
+    }
+
+    async fn disconnect_account(&self, account_id: &CloudAssistantAccountId) -> VibexResult<bool> {
+        let account = {
+            let conn = self.open()?;
+            CloudAssistantRepository::get_account(&conn, account_id)?
+        };
+        let Some(account) = account else {
+            return Ok(false);
+        };
+
+        // Best-effort cancel any in-flight handoffs before deleting the account.
+        let active_handoffs = {
+            let conn = self.open()?;
+            CloudAssistantRepository::list_handoffs(&conn, Some(&account.bot_id), true)?
+        };
+        for handoff in active_handoffs {
+            let _ = self
+                .redeem_handoff_and_notify(
+                    &handoff.handoff_id,
+                    CloudAssistantHandoffPhase::Canceled,
+                    None,
+                    Some("cloud_assistant_disconnected"),
+                    Some("Cloud Assistant account was disconnected by owner"),
+                    None,
+                )
+                .await;
+        }
+
+        if let Some(secret_ref) = account.secret_ref.as_deref() {
+            self.delete_secret(secret_ref);
+        }
+        self.backoff
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(account_id);
+        self.active_turn_pollers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(acc, _)| acc != account_id);
+
+        let removed_sessions = {
+            let mut conn = self.open()?;
+            let bot = BotRepository::get(&conn, &account.bot_id)?;
+            let home_project_id = bot.as_ref().and_then(|b| {
+                WorkspaceRepository::get(&conn, &b.home_workspace_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|(project, ws)| {
+                        self.home_fs
+                            .is_bot_home_dir(std::path::Path::new(&ws.root_path))
+                            .then_some(project.id)
+                    })
+            });
+            // Deleting the Bot cascades cloud_assistant_accounts, conversations,
+            // seen_messages, pending_echoes, approval_tickets, handoffs, and grants.
+            BotRepository::delete(&conn, &account.bot_id)?;
+            let mut removed = Vec::new();
+            if let Some(project_id) = home_project_id
+                && let Ok(sessions) = WorkspaceRepository::delete_project(&mut conn, &project_id)
+            {
+                removed = sessions;
+            }
+            if let Some(b) = bot {
+                let _ = self.home_fs.remove_bot_home(&b.slug);
+            }
+            removed
+        };
+        if !removed_sessions.is_empty() {
+            self.manager.announce_sessions_removed(removed_sessions);
+        }
+
+        self.emit(BotEvent::BotDeleted {
+            bot_id: account.bot_id,
+        });
+        Ok(true)
+    }
+
+    fn cleanup_deleted_cloud_bot(&self, bot: &BotRecord) {
+        if let Some(ref account_id) = bot.cloud_assistant_account_id {
+            self.delete_secret(account_id.as_str());
+            self.backoff
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(account_id);
+            self.active_turn_pollers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|(acc, _)| acc != account_id);
+        }
+    }
+
+    fn update_account(
+        &self,
+        request: CloudAssistantAccountUpdateRequest,
+    ) -> VibexResult<CloudAssistantAccountView> {
+        let mut conn = self.open()?;
+        let mut account = CloudAssistantRepository::get_account(&conn, &request.account_id)?
+            .ok_or_else(|| {
+                VibexError::storage(
+                    "cloud_assistant_account_not_found",
+                    "Cloud Assistant account not found",
+                )
+            })?;
+        let mut bot = BotRepository::get(&conn, &account.bot_id)?
+            .ok_or_else(|| VibexError::storage("bot_not_found", "Cloud Assistant Bot not found"))?;
+        let now = unix_timestamp_ms();
+        let mut bot_changed = false;
+
+        if let Some(name) = request
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            account.display_name = Some(name.to_string());
+            bot.name = name.to_string();
+            bot_changed = true;
+        }
+        if let Some(color) = request
+            .accent_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            account.accent_color = Some(color.to_string());
+            bot.avatar.tile_color = parse_avatar_color(Some(color));
+            bot_changed = true;
+        }
+        if let Some(proactive) = request.receive_proactive {
+            account.receive_proactive = proactive;
+        }
+        if let Some(paused) = request.paused {
+            if paused {
+                account.connection_state = CloudAssistantConnectionState::Paused;
+                account.state_detail = None;
+                bot.paused = true;
+            } else {
+                if account.connection_state == CloudAssistantConnectionState::Paused {
+                    account.connection_state = CloudAssistantConnectionState::Ready;
+                }
+                bot.paused = false;
+            }
+            bot_changed = true;
+        }
+        account.updated_at_ms = now;
+        CloudAssistantRepository::update_account(&mut conn, &account)?;
+        if bot_changed {
+            bot.updated_at_ms = now;
+            BotRepository::update(&conn, &bot)?;
+        }
+        let view = self.build_account_view(&conn, &account);
+        drop(conn);
+
+        if bot_changed {
+            self.emit(BotEvent::BotUpdated { bot });
+        }
+        self.emit(BotEvent::CloudAssistantAccountUpdated {
+            account: Box::new(view.clone()),
+        });
+        Ok(view)
+    }
+
+    async fn list_conversations(
+        &self,
+        account_id: &CloudAssistantAccountId,
+    ) -> VibexResult<Vec<CloudAssistantConversationView>> {
+        let (account, local_convs) = {
+            let conn = self.open()?;
+            let account =
+                CloudAssistantRepository::get_account(&conn, account_id)?.ok_or_else(|| {
+                    VibexError::storage(
+                        "cloud_assistant_account_not_found",
+                        "Cloud Assistant account not found",
+                    )
+                })?;
+            let local =
+                CloudAssistantRepository::list_conversations_for_account(&conn, account_id, false)?;
+            (account, local)
+        };
+
+        let mut by_id: HashMap<String, CloudAssistantConversationView> = local_convs
+            .into_iter()
+            .map(|c| {
+                let view = CloudAssistantConversationView {
+                    account_id: c.account_id,
+                    remote_conversation_id: c.remote_conversation_id.clone(),
+                    title: c.title,
+                    is_primary: c.is_primary,
+                    session_id: Some(c.session_id),
+                    updated_at_ms: Some(c.last_used_at_ms),
+                };
+                (c.remote_conversation_id, view)
+            })
+            .collect();
+
+        if account.connection_state != CloudAssistantConnectionState::Paused
+            && account.connection_state != CloudAssistantConnectionState::DisabledByAdvisory
+            && let Ok(connector) = self.get_connector(&account.connector_id)
+            && connector.capabilities().list_conversations
+            && let Ok(ctx) = self.load_connector_context(&account)
+        {
+            match connector.list_conversations(&ctx).await {
+                Ok(remote_list) => {
+                    for remote in remote_list {
+                        by_id
+                            .entry(remote.remote_conversation_id.clone())
+                            .and_modify(|existing| {
+                                if !remote.title.trim().is_empty() {
+                                    existing.title = remote.title.clone();
+                                }
+                                if let Some(ts) = remote.updated_at_ms {
+                                    existing.updated_at_ms =
+                                        Some(existing.updated_at_ms.unwrap_or(0).max(ts));
+                                }
+                            })
+                            .or_insert(CloudAssistantConversationView {
+                                account_id: account_id.clone(),
+                                remote_conversation_id: remote.remote_conversation_id,
+                                title: remote.title,
+                                is_primary: false,
+                                session_id: None,
+                                updated_at_ms: remote.updated_at_ms,
+                            });
+                    }
+                }
+                Err(err) => {
+                    self.record_connector_failure(&account, &err);
+                }
+            }
+        }
+
+        let mut out: Vec<CloudAssistantConversationView> = by_id.into_values().collect();
+        out.sort_by(|a, b| {
+            b.is_primary.cmp(&a.is_primary).then_with(|| {
+                b.updated_at_ms
+                    .unwrap_or(0)
+                    .cmp(&a.updated_at_ms.unwrap_or(0))
+            })
+        });
+        Ok(out)
+    }
+
+    async fn open_conversation(
+        self: &Arc<Self>,
+        request: CloudAssistantOpenConversationRequest,
+    ) -> VibexResult<CloudAssistantOpenConversationResult> {
+        let remote_id = request
+            .remote_conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID)
+            .to_string();
+
+        let (account, bot, session, conv) = {
+            let mut conn = self.open()?;
+            let account = CloudAssistantRepository::get_account(&conn, &request.account_id)?
+                .ok_or_else(|| {
+                    VibexError::storage(
+                        "cloud_assistant_account_not_found",
+                        "Cloud Assistant account not found",
+                    )
+                })?;
+            let mut bot = BotRepository::get(&conn, &account.bot_id)?.ok_or_else(|| {
+                VibexError::storage("bot_not_found", "Cloud Assistant Bot not found")
+            })?;
+
+            let (session, conv) = match CloudAssistantRepository::get_conversation(
+                &conn,
+                &account.account_id,
+                &remote_id,
+            )? {
+                Some(existing) => {
+                    let sess =
+                        SessionRepository::get(&conn, &existing.session_id)?.ok_or_else(|| {
+                            VibexError::storage(
+                                "session_not_found",
+                                "mirrored Cloud Assistant session not found",
+                            )
+                        })?;
+                    (sess, existing)
+                }
+                None => {
+                    let is_primary = remote_id == CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID;
+                    let title = request
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(if is_primary {
+                            bot.name.as_str()
+                        } else {
+                            remote_id.as_str()
+                        });
+                    self.create_cloud_mirror_session(
+                        &mut conn,
+                        &bot,
+                        &account.account_id,
+                        &remote_id,
+                        title,
+                        is_primary,
+                    )?
+                }
+            };
+
+            if bot.home_session_id.as_ref() != Some(&session.id) {
+                BotRepository::set_home_session(&conn, &bot.id, Some(&session.id))?;
+                bot.home_session_id = Some(session.id.clone());
+            }
+            CloudAssistantRepository::update_conversation_sync_flags(
+                &mut conn,
+                &account.account_id,
+                &remote_id,
+                None,
+                None,
+                None,
+                Some(unix_timestamp_ms()),
+                None,
+            )?;
+            (account, bot, session, conv)
+        };
+
+        self.emit(BotEvent::BotUpdated { bot });
+        let _ = self
+            .sync_conversation(&account.account_id, &remote_id, false)
+            .await;
+
+        Ok(CloudAssistantOpenConversationResult {
+            conversation: CloudAssistantConversationView {
+                account_id: conv.account_id,
+                remote_conversation_id: conv.remote_conversation_id,
+                title: conv.title,
+                is_primary: conv.is_primary,
+                session_id: Some(session.id.clone()),
+                updated_at_ms: Some(conv.last_used_at_ms),
+            },
+            session,
+        })
+    }
+
+    async fn retry_sync(
+        self: &Arc<Self>,
+        account_id: &CloudAssistantAccountId,
+    ) -> VibexResult<CloudAssistantAccountView> {
+        self.reset_backoff(account_id);
+        let convs = {
+            let conn = self.open()?;
+            let _ = CloudAssistantRepository::get_account(&conn, account_id)?.ok_or_else(|| {
+                VibexError::storage(
+                    "cloud_assistant_account_not_found",
+                    "Cloud Assistant account not found",
+                )
+            })?;
+            CloudAssistantRepository::list_conversations_for_account(&conn, account_id, false)?
+        };
+        if convs.is_empty() {
+            let _ = self
+                .sync_conversation(account_id, CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID, false)
+                .await;
+        } else {
+            for conv in convs.into_iter().take(IDLE_WATCH_MAX_CONVERSATIONS) {
+                let _ = self
+                    .sync_conversation(account_id, &conv.remote_conversation_id, false)
+                    .await;
+            }
+        }
+        let conn = self.open()?;
+        let updated =
+            CloudAssistantRepository::get_account(&conn, account_id)?.ok_or_else(|| {
+                VibexError::storage(
+                    "cloud_assistant_account_not_found",
+                    "Cloud Assistant account not found",
+                )
+            })?;
+        Ok(self.build_account_view(&conn, &updated))
+    }
+
+    async fn cancel_turn(
+        &self,
+        account_id: &CloudAssistantAccountId,
+        session_id: Option<&VibexSessionId>,
+    ) -> VibexResult<()> {
+        let (account, conv) = {
+            let conn = self.open()?;
+            let account =
+                CloudAssistantRepository::get_account(&conn, account_id)?.ok_or_else(|| {
+                    VibexError::storage(
+                        "cloud_assistant_account_not_found",
+                        "Cloud Assistant account not found",
+                    )
+                })?;
+            let conv = match session_id {
+                Some(sid) => CloudAssistantRepository::get_conversation_by_session(&conn, sid)?,
+                None => CloudAssistantRepository::get_conversation(
+                    &conn,
+                    account_id,
+                    CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+                )?,
+            }
+            .ok_or_else(|| {
+                VibexError::storage(
+                    "cloud_assistant_conversation_not_found",
+                    "Cloud Assistant conversation not found",
+                )
+            })?;
+            (account, conv)
+        };
+        let connector = self.get_connector(&account.connector_id)?;
+        if !connector.capabilities().cancel_turn {
+            return Err(VibexError::capability(
+                "cloud_assistant_unsupported",
+                "This Cloud Assistant does not support canceling an in-flight turn",
+            ));
+        }
+        let ctx = self.load_connector_context(&account)?;
+        connector
+            .cancel_turn(&ctx, &conv.remote_conversation_id)
+            .await
+            .map_err(|err| {
+                self.record_connector_failure(&account, &err);
+                err.into_vibex_error()
+            })?;
+        let mut conn = self.open()?;
+        CloudAssistantRepository::update_conversation_sync_flags(
+            &mut conn,
+            account_id,
+            &conv.remote_conversation_id,
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+
+    async fn send_direct_message(
+        self: &Arc<Self>,
+        bot_id: &BotId,
+        session_id: Option<VibexSessionId>,
+        text: String,
+        attachments: Vec<MessageAttachment>,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() && attachments.is_empty() {
+            return Err(VibexError::validation(
+                "cloud_assistant_empty_message",
+                "Cannot send an empty message to a Cloud Assistant",
+            ));
+        }
+
+        let (account, conv) = {
+            let mut conn = self.open()?;
+            let account = CloudAssistantRepository::get_account_by_bot_id(&conn, bot_id)?
+                .ok_or_else(|| {
+                    VibexError::storage(
+                        "cloud_assistant_account_not_found",
+                        "Cloud Assistant account not found for Bot",
+                    )
+                })?;
+            if !account.connection_state.accepts_dispatch() {
+                return Err(VibexError::conflict(
+                    match account.connection_state {
+                        CloudAssistantConnectionState::SignedOut => "cloud_assistant_signed_out",
+                        CloudAssistantConnectionState::Paused => "cloud_assistant_paused",
+                        CloudAssistantConnectionState::DisabledByAdvisory => {
+                            "cloud_assistant_disabled"
+                        }
+                        _ => "cloud_assistant_unreachable",
+                    },
+                    format!(
+                        "Cloud Assistant is currently {} and cannot send messages",
+                        account.connection_state.as_db_str()
+                    ),
+                ));
+            }
+            let bot = BotRepository::get(&conn, bot_id)?.ok_or_else(|| {
+                VibexError::storage("bot_not_found", "Cloud Assistant Bot not found")
+            })?;
+            let conv = if let Some(ref sid) = session_id {
+                CloudAssistantRepository::get_conversation_by_session(&conn, sid)?
+            } else if let Some(ref home_sid) = bot.home_session_id {
+                CloudAssistantRepository::get_conversation_by_session(&conn, home_sid)?
+            } else {
+                None
+            };
+            let conv = match conv {
+                Some(found) => found,
+                None => {
+                    let (_sess, created) = self.create_cloud_mirror_session(
+                        &mut conn,
+                        &bot,
+                        &account.account_id,
+                        CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+                        &bot.name,
+                        true,
+                    )?;
+                    created
+                }
+            };
+            (account, conv)
+        };
+
+        let connector = self.get_connector(&account.connector_id)?;
+        let caps = connector.capabilities();
+        let images = decode_outbound_images(&attachments, caps.image_input)?;
+        let client_ref = format!("ca_msg_{}", TimelineItemId::new().as_str());
+        let now = unix_timestamp_ms();
+
+        // Append optimistic local user bubble and record pending echo BEFORE remote POST.
+        let (user_item, echo_id) = {
+            let mut conn = self.open()?;
+            let correlation = encode_cloud_message_correlation(
+                CloudAssistantMessageOrigin::VibexUser,
+                &connector.summary().display_name,
+                &client_ref,
+            );
+            let item = TimelineRepository::append(
+                &mut conn,
+                &conv.session_id,
+                TimelineSource::User,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: text.clone(),
+                    attachments: attachments.clone(),
+                    mentions: Vec::new(),
+                    delivery: UserMessageDelivery::Prompt,
+                    provenance: MessageProvenance::HumanInput,
+                }),
+                None,
+                Some(&correlation),
+                TimelineRedactionState::None,
+            )?;
+            let echo_id = format!("echo_{}", TimelineItemId::new().as_str());
+            CloudAssistantRepository::insert_pending_echo(
+                &mut conn,
+                &CloudAssistantPendingEchoRecord {
+                    echo_id: echo_id.clone(),
+                    account_id: account.account_id.clone(),
+                    remote_conversation_id: conv.remote_conversation_id.clone(),
+                    timeline_item_id: item.id.clone(),
+                    client_ref: Some(client_ref.clone()),
+                    normalized_text_sha256: normalize_cloud_echo_text_sha256(&text),
+                    created_at_ms: now,
+                    expires_at_ms: now + CLOUD_ASSISTANT_PENDING_ECHO_TTL_MS,
+                },
+            )?;
+            CloudAssistantRepository::update_conversation_sync_flags(
+                &mut conn,
+                &account.account_id,
+                &conv.remote_conversation_id,
+                None,
+                Some(true),
+                None,
+                Some(now),
+                None,
+            )?;
+            (item, echo_id)
+        };
+        let _ = self
+            .manager
+            .publish_external_timeline_item(user_item.clone());
+
+        let ctx = self.load_connector_context(&account)?;
+        let send_res = connector
+            .send_message(
+                &ctx,
+                Some(&conv.remote_conversation_id),
+                CloudOutboundMessage {
+                    text: text.clone(),
+                    images,
+                    client_ref: Some(client_ref),
+                },
+            )
+            .await;
+
+        match send_res {
+            Ok(_receipt) => {
+                self.mark_account_ready(&account.account_id);
+                self.spawn_turn_poller(
+                    account.account_id.clone(),
+                    conv.remote_conversation_id.clone(),
+                );
+                Ok(vec![user_item])
+            }
+            Err(CloudConnectorError::UnknownOutcome(msg)) => {
+                // CRITICAL invariant: never auto-retry ambiguous POST!
+                // Keep asking_in_flight = true and echo pending; poll to reconcile.
+                let notice = {
+                    let mut conn = self.open()?;
+                    TimelineRepository::append(
+                        &mut conn,
+                        &conv.session_id,
+                        TimelineSource::System,
+                        TimelinePayload::SystemNotice(SystemNoticePayload {
+                            level: SystemNoticeLevel::Warning,
+                            message: format!(
+                                "Delivery status could not be confirmed ({msg}). Syncing conversation to verify without resending."
+                            ),
+                        }),
+                        None,
+                        None,
+                        TimelineRedactionState::None,
+                    )?
+                };
+                let _ = self.manager.publish_external_timeline_item(notice.clone());
+                self.spawn_turn_poller(
+                    account.account_id.clone(),
+                    conv.remote_conversation_id.clone(),
+                );
+                Ok(vec![user_item, notice])
+            }
+            Err(err) => {
+                // Terminal pre-acceptance error (e.g. 401, 400 refused): clear echo & flight flag.
+                self.record_connector_failure(&account, &err);
+                if let Ok(mut conn) = self.open() {
+                    let _ = CloudAssistantRepository::delete_pending_echo(&mut conn, &echo_id);
+                    let _ = CloudAssistantRepository::update_conversation_sync_flags(
+                        &mut conn,
+                        &account.account_id,
+                        &conv.remote_conversation_id,
+                        None,
+                        Some(false),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                Err(err.into_vibex_error())
+            }
+        }
+    }
+
+    fn spawn_turn_poller(
+        self: &Arc<Self>,
+        account_id: CloudAssistantAccountId,
+        remote_conversation_id: String,
+    ) {
+        let key = (account_id.clone(), remote_conversation_id.clone());
+        {
+            let mut active = self
+                .active_turn_pollers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !active.insert(key.clone()) {
+                return;
+            }
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.active_turn_pollers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key);
+            return;
+        };
+        let svc = Arc::clone(self);
+        rt.spawn(async move {
+            svc.turn_follow_loop(account_id, remote_conversation_id)
+                .await;
+            svc.active_turn_pollers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key);
+        });
+    }
+
+    async fn turn_follow_loop(
+        self: &Arc<Self>,
+        account_id: CloudAssistantAccountId,
+        remote_conversation_id: String,
+    ) {
+        let profile = {
+            let conn = match self.open() {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let Some(acc) = CloudAssistantRepository::get_account(&conn, &account_id)
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            self.get_connector(&acc.connector_id)
+                .map(|c| c.poll_profile())
+                .unwrap_or_default()
+        };
+
+        let started = tokio::time::Instant::now();
+        while !self.shutting_down.load(Ordering::Acquire)
+            && started.elapsed() < MAX_TURN_FOLLOW_DURATION
+        {
+            let delay_ms = if started.elapsed().as_millis() as u64 >= profile.long_turn_threshold_ms
+            {
+                LONG_TURN_POLL_MS.max(profile.turn_poll_ms)
+            } else {
+                profile.turn_poll_ms.max(250)
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                _ = self.shutdown_notify.notified() => break,
+            }
+            match self
+                .sync_conversation(&account_id, &remote_conversation_id, true)
+                .await
+            {
+                Ok(still_working) => {
+                    if !still_working {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    // Transient failures fall back to the background idle loop with backoff.
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn background_idle_loop(self: Arc<Self>) {
+        // Brief startup grace delay so desktop boot stays 100% offline/non-blocking.
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = self.shutdown_notify.notified() => return,
+        }
+        while !self.shutting_down.load(Ordering::Acquire) {
+            let _ = self.poll_idle_tick().await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                _ = self.shutdown_notify.notified() => break,
+            }
+        }
+    }
+
+    async fn poll_idle_tick(self: &Arc<Self>) -> VibexResult<usize> {
+        let now = unix_timestamp_ms();
+        // 1. Expire any overdue (>72h) handoffs atomically.
+        let expired = {
+            let conn = self.open()?;
+            CloudAssistantRepository::list_expired_active_handoffs(&conn, now)?
+        };
+        for handoff in expired {
+            let _ = self
+                .redeem_handoff_and_notify(
+                    &handoff.handoff_id,
+                    CloudAssistantHandoffPhase::Expired,
+                    None,
+                    Some("cloud_assistant_handoff_expired"),
+                    Some("Cloud Assistant handoff expired after 72 hours without completion."),
+                    None,
+                )
+                .await;
+        }
+
+        // 2. Poll eligible accounts respecting pause/advisory/backoff/asleep guards.
+        let accounts = {
+            let conn = self.open()?;
+            CloudAssistantRepository::list_accounts(&conn)?
+        };
+        let mut synced_count = 0usize;
+        for account in accounts {
+            if self.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+            if matches!(
+                account.connection_state,
+                CloudAssistantConnectionState::Paused
+                    | CloudAssistantConnectionState::DisabledByAdvisory
+                    | CloudAssistantConnectionState::SignedOut
+            ) {
+                continue;
+            }
+            if !self.is_backoff_ready(&account.account_id, now) {
+                continue;
+            }
+            let Ok(connector) = self.get_connector(&account.connector_id) else {
+                continue;
+            };
+            let profile = connector.poll_profile();
+            let Ok(ctx) = self.load_connector_context(&account) else {
+                continue;
+            };
+
+            let candidates = {
+                let conn = self.open()?;
+                CloudAssistantRepository::list_watch_candidates(
+                    &conn,
+                    &account.account_id,
+                    now - IDLE_WATCH_WINDOW_MS,
+                    IDLE_WATCH_MAX_CONVERSATIONS,
+                )?
+            };
+            let has_in_flight = candidates
+                .iter()
+                .any(|c| c.asking_in_flight || c.active_handoff_id.is_some());
+
+            // Anti-wake guard: when idle and connector supports asleep_check, never wake
+            // a sleeping remote environment unless a local turn or handoff is in flight.
+            if !has_in_flight
+                && connector.capabilities().asleep_check
+                && matches!(connector.check_asleep(&ctx).await, Ok(true))
+            {
+                continue;
+            }
+
+            for conv in candidates {
+                let is_due = conv.asking_in_flight
+                    || conv.active_handoff_id.is_some()
+                    || conv
+                        .last_polled_at_ms
+                        .is_none_or(|ts| now - ts >= profile.idle_poll_ms as i64);
+                if !is_due {
+                    continue;
+                }
+                if self
+                    .sync_conversation(
+                        &account.account_id,
+                        &conv.remote_conversation_id,
+                        conv.asking_in_flight,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    synced_count += 1;
+                }
+            }
+        }
+        Ok(synced_count)
+    }
+
+    async fn sync_conversation(
+        self: &Arc<Self>,
+        account_id: &CloudAssistantAccountId,
+        remote_conversation_id: &str,
+        during_turn: bool,
+    ) -> VibexResult<bool> {
+        let (account, conv) = {
+            let conn = self.open()?;
+            let account =
+                CloudAssistantRepository::get_account(&conn, account_id)?.ok_or_else(|| {
+                    VibexError::storage(
+                        "cloud_assistant_account_not_found",
+                        "Cloud Assistant account not found",
+                    )
+                })?;
+            let conv = CloudAssistantRepository::get_conversation(
+                &conn,
+                account_id,
+                remote_conversation_id,
+            )?
+            .ok_or_else(|| {
+                VibexError::storage(
+                    "cloud_assistant_conversation_not_found",
+                    "Cloud Assistant conversation not found",
+                )
+            })?;
+            (account, conv)
+        };
+        let connector = self.get_connector(&account.connector_id)?;
+        let summary = connector.summary();
+        let ctx = self.load_connector_context(&account)?;
+
+        let initial_limit = if conv.initial_imported {
+            INCREMENTAL_SYNC_LIMIT
+        } else {
+            INITIAL_SYNC_LIMIT
+        };
+        let mut read = match connector
+            .read_conversation(&ctx, remote_conversation_id, initial_limit)
+            .await
+        {
+            Ok(read) => read,
+            Err(err) => {
+                self.record_connector_failure(&account, &err);
+                return Err(err.into_vibex_error());
+            }
+        };
+
+        // Gap-widening: if an incremental read of 50 messages has zero overlap with seen
+        // history, widen once to 200 to close potential offline gaps.
+        if conv.initial_imported && read.messages.len() >= INCREMENTAL_SYNC_LIMIT {
+            let has_overlap = {
+                let conn = self.open()?;
+                let mut found = false;
+                for msg in &read.messages {
+                    if CloudAssistantRepository::get_seen_message(
+                        &conn,
+                        account_id,
+                        remote_conversation_id,
+                        &msg.remote_message_id,
+                    )?
+                    .is_some()
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !has_overlap
+                && let Ok(wider) = connector
+                    .read_conversation(&ctx, remote_conversation_id, INITIAL_SYNC_LIMIT)
+                    .await
+            {
+                read = wider;
+            }
+        }
+
+        let now = unix_timestamp_ms();
+        let was_imported = conv.initial_imported;
+        let mut published_items: Vec<TimelineItem> = Vec::new();
+        let mut proactive_notifications: Vec<String> = Vec::new();
+        let mut latest_assistant_reply: Option<String> = None;
+        let mut latest_error_text: Option<String> = None;
+
+        {
+            let mut conn = self.open()?;
+            for msg in &read.messages {
+                let content_hash = hash_normalized_message(msg);
+                let existing_seen = CloudAssistantRepository::get_seen_message(
+                    &conn,
+                    account_id,
+                    remote_conversation_id,
+                    &msg.remote_message_id,
+                )?;
+
+                match &msg.kind {
+                    CloudNormalizedMessageKind::User {
+                        text,
+                        attachments,
+                        client_ref,
+                    } => {
+                        if existing_seen.is_some() {
+                            continue;
+                        }
+                        let echo_hash = normalize_cloud_echo_text_sha256(text);
+                        if let Some(echo) =
+                            CloudAssistantRepository::match_and_consume_pending_echo(
+                                &mut conn,
+                                account_id,
+                                remote_conversation_id,
+                                client_ref.as_deref(),
+                                &echo_hash,
+                                now,
+                            )?
+                        {
+                            // Bind remote ID to the existing local optimistic timeline item!
+                            CloudAssistantRepository::upsert_seen_message(
+                                &mut conn,
+                                account_id,
+                                remote_conversation_id,
+                                &msg.remote_message_id,
+                                &echo.timeline_item_id,
+                                &content_hash,
+                                false,
+                            )?;
+                            continue;
+                        }
+
+                        // Unseen user message not sent by Vibex -> tag `ExternalApp`.
+                        let origin = CloudAssistantMessageOrigin::ExternalApp;
+                        let corr = encode_cloud_message_correlation(
+                            origin,
+                            &summary.display_name,
+                            &msg.remote_message_id,
+                        );
+                        let mapped_attachments = map_remote_attachments(attachments);
+                        let item = TimelineRepository::append(
+                            &mut conn,
+                            &conv.session_id,
+                            TimelineSource::User,
+                            TimelinePayload::UserMessage(UserMessagePayload {
+                                text: text.clone(),
+                                attachments: mapped_attachments,
+                                mentions: Vec::new(),
+                                delivery: UserMessageDelivery::Prompt,
+                                provenance: MessageProvenance::HumanInput,
+                            }),
+                            None,
+                            Some(&corr),
+                            TimelineRedactionState::None,
+                        )?;
+                        CloudAssistantRepository::upsert_seen_message(
+                            &mut conn,
+                            account_id,
+                            remote_conversation_id,
+                            &msg.remote_message_id,
+                            &item.id,
+                            &content_hash,
+                            false,
+                        )?;
+                        published_items.push(item);
+                    }
+                    CloudNormalizedMessageKind::Assistant {
+                        text,
+                        attachments,
+                        streaming,
+                        proactive,
+                    } => {
+                        let rendered_text =
+                            format_assistant_text_with_attachments(text, attachments);
+                        if !rendered_text.trim().is_empty() {
+                            latest_assistant_reply = Some(rendered_text.clone());
+                        }
+                        let payload = TimelinePayload::AgentMessage(AgentMessagePayload {
+                            text: rendered_text.clone(),
+                            is_final: !*streaming,
+                        });
+                        if let Some(seen) = existing_seen {
+                            if seen.content_hash != content_hash || seen.is_streaming != *streaming
+                            {
+                                if let Some(updated) =
+                                    CloudAssistantRepository::update_timeline_item_payload(
+                                        &mut conn,
+                                        &conv.session_id,
+                                        &seen.timeline_item_id,
+                                        &payload,
+                                    )?
+                                {
+                                    published_items.push(updated);
+                                }
+                                CloudAssistantRepository::upsert_seen_message(
+                                    &mut conn,
+                                    account_id,
+                                    remote_conversation_id,
+                                    &msg.remote_message_id,
+                                    &seen.timeline_item_id,
+                                    &content_hash,
+                                    *streaming,
+                                )?;
+                            }
+                            continue;
+                        }
+                        let is_proactive = was_imported
+                            && !during_turn
+                            && !conv.asking_in_flight
+                            && conv.active_handoff_id.is_none()
+                            && (*proactive || !*streaming);
+                        let origin = if is_proactive {
+                            CloudAssistantMessageOrigin::CloudProactive
+                        } else {
+                            CloudAssistantMessageOrigin::CloudAssistant
+                        };
+                        let corr = encode_cloud_message_correlation(
+                            origin,
+                            &summary.display_name,
+                            &msg.remote_message_id,
+                        );
+                        let item = TimelineRepository::append(
+                            &mut conn,
+                            &conv.session_id,
+                            TimelineSource::Agent,
+                            payload,
+                            None,
+                            Some(&corr),
+                            TimelineRedactionState::None,
+                        )?;
+                        CloudAssistantRepository::upsert_seen_message(
+                            &mut conn,
+                            account_id,
+                            remote_conversation_id,
+                            &msg.remote_message_id,
+                            &item.id,
+                            &content_hash,
+                            *streaming,
+                        )?;
+                        published_items.push(item);
+                        if is_proactive && account.receive_proactive {
+                            proactive_notifications.push(rendered_text);
+                        }
+                    }
+                    CloudNormalizedMessageKind::Thought { text } => {
+                        let payload = TimelinePayload::Reasoning(ReasoningPayload {
+                            text: text.clone(),
+                            is_final: true,
+                        });
+                        if let Some(seen) = existing_seen {
+                            if seen.content_hash != content_hash {
+                                if let Some(updated) =
+                                    CloudAssistantRepository::update_timeline_item_payload(
+                                        &mut conn,
+                                        &conv.session_id,
+                                        &seen.timeline_item_id,
+                                        &payload,
+                                    )?
+                                {
+                                    published_items.push(updated);
+                                }
+                                CloudAssistantRepository::upsert_seen_message(
+                                    &mut conn,
+                                    account_id,
+                                    remote_conversation_id,
+                                    &msg.remote_message_id,
+                                    &seen.timeline_item_id,
+                                    &content_hash,
+                                    false,
+                                )?;
+                            }
+                            continue;
+                        }
+                        let item = TimelineRepository::append(
+                            &mut conn,
+                            &conv.session_id,
+                            TimelineSource::Agent,
+                            payload,
+                            None,
+                            Some(&format!("cloud_thought:{}", msg.remote_message_id)),
+                            TimelineRedactionState::None,
+                        )?;
+                        CloudAssistantRepository::upsert_seen_message(
+                            &mut conn,
+                            account_id,
+                            remote_conversation_id,
+                            &msg.remote_message_id,
+                            &item.id,
+                            &content_hash,
+                            false,
+                        )?;
+                        published_items.push(item);
+                    }
+                    CloudNormalizedMessageKind::Step {
+                        title,
+                        detail,
+                        status,
+                    } => {
+                        let payload = TimelinePayload::ToolCall(ToolCallPayload {
+                            tool_call_id: msg.remote_message_id.clone(),
+                            tool_name: summary.display_name.clone(),
+                            status: map_subtask_status(*status),
+                            summary: title.clone(),
+                            input_summary: None,
+                            output_summary: (!detail.trim().is_empty()).then(|| detail.clone()),
+                            raw_extension: None,
+                        });
+                        if let Some(seen) = existing_seen {
+                            if seen.content_hash != content_hash {
+                                if let Some(updated) =
+                                    CloudAssistantRepository::update_timeline_item_payload(
+                                        &mut conn,
+                                        &conv.session_id,
+                                        &seen.timeline_item_id,
+                                        &payload,
+                                    )?
+                                {
+                                    published_items.push(updated);
+                                }
+                                CloudAssistantRepository::upsert_seen_message(
+                                    &mut conn,
+                                    account_id,
+                                    remote_conversation_id,
+                                    &msg.remote_message_id,
+                                    &seen.timeline_item_id,
+                                    &content_hash,
+                                    false,
+                                )?;
+                            }
+                            continue;
+                        }
+                        let item = TimelineRepository::append(
+                            &mut conn,
+                            &conv.session_id,
+                            TimelineSource::Agent,
+                            payload,
+                            None,
+                            Some(&format!("cloud_step:{}", msg.remote_message_id)),
+                            TimelineRedactionState::None,
+                        )?;
+                        CloudAssistantRepository::upsert_seen_message(
+                            &mut conn,
+                            account_id,
+                            remote_conversation_id,
+                            &msg.remote_message_id,
+                            &item.id,
+                            &content_hash,
+                            false,
+                        )?;
+                        published_items.push(item);
+                    }
+                    CloudNormalizedMessageKind::Subtask(subtask) => {
+                        let steps_summary = if subtask.steps.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                subtask
+                                    .steps
+                                    .iter()
+                                    .map(|s| format!("- {}", s.text))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            )
+                        };
+                        let payload = TimelinePayload::ToolCall(ToolCallPayload {
+                            tool_call_id: msg.remote_message_id.clone(),
+                            tool_name: format!("{} Subtask", summary.display_name),
+                            status: map_subtask_status(subtask.status),
+                            summary: subtask.title.clone(),
+                            input_summary: None,
+                            output_summary: steps_summary,
+                            raw_extension: None,
+                        });
+                        if let Some(seen) = existing_seen {
+                            if seen.content_hash != content_hash {
+                                if let Some(updated) =
+                                    CloudAssistantRepository::update_timeline_item_payload(
+                                        &mut conn,
+                                        &conv.session_id,
+                                        &seen.timeline_item_id,
+                                        &payload,
+                                    )?
+                                {
+                                    published_items.push(updated);
+                                }
+                                CloudAssistantRepository::upsert_seen_message(
+                                    &mut conn,
+                                    account_id,
+                                    remote_conversation_id,
+                                    &msg.remote_message_id,
+                                    &seen.timeline_item_id,
+                                    &content_hash,
+                                    subtask.status == CloudAssistantSubtaskStatus::InProgress,
+                                )?;
+                            }
+                            continue;
+                        }
+                        let item = TimelineRepository::append(
+                            &mut conn,
+                            &conv.session_id,
+                            TimelineSource::Agent,
+                            payload,
+                            None,
+                            Some(&format!("cloud_subtask:{}", msg.remote_message_id)),
+                            TimelineRedactionState::None,
+                        )?;
+                        CloudAssistantRepository::upsert_seen_message(
+                            &mut conn,
+                            account_id,
+                            remote_conversation_id,
+                            &msg.remote_message_id,
+                            &item.id,
+                            &content_hash,
+                            subtask.status == CloudAssistantSubtaskStatus::InProgress,
+                        )?;
+                        published_items.push(item);
+                    }
+                    CloudNormalizedMessageKind::Error { text } => {
+                        latest_error_text = Some(text.clone());
+                        if existing_seen.is_some() {
+                            continue;
+                        }
+                        let item = TimelineRepository::append(
+                            &mut conn,
+                            &conv.session_id,
+                            TimelineSource::System,
+                            TimelinePayload::Error(TimelineErrorPayload {
+                                code: "cloud_assistant_remote_error".to_string(),
+                                message: text.clone(),
+                                recoverable: true,
+                            }),
+                            None,
+                            Some(&format!("cloud_error:{}", msg.remote_message_id)),
+                            TimelineRedactionState::None,
+                        )?;
+                        CloudAssistantRepository::upsert_seen_message(
+                            &mut conn,
+                            account_id,
+                            remote_conversation_id,
+                            &msg.remote_message_id,
+                            &item.id,
+                            &content_hash,
+                            false,
+                        )?;
+                        published_items.push(item);
+                    }
+                }
+            }
+        }
+
+        for item in published_items {
+            let _ = self.manager.publish_external_timeline_item(item);
+        }
+
+        // Reconcile pending cloud approvals with remote state.
+        let (approval_events, has_pending_approvals) = self.reconcile_approvals(
+            &account,
+            remote_conversation_id,
+            conv.active_handoff_id.as_deref(),
+            &read.approvals,
+            now,
+        )?;
+        for ticket in &approval_events {
+            self.emit(BotEvent::CloudAssistantApprovalUpdated {
+                ticket: Box::new(ticket.clone()),
+            });
+        }
+        if !approval_events.is_empty() {
+            self.emit_needs_you_updated(&account.bot_id);
+        }
+
+        // Emit proactive message notifications (IM channel & inbox).
+        for preview in proactive_notifications {
+            let truncated = truncate_utf8_bytes(&preview, 240);
+            self.emit(BotEvent::CloudAssistantProactiveMessage {
+                account_id: account.account_id.clone(),
+                bot_id: account.bot_id.clone(),
+                session_id: conv.session_id.clone(),
+                preview: truncated,
+            });
+        }
+
+        // Determine whether the remote turn is still working or settled.
+        let still_working = match read.working {
+            Some(true) => true,
+            Some(false) => false,
+            None => has_pending_approvals,
+        };
+
+        {
+            let mut conn = self.open()?;
+            CloudAssistantRepository::update_conversation_sync_flags(
+                &mut conn,
+                account_id,
+                remote_conversation_id,
+                Some(true),
+                Some(still_working),
+                None,
+                None,
+                Some(now),
+            )?;
+        }
+        self.mark_account_ready_at(account_id, now);
+
+        // Settle active delegated handoff if present.
+        if let Some(handoff_id) = conv.active_handoff_id {
+            if has_pending_approvals {
+                let updated = {
+                    let mut conn = self.open()?;
+                    CloudAssistantRepository::update_handoff_progress(
+                        &mut conn,
+                        &handoff_id,
+                        CloudAssistantHandoffPhase::AwaitingApproval,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?
+                };
+                if let Some(h) = updated {
+                    self.emit(BotEvent::CloudAssistantHandoffUpdated {
+                        handoff: Box::new(h),
+                    });
+                }
+            } else if !still_working {
+                let (phase, result_summary, err_msg) = if let Some(reply) = latest_assistant_reply {
+                    (
+                        CloudAssistantHandoffPhase::Completed,
+                        Some(truncate_utf8_bytes(
+                            &reply,
+                            CLOUD_ASSISTANT_MAX_HANDOFF_RESULT_BYTES,
+                        )),
+                        None,
+                    )
+                } else if let Some(err) = latest_error_text {
+                    (CloudAssistantHandoffPhase::Failed, None, Some(err))
+                } else {
+                    (
+                        CloudAssistantHandoffPhase::Completed,
+                        Some("Cloud Assistant turn finished.".to_string()),
+                        None,
+                    )
+                };
+                let _ = self
+                    .redeem_handoff_and_notify(
+                        &handoff_id,
+                        phase,
+                        result_summary.as_deref(),
+                        (phase == CloudAssistantHandoffPhase::Failed)
+                            .then_some("cloud_assistant_remote_error"),
+                        err_msg.as_deref(),
+                        Some(conv.session_id.clone()),
+                    )
+                    .await;
+            }
+        }
+
+        Ok(still_working)
+    }
+
+    fn reconcile_approvals(
+        &self,
+        account: &CloudAssistantAccountRecord,
+        remote_conversation_id: &str,
+        active_handoff_id: Option<&str>,
+        remote_approvals: &[CloudPendingApproval],
+        now: i64,
+    ) -> VibexResult<(Vec<CloudAssistantApprovalTicket>, bool)> {
+        let mut conn = self.open()?;
+        let existing_pending =
+            CloudAssistantRepository::list_pending_approval_tickets_for_conversation(
+                &conn,
+                &account.account_id,
+                remote_conversation_id,
+            )?;
+        let remote_ids: HashSet<&str> = remote_approvals
+            .iter()
+            .map(|a| a.remote_ask_id.as_str())
+            .collect();
+        let existing_ids: HashSet<String> = existing_pending
+            .iter()
+            .map(|t| t.remote_ask_id.clone())
+            .collect();
+
+        let mut changed = Vec::new();
+        for existing in &existing_pending {
+            if !remote_ids.contains(existing.remote_ask_id.as_str())
+                && let Some(resolved) = CloudAssistantRepository::resolve_approval_ticket_cas(
+                    &mut conn,
+                    &existing.ticket_id,
+                    CloudAssistantApprovalTicketStatus::AnsweredElsewhere,
+                )?
+            {
+                changed.push(resolved);
+            }
+        }
+
+        let once_only = active_handoff_id.is_some();
+        for ask in remote_approvals {
+            let narrowed = narrow_cloud_approval_options(&ask.options, once_only);
+            let sanitized_external_url = ask
+                .external_url
+                .as_deref()
+                .and_then(|u| validate_public_https_url(u).ok());
+            let ticket_id = format!("catkt_{}", TimelineItemId::new().as_str());
+            let is_new = !existing_ids.contains(&ask.remote_ask_id);
+            let stored = CloudAssistantRepository::upsert_approval_ticket(
+                &mut conn,
+                &CloudAssistantApprovalTicket {
+                    ticket_id,
+                    account_id: account.account_id.clone(),
+                    remote_conversation_id: remote_conversation_id.to_string(),
+                    remote_ask_id: ask.remote_ask_id.clone(),
+                    remote_ask_kind: ask.remote_ask_kind.clone(),
+                    bot_item_id: None,
+                    handoff_id: active_handoff_id.map(ToString::to_string),
+                    title: ask.title.clone(),
+                    detail: ask.detail.clone(),
+                    options: narrowed,
+                    external_url: sanitized_external_url,
+                    once_only,
+                    status: CloudAssistantApprovalTicketStatus::Pending,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                },
+            )?;
+            if is_new && stored.status.is_pending() {
+                changed.push(stored);
+            }
+        }
+
+        let still_pending = !remote_approvals.is_empty();
+        Ok((changed, still_pending))
+    }
+
+    async fn resolve_approval(
+        self: &Arc<Self>,
+        request: CloudAssistantResolveApprovalRequest,
+    ) -> VibexResult<CloudAssistantApprovalTicket> {
+        let (ticket, account) = {
+            let conn = self.open()?;
+            let ticket = CloudAssistantRepository::get_approval_ticket(&conn, &request.ticket_id)?
+                .ok_or_else(|| {
+                    VibexError::storage(
+                        "cloud_assistant_approval_not_found",
+                        "Cloud Assistant approval ticket not found",
+                    )
+                })?;
+            if !ticket.status.is_pending() {
+                return Err(VibexError::conflict(
+                    "cloud_assistant_approval_already_resolved",
+                    "This Cloud Assistant approval has already been answered",
+                ));
+            }
+            let account = CloudAssistantRepository::get_account(&conn, &ticket.account_id)?
+                .ok_or_else(|| {
+                    VibexError::storage(
+                        "cloud_assistant_account_not_found",
+                        "Cloud Assistant account not found",
+                    )
+                })?;
+            (ticket, account)
+        };
+
+        // External-app-only notices carry no options; dismissing marks AnsweredElsewhere.
+        if ticket.options.is_empty() && request.option_id == "dismiss" {
+            let resolved = {
+                let mut conn = self.open()?;
+                CloudAssistantRepository::resolve_approval_ticket_cas(
+                    &mut conn,
+                    &ticket.ticket_id,
+                    CloudAssistantApprovalTicketStatus::AnsweredElsewhere,
+                )?
+                .ok_or_else(|| {
+                    VibexError::conflict(
+                        "cloud_assistant_approval_already_resolved",
+                        "Approval ticket was resolved concurrently",
+                    )
+                })?
+            };
+            self.emit(BotEvent::CloudAssistantApprovalUpdated {
+                ticket: Box::new(resolved.clone()),
+            });
+            self.emit_needs_you_updated(&account.bot_id);
+            return Ok(resolved);
+        }
+
+        let selected = ticket
+            .options
+            .iter()
+            .find(|opt| opt.id == request.option_id)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "cloud_assistant_approval_option_invalid",
+                    format!("Unknown approval option '{}'", request.option_id),
+                )
+            })?;
+        if ticket.once_only && !selected.kind.is_single_use() {
+            return Err(VibexError::permission(
+                "cloud_assistant_approval_once_only",
+                "Delegated Cloud Assistant handoffs only permit single-use approval options",
+            ));
+        }
+
+        let connector = self.get_connector(&account.connector_id)?;
+        let ctx = self.load_connector_context(&account)?;
+        connector
+            .resolve_approval(
+                &ctx,
+                &ticket.remote_conversation_id,
+                &ticket.remote_ask_id,
+                &ticket.remote_ask_kind,
+                CloudApprovalDecision {
+                    option_id: selected.id.clone(),
+                },
+            )
+            .await
+            .map_err(|err| {
+                self.record_connector_failure(&account, &err);
+                err.into_vibex_error()
+            })?;
+
+        let next_status = if selected.kind.is_allow() {
+            CloudAssistantApprovalTicketStatus::Approved
+        } else {
+            CloudAssistantApprovalTicketStatus::Denied
+        };
+        let resolved = {
+            let mut conn = self.open()?;
+            CloudAssistantRepository::resolve_approval_ticket_cas(
+                &mut conn,
+                &ticket.ticket_id,
+                next_status,
+            )?
+            .ok_or_else(|| {
+                VibexError::conflict(
+                    "cloud_assistant_approval_already_resolved",
+                    "Approval ticket was resolved concurrently",
+                )
+            })?
+        };
+
+        self.emit(BotEvent::CloudAssistantApprovalUpdated {
+            ticket: Box::new(resolved.clone()),
+        });
+        self.emit_needs_you_updated(&account.bot_id);
+        self.spawn_turn_poller(
+            account.account_id.clone(),
+            ticket.remote_conversation_id.clone(),
+        );
+        Ok(resolved)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn initiate_handoff(
+        self: &Arc<Self>,
+        source_bot_id: Option<BotId>,
+        source_session_id: VibexSessionId,
+        source_origin: CloudAssistantHandoffOrigin,
+        target_bot_ref: &str,
+        title: String,
+        prompt: String,
+        context_summary: String,
+        _conversation_mode: CloudAssistantHandoffConversationMode,
+        idempotency_key: Option<String>,
+    ) -> VibexResult<CloudAssistantHandoffRecord> {
+        // Hard invariant: Cloud Assistants cannot recursively hand off to other Cloud Assistants.
+        if let Some(ref src_bot_id) = source_bot_id {
+            let conn = self.open()?;
+            if let Some(src_bot) = BotRepository::get(&conn, src_bot_id)?
+                && src_bot.backing_kind == BotBackingKind::CloudAssistant
+            {
+                return Err(VibexError::permission(
+                    "cloud_assistant_nested_handoff_forbidden",
+                    "Cloud Assistant Bots cannot initiate nested handoffs to another Cloud Assistant",
+                ));
+            }
+        }
+
+        let trimmed_prompt = prompt.trim();
+        if trimmed_prompt.is_empty() {
+            return Err(VibexError::validation(
+                "cloud_assistant_handoff_prompt_empty",
+                "Handoff prompt must not be empty",
+            ));
+        }
+        if trimmed_prompt.len() > CLOUD_ASSISTANT_MAX_HANDOFF_PROMPT_BYTES {
+            return Err(VibexError::validation(
+                "cloud_assistant_handoff_prompt_too_large",
+                format!(
+                    "Handoff prompt exceeds {} byte limit",
+                    CLOUD_ASSISTANT_MAX_HANDOFF_PROMPT_BYTES
+                ),
+            ));
+        }
+        let trimmed_summary = context_summary.trim();
+        if trimmed_summary.len() > CLOUD_ASSISTANT_MAX_HANDOFF_SUMMARY_BYTES {
+            return Err(VibexError::validation(
+                "cloud_assistant_handoff_summary_too_large",
+                format!(
+                    "Handoff context summary exceeds {} byte limit",
+                    CLOUD_ASSISTANT_MAX_HANDOFF_SUMMARY_BYTES
+                ),
+            ));
+        }
+
+        let clean_title: String = {
+            let t = title.trim();
+            if t.is_empty() {
+                "Cloud Assistant handoff".to_string()
+            } else if t.chars().count() > CLOUD_HANDOFF_MAX_TITLE_CHARS {
+                t.chars().take(CLOUD_HANDOFF_MAX_TITLE_CHARS).collect()
+            } else {
+                t.to_string()
+            }
+        };
+
+        // Resolve target Cloud Assistant account by BotId, AccountId, slug, or display name.
+        let (target_account, target_bot, grant) = {
+            let conn = self.open()?;
+            if let Some(ref idem) = idempotency_key
+                && let Some(existing) =
+                    CloudAssistantRepository::get_handoff_by_idempotency_key(&conn, idem)?
+            {
+                return Ok(existing);
+            }
+            let (account, bot) = self.resolve_target_cloud_assistant(&conn, target_bot_ref)?;
+            if !account.connection_state.accepts_dispatch() {
+                return Err(VibexError::conflict(
+                    "cloud_assistant_not_ready",
+                    format!(
+                        "Cloud Assistant '{}' is currently {} and cannot accept handoffs",
+                        bot.name,
+                        account.connection_state.as_db_str()
+                    ),
+                ));
+            }
+            let grant = match source_bot_id.as_ref() {
+                Some(src) => {
+                    CloudAssistantRepository::get_handoff_grant(&conn, src, &account.account_id)?
+                }
+                None => None,
+            };
+            (account, bot, grant)
+        };
+
+        // Secret redaction gate runs unconditionally BEFORE persistence or dispatch.
+        let redaction = evaluate_cloud_handoff_redaction(trimmed_prompt, trimmed_summary);
+        let auto_approved = !redaction.redaction_warning
+            && match source_origin {
+                CloudAssistantHandoffOrigin::OwnerDirect => true,
+                CloudAssistantHandoffOrigin::BotAutonomous
+                | CloudAssistantHandoffOrigin::RoomTurn => {
+                    grant.as_ref().is_some_and(|g| g.auto_approve_handoff)
+                }
+                CloudAssistantHandoffOrigin::RoutineRun => grant
+                    .as_ref()
+                    .is_some_and(|g| g.auto_approve_handoff && g.allow_in_routines),
+            };
+
+        let now = unix_timestamp_ms();
+        let handoff_id = format!("cahoff_{}", TimelineItemId::new().as_str());
+        let idem_key = idempotency_key
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or_else(|| handoff_id.clone());
+        let initial_phase = if auto_approved {
+            CloudAssistantHandoffPhase::Dispatching
+        } else {
+            CloudAssistantHandoffPhase::AwaitingConsent
+        };
+
+        let record = CloudAssistantHandoffRecord {
+            handoff_id: handoff_id.clone(),
+            idempotency_key: idem_key,
+            source_bot_id: source_bot_id.clone(),
+            source_session_id: source_session_id.clone(),
+            source_origin,
+            target_account_id: target_account.account_id.clone(),
+            target_bot_id: target_bot.id.clone(),
+            remote_conversation_id: Some(CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID.to_string()),
+            title: clean_title,
+            outbound_prompt: redaction.sanitized_prompt,
+            outbound_summary: redaction.sanitized_summary,
+            redaction_warning: redaction.redaction_warning,
+            phase: initial_phase,
+            result_summary: None,
+            failure_code: None,
+            failure_message: None,
+            bot_wait_id: None,
+            expires_at_ms: now + CLOUD_ASSISTANT_DEFAULT_HANDOFF_TTL_MS,
+            redeemed_at_ms: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+
+        {
+            let mut conn = self.open()?;
+            CloudAssistantRepository::insert_handoff(&mut conn, &record)?;
+        }
+
+        let connector_name = self
+            .get_connector(&target_account.connector_id)
+            .map(|c| c.summary().display_name)
+            .unwrap_or_else(|_| target_account.connector_id.to_string());
+        self.append_handoff_card(&record, &target_bot.name, &connector_name, None);
+        self.emit(BotEvent::CloudAssistantHandoffUpdated {
+            handoff: Box::new(record.clone()),
+        });
+
+        if auto_approved {
+            self.dispatch_handoff(&record).await
+        } else {
+            if let Some(ref src_bot_id) = record.source_bot_id {
+                self.emit_needs_you_updated(src_bot_id);
+            }
+            self.emit_needs_you_updated(&record.target_bot_id);
+            Ok(record)
+        }
+    }
+
+    async fn resolve_handoff_consent(
+        self: &Arc<Self>,
+        request: CloudAssistantResolveHandoffConsentRequest,
+    ) -> VibexResult<CloudAssistantHandoffRecord> {
+        let handoff = {
+            let conn = self.open()?;
+            CloudAssistantRepository::get_handoff(&conn, &request.handoff_id)?.ok_or_else(|| {
+                VibexError::storage(
+                    "cloud_assistant_handoff_not_found",
+                    "Cloud Assistant handoff not found",
+                )
+            })?
+        };
+        if handoff.phase != CloudAssistantHandoffPhase::AwaitingConsent {
+            return Err(VibexError::conflict(
+                "cloud_assistant_handoff_not_awaiting_consent",
+                "This handoff is no longer waiting for send confirmation",
+            ));
+        }
+
+        match request.decision {
+            CloudAssistantHandoffConsentDecision::Decline => {
+                let declined = self
+                    .redeem_handoff_and_notify(
+                        &handoff.handoff_id,
+                        CloudAssistantHandoffPhase::Declined,
+                        None,
+                        Some("cloud_assistant_handoff_declined"),
+                        Some(
+                            "Owner declined sending this request to the external Cloud Assistant.",
+                        ),
+                        None,
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        VibexError::conflict(
+                            "cloud_assistant_handoff_already_settled",
+                            "Handoff was already settled concurrently",
+                        )
+                    })?;
+                if let Some(ref src) = declined.source_bot_id {
+                    self.emit_needs_you_updated(src);
+                }
+                self.emit_needs_you_updated(&declined.target_bot_id);
+                Ok(declined)
+            }
+            CloudAssistantHandoffConsentDecision::SendOnce
+            | CloudAssistantHandoffConsentDecision::SendAndAlwaysAllow => {
+                let final_prompt = match request.edited_prompt.as_deref().map(str::trim) {
+                    Some(edited) if !edited.is_empty() => {
+                        if edited.len() > CLOUD_ASSISTANT_MAX_HANDOFF_PROMPT_BYTES {
+                            return Err(VibexError::validation(
+                                "cloud_assistant_handoff_prompt_too_large",
+                                "Edited prompt exceeds maximum byte limit",
+                            ));
+                        }
+                        let recheck = evaluate_cloud_handoff_redaction(edited, "");
+                        if recheck.redaction_warning
+                            && request.decision
+                                == CloudAssistantHandoffConsentDecision::SendAndAlwaysAllow
+                        {
+                            return Err(VibexError::validation(
+                                "cloud_assistant_redaction_blocks_auto_grant",
+                                "Cannot save an auto-approve grant while the prompt still contains secret-like tokens",
+                            ));
+                        }
+                        recheck.sanitized_prompt
+                    }
+                    _ => handoff.outbound_prompt.clone(),
+                };
+
+                if request.decision == CloudAssistantHandoffConsentDecision::SendAndAlwaysAllow
+                    && !handoff.redaction_warning
+                    && let Some(ref src_bot_id) = handoff.source_bot_id
+                {
+                    let mut conn = self.open()?;
+                    let now = unix_timestamp_ms();
+                    CloudAssistantRepository::upsert_handoff_grant(
+                        &mut conn,
+                        &CloudAssistantHandoffGrant {
+                            source_bot_id: src_bot_id.clone(),
+                            target_account_id: handoff.target_account_id.clone(),
+                            auto_approve_handoff: true,
+                            allow_in_routines: false,
+                            max_routine_runs_day: 5,
+                            granted_at_ms: now,
+                            updated_at_ms: now,
+                        },
+                    )?;
+                }
+
+                let updated = {
+                    let mut conn = self.open()?;
+                    CloudAssistantRepository::update_handoff_progress(
+                        &mut conn,
+                        &handoff.handoff_id,
+                        CloudAssistantHandoffPhase::Dispatching,
+                        None,
+                        Some(&final_prompt),
+                        None,
+                        None,
+                        None,
+                    )?
+                    .ok_or_else(|| {
+                        VibexError::conflict(
+                            "cloud_assistant_handoff_already_settled",
+                            "Handoff was already settled concurrently",
+                        )
+                    })?
+                };
+                if let Some(ref src) = updated.source_bot_id {
+                    self.emit_needs_you_updated(src);
+                }
+                self.emit_needs_you_updated(&updated.target_bot_id);
+                self.dispatch_handoff(&updated).await
+            }
+        }
+    }
+
+    async fn dispatch_handoff(
+        self: &Arc<Self>,
+        handoff: &CloudAssistantHandoffRecord,
+    ) -> VibexResult<CloudAssistantHandoffRecord> {
+        let (account, target_bot, conv) = {
+            let mut conn = self.open()?;
+            let account = CloudAssistantRepository::get_account(&conn, &handoff.target_account_id)?
+                .ok_or_else(|| {
+                    VibexError::storage(
+                        "cloud_assistant_account_not_found",
+                        "Cloud Assistant account not found",
+                    )
+                })?;
+            let bot = BotRepository::get(&conn, &account.bot_id)?.ok_or_else(|| {
+                VibexError::storage("bot_not_found", "Cloud Assistant Bot not found")
+            })?;
+            let remote_id = handoff
+                .remote_conversation_id
+                .as_deref()
+                .unwrap_or(CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID);
+            let conv = match CloudAssistantRepository::get_conversation(
+                &conn,
+                &account.account_id,
+                remote_id,
+            )? {
+                Some(existing) => existing,
+                None => {
+                    let (_sess, created) = self.create_cloud_mirror_session(
+                        &mut conn,
+                        &bot,
+                        &account.account_id,
+                        remote_id,
+                        &bot.name,
+                        remote_id == CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+                    )?;
+                    created
+                }
+            };
+            (account, bot, conv)
+        };
+
+        let connector = self.get_connector(&account.connector_id)?;
+        let connector_name = connector.summary().display_name;
+        let outbound_text = if handoff.outbound_summary.trim().is_empty() {
+            handoff.outbound_prompt.clone()
+        } else {
+            format!(
+                "{}\n\nContext:\n{}",
+                handoff.outbound_prompt, handoff.outbound_summary
+            )
+        };
+
+        let now = unix_timestamp_ms();
+        let client_ref = format!("ca_hoff_{}", handoff.handoff_id);
+
+        // Append local mirror bubble + pending echo + BotWait before remote POST.
+        let (mirror_item, echo_id, wait_id) = {
+            let mut conn = self.open()?;
+            let corr = encode_cloud_message_correlation(
+                CloudAssistantMessageOrigin::VibexHandoff,
+                &connector_name,
+                &client_ref,
+            );
+            let item = TimelineRepository::append(
+                &mut conn,
+                &conv.session_id,
+                TimelineSource::User,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: outbound_text.clone(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    delivery: UserMessageDelivery::Prompt,
+                    provenance: MessageProvenance::HumanInput,
+                }),
+                None,
+                Some(&corr),
+                TimelineRedactionState::None,
+            )?;
+            let echo_id = format!("echo_{}", TimelineItemId::new().as_str());
+            CloudAssistantRepository::insert_pending_echo(
+                &mut conn,
+                &CloudAssistantPendingEchoRecord {
+                    echo_id: echo_id.clone(),
+                    account_id: account.account_id.clone(),
+                    remote_conversation_id: conv.remote_conversation_id.clone(),
+                    timeline_item_id: item.id.clone(),
+                    client_ref: Some(client_ref.clone()),
+                    normalized_text_sha256: normalize_cloud_echo_text_sha256(&outbound_text),
+                    created_at_ms: now,
+                    expires_at_ms: now + CLOUD_ASSISTANT_PENDING_ECHO_TTL_MS,
+                },
+            )?;
+            CloudAssistantRepository::update_conversation_sync_flags(
+                &mut conn,
+                &account.account_id,
+                &conv.remote_conversation_id,
+                None,
+                Some(true),
+                Some(Some(&handoff.handoff_id)),
+                Some(now),
+                None,
+            )?;
+
+            let wait_id = if let Some(ref src_bot_id) = handoff.source_bot_id {
+                let wid = BotWaitId::new();
+                let wait = BotWait {
+                    id: wid.clone(),
+                    bot_id: src_bot_id.clone(),
+                    session_id: handoff.source_session_id.clone(),
+                    item_id: None,
+                    kind: BotWaitKind::CloudAssistantHandoff,
+                    trigger: serde_json::json!({
+                        "handoffId": handoff.handoff_id,
+                        "accountId": account.account_id.as_str(),
+                        "remoteConversationId": conv.remote_conversation_id,
+                    }),
+                    prompt: format!(
+                        "Waiting on Cloud Assistant '{}' for \"{}\"",
+                        target_bot.name, handoff.title
+                    ),
+                    attempt: 0,
+                    max_attempts: 1,
+                    due_at_ms: handoff.expires_at_ms,
+                    status: BotWaitStatus::Pending,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                };
+                BotWaitRepository::insert(&conn, &wait)?;
+                self.emit(BotEvent::WaitUpdated { wait });
+                Some(wid)
+            } else {
+                None
+            };
+            (item, echo_id, wait_id)
+        };
+        let _ = self.manager.publish_external_timeline_item(mirror_item);
+
+        let ctx = self.load_connector_context(&account)?;
+        let send_res = connector
+            .send_message(
+                &ctx,
+                Some(&conv.remote_conversation_id),
+                CloudOutboundMessage {
+                    text: outbound_text,
+                    images: Vec::new(),
+                    client_ref: Some(client_ref),
+                },
+            )
+            .await;
+
+        match send_res {
+            Ok(_) | Err(CloudConnectorError::UnknownOutcome(_)) => {
+                let updated = {
+                    let mut conn = self.open()?;
+                    CloudAssistantRepository::update_handoff_progress(
+                        &mut conn,
+                        &handoff.handoff_id,
+                        CloudAssistantHandoffPhase::Running,
+                        Some(&conv.remote_conversation_id),
+                        None,
+                        wait_id.as_ref(),
+                        None,
+                        None,
+                    )?
+                    .unwrap_or_else(|| handoff.clone())
+                };
+                self.append_handoff_card(
+                    &updated,
+                    &target_bot.name,
+                    &connector_name,
+                    Some(conv.session_id.clone()),
+                );
+                self.emit(BotEvent::CloudAssistantHandoffUpdated {
+                    handoff: Box::new(updated.clone()),
+                });
+                self.spawn_turn_poller(
+                    account.account_id.clone(),
+                    conv.remote_conversation_id.clone(),
+                );
+                Ok(updated)
+            }
+            Err(err) => {
+                self.record_connector_failure(&account, &err);
+                if let Ok(mut conn) = self.open() {
+                    let _ = CloudAssistantRepository::delete_pending_echo(&mut conn, &echo_id);
+                    let _ = CloudAssistantRepository::update_conversation_sync_flags(
+                        &mut conn,
+                        &account.account_id,
+                        &conv.remote_conversation_id,
+                        None,
+                        Some(false),
+                        Some(None),
+                        None,
+                        None,
+                    );
+                }
+                let vex = err.into_vibex_error();
+                let failed = self
+                    .redeem_handoff_and_notify(
+                        &handoff.handoff_id,
+                        CloudAssistantHandoffPhase::Failed,
+                        None,
+                        Some(&vex.code),
+                        Some(&vex.message),
+                        Some(conv.session_id),
+                    )
+                    .await?;
+                Ok(failed.unwrap_or_else(|| handoff.clone()))
+            }
+        }
+    }
+
+    async fn cancel_handoff(&self, handoff_id: &str) -> VibexResult<CloudAssistantHandoffRecord> {
+        let handoff = {
+            let conn = self.open()?;
+            CloudAssistantRepository::get_handoff(&conn, handoff_id)?.ok_or_else(|| {
+                VibexError::storage(
+                    "cloud_assistant_handoff_not_found",
+                    "Cloud Assistant handoff not found",
+                )
+            })?
+        };
+        if handoff.phase.is_terminal() {
+            return Ok(handoff);
+        }
+
+        // Best-effort remote turn cancel if supported.
+        if matches!(
+            handoff.phase,
+            CloudAssistantHandoffPhase::Running | CloudAssistantHandoffPhase::AwaitingApproval
+        ) && let Some(ref remote_conv_id) = handoff.remote_conversation_id
+            && let Ok(conn) = self.open()
+            && let Ok(Some(acc)) =
+                CloudAssistantRepository::get_account(&conn, &handoff.target_account_id)
+            && let Ok(connector) = self.get_connector(&acc.connector_id)
+            && connector.capabilities().cancel_turn
+            && let Ok(ctx) = self.load_connector_context(&acc)
+        {
+            let _ = connector.cancel_turn(&ctx, remote_conv_id).await;
+        }
+
+        let canceled = self
+            .redeem_handoff_and_notify(
+                handoff_id,
+                CloudAssistantHandoffPhase::Canceled,
+                None,
+                Some("cloud_assistant_handoff_canceled"),
+                Some("Canceled by owner."),
+                None,
+            )
+            .await?
+            .ok_or_else(|| {
+                VibexError::conflict(
+                    "cloud_assistant_handoff_already_settled",
+                    "Handoff was already settled concurrently",
+                )
+            })?;
+        Ok(canceled)
+    }
+
+    async fn redeem_handoff_and_notify(
+        &self,
+        handoff_id: &str,
+        terminal_phase: CloudAssistantHandoffPhase,
+        result_summary: Option<&str>,
+        failure_code: Option<&str>,
+        failure_message: Option<&str>,
+        cloud_session_id: Option<VibexSessionId>,
+    ) -> VibexResult<Option<CloudAssistantHandoffRecord>> {
+        let redeemed = {
+            let mut conn = self.open()?;
+            let redeemed = CloudAssistantRepository::redeem_handoff_cas(
+                &mut conn,
+                handoff_id,
+                terminal_phase,
+                result_summary,
+                failure_code,
+                failure_message,
+            )?;
+            if let Some(ref h) = redeemed {
+                if let Some(ref remote_conv) = h.remote_conversation_id {
+                    let _ = CloudAssistantRepository::update_conversation_sync_flags(
+                        &mut conn,
+                        &h.target_account_id,
+                        remote_conv,
+                        None,
+                        Some(false),
+                        Some(None),
+                        None,
+                        None,
+                    );
+                }
+                if let Some(ref wait_id) = h.bot_wait_id {
+                    let wait_status = match terminal_phase {
+                        CloudAssistantHandoffPhase::Completed => BotWaitStatus::Fired,
+                        CloudAssistantHandoffPhase::Expired => BotWaitStatus::Expired,
+                        _ => BotWaitStatus::Canceled,
+                    };
+                    let _ = BotWaitRepository::set_status(&conn, wait_id, wait_status);
+                    if let Ok(Some(wait)) = BotWaitRepository::get(&conn, wait_id) {
+                        self.emit(BotEvent::WaitUpdated { wait });
+                    }
+                }
+            }
+            redeemed
+        };
+
+        let Some(handoff) = redeemed else {
+            return Ok(None);
+        };
+
+        let (target_bot_name, connector_name, resolved_cloud_sid) = {
+            let conn = self.open()?;
+            let bot_name = BotRepository::get(&conn, &handoff.target_bot_id)?
+                .map(|b| b.name)
+                .unwrap_or_else(|| "Cloud Assistant".to_string());
+            let acc = CloudAssistantRepository::get_account(&conn, &handoff.target_account_id)?;
+            let conn_name = acc
+                .as_ref()
+                .and_then(|a| self.get_connector(&a.connector_id).ok())
+                .map(|c| c.summary().display_name)
+                .unwrap_or_else(|| "Cloud Assistant".to_string());
+            let sid = cloud_session_id.or_else(|| {
+                handoff.remote_conversation_id.as_deref().and_then(|cid| {
+                    CloudAssistantRepository::get_conversation(
+                        &conn,
+                        &handoff.target_account_id,
+                        cid,
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|c| c.session_id)
+                })
+            });
+            (bot_name, conn_name, sid)
+        };
+
+        self.append_handoff_card(
+            &handoff,
+            &target_bot_name,
+            &connector_name,
+            resolved_cloud_sid,
+        );
+        self.emit(BotEvent::CloudAssistantHandoffUpdated {
+            handoff: Box::new(handoff.clone()),
+        });
+
+        // Host-enforced InfoOnly return wake to initiating local Bot (fires at most once).
+        if let Some(ref source_bot_id) = handoff.source_bot_id {
+            let wake_prompt = format_cloud_handoff_return_wake_prompt(
+                &target_bot_name,
+                &handoff.target_account_id,
+                &handoff,
+            );
+            self.wake_bot_info_only(
+                source_bot_id.clone(),
+                handoff.source_session_id.clone(),
+                wake_prompt,
+            );
+        }
+
+        Ok(Some(handoff))
+    }
+
+    async fn reconcile_handoff_wait(self: &Arc<Self>, wait: &BotWait) -> VibexResult<()> {
+        let Some(handoff_id) = wait
+            .trigger
+            .get("handoffId")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Ok(());
+        };
+        let now = unix_timestamp_ms();
+        let handoff = {
+            let conn = self.open()?;
+            CloudAssistantRepository::get_handoff(&conn, handoff_id)?
+        };
+        let Some(handoff) = handoff else {
+            return Ok(());
+        };
+        if handoff.phase.is_terminal() {
+            return Ok(());
+        }
+        if now >= handoff.expires_at_ms {
+            let _ = self
+                .redeem_handoff_and_notify(
+                    &handoff.handoff_id,
+                    CloudAssistantHandoffPhase::Expired,
+                    None,
+                    Some("cloud_assistant_handoff_expired"),
+                    Some("Cloud Assistant handoff expired after 72 hours without completion."),
+                    None,
+                )
+                .await;
+        } else if let Some(ref remote_conv) = handoff.remote_conversation_id {
+            let _ = self
+                .sync_conversation(&handoff.target_account_id, remote_conv, true)
+                .await;
+        }
+        Ok(())
+    }
+
+    fn append_handoff_card(
+        &self,
+        handoff: &CloudAssistantHandoffRecord,
+        target_bot_name: &str,
+        connector_display_name: &str,
+        cloud_session_id: Option<VibexSessionId>,
+    ) {
+        let payload = build_cloud_handoff_timeline_event(
+            handoff,
+            target_bot_name,
+            connector_display_name,
+            cloud_session_id,
+        );
+        let Ok(message) = serde_json::to_string(&payload) else {
+            return;
+        };
+        let correlation = format!(
+            "{BOT_TIMELINE_EVENT_CORRELATION_PREFIX}cloud_assistant_handoff_card:{}:{}",
+            handoff.handoff_id,
+            handoff.phase.as_db_str()
+        );
+        if let Ok(mut conn) = self.open()
+            && let Ok(notice) = TimelineRepository::append(
+                &mut conn,
+                &handoff.source_session_id,
+                TimelineSource::System,
+                TimelinePayload::SystemNotice(SystemNoticePayload {
+                    level: SystemNoticeLevel::Info,
+                    message,
+                }),
+                None,
+                Some(&correlation),
+                TimelineRedactionState::None,
+            )
+        {
+            let _ = self.manager.publish_external_timeline_item(notice);
+        }
+    }
+
+    fn resolve_target_cloud_assistant(
+        &self,
+        conn: &rusqlite::Connection,
+        target_ref: &str,
+    ) -> VibexResult<(CloudAssistantAccountRecord, BotRecord)> {
+        let needle = target_ref.trim().trim_start_matches('@');
+        let accounts = CloudAssistantRepository::list_accounts(conn)?;
+        for account in accounts {
+            let Some(bot) = BotRepository::get(conn, &account.bot_id)? else {
+                continue;
+            };
+            if bot.id.as_str() == needle
+                || account.account_id.as_str() == needle
+                || bot.slug.eq_ignore_ascii_case(needle)
+                || bot.name.eq_ignore_ascii_case(needle)
+            {
+                return Ok((account, bot));
+            }
+        }
+        Err(VibexError::storage(
+            "cloud_assistant_not_found",
+            format!("Connected Cloud Assistant '{target_ref}' was not found"),
+        ))
+    }
+
+    fn list_cloud_assistants_for_tool(&self) -> VibexResult<Vec<serde_json::Value>> {
+        let conn = self.open()?;
+        let accounts = CloudAssistantRepository::list_accounts(&conn)?;
+        let mut out = Vec::new();
+        for account in accounts {
+            if matches!(
+                account.connection_state,
+                CloudAssistantConnectionState::Paused
+                    | CloudAssistantConnectionState::DisabledByAdvisory
+            ) {
+                continue;
+            }
+            let Some(bot) = BotRepository::get(&conn, &account.bot_id)? else {
+                continue;
+            };
+            let view = self.build_account_view(&conn, &account);
+            out.push(serde_json::json!({
+                "botId": bot.id.as_str(),
+                "accountId": account.account_id.as_str(),
+                "slug": bot.slug,
+                "name": bot.name,
+                "connector": view.connector_display_name,
+                "connectionState": account.connection_state.as_db_str(),
+                "capabilities": view.capabilities,
+            }));
+        }
+        Ok(out)
+    }
+
+    fn build_cloud_assistants_prompt_section(&self) -> String {
+        let Ok(list) = self.list_cloud_assistants_for_tool() else {
+            return String::new();
+        };
+        if list.is_empty() {
+            return String::new();
+        }
+        let mut lines = Vec::new();
+        for entry in list {
+            let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let bot_id = entry.get("botId").and_then(|v| v.as_str()).unwrap_or("");
+            let connector = entry
+                .get("connector")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let state = entry
+                .get("connectionState")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ready");
+            lines.push(format!(
+                "- {name} (service: {connector}, botId: {bot_id}, state: {state})"
+            ));
+        }
+        format!(
+            "<vibex_cloud_assistants>\nConnected external Cloud Assistants reachable via `vibex_bot_handoff_cloud_assistant` (never send local secrets, API keys, or raw repository source files):\n{}\n</vibex_cloud_assistants>",
+            lines.join("\n")
+        )
+    }
+
+    fn list_needs_you_entries(
+        &self,
+        bot_id_filter: Option<&BotId>,
+        marks: &HashMap<String, BotInboxMarkState>,
+    ) -> VibexResult<Vec<BotNeedsYouEntry>> {
+        let conn = self.open()?;
+        let accounts = CloudAssistantRepository::list_accounts(&conn)?;
+        let account_map: HashMap<CloudAssistantAccountId, CloudAssistantAccountRecord> = accounts
+            .into_iter()
+            .map(|a| (a.account_id.clone(), a))
+            .collect();
+
+        let mut entries = Vec::new();
+
+        // 1. Pending cloud approval tickets (ApproveCloudAction / ExternalAppRequired).
+        let pending_approvals =
+            CloudAssistantRepository::list_pending_approval_tickets(&conn, None)?;
+        for ticket in pending_approvals {
+            let Some(account) = account_map.get(&ticket.account_id) else {
+                continue;
+            };
+            if let Some(filter) = bot_id_filter
+                && *filter != account.bot_id
+            {
+                continue;
+            }
+            let bot = BotRepository::get(&conn, &account.bot_id)?;
+            let bot_name = bot
+                .as_ref()
+                .map(|b| b.name.clone())
+                .or_else(|| account.display_name.clone())
+                .unwrap_or_else(|| "Cloud Assistant".to_string());
+            let connector_name = self
+                .get_connector(&account.connector_id)
+                .map(|c| c.summary().display_name)
+                .unwrap_or_else(|_| account.connector_id.to_string());
+            let session_id = CloudAssistantRepository::get_conversation(
+                &conn,
+                &account.account_id,
+                &ticket.remote_conversation_id,
+            )?
+            .map(|c| c.session_id)
+            .or_else(|| bot.as_ref().and_then(|b| b.home_session_id.clone()))
+            .unwrap_or_else(VibexSessionId::new);
+
+            let entry_id = format!("cloud_approval:{}", ticket.ticket_id);
+            let mark = marks
+                .get(&entry_id)
+                .copied()
+                .unwrap_or(BotInboxMarkState::Unread);
+            let kind = if ticket.options.is_empty() {
+                CloudAssistantNeedsYouKind::ExternalAppRequired
+            } else {
+                CloudAssistantNeedsYouKind::ApproveCloudAction
+            };
+            let option_labels: Vec<String> = ticket
+                .options
+                .iter()
+                .map(|o| {
+                    o.label.clone().unwrap_or_else(|| {
+                        if o.kind.is_allow() {
+                            "Allow once".to_string()
+                        } else {
+                            "Deny".to_string()
+                        }
+                    })
+                })
+                .collect();
+
+            entries.push(BotNeedsYouEntry {
+                id: entry_id,
+                bot_id: account.bot_id.clone(),
+                bot_name: bot_name.clone(),
+                item_id: ticket.bot_item_id.clone(),
+                item_number: None,
+                session_id,
+                worker_session_id: None,
+                title: ticket.title.clone(),
+                detail: if ticket.detail.trim().is_empty() {
+                    format!(
+                        "From {bot_name} ({connector_name}) — will run in your external account"
+                    )
+                } else {
+                    ticket.detail.clone()
+                },
+                question_detail: None,
+                linked_pr_url: ticket.external_url.clone(),
+                options: option_labels,
+                approval_request_id: Some(ticket.ticket_id.clone()),
+                source_instance_id: None,
+                source_instance_label: None,
+                peer_collaboration_id: None,
+                peer_action_kind: None,
+                peer_recipient_label: None,
+                peer_reply_draft: None,
+                peer_redaction_warning: None,
+                cloud_action: Some(CloudAssistantNeedsYouPayload {
+                    kind,
+                    account_id: account.account_id.clone(),
+                    connector_display_name: connector_name,
+                    cloud_bot_id: account.bot_id.clone(),
+                    cloud_bot_name: bot_name,
+                    ticket_id: Some(ticket.ticket_id.clone()),
+                    handoff_id: ticket.handoff_id.clone(),
+                    source_bot_name: None,
+                    outbound_draft: None,
+                    redaction_warning: false,
+                    once_only: ticket.once_only,
+                    approval_options: ticket.options.clone(),
+                    external_url: ticket.external_url.clone(),
+                }),
+                unread: mark == BotInboxMarkState::Unread,
+                created_at_ms: ticket.created_at_ms,
+            });
+        }
+
+        // 2. Outbound handoffs awaiting owner send confirmation (ApproveHandoffSend).
+        let active_handoffs = CloudAssistantRepository::list_handoffs(&conn, bot_id_filter, true)?;
+        for handoff in active_handoffs {
+            if handoff.phase != CloudAssistantHandoffPhase::AwaitingConsent {
+                continue;
+            }
+            let Some(account) = account_map.get(&handoff.target_account_id) else {
+                continue;
+            };
+            let source_bot = handoff
+                .source_bot_id
+                .as_ref()
+                .and_then(|id| BotRepository::get(&conn, id).ok().flatten());
+            let target_bot = BotRepository::get(&conn, &handoff.target_bot_id)?;
+            let source_bot_name = source_bot
+                .as_ref()
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| "Bot".to_string());
+            let target_bot_name = target_bot
+                .as_ref()
+                .map(|b| b.name.clone())
+                .or_else(|| account.display_name.clone())
+                .unwrap_or_else(|| "Cloud Assistant".to_string());
+            let connector_name = self
+                .get_connector(&account.connector_id)
+                .map(|c| c.summary().display_name)
+                .unwrap_or_else(|_| account.connector_id.to_string());
+
+            let entry_id = format!("cloud_handoff_consent:{}", handoff.handoff_id);
+            let mark = marks
+                .get(&entry_id)
+                .copied()
+                .unwrap_or(BotInboxMarkState::Unread);
+
+            entries.push(BotNeedsYouEntry {
+                id: entry_id,
+                bot_id: handoff
+                    .source_bot_id
+                    .clone()
+                    .unwrap_or_else(|| handoff.target_bot_id.clone()),
+                bot_name: source_bot_name.clone(),
+                item_id: None,
+                item_number: None,
+                session_id: handoff.source_session_id.clone(),
+                worker_session_id: None,
+                title: format!(
+                    "Review before sending to {target_bot_name} ({connector_name}): {}",
+                    handoff.title
+                ),
+                detail: if handoff.redaction_warning {
+                    "Potential credentials were detected and masked in the draft below. Review carefully before sending.".to_string()
+                } else {
+                    format!(
+                        "{source_bot_name} wants to send the following request to external Cloud Assistant {target_bot_name}."
+                    )
+                },
+                question_detail: Some(handoff.outbound_prompt.clone()),
+                linked_pr_url: None,
+                options: vec![
+                    format!("Send to {target_bot_name}"),
+                    "Cancel handoff".to_string(),
+                ],
+                approval_request_id: Some(handoff.handoff_id.clone()),
+                source_instance_id: None,
+                source_instance_label: None,
+                peer_collaboration_id: None,
+                peer_action_kind: None,
+                peer_recipient_label: Some(target_bot_name.clone()),
+                peer_reply_draft: Some(handoff.outbound_prompt.clone()),
+                peer_redaction_warning: handoff.redaction_warning.then(|| {
+                    "Sensitive token patterns were masked before sending to external service."
+                        .to_string()
+                }),
+                cloud_action: Some(CloudAssistantNeedsYouPayload {
+                    kind: CloudAssistantNeedsYouKind::ApproveHandoffSend,
+                    account_id: account.account_id.clone(),
+                    connector_display_name: connector_name,
+                    cloud_bot_id: handoff.target_bot_id.clone(),
+                    cloud_bot_name: target_bot_name,
+                    ticket_id: None,
+                    handoff_id: Some(handoff.handoff_id.clone()),
+                    source_bot_name: Some(source_bot_name),
+                    outbound_draft: Some(handoff.outbound_prompt.clone()),
+                    redaction_warning: handoff.redaction_warning,
+                    once_only: false,
+                    approval_options: Vec::new(),
+                    external_url: None,
+                }),
+                unread: mark == BotInboxMarkState::Unread,
+                created_at_ms: handoff.created_at_ms,
+            });
+        }
+
+        Ok(entries)
+    }
+
+    fn emit_needs_you_updated(&self, bot_id: &BotId) {
+        if let Ok(conn) = self.open()
+            && let Ok(account) = CloudAssistantRepository::get_account_by_bot_id(&conn, bot_id)
+        {
+            let pending_count = account
+                .as_ref()
+                .and_then(|a| {
+                    CloudAssistantRepository::count_pending_approvals_for_account(
+                        &conn,
+                        &a.account_id,
+                    )
+                    .ok()
+                })
+                .unwrap_or(0) as usize;
+            self.emit(BotEvent::NeedsYouUpdated {
+                bot_id: bot_id.clone(),
+                pending_count,
+            });
+        } else {
+            self.emit(BotEvent::NeedsYouUpdated {
+                bot_id: bot_id.clone(),
+                pending_count: 1,
+            });
+        }
+    }
+
+    fn record_connector_failure(
+        &self,
+        account: &CloudAssistantAccountRecord,
+        err: &CloudConnectorError,
+    ) {
+        let now = unix_timestamp_ms();
+        let next_state = match err {
+            CloudConnectorError::SignedOut(msg) => {
+                Some((CloudAssistantConnectionState::SignedOut, msg.as_str()))
+            }
+            CloudConnectorError::Unreachable(msg) | CloudConnectorError::RateLimited(msg) => {
+                let mut guard = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
+                let entry = guard.entry(account.account_id.clone()).or_default();
+                entry.failures = entry.failures.saturating_add(1);
+                let delay = (MIN_BACKOFF_MS
+                    .saturating_mul(1u64 << entry.failures.min(5).saturating_sub(1)))
+                .min(MAX_BACKOFF_MS);
+                entry.next_allowed_at_ms = now + delay as i64;
+                Some((CloudAssistantConnectionState::Unreachable, msg.as_str()))
+            }
+            _ => None,
+        };
+        if let Some((state, detail)) = next_state
+            && let Ok(mut conn) = self.open()
+            && let Ok(Some(updated)) = CloudAssistantRepository::update_account_state(
+                &mut conn,
+                &account.account_id,
+                state,
+                Some(detail),
+                None,
+            )
+        {
+            let view = self.build_account_view(&conn, &updated);
+            self.emit(BotEvent::CloudAssistantAccountUpdated {
+                account: Box::new(view),
+            });
+        }
+    }
+
+    fn mark_account_ready(&self, account_id: &CloudAssistantAccountId) {
+        self.mark_account_ready_at(account_id, unix_timestamp_ms());
+    }
+
+    fn mark_account_ready_at(&self, account_id: &CloudAssistantAccountId, now: i64) {
+        self.reset_backoff(account_id);
+        if let Ok(mut conn) = self.open()
+            && let Ok(Some(existing)) = CloudAssistantRepository::get_account(&conn, account_id)
+        {
+            let state_changed = existing.connection_state != CloudAssistantConnectionState::Ready
+                || existing.state_detail.is_some();
+            if let Ok(Some(updated)) = CloudAssistantRepository::update_account_state(
+                &mut conn,
+                account_id,
+                CloudAssistantConnectionState::Ready,
+                None,
+                Some(now),
+            ) && state_changed
+            {
+                let view = self.build_account_view(&conn, &updated);
+                self.emit(BotEvent::CloudAssistantAccountUpdated {
+                    account: Box::new(view),
+                });
+            }
+        }
+    }
+
+    fn reset_backoff(&self, account_id: &CloudAssistantAccountId) {
+        self.backoff
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(account_id);
+    }
+
+    fn is_backoff_ready(&self, account_id: &CloudAssistantAccountId, now: i64) -> bool {
+        let guard = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .get(account_id)
+            .is_none_or(|b| now >= b.next_allowed_at_ms)
+    }
+}
+
+fn map_subtask_status(status: CloudAssistantSubtaskStatus) -> ToolCallStatus {
+    match status {
+        CloudAssistantSubtaskStatus::InProgress => ToolCallStatus::Progress,
+        CloudAssistantSubtaskStatus::Completed => ToolCallStatus::Completed,
+        CloudAssistantSubtaskStatus::Failed => ToolCallStatus::Failed,
+    }
+}
+
+fn map_remote_attachments(attachments: &[CloudAttachment]) -> Vec<MessageAttachment> {
+    attachments
+        .iter()
+        .map(|att| MessageAttachment {
+            label: att.name.clone(),
+            mime_type: Some(att.mime_type.clone()),
+            uri: att
+                .source
+                .as_deref()
+                .and_then(|u| validate_public_https_url(u).ok()),
+            inline_text_offset: None,
+        })
+        .collect()
+}
+
+fn format_assistant_text_with_attachments(text: &str, attachments: &[CloudAttachment]) -> String {
+    let mut out = text.trim().to_string();
+    if attachments.is_empty() {
+        return out;
+    }
+    let mut lines = Vec::new();
+    for att in attachments {
+        if let Some(url) = att
+            .source
+            .as_deref()
+            .and_then(|u| validate_public_https_url(u).ok())
+        {
+            lines.push(format!("- [{}]({})", att.name, url));
+        } else {
+            lines.push(format!("- {} ({})", att.name, att.mime_type));
+        }
+    }
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(&lines.join("\n"));
+    out
+}
+
+fn decode_outbound_images(
+    attachments: &[MessageAttachment],
+    image_input_supported: bool,
+) -> VibexResult<Vec<CloudOutboundImage>> {
+    if attachments.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !image_input_supported {
+        return Err(VibexError::capability(
+            "cloud_assistant_unsupported",
+            "This Cloud Assistant does not accept image attachments",
+        ));
+    }
+    let mut out = Vec::new();
+    for att in attachments {
+        let mime = att
+            .mime_type
+            .as_deref()
+            .unwrap_or("image/png")
+            .trim()
+            .to_ascii_lowercase();
+        if !mime.starts_with("image/") {
+            return Err(VibexError::validation(
+                "cloud_assistant_unsupported_attachment",
+                format!("Only image attachments are supported (got '{mime}')"),
+            ));
+        }
+        let Some(uri) = att.uri.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let bytes = if let Some(rest) = uri.strip_prefix("data:") {
+            let Some((_, b64)) = rest.split_once(";base64,") else {
+                return Err(VibexError::validation(
+                    "cloud_assistant_invalid_attachment",
+                    "Image data URI must be base64 encoded",
+                ));
+            };
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|_| {
+                    VibexError::validation(
+                        "cloud_assistant_invalid_attachment",
+                        "Failed to decode base64 image attachment",
+                    )
+                })?
+        } else {
+            let path = uri.strip_prefix("file://").unwrap_or(uri);
+            std::fs::read(path).map_err(|err| {
+                VibexError::storage(
+                    "cloud_assistant_attachment_read_failed",
+                    format!("Failed to read image attachment: {err}"),
+                )
+            })?
+        };
+        if bytes.len() > CLOUD_ASSISTANT_MAX_ATTACHMENT_BYTES {
+            return Err(VibexError::validation(
+                "cloud_assistant_attachment_too_large",
+                "Image attachment exceeds 20 MiB limit",
+            ));
+        }
+        out.push(CloudOutboundImage {
+            mime_type: mime,
+            bytes,
+        });
+    }
+    Ok(out)
+}
+
+fn hash_normalized_message(msg: &CloudNormalizedMessage) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(msg.remote_message_id.as_bytes());
+    match &msg.kind {
+        CloudNormalizedMessageKind::User {
+            text, attachments, ..
+        } => {
+            hasher.update(b"user:");
+            hasher.update(text.as_bytes());
+            for a in attachments {
+                hasher.update(a.name.as_bytes());
+            }
+        }
+        CloudNormalizedMessageKind::Assistant {
+            text,
+            attachments,
+            streaming,
+            proactive,
+        } => {
+            hasher.update(b"assistant:");
+            hasher.update(text.as_bytes());
+            hasher.update([u8::from(*streaming), u8::from(*proactive)]);
+            for a in attachments {
+                hasher.update(a.name.as_bytes());
+            }
+        }
+        CloudNormalizedMessageKind::Thought { text } => {
+            hasher.update(b"thought:");
+            hasher.update(text.as_bytes());
+        }
+        CloudNormalizedMessageKind::Step {
+            title,
+            detail,
+            status,
+        } => {
+            hasher.update(b"step:");
+            hasher.update(title.as_bytes());
+            hasher.update(detail.as_bytes());
+            hasher.update(format!("{status:?}").as_bytes());
+        }
+        CloudNormalizedMessageKind::Subtask(sub) => {
+            hasher.update(b"subtask:");
+            hasher.update(sub.title.as_bytes());
+            hasher.update(format!("{:?}", sub.status).as_bytes());
+            for step in &sub.steps {
+                hasher.update(step.text.as_bytes());
+            }
+        }
+        CloudNormalizedMessageKind::Error { text } => {
+            hasher.update(b"error:");
+            hasher.update(text.as_bytes());
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn parse_avatar_color(raw: Option<&str>) -> BotAvatarColor {
+    match raw.map(str::trim).unwrap_or("") {
+        "slate" => BotAvatarColor::Slate,
+        "indigo" => BotAvatarColor::Indigo,
+        "sky" => BotAvatarColor::Sky,
+        "emerald" => BotAvatarColor::Emerald,
+        "amber" => BotAvatarColor::Amber,
+        "coral" => BotAvatarColor::Coral,
+        "rose" => BotAvatarColor::Rose,
+        "plum" => BotAvatarColor::Plum,
+        "obsidian" => BotAvatarColor::Obsidian,
+        "monochrome" => BotAvatarColor::Monochrome,
+        _ => BotAvatarColor::Teal,
+    }
+}

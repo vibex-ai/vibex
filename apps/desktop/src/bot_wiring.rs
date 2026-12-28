@@ -603,6 +603,16 @@ pub(super) struct BotShellState {
     pub colleague_link_task: Option<Task<()>>,
     pub colleague_lan_scan_task: Option<Task<()>>,
     pub colleague_lan_window_task: Option<Task<()>>,
+    pub cloud_assistant_connectors: Vec<vibex_core::CloudAssistantConnectorSummary>,
+    pub cloud_assistant_accounts: Vec<vibex_core::CloudAssistantAccountView>,
+    pub cloud_assistant_conversations: HashMap<
+        vibex_core::CloudAssistantAccountId,
+        Vec<vibex_core::CloudAssistantConversationView>,
+    >,
+    pub cloud_assistant_handoffs: Vec<vibex_core::CloudAssistantHandoffRecord>,
+    pub cloud_assistant_grants: Vec<vibex_core::CloudAssistantHandoffGrant>,
+    pub cloud_assistant_dialog: vibex_bot_ui::bridge::BotCloudAssistantDialogState,
+    pub cloud_assistant_task: Option<Task<()>>,
     pub peer_direct_messages: Vec<vibex_core::PeerDirectChatMessage>,
     pub peer_direct_sending: bool,
     pub peer_direct_task: Option<Task<()>>,
@@ -1532,6 +1542,13 @@ impl BotShellState {
         self.colleague_link_task = None;
         self.colleague_lan_scan_task = None;
         self.colleague_lan_window_task = None;
+        self.cloud_assistant_connectors.clear();
+        self.cloud_assistant_accounts.clear();
+        self.cloud_assistant_conversations.clear();
+        self.cloud_assistant_handoffs.clear();
+        self.cloud_assistant_grants.clear();
+        self.cloud_assistant_dialog = Default::default();
+        self.cloud_assistant_task = None;
         self.peer_direct_messages.clear();
         self.peer_direct_sending = false;
         self.peer_direct_task = None;
@@ -2760,6 +2777,13 @@ impl VibexWorkbench {
                         }
                         this.schedule_bot_event_refresh(true, cx);
                     }
+                    BotEvent::CloudAssistantAccountUpdated { .. }
+                    | BotEvent::CloudAssistantHandoffUpdated { .. }
+                    | BotEvent::CloudAssistantApprovalUpdated { .. }
+                    | BotEvent::CloudAssistantProactiveMessage { .. } => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
                     _ => {
                         this.schedule_bot_event_refresh(true, cx);
                     }
@@ -3185,6 +3209,54 @@ impl VibexWorkbench {
                 this.bot_shell.inbound_peer_links = inbound_peer_links;
                 this.bot_shell.remote_peer_bots = remote_peer_bots;
                 this.bot_shell.remote_peer_workspaces = remote_peer_workspaces;
+                cx.notify();
+            });
+        })
+        .detach();
+        self.refresh_cloud_assistant_catalog(cx);
+    }
+
+    pub(super) fn refresh_cloud_assistant_catalog(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let bot_api = backend.bot();
+            let (connectors, accounts, handoffs, grants) = tokio::join!(
+                bot_api.list_cloud_assistant_connectors(),
+                bot_api.list_cloud_assistant_accounts(),
+                bot_api.list_cloud_assistant_handoffs(None, false),
+                bot_api.list_cloud_assistant_handoff_grants(None),
+            );
+            let accounts = accounts.unwrap_or_default();
+            let mut conversations = HashMap::new();
+            for acc in &accounts {
+                if acc.capabilities.list_conversations
+                    && let Ok(list) = bot_api
+                        .list_cloud_assistant_conversations(acc.account_id.clone())
+                        .await
+                {
+                    conversations.insert(acc.account_id.clone(), list);
+                }
+            }
+            (
+                connectors.unwrap_or_default(),
+                accounts,
+                conversations,
+                handoffs.unwrap_or_default(),
+                grants.unwrap_or_default(),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((connectors, accounts, conversations, handoffs, grants)) = runner.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.cloud_assistant_connectors = connectors;
+                this.bot_shell.cloud_assistant_accounts = accounts;
+                this.bot_shell.cloud_assistant_conversations = conversations;
+                this.bot_shell.cloud_assistant_handoffs = handoffs;
+                this.bot_shell.cloud_assistant_grants = grants;
                 cx.notify();
             });
         })
@@ -7863,6 +7935,8 @@ mod tests {
             slug: "nova".to_string(),
             name: "Nova".to_string(),
             description: String::new(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),
@@ -7915,6 +7989,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms,
         }
@@ -7946,6 +8021,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms,
         }

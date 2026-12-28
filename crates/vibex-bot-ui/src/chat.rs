@@ -3923,11 +3923,13 @@ enum DirectStreamEntry {
         text: String,
         attachments: Vec<MessageAttachment>,
         reaction: Option<String>,
+        origin_badge: Option<String>,
         ts_ms: i64,
     },
     AgentMessage {
         item_id: String,
         text: String,
+        origin_badge: Option<String>,
         ts_ms: i64,
     },
     BotBubble {
@@ -3976,6 +3978,11 @@ enum DirectStreamEntry {
         consensus: Option<vibex_core::PeerConsensusProposal>,
         ts_ms: i64,
     },
+    CloudAssistantHandoffCard {
+        item_id: String,
+        card: Box<vibex_core::CloudAssistantHandoffCardPayload>,
+        ts_ms: i64,
+    },
     Elicitation {
         request: ElicitationRequest,
         resolution: Option<ElicitationResolution>,
@@ -4006,6 +4013,9 @@ impl DirectStreamEntry {
             Self::AvatarUpdated { item_id, .. } => format!("avatar:{item_id}"),
             Self::LiveCoPilotSummary { item_id, .. } => format!("live:{item_id}"),
             Self::PeerCollaborationCard { item_id, .. } => format!("peer-collab:{item_id}"),
+            Self::CloudAssistantHandoffCard { item_id, .. } => {
+                format!("cloud-handoff:{item_id}")
+            }
             Self::Elicitation { request, .. } => format!("elicit:{}", request.id),
             Self::Error { item_id, .. } => format!("err:{item_id}"),
         }
@@ -4025,6 +4035,7 @@ impl DirectStreamEntry {
             | Self::AvatarUpdated { .. }
             | Self::LiveCoPilotSummary { .. }
             | Self::PeerCollaborationCard { .. }
+            | Self::CloudAssistantHandoffCard { .. }
             | Self::Error { .. } => DirectEntryKind::System,
         }
     }
@@ -4040,6 +4051,7 @@ impl DirectStreamEntry {
             | Self::AvatarUpdated { ts_ms, .. }
             | Self::LiveCoPilotSummary { ts_ms, .. }
             | Self::PeerCollaborationCard { ts_ms, .. }
+            | Self::CloudAssistantHandoffCard { ts_ms, .. }
             | Self::Elicitation { ts_ms, .. }
             | Self::Error { ts_ms, .. } => *ts_ms,
         }
@@ -4376,18 +4388,48 @@ fn direct_stream_memo(
                     TimelinePayload::UserMessage(msg) => {
                         let item_id = item.id.as_str().to_string();
                         let reaction = user_reactions.get(item_id.as_str()).cloned();
+                        let origin_badge = item
+                            .provider_correlation_id
+                            .as_deref()
+                            .and_then(vibex_core::decode_cloud_message_origin)
+                            .and_then(|(origin, label)| match origin {
+                                vibex_core::CloudAssistantMessageOrigin::ExternalApp => {
+                                    let svc = label.unwrap_or_else(|| "Cloud".to_string());
+                                    Some(snap.locale.tr_fmt(
+                                        "Via {service}",
+                                        "来自 {service}",
+                                        "來自 {service}",
+                                        &[("service", svc)],
+                                    ))
+                                }
+                                _ => None,
+                            });
                         entries.push(DirectStreamEntry::UserMessage {
                             item_id,
                             text: msg.text.clone(),
                             attachments: msg.attachments.clone(),
                             reaction,
+                            origin_badge,
                             ts_ms,
                         });
                     }
                     TimelinePayload::AgentMessage(msg) => {
+                        let origin_badge = item
+                            .provider_correlation_id
+                            .as_deref()
+                            .and_then(vibex_core::decode_cloud_message_origin)
+                            .and_then(|(origin, _)| match origin {
+                                vibex_core::CloudAssistantMessageOrigin::CloudProactive => Some(
+                                    snap.locale
+                                        .tr("Proactive update", "主动消息", "主動訊息")
+                                        .to_string(),
+                                ),
+                                _ => None,
+                            });
                         entries.push(DirectStreamEntry::AgentMessage {
                             item_id: item.id.as_str().to_string(),
                             text: msg.text.clone(),
+                            origin_badge,
                             ts_ms,
                         });
                     }
@@ -4462,6 +4504,17 @@ fn direct_stream_memo(
                                     linked_pr_url,
                                     turns: matched_del.map(|d| d.turns.clone()).unwrap_or_default(),
                                     consensus: matched_del.and_then(|d| d.consensus.clone()),
+                                    ts_ms,
+                                });
+                            } else if event.kind == BotTimelineEventKind::CloudAssistantHandoffCard
+                                && let Some(detail) = event.detail.as_deref()
+                                && let Ok(card) = serde_json::from_str::<
+                                    vibex_core::CloudAssistantHandoffCardPayload,
+                                >(detail)
+                            {
+                                entries.push(DirectStreamEntry::CloudAssistantHandoffCard {
+                                    item_id: item.id.as_str().to_string(),
+                                    card: Box::new(card),
                                     ts_ms,
                                 });
                             } else {
@@ -6774,6 +6827,7 @@ fn render_direct_persisted_row(
             text: msg_text,
             attachments,
             reaction,
+            origin_badge,
             ..
         } => {
             let msg_key = format!("direct:user:{item_id}");
@@ -6911,6 +6965,13 @@ fn render_direct_persisted_row(
                 .pb(if has_reaction { px(12.0) } else { px(0.0) })
                 .flex_col()
                 .items_end();
+            if let Some(badge) = origin_badge.as_deref() {
+                block = block.child(view().pb(px(3.0)).child(badge_pill(
+                    badge.to_string(),
+                    with_alpha(theme.primary, 0.12),
+                    theme.primary,
+                )));
+            }
             if let Some(strip) =
                 render_user_message_thumbnail_strip(msg_text, attachments, theme, bridge)
             {
@@ -6921,6 +6982,7 @@ fn render_direct_persisted_row(
         DirectStreamEntry::AgentMessage {
             item_id,
             text: msg_text,
+            origin_badge,
             ..
         } => {
             let msg_key = format!("direct:agent:{item_id}");
@@ -6953,7 +7015,15 @@ fn render_direct_persisted_row(
                     }
                 })
                 .bg(theme.bot_bubble_bg)
-                .child(md_view);
+                .gap(px(5.0));
+            if let Some(badge) = origin_badge.as_deref() {
+                bubble = bubble.child(badge_pill(
+                    badge.to_string(),
+                    with_alpha(theme.primary, 0.12),
+                    theme.primary,
+                ));
+            }
+            bubble = bubble.child(md_view);
             if same_as_prev {
                 bubble = bubble.rounded_tl(px(7.0));
             }
@@ -7107,6 +7177,15 @@ fn render_direct_persisted_row(
                 theme,
                 bridge,
                 live_summary_collapsed,
+            ))
+            .into_element(),
+        DirectStreamEntry::CloudAssistantHandoffCard { card, .. } => view()
+            .w_full()
+            .min_w(px(0.0))
+            .max_w(bot_max_w)
+            .pt(px(10.0))
+            .child(crate::cloud_assistant::render_cloud_handoff_timeline_card(
+                card, locale, theme, bridge,
             ))
             .into_element(),
         DirectStreamEntry::BotEvent {
@@ -13236,8 +13315,40 @@ pub fn render_direct_chat_stage(
         })
     };
 
+    let is_cloud_bot_memo = {
+        let bid = bot_id.clone();
+        computed(move || {
+            snapshot.with(|snap| {
+                snap.statuses
+                    .iter()
+                    .find(|s| s.bot.id == bid)
+                    .is_some_and(|s| {
+                        s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+                    })
+            })
+        })
+    };
+
     let build_runtime_chip = move |style: &DirectComposerStyleMemo, compact_max_w: f32| {
         let theme = style.theme;
+        if is_cloud_bot_memo.get() {
+            let service_chip = button()
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(8.0))
+                .bg(with_alpha(theme.primary, 0.10))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(svg(icons::cloud()).size(px(13.0)).text_color(theme.primary))
+                .child(
+                    text("Cloud")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary),
+                );
+            return (service_chip, None);
+        }
         let rt_open = runtime_menu_open.get();
         let rest_bg = with_alpha(theme.surface_elevated, 0.0);
         let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
@@ -15061,6 +15172,33 @@ pub fn render_direct_chat_stage(
                             ))
                         })
                         .child(direct_banners_view)
+                        .child({
+                            let bid_cloud = bot_id.clone();
+                            let b_cloud = bridge.clone();
+                            dynamic(move || {
+                                let snap = snapshot.get();
+                                let Some(acc) =
+                                    crate::cloud_assistant::account_for_bot(&snap, &bid_cloud)
+                                else {
+                                    return view().into_element();
+                                };
+                                let theme = SpaceTheme::from_snapshot(&snap);
+                                let active_sid = snap.active_session_id_for(&bid_cloud);
+                                view()
+                                    .w_full()
+                                    .max_w(px(760.0))
+                                    .pt(px(54.0))
+                                    .px(px(16.0))
+                                    .child(crate::cloud_assistant::render_cloud_chat_status_bar(
+                                        &snap,
+                                        acc,
+                                        active_sid.as_ref(),
+                                        theme,
+                                        b_cloud.clone(),
+                                    ))
+                                    .into_element()
+                            })
+                        })
                         .child(stream_view)
                         .child(direct_offers_view),
                 ),
@@ -20275,6 +20413,16 @@ fn render_inline_bot_event_pill(
             ),
             true,
         ),
+        BotTimelineEventKind::CloudAssistantHandoffCard => (
+            icons::cloud(),
+            locale.tr_fmt(
+                "Cloud Assistant handoff · {name}",
+                "云端助手委派 · {name}",
+                "雲端助手委派 · {name}",
+                &[("name", bot_name.to_string())],
+            ),
+            true,
+        ),
     };
 
     let target_bot_id = event.bot_id.clone();
@@ -21556,6 +21704,8 @@ mod tests {
             slug: "bot-12321".into(),
             name: "12321".into(),
             description: "Persistent engineering Bot".into(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),
@@ -22419,6 +22569,8 @@ mod tests {
                 slug: "bot-fade".into(),
                 name: "FadeBot".into(),
                 description: "Test Bot".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -22572,6 +22724,8 @@ mod tests {
                 slug: "bot-helper".into(),
                 name: "Helper".into(),
                 description: "desc".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -22918,6 +23072,8 @@ mod tests {
                 slug: "bot-scaled".into(),
                 name: "ScaledBot".into(),
                 description: "Test Bot".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -23218,6 +23374,8 @@ mod tests {
                 slug: "bot-composer".into(),
                 name: "ComposerBot".into(),
                 description: "Test Bot".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -23552,6 +23710,8 @@ mod tests {
                 slug: "bot-room-member".into(),
                 name: "RoomBot".into(),
                 description: "Test Room Bot".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -23787,6 +23947,8 @@ mod tests {
                 slug: "bot-overlay".into(),
                 name: "OverlayBot".into(),
                 description: "Test Bot".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -24003,6 +24165,8 @@ mod tests {
                 slug: "bot-empty".into(),
                 name: "UniqueCapsuleBot".into(),
                 description: "Helper".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -24236,6 +24400,8 @@ mod tests {
                 slug: "bot-saygo".into(),
                 name: "SayGoCapsuleBot".into(),
                 description: "Helper".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -24453,6 +24619,8 @@ mod tests {
                 slug: "bot-live-stage".into(),
                 name: "StageBot".into(),
                 description: "Helper".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -24628,6 +24796,8 @@ mod tests {
                 slug: "idle-bot".into(),
                 name: "IdleBot".into(),
                 description: "Helper".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -25124,6 +25294,8 @@ mod tests {
             slug: "bot-queue-memo".into(),
             name: "QueueBot".into(),
             description: "Test Bot".into(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),
@@ -25380,6 +25552,8 @@ mod tests {
             slug: "fangfang".into(),
             name: "方方".into(),
             description: "Repo Steward".into(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),
@@ -25607,6 +25781,8 @@ mod tests {
                 slug: "bot-topics".into(),
                 name: "TopicsBot".into(),
                 description: "Helper".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -26075,6 +26251,8 @@ mod tests {
             slug: "nova".into(),
             name: "Nova".into(),
             description: String::new(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),
@@ -27094,6 +27272,8 @@ mod tests {
                 slug: "steward".into(),
                 name: "Steward".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -27303,6 +27483,8 @@ mod tests {
                 slug: name.to_lowercase(),
                 name: name.to_string(),
                 description: format!("{name} helper"),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -27465,6 +27647,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 2_250,
         });
@@ -27544,6 +27727,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 2_700,
         });
@@ -27592,6 +27776,8 @@ mod tests {
                 slug: name.to_lowercase(),
                 name: name.into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -27759,6 +27945,8 @@ mod tests {
                 slug: name.to_lowercase(),
                 name: name.into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -27941,6 +28129,8 @@ mod tests {
                     slug: name.to_lowercase(),
                     name: name.into(),
                     description: String::new(),
+                    backing_kind: Default::default(),
+                    cloud_assistant_account_id: None,
                     template_id: None,
                     avatar: BotAvatar::default(),
                     reply_style: BotReplyStyle::default(),
@@ -28308,6 +28498,8 @@ mod tests {
                 slug: "pill-bot".into(),
                 name: "PillBot".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -28868,6 +29060,8 @@ mod tests {
                     slug: slug.into(),
                     name: name.into(),
                     description: String::new(),
+                    backing_kind: Default::default(),
+                    cloud_assistant_account_id: None,
                     template_id: None,
                     avatar: BotAvatar::default(),
                     reply_style: BotReplyStyle::default(),
@@ -29400,6 +29594,8 @@ mod tests {
                 slug: "inline-test".into(),
                 name: "Inline Bot".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -29690,6 +29886,8 @@ mod tests {
             slug: "bot-predict-dismiss".into(),
             name: "PredictBot".into(),
             description: "Test Bot".into(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),
@@ -29949,6 +30147,8 @@ mod tests {
             slug: "alpha".into(),
             name: "Alpha".into(),
             description: "Helper".into(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),
@@ -30178,6 +30378,8 @@ mod tests {
                     slug: name.to_lowercase(),
                     name: name.to_string(),
                     description: String::new(),
+                    backing_kind: Default::default(),
+                    cloud_assistant_account_id: None,
                     template_id: None,
                     avatar: BotAvatar {
                         tile_color: color,
@@ -30469,6 +30671,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 8_500,
         });
@@ -30493,6 +30696,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 8_600,
         });
@@ -30683,6 +30887,8 @@ mod tests {
                 slug: "stable-bot".into(),
                 name: "StableBot".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -30933,6 +31139,7 @@ mod tests {
                                                 peer_recipient_label: None,
                                                 peer_reply_draft: None,
                                                 peer_redaction_warning: None,
+                                                cloud_action: None,
                                                 unread: true,
                                                 created_at_ms: 7_000,
                                             },
@@ -30957,6 +31164,7 @@ mod tests {
                                                 peer_recipient_label: None,
                                                 peer_reply_draft: None,
                                                 peer_redaction_warning: None,
+                                                cloud_action: None,
                                                 unread: true,
                                                 created_at_ms: 7_100,
                                             },
@@ -31562,6 +31770,8 @@ mod tests {
                 slug: "fang".into(),
                 name: "Fang".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -31611,6 +31821,7 @@ mod tests {
                     peer_recipient_label: None,
                     peer_reply_draft: None,
                     peer_redaction_warning: None,
+                    cloud_action: None,
                     unread: false,
                     created_at_ms: 3_000,
                 },
@@ -31635,6 +31846,7 @@ mod tests {
                     peer_recipient_label: None,
                     peer_reply_draft: None,
                     peer_redaction_warning: None,
+                    cloud_action: None,
                     unread: false,
                     created_at_ms: 2_000,
                 },
@@ -31659,6 +31871,7 @@ mod tests {
                     peer_recipient_label: None,
                     peer_reply_draft: None,
                     peer_redaction_warning: None,
+                    cloud_action: None,
                     unread: false,
                     created_at_ms: 1_500,
                 },
@@ -31955,6 +32168,8 @@ mod tests {
                 slug: "fang".into(),
                 name: "Fang".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -32297,6 +32512,8 @@ mod tests {
                 slug: "fang".into(),
                 name: "Fang".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -32346,6 +32563,7 @@ mod tests {
                     peer_recipient_label: None,
                     peer_reply_draft: None,
                     peer_redaction_warning: None,
+                    cloud_action: None,
                     unread: false,
                     created_at_ms: 2_000,
                 },
@@ -32370,6 +32588,7 @@ mod tests {
                     peer_recipient_label: None,
                     peer_reply_draft: None,
                     peer_redaction_warning: None,
+                    cloud_action: None,
                     unread: false,
                     created_at_ms: 1_000,
                 },
@@ -32665,6 +32884,8 @@ mod tests {
                 slug: "fang".into(),
                 name: "Fang".into(),
                 description: "Engineer".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar {
                     tile_color: BotAvatarColor::Sky,
@@ -32716,6 +32937,7 @@ mod tests {
                 peer_recipient_label: None,
                 peer_reply_draft: None,
                 peer_redaction_warning: None,
+                cloud_action: None,
                 unread: false,
                 created_at_ms: 2_000,
             }],
@@ -32895,6 +33117,8 @@ mod tests {
                         slug: name.to_lowercase(),
                         name: name.into(),
                         description: String::new(),
+                        backing_kind: Default::default(),
+                        cloud_assistant_account_id: None,
                         template_id: None,
                         avatar,
                         reply_style: BotReplyStyle::default(),
@@ -33172,6 +33396,8 @@ mod tests {
                 slug: "alpha".into(),
                 name: "Alpha".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: alpha_avatar,
                 reply_style: BotReplyStyle::default(),
@@ -33634,6 +33860,7 @@ mod tests {
             super::DirectStreamEntry::AgentMessage {
                 item_id: "m1".into(),
                 text: "Hello".into(),
+                origin_badge: None,
                 ts_ms: 1_000,
             },
         )];
@@ -33648,6 +33875,7 @@ mod tests {
             super::DirectStreamEntry::AgentMessage {
                 item_id: "m2".into(),
                 text: "Streamed answer".into(),
+                origin_badge: None,
                 ts_ms: 1_100,
             },
         ));
@@ -33664,6 +33892,7 @@ mod tests {
             super::DirectStreamEntry::AgentMessage {
                 item_id: "m3".into(),
                 text: "Proactive note".into(),
+                origin_badge: None,
                 ts_ms: 1_200,
             },
         ));
@@ -33676,6 +33905,7 @@ mod tests {
             super::DirectStreamEntry::AgentMessage {
                 item_id: "m0".into(),
                 text: "Older history".into(),
+                origin_badge: None,
                 ts_ms: 500,
             },
         )];
@@ -33692,6 +33922,7 @@ mod tests {
             super::DirectStreamEntry::AgentMessage {
                 item_id: "t2_m1".into(),
                 text: "Topic 2 history".into(),
+                origin_badge: None,
                 ts_ms: 2_000,
             },
         )];
@@ -33764,6 +33995,8 @@ mod tests {
                 slug: name.to_lowercase(),
                 name: name.into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar {
                     tile_color: color,
@@ -34291,6 +34524,8 @@ mod tests {
                 slug: "alpha".into(),
                 name: "Alpha".into(),
                 description: "Helper".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar {
                     tile_color: BotAvatarColor::Indigo,
@@ -34522,6 +34757,8 @@ mod tests {
                 slug: name.to_ascii_lowercase(),
                 name: name.to_string(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -34706,6 +34943,8 @@ mod tests {
                 slug: "alpha".into(),
                 name: "Alpha".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -34808,6 +35047,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 1_200,
         });
@@ -34832,6 +35072,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 1_250,
         });
@@ -34870,6 +35111,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 1_300,
         });

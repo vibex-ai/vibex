@@ -18239,12 +18239,21 @@ mod tests {
         let state = gateway_state_for_test(&fixture.gateway);
         let tasks = spawn_gateway_events(&state, tx, peer_subs, &peer_auth);
 
-        // Publish private local Bot event + another colleague's event -> MUST BE DROPPED.
+        // Publish private local Bot event + Cloud Assistant event + another colleague's event -> MUST BE DROPPED.
         fixture
             .gateway
             .publish_bot_event(&vibex_core::BotEvent::NeedsYouUpdated {
                 bot_id: vibex_core::BotId::parse("bot_private_1").unwrap(),
                 pending_count: 3,
+            })
+            .unwrap();
+        fixture
+            .gateway
+            .publish_bot_event(&vibex_core::BotEvent::CloudAssistantProactiveMessage {
+                account_id: vibex_core::CloudAssistantAccountId::new(),
+                bot_id: vibex_core::BotId::parse("bot_cloud_private_1").unwrap(),
+                session_id: vibex_core::VibexSessionId::new(),
+                preview: "Private cloud assistant update".to_string(),
             })
             .unwrap();
         fixture

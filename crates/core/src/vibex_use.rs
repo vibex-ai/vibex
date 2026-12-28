@@ -1041,6 +1041,8 @@ pub enum VibexUseTool {
     BotPeerList,
     BotPeerEscalateOwner,
     BotPeerProposeConsensus,
+    BotCloudAssistantList,
+    BotCloudAssistantHandoff,
     BotRoutineList,
     BotRoutineCreate,
     BotRoutineUpdate,
@@ -1083,7 +1085,7 @@ pub enum VibexUseTool {
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 84] = [
+    pub const ALL: [Self; 86] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -1129,6 +1131,8 @@ impl VibexUseTool {
         Self::BotPeerList,
         Self::BotPeerEscalateOwner,
         Self::BotPeerProposeConsensus,
+        Self::BotCloudAssistantList,
+        Self::BotCloudAssistantHandoff,
         Self::BotRoutineList,
         Self::BotRoutineCreate,
         Self::BotRoutineUpdate,
@@ -1217,6 +1221,8 @@ impl VibexUseTool {
             Self::BotPeerList => "vibex_bot_peer_list",
             Self::BotPeerEscalateOwner => "vibex_bot_peer_escalate_owner",
             Self::BotPeerProposeConsensus => "vibex_bot_peer_propose_consensus",
+            Self::BotCloudAssistantList => "vibex_bot_list_cloud_assistants",
+            Self::BotCloudAssistantHandoff => "vibex_bot_handoff_cloud_assistant",
             Self::BotRoutineList => "vibex_bot_routine_list",
             Self::BotRoutineCreate => "vibex_bot_routine_create",
             Self::BotRoutineUpdate => "vibex_bot_routine_update",
@@ -1281,6 +1287,8 @@ impl VibexUseTool {
                 | Self::BotPeerList
                 | Self::BotPeerEscalateOwner
                 | Self::BotPeerProposeConsensus
+                | Self::BotCloudAssistantList
+                | Self::BotCloudAssistantHandoff
                 | Self::BotRoutineList
                 | Self::BotRoutineCreate
                 | Self::BotRoutineUpdate
@@ -1753,6 +1761,16 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              during an isolated colleague peer negotiation to converge multi-turn alignment and \
              surface approval cards to both owners."
         }
+        VibexUseTool::BotCloudAssistantList => {
+            "List connected external Cloud Assistants (non-paused, non-advisory-disabled) \
+             available for non-coding delegation via vibex_bot_handoff_cloud_assistant. Never \
+             exposes credentials or private cloud histories."
+        }
+        VibexUseTool::BotCloudAssistantHandoff => {
+            "Delegate a bounded non-coding task (such as deep web research or external SaaS \
+             actions) to a connected Cloud Assistant by Bot ID, slug, or display name. Only \
+             explicit text and summary are transmitted; local workspace files are never shared."
+        }
         VibexUseTool::BotRoutineList => {
             "List scheduled Routines for this Bot (or another named Bot on direct owner turns), \
              including status, paused state, schedule, next/last run timestamps, prompt, execution \
@@ -1974,7 +1992,9 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
         | VibexUseTool::BotMessagePeer
         | VibexUseTool::BotPeerList
         | VibexUseTool::BotPeerEscalateOwner
-        | VibexUseTool::BotPeerProposeConsensus => tool_input_schema_part_3(tool),
+        | VibexUseTool::BotPeerProposeConsensus
+        | VibexUseTool::BotCloudAssistantList
+        | VibexUseTool::BotCloudAssistantHandoff => tool_input_schema_part_3(tool),
         VibexUseTool::BotRoutineList
         | VibexUseTool::BotRoutineCreate
         | VibexUseTool::BotRoutineUpdate
@@ -3000,6 +3020,25 @@ fn tool_input_schema_part_3(tool: VibexUseTool) -> Value {
                     "description": "When true, include currently offline peer instances without remote Bot catalogs. Defaults to false."
                 }
             }
+        }),
+        VibexUseTool::BotCloudAssistantList => json!({
+            "type": "object",
+            "properties": {}
+        }),
+        VibexUseTool::BotCloudAssistantHandoff => json!({
+            "type": "object",
+            "properties": {
+                "targetCloudBot": string("Target Cloud Assistant Bot ID, slug, or display name (from vibex_bot_list_cloud_assistants)."),
+                "title": string("Short task title (max 120 chars) shown on the inline handoff card."),
+                "prompt": string("Exact plain-text instructions sent to the Cloud Assistant (max 16 KiB). Do not include secrets or local file paths."),
+                "contextSummary": string("Optional concise background summary (max 8 KiB) providing everything the Cloud Assistant needs without local file access."),
+                "conversationMode": {
+                    "type": "string",
+                    "enum": ["primary", "new_if_supported"],
+                    "description": "Whether to send into the account's primary conversation or open a dedicated conversation when supported. Defaults to primary."
+                }
+            },
+            "required": ["targetCloudBot", "title", "prompt"]
         }),
         VibexUseTool::BotPeerEscalateOwner => json!({
             "type": "object",

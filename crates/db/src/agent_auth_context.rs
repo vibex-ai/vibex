@@ -1643,6 +1643,8 @@ mod tests {
             slug: "auth-standby-filter-bot".to_string(),
             name: "Auth Standby Bot".to_string(),
             description: String::new(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: vibex_core::BotAvatar::default(),
             reply_style: vibex_core::BotReplyStyle::Concise,

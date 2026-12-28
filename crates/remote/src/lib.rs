@@ -8273,8 +8273,15 @@ async fn dispatch_agent_request_part_1(
         RemoteAgentRequest::BotRpc(mut request) => {
             let is_mutation = request.request.is_mutation();
             let is_peer_action = request.request.is_peer_federation_action();
+            let is_cloud_approval_resolution = matches!(
+                request.request,
+                vibex_core::RemoteBotAction::ResolveCloudAssistantApproval(..)
+                    | vibex_core::RemoteBotAction::ResolveCloudAssistantHandoffConsent(..)
+            );
             let action_class = if is_peer_action {
                 RemoteActionClass::PeerBotCollaborate
+            } else if is_cloud_approval_resolution {
+                RemoteActionClass::ResolvePermission
             } else if is_mutation {
                 RemoteActionClass::MutateAgentSession
             } else {
@@ -16506,6 +16513,8 @@ mod tests {
                     name: "Guard Bot".to_string(),
                     slug: format!("guard-bot-{}", bot_id.as_str()),
                     description: String::new(),
+                    backing_kind: Default::default(),
+                    cloud_assistant_account_id: None,
                     template_id: None,
                     avatar: vibex_core::BotAvatar::default(),
                     reply_style: vibex_core::BotReplyStyle::default(),

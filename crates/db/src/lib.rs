@@ -199,6 +199,8 @@ mod ui_surface;
 pub use ui_surface::*;
 mod bot;
 pub use bot::*;
+mod cloud_assistant;
+pub use cloud_assistant::*;
 mod forge;
 pub use forge::*;
 mod forge_steward;
@@ -226,7 +228,7 @@ pub use runtime::{
     SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 114;
+pub const CURRENT_SCHEMA_VERSION: i64 = 115;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -14078,6 +14080,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     plugin::apply_plugin_system(conn, &mut applied)?;
     apply_forge_github_app_identity(conn, &mut applied)?;
     apply_bot_peer_direct_messages(conn, &mut applied)?;
+    cloud_assistant::apply_cloud_assistants(conn, &mut applied)?;
     Ok(applied)
 }
 
@@ -21724,6 +21727,7 @@ mod tests {
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
                 "114:bot_peer_direct_messages",
+                "115:cloud_assistants_phase1",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -21922,6 +21926,7 @@ mod tests {
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
                 "114:bot_peer_direct_messages",
+                "115:cloud_assistants_phase1",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -22105,6 +22110,7 @@ mod tests {
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
                 "114:bot_peer_direct_messages",
+                "115:cloud_assistants_phase1",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -22322,6 +22328,7 @@ mod tests {
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
                 "114:bot_peer_direct_messages",
+                "115:cloud_assistants_phase1",
             ]
         );
         assert_eq!(
@@ -24147,6 +24154,7 @@ mod tests {
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
                 "114:bot_peer_direct_messages",
+                "115:cloud_assistants_phase1",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)

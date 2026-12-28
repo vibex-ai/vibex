@@ -22852,6 +22852,12 @@ fn format_bot_timeline_event_label(event: &vibex_core::BotTimelineEventPayload) 
             "Bot 互聯協作 · {name}",
         )
         .replace("{name}", bot_name),
+        vibex_core::BotTimelineEventKind::CloudAssistantHandoffCard => copy::text(
+            "Cloud Assistant handoff · {name}",
+            "云端助手委派 · {name}",
+            "雲端助手委派 · {name}",
+        )
+        .replace("{name}", bot_name),
     }
 }
 
