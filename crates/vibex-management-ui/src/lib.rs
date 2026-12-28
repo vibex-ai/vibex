@@ -2049,5 +2049,19 @@ mod tests {
         assert!(plugins_mod.contains("installed_favorites_only"));
         assert!(plugins_mod.contains("resolve_plugin_icon_uri"));
         assert!(plugins_detail.contains("resolve_plugin_icon_uri"));
+
+        // Plugin private/management surfaces wire loading states for async actions.
+        assert!(plugins_publish.contains("published_loading"));
+        assert!(plugins_publish.contains("ManagementCommand::RefreshPublishedPlugins"));
+        assert!(plugins_publish.contains("is_plugin_action_busy(plugins, &pid, \"visibility\")"));
+        assert!(plugins_publish.contains("is_plugin_action_busy(plugins, &pid, \"withdraw\")"));
+        assert!(plugins_publish.contains("a.polling"));
+        assert!(plugins_publish.contains("m.checking"));
+        assert!(plugins_mod.contains("plugins.loading && plugins.installed.is_empty()"));
+        assert!(plugins_mod.contains("loading_accent_cta_btn"));
+        assert!(plugins_detail.contains("oauth_disconnect"));
+        assert!(plugins_detail.contains("save_settings"));
+        assert!(plugins_detail.contains("save_secret"));
+        assert!(plugins_detail.contains("webhook_test"));
     }
 }

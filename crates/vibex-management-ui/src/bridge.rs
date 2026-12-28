@@ -372,6 +372,7 @@ pub struct PluginDeviceAuthView {
     pub expires_at_ms: i64,
     pub state: vibex_core::PluginPublisherDeviceAuthState,
     pub message: Option<String>,
+    pub polling: bool,
 }
 
 /// Active Native Publish Confirmation Card state.
@@ -384,6 +385,7 @@ pub struct PluginPublishModalState {
     pub submit_registry_pr: bool,
     pub report: Option<PluginCheckReport>,
     pub files: Vec<String>,
+    pub checking: bool,
     pub busy: bool,
     pub published_result: Option<vibex_core::PublishedPluginVersion>,
 }
@@ -450,6 +452,7 @@ pub struct PluginsSlice {
     pub import_path_seed: String,
     pub import_report: Option<PluginCheckReport>,
     pub published: Option<PublishedPluginsResponse>,
+    pub published_loading: bool,
     pub theme_preview: Option<PluginThemePreviewBannerView>,
     pub runtime_diagnostics: Option<PluginRuntimeDiagnosticsView>,
     pub create_ai_modal_open: bool,
@@ -509,6 +512,7 @@ impl Default for PluginsSlice {
             import_path_seed: String::new(),
             import_report: None,
             published: None,
+            published_loading: false,
             theme_preview: None,
             runtime_diagnostics: None,
             create_ai_modal_open: false,
@@ -2510,6 +2514,7 @@ pub enum ManagementCommand {
         sub_view: PluginsSubView,
     },
     RefreshPluginsInstalled,
+    RefreshPublishedPlugins,
     SearchPluginMarket {
         query: String,
         category: Option<PluginCategory>,

@@ -87,6 +87,7 @@ pub(super) struct PluginCenterHostState {
     pub import_path_seed: String,
     pub import_report: Option<PluginCheckReport>,
     pub published: Option<PublishedPluginsResponse>,
+    pub published_loading: bool,
     pub theme_preview: Option<PluginThemePreviewBannerView>,
     pub create_ai_modal_open: bool,
     pub create_ai_draft_nonce: u64,
@@ -101,6 +102,7 @@ pub(super) struct PluginCenterHostState {
     pub device_auth_poll_task: Option<Task<()>>,
     pub publish_modal: Option<PluginPublishModalState>,
     pub publish_modal_nonce: u64,
+    pub publish_check_generation: u64,
     pub pending_publish_after_auth: Option<Option<String>>,
     pub icon_requested: BTreeSet<String>,
     pub icon_versions: BTreeMap<String, String>,
@@ -127,6 +129,7 @@ impl PluginCenterHostState {
         let next_review_nonce = self.install_review_nonce.wrapping_add(1);
         let next_import_nonce = self.import_path_nonce.wrapping_add(1);
         let next_publish_nonce = self.publish_modal_nonce.wrapping_add(1);
+        let next_publish_check_gen = self.publish_check_generation.wrapping_add(1);
         let next_create_draft_nonce = self.create_ai_draft_nonce.wrapping_add(1);
         let next_create_parent_nonce = self.create_ai_parent_dir_nonce.wrapping_add(1);
         *self = Self {
@@ -140,6 +143,7 @@ impl PluginCenterHostState {
             install_review_nonce: next_review_nonce,
             import_path_nonce: next_import_nonce,
             publish_modal_nonce: next_publish_nonce,
+            publish_check_generation: next_publish_check_gen,
             create_ai_draft_nonce: next_create_draft_nonce,
             create_ai_parent_dir_nonce: next_create_parent_nonce,
             ..Self::default()
@@ -309,6 +313,7 @@ impl ManagementCenter {
             import_path_seed: p.import_path_seed.clone(),
             import_report: p.import_report.clone(),
             published: p.published.clone(),
+            published_loading: p.published_loading,
             theme_preview: p.theme_preview.clone(),
             runtime_diagnostics: p
                 .selected_detail_id
@@ -453,6 +458,10 @@ impl ManagementCenter {
             }
             ManagementCommand::RefreshPluginsInstalled => {
                 self.refresh_plugins_installed(cx);
+                None
+            }
+            ManagementCommand::RefreshPublishedPlugins => {
+                self.refresh_published_plugins(cx);
                 None
             }
             ManagementCommand::SearchPluginMarket {
@@ -934,6 +943,14 @@ impl ManagementCenter {
                     .filter(|d| d.entry.plugin_id.as_str() == plugin_id)
                     .map(|d| d.entry.name.clone())
             })
+            .or_else(|| {
+                self.plugins.published.as_ref().and_then(|p| {
+                    p.plugins
+                        .iter()
+                        .find(|item| item.plugin_id.as_str() == plugin_id)
+                        .map(|item| item.name.clone())
+                })
+            })
             .unwrap_or_else(|| plugin_id.to_owned())
     }
 
@@ -1110,6 +1127,8 @@ impl ManagementCenter {
             return;
         };
         let auth_gen = self.plugins.authority_generation;
+        self.plugins.published_loading = true;
+        cx.notify();
         self.plugins.published_task = Some(cx.spawn(async move |this, cx| {
             let result = management_off_thread(cx, async move {
                 backend.plugin().list_my_published_plugins().await
@@ -1119,6 +1138,7 @@ impl ManagementCenter {
                 if this.plugins.authority_generation != auth_gen {
                     return;
                 }
+                this.plugins.published_loading = false;
                 match result {
                     Ok(resp) => {
                         this.plugins.published = Some(resp);
@@ -1502,8 +1522,15 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        self.plugins.busy_action = Some("check".to_owned());
-        self.plugins.error = None;
+        self.set_plugin_busy(
+            "check",
+            None,
+            management_locale_text(
+                "Validating plugin package...",
+                "正在校验插件包...",
+                "正在驗證外掛包...",
+            ),
+        );
         cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
@@ -1514,7 +1541,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                this.plugins.busy_action = None;
+                this.clear_plugin_busy();
                 match res {
                     Ok(report) => this.plugins.import_report = Some(report),
                     Err(err) => this.plugins.error = Some(err.message),
@@ -2063,6 +2090,28 @@ impl ManagementCenter {
         let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
+        let display_name = self.resolve_plugin_display_name(&plugin_id);
+        self.set_plugin_busy(
+            "tools_exposed",
+            Some(plugin_id.clone()),
+            format!(
+                "{} “{display_name}”...",
+                if expose {
+                    management_locale_text(
+                        "Exposing Agent tools for",
+                        "正在对 Agent 开放工具：",
+                        "正在對 Agent 開放工具：",
+                    )
+                } else {
+                    management_locale_text(
+                        "Hiding Agent tools for",
+                        "正在对 Agent 隐藏工具：",
+                        "正在對 Agent 隱藏工具：",
+                    )
+                }
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -2075,6 +2124,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(_) => {
                         this.refresh_plugins_installed(cx);
@@ -2102,6 +2152,16 @@ impl ManagementCenter {
         let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
+        self.set_plugin_busy(
+            "auto_update",
+            Some(plugin_id.clone()),
+            management_locale_text(
+                "Updating auto-update policy...",
+                "正在更新自动更新策略...",
+                "正在更新自動更新策略...",
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -2114,6 +2174,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(_) => {
                         this.refresh_plugins_installed(cx);
@@ -2140,6 +2201,16 @@ impl ManagementCenter {
         let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
+        self.set_plugin_busy(
+            "save_settings",
+            Some(plugin_id.clone()),
+            management_locale_text(
+                "Saving plugin settings...",
+                "正在保存插件配置...",
+                "正在儲存外掛設定...",
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -2152,6 +2223,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(_) => {
                         this.plugins.notice = Some(
@@ -2187,6 +2259,16 @@ impl ManagementCenter {
         let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
+        self.set_plugin_busy(
+            "save_secret",
+            Some(plugin_id.clone()),
+            management_locale_text(
+                "Saving secret to OS Keychain...",
+                "正在保存密钥至系统密钥链...",
+                "正在儲存金鑰至系統鑰匙圈...",
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -2200,6 +2282,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(_) => {
                         this.plugins.notice = Some(
@@ -2334,6 +2417,7 @@ impl ManagementCenter {
                             expires_at_ms: start.expires_at_ms,
                             state: PluginPublisherDeviceAuthState::Pending,
                             message: None,
+                            polling: false,
                         });
                         this.start_device_auth_poll_loop(device_code_id, interval_secs, cx);
                     }
@@ -2351,6 +2435,16 @@ impl ManagementCenter {
         let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
+        self.set_plugin_busy(
+            "oauth_disconnect",
+            Some(plugin_id.clone()),
+            management_locale_text(
+                "Disconnecting OAuth account...",
+                "正在断开 OAuth 连接...",
+                "正在中斷 OAuth 連線...",
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -2360,6 +2454,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(()) => {
                         this.plugins.error = None;
@@ -2395,6 +2490,16 @@ impl ManagementCenter {
         let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
+        self.set_plugin_busy(
+            "permissions",
+            Some(plugin_id.clone()),
+            management_locale_text(
+                "Updating plugin permissions...",
+                "正在更新插件权限...",
+                "正在更新外掛權限...",
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -2407,6 +2512,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(_) => {
                         this.refresh_plugins_installed(cx);
@@ -2729,6 +2835,16 @@ impl ManagementCenter {
             .into_iter()
             .filter_map(|s| PluginId::parse(s).ok())
             .collect();
+        self.set_plugin_busy(
+            "batch_keep",
+            None,
+            management_locale_text(
+                "Updating selected plugins...",
+                "正在保留所选插件...",
+                "正在保留所選外掛...",
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -2740,6 +2856,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(()) => this.refresh_plugins_installed(cx),
                     Err(err) => this.plugins.error = Some(err.message),
@@ -2758,6 +2875,16 @@ impl ManagementCenter {
             .into_iter()
             .filter_map(|s| PluginId::parse(s).ok())
             .collect();
+        self.set_plugin_busy(
+            "batch_disable",
+            None,
+            management_locale_text(
+                "Disabling selected plugins...",
+                "正在停用所选插件...",
+                "正在停用所選外掛...",
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -2769,6 +2896,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(_) => {
                         if this
@@ -2810,6 +2938,16 @@ impl ManagementCenter {
             .into_iter()
             .filter_map(|s| PluginId::parse(s).ok())
             .collect();
+        self.set_plugin_busy(
+            "batch_uninstall",
+            None,
+            management_locale_text(
+                "Uninstalling selected plugins...",
+                "正在卸载所选插件...",
+                "正在解除安裝所選外掛...",
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -2821,6 +2959,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(_) => {
                         if this
@@ -3207,8 +3346,15 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        self.plugins.busy_action = Some("device-auth".to_owned());
-        self.plugins.error = None;
+        self.set_plugin_busy(
+            "device-auth",
+            None,
+            management_locale_text(
+                "Requesting GitHub device authorization...",
+                "正在请求 GitHub 设备码授权...",
+                "正在請求 GitHub 裝置碼授權...",
+            ),
+        );
         cx.notify();
 
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
@@ -3217,7 +3363,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                this.plugins.busy_action = None;
+                this.clear_plugin_busy();
                 match res {
                     Ok(challenge) => {
                         let device_code_id = challenge.device_code_id.clone();
@@ -3232,6 +3378,7 @@ impl ManagementCenter {
                             expires_at_ms: challenge.expires_at_ms,
                             state: PluginPublisherDeviceAuthState::Pending,
                             message: None,
+                            polling: false,
                         });
                         this.start_device_auth_poll_loop(device_code_id, interval_secs, cx);
                     }
@@ -3371,12 +3518,23 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        if self.plugins.device_auth.as_ref().is_some_and(|a| a.polling) {
+            return;
+        }
         let is_plugin_oauth = self
             .plugins
             .device_auth
             .as_ref()
             .is_some_and(|a| a.device_code_id == device_code_id && a.plugin_id.is_some());
+        if let Some(view) = self.plugins.device_auth.as_mut()
+            && view.device_code_id == device_code_id
+        {
+            view.polling = true;
+            view.message = None;
+        }
+        cx.notify();
         let auth_gen = self.plugins.authority_generation;
+        let expected_code_id = device_code_id.clone();
         cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 if is_plugin_oauth {
@@ -3398,48 +3556,78 @@ impl ManagementCenter {
                 if this.plugins.authority_generation != auth_gen {
                     return;
                 }
-                if let Ok(status) = res {
-                    if status.state == PluginPublisherDeviceAuthState::Authorized {
-                        let completed_plugin = this
-                            .plugins
-                            .device_auth
-                            .as_ref()
-                            .and_then(|v| v.plugin_id.clone());
-                        let completed_provider = this
-                            .plugins
-                            .device_auth
-                            .as_ref()
-                            .and_then(|v| v.provider_name.clone());
-                        this.plugins.device_auth = None;
-                        this.plugins.device_auth_poll_task = None;
-                        if let Some(pid) = completed_plugin {
-                            let label = completed_provider.unwrap_or_else(|| pid.clone());
-                            this.plugins.notice = Some(format!(
-                                "{} {label}",
-                                management_locale_text(
-                                    "Connected OAuth account:",
-                                    "已完成 OAuth 连接：",
-                                    "已完成 OAuth 連線：",
-                                )
-                            ));
-                            cx.emit(ManagementEvent::PluginSettingsChanged {
-                                plugin_id: pid.clone(),
-                            });
-                            this.open_plugin_detail(pid, false, cx);
-                        } else {
-                            this.refresh_published_plugins(cx);
-                            if let Some(pending_dir) =
-                                this.plugins.pending_publish_after_auth.take()
-                            {
-                                this.open_publish_modal_direct(pending_dir, cx);
-                            }
-                        }
-                    } else if let Some(view) = this.plugins.device_auth.as_mut() {
-                        view.state = status.state;
-                        view.message = status.message;
-                    }
-                    cx.notify();
+                if let Some(view) = this.plugins.device_auth.as_mut()
+                    && view.device_code_id == expected_code_id
+                {
+                    view.polling = false;
                 }
+                match res {
+                    Ok(status) => {
+                        if status.state == PluginPublisherDeviceAuthState::Authorized {
+                            let completed_plugin = this
+                                .plugins
+                                .device_auth
+                                .as_ref()
+                                .and_then(|v| v.plugin_id.clone());
+                            let completed_provider = this
+                                .plugins
+                                .device_auth
+                                .as_ref()
+                                .and_then(|v| v.provider_name.clone());
+                            this.plugins.device_auth = None;
+                            this.plugins.device_auth_poll_task = None;
+                            if let Some(pid) = completed_plugin {
+                                let label = completed_provider.unwrap_or_else(|| pid.clone());
+                                this.plugins.notice = Some(format!(
+                                    "{} {label}",
+                                    management_locale_text(
+                                        "Connected OAuth account:",
+                                        "已完成 OAuth 连接：",
+                                        "已完成 OAuth 連線：",
+                                    )
+                                ));
+                                cx.emit(ManagementEvent::PluginSettingsChanged {
+                                    plugin_id: pid.clone(),
+                                });
+                                this.open_plugin_detail(pid, false, cx);
+                            } else {
+                                this.plugins.notice = status.account.as_ref().map(|a| {
+                                    format!("Connected GitHub publisher @{}", a.handle)
+                                });
+                                this.refresh_published_plugins(cx);
+                                if let Some(pending_dir) =
+                                    this.plugins.pending_publish_after_auth.take()
+                                {
+                                    this.open_publish_modal_direct(pending_dir, cx);
+                                }
+                            }
+                        } else if let Some(view) = this.plugins.device_auth.as_mut()
+                            && view.device_code_id == expected_code_id
+                        {
+                            view.state = status.state;
+                            view.message = status.message.or_else(|| {
+                                (status.state == PluginPublisherDeviceAuthState::Pending).then(
+                                    || {
+                                        management_locale_text(
+                                            "Still waiting for browser confirmation. Approve the code in your browser and check again.",
+                                            "暂未检测到授权结果，请先在浏览器中完成确认后再试。",
+                                            "尚未偵測到授權結果，請先在瀏覽器中完成確認後再試。",
+                                        )
+                                        .to_owned()
+                                    },
+                                )
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(view) = this.plugins.device_auth.as_mut()
+                            && view.device_code_id == expected_code_id
+                        {
+                            view.message = Some(err.message);
+                        }
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -3449,6 +3637,16 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        self.set_plugin_busy(
+            "sign_out",
+            None,
+            management_locale_text(
+                "Signing out GitHub publisher...",
+                "正在退出 GitHub 发布者账号...",
+                "正在登出 GitHub 發佈者帳號...",
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -3458,10 +3656,17 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(()) => {
-                        this.plugins.notice =
-                            Some("Signed out GitHub publisher account".to_owned());
+                        this.plugins.notice = Some(
+                            management_locale_text(
+                                "Signed out GitHub publisher account",
+                                "已退出 GitHub 发布者账号",
+                                "已登出 GitHub 發佈者帳號",
+                            )
+                            .to_owned(),
+                        );
                         this.refresh_published_plugins(cx);
                     }
                     Err(err) => this.plugins.error = Some(err.message),
@@ -3472,6 +3677,9 @@ impl ManagementCenter {
     }
 
     fn open_plugin_publish_modal(&mut self, source_dir: Option<String>, cx: &mut Context<Self>) {
+        if self.plugins.busy_action.is_some() {
+            return;
+        }
         let connected = self
             .plugins
             .published
@@ -3489,6 +3697,7 @@ impl ManagementCenter {
     fn open_publish_modal_direct(&mut self, source_dir: Option<String>, cx: &mut Context<Self>) {
         self.plugins.publish_modal_nonce = self.plugins.publish_modal_nonce.wrapping_add(1);
         let seed = source_dir.clone().unwrap_or_default();
+        self.plugins.error = None;
         self.plugins.publish_modal = Some(PluginPublishModalState {
             source_dir_nonce: self.plugins.publish_modal_nonce,
             source_dir_seed: seed.clone(),
@@ -3497,6 +3706,7 @@ impl ManagementCenter {
             submit_registry_pr: true,
             report: None,
             files: Vec::new(),
+            checking: !seed.trim().is_empty(),
             busy: false,
             published_result: None,
         });
@@ -3815,6 +4025,16 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let auth_gen = self.plugins.authority_generation;
+        self.plugins.publish_check_generation =
+            self.plugins.publish_check_generation.wrapping_add(1);
+        let check_gen = self.plugins.publish_check_generation;
+        if let Some(modal) = self.plugins.publish_modal.as_mut() {
+            modal.checking = true;
+            modal.published_result = None;
+        }
+        self.plugins.error = None;
+        cx.notify();
         let dir_for_inventory = directory.clone();
         cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
@@ -3828,6 +4048,14 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                if this.plugins.authority_generation != auth_gen
+                    || this.plugins.publish_check_generation != check_gen
+                {
+                    return;
+                }
+                if let Some(modal) = this.plugins.publish_modal.as_mut() {
+                    modal.checking = false;
+                }
                 match res {
                     Ok((report, files)) => {
                         if let Some(modal) = this.plugins.publish_modal.as_mut() {
@@ -3855,6 +4083,7 @@ impl ManagementCenter {
             return;
         };
         if let Some(modal) = self.plugins.publish_modal.as_mut() {
+            modal.checking = false;
             modal.busy = true;
             modal.published_result = None;
         }
@@ -3911,9 +4140,30 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let Ok(parsed) = PluginId::parse(plugin_id) else {
+        let Ok(parsed) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
+        let display_name = self.resolve_plugin_display_name(&plugin_id);
+        let vis_verb = match visibility {
+            PluginVisibility::Public => management_locale_text(
+                "Making `{name}` public on GitHub...",
+                "正在将“{name}”设为公开...",
+                "正在將「{name}」設為公開...",
+            ),
+            PluginVisibility::Private => management_locale_text(
+                "Making `{name}` private on GitHub...",
+                "正在将“{name}”设为仅自己可见...",
+                "正在將「{name}」設為僅自己可見...",
+            ),
+            PluginVisibility::Unlisted => management_locale_text(
+                "Unlisting `{name}` from marketplace index...",
+                "正在取消“{name}”的公开索引...",
+                "正在取消「{name}」的公開索引...",
+            ),
+        }
+        .replace("{name}", &display_name);
+        self.set_plugin_busy("visibility", Some(plugin_id), vis_verb);
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -3926,6 +4176,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(summary) => {
                         let visibility_label = match summary.visibility {
@@ -3966,9 +4217,19 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let Ok(parsed) = PluginId::parse(plugin_id) else {
+        let Ok(parsed) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
+        let display_name = self.resolve_plugin_display_name(&plugin_id);
+        self.set_plugin_busy(
+            "withdraw",
+            Some(plugin_id),
+            format!(
+                "{} “{display_name}” v{version}...",
+                management_locale_text("Withdrawing", "正在撤回", "正在撤回")
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -3983,9 +4244,17 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(()) => {
-                        this.plugins.notice = Some("Release withdrawn on GitHub".to_owned());
+                        this.plugins.notice = Some(
+                            management_locale_text(
+                                "Release withdrawn on GitHub",
+                                "已撤回 GitHub 上的该发布版本",
+                                "已撤回 GitHub 上的該發佈版本",
+                            )
+                            .to_owned(),
+                        );
                         this.refresh_published_plugins(cx);
                     }
                     Err(err) => this.plugins.error = Some(err.message),

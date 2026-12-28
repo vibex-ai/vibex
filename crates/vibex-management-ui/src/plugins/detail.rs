@@ -12,7 +12,7 @@ use vibex_core::{
 };
 use vibex_nsh_ui::{
     NshLocale, NshTheme, UnderlineTabItem, accent_cta_btn, callout_banner, centered_stage,
-    danger_btn, empty_state, format_compact_number, ghost_btn, icon_btn, icons, kv_row,
+    empty_state, format_compact_number, ghost_btn, icon_btn, icons, kv_row,
     markdown_view_with_image_press, muted_pill, secondary_btn, secret_field, section_card,
     setting_row, skeleton_bar, status_badge, status_pill, text_field, toggle_switch, tonal_tile,
     tonal_tooltip, workbench_breadcrumb_bar, workbench_underline_tabs,
@@ -203,7 +203,7 @@ pub fn render_plugin_detail_workbench(
             bridge,
         ),
         PluginDetailTab::Permissions => {
-            render_permissions_tab(manifest, installed_detail, locale, theme, bridge)
+            render_permissions_tab(plugins, manifest, installed_detail, locale, theme, bridge)
         }
         PluginDetailTab::Versions => render_versions_tab(
             plugins,
@@ -214,6 +214,7 @@ pub fn render_plugin_detail_workbench(
             bridge,
         ),
         PluginDetailTab::Diagnostics => render_diagnostics_tab(
+            plugins,
             installed_detail.expect("diagnostics tab requires installed detail"),
             plugins.runtime_diagnostics.as_ref(),
             locale,
@@ -300,9 +301,12 @@ fn render_identity_plate(
 
     let any_busy = snap.plugins.busy_action.is_some();
     let this_trying = super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "try");
+    let this_inspecting = super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "inspect");
     let this_installing = super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "install")
         || super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "install_apply");
     let this_updating = super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "update");
+    let this_reloading = super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "reload");
+    let this_pinning = super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "pin");
     let this_uninstalling =
         super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "uninstall");
 
@@ -346,20 +350,16 @@ fn render_identity_plate(
         if let Some(cand) = update_cand {
             let pid = plugin_id_str.clone();
             let b = bridge.clone();
-            header_actions.push(accent_cta_btn(
-                if this_updating {
-                    locale
-                        .tr("Updating...", "更新中...", "更新中...")
-                        .to_owned()
-                } else {
-                    locale.tr_fmt(
-                        "Review & update to v{v}",
-                        "审核并更新至 v{v}",
-                        "審核並更新至 v{v}",
-                        &[("v", cand.target_version.clone())],
-                    )
-                },
+            header_actions.push(super::loading_accent_cta_btn(
+                locale.tr_fmt(
+                    "Review & update to v{v}",
+                    "审核并更新至 v{v}",
+                    "審核並更新至 v{v}",
+                    &[("v", cand.target_version.clone())],
+                ),
+                locale.tr("Updating...", "更新中...", "更新中..."),
                 Some(icons::refresh()),
+                this_updating,
                 any_busy,
                 30.0,
                 theme,
@@ -373,17 +373,11 @@ fn render_identity_plate(
             let pid = plugin_id_str.clone();
             let slug = manifest.slug.clone();
             let b = bridge.clone();
-            header_actions.push(secondary_btn(
-                if this_trying {
-                    locale.tr("Loading preview...", "试穿加载中...", "載入預覽中...")
-                } else {
-                    locale.tr("Try theme", "试穿主题", "試套主題")
-                },
-                Some(if this_trying {
-                    icons::refresh()
-                } else {
-                    icons::palette()
-                }),
+            header_actions.push(super::loading_secondary_btn(
+                locale.tr("Try theme", "试穿主题", "試套主題"),
+                locale.tr("Loading preview...", "试穿加载中...", "載入預覽中..."),
+                Some(icons::palette()),
+                this_trying,
                 any_busy,
                 false,
                 30.0,
@@ -435,9 +429,11 @@ fn render_identity_plate(
             ));
             let pid_reload = plugin_id_str.clone();
             let b_reload = bridge.clone();
-            header_actions.push(secondary_btn(
+            header_actions.push(super::loading_secondary_btn(
                 locale.tr("Reload now", "立即重载", "立即重載"),
+                locale.tr("Reloading...", "重载中...", "重載中..."),
                 Some(icons::refresh()),
+                this_reloading,
                 any_busy,
                 false,
                 30.0,
@@ -457,13 +453,15 @@ fn render_identity_plate(
             Some(inst.installed_version.clone())
         };
         let b_pin = bridge.clone();
-        header_actions.push(secondary_btn(
+        header_actions.push(super::loading_secondary_btn(
             if inst.pinned_version.is_some() {
                 locale.tr("Resume updates", "恢复跟随更新", "恢復跟隨更新")
             } else {
                 locale.tr("Pin version", "锁定当前版本", "鎖定目前版本")
             },
+            locale.tr("Updating...", "更新中...", "更新中..."),
             None,
+            this_pinning,
             any_busy,
             false,
             30.0,
@@ -477,18 +475,12 @@ fn render_identity_plate(
         ));
         let pid_del = plugin_id_str.clone();
         let name_del = inst.display_name.clone();
-        header_actions.push(danger_btn(
-            if this_uninstalling {
-                locale.tr("Uninstalling...", "卸载中...", "解除安裝中...")
-            } else {
-                locale.tr("Uninstall plugin", "卸载插件", "解除安裝外掛")
-            },
-            Some(if this_uninstalling {
-                icons::refresh()
-            } else {
-                icons::trash()
-            }),
+        header_actions.push(super::loading_danger_btn(
+            locale.tr("Uninstall plugin", "卸载插件", "解除安裝外掛"),
+            locale.tr("Uninstalling...", "卸载中...", "解除安裝中..."),
+            Some(icons::trash()),
             false,
+            this_uninstalling,
             any_busy,
             30.0,
             theme,
@@ -503,17 +495,11 @@ fn render_identity_plate(
             let pid = plugin_id_str.clone();
             let slug = manifest.slug.clone();
             let b = bridge.clone();
-            header_actions.push(secondary_btn(
-                if this_trying {
-                    locale.tr("Loading preview...", "试穿加载中...", "載入預覽中...")
-                } else {
-                    locale.tr("Try theme", "试穿主题", "試套主題")
-                },
-                Some(if this_trying {
-                    icons::refresh()
-                } else {
-                    icons::palette()
-                }),
+            header_actions.push(super::loading_secondary_btn(
+                locale.tr("Try theme", "试穿主题", "試套主題"),
+                locale.tr("Loading preview...", "试穿加载中...", "載入預覽中..."),
+                Some(icons::palette()),
+                this_trying,
                 any_busy,
                 false,
                 30.0,
@@ -527,17 +513,15 @@ fn render_identity_plate(
             ));
         }
         let pid = plugin_id_str;
-        header_actions.push(accent_cta_btn(
-            if this_installing {
+        header_actions.push(super::loading_accent_cta_btn(
+            locale.tr("Install plugin", "安装插件", "安裝外掛"),
+            if this_inspecting {
+                locale.tr("Checking...", "检查中...", "檢查中...")
+            } else {
                 locale.tr("Installing...", "安装中...", "安裝中...")
-            } else {
-                locale.tr("Install plugin", "安装插件", "安裝外掛")
             },
-            Some(if this_installing {
-                icons::refresh()
-            } else {
-                icons::download()
-            }),
+            Some(icons::download()),
+            this_inspecting || this_installing,
             any_busy,
             30.0,
             theme,
@@ -629,32 +613,27 @@ fn render_overview_tab(
         let b_try = bridge.clone();
         let any_busy = plugins.busy_action.is_some();
         let this_trying = super::is_plugin_action_busy(plugins, &pid, "try");
-        let mut theme_btns = view()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(secondary_btn(
-                if this_trying {
-                    locale.tr("Loading preview...", "试穿加载中...", "載入預覽中...")
-                } else {
-                    locale.tr("Try theme", "试穿主题", "試套主題")
-                },
-                Some(if this_trying {
-                    icons::refresh()
-                } else {
-                    icons::palette()
-                }),
-                any_busy,
-                true,
-                28.0,
-                theme,
-                move || {
-                    b_try.send(ManagementCommand::TryPluginTheme {
-                        plugin_id: pid.clone(),
-                        theme_slug: slug.clone(),
-                    })
-                },
-            ));
+        let mut theme_btns =
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(super::loading_secondary_btn(
+                    locale.tr("Try theme", "试穿主题", "試套主題"),
+                    locale.tr("Loading preview...", "试穿加载中...", "載入預覽中..."),
+                    Some(icons::palette()),
+                    this_trying,
+                    any_busy,
+                    true,
+                    28.0,
+                    theme,
+                    move || {
+                        b_try.send(ManagementCommand::TryPluginTheme {
+                            plugin_id: pid.clone(),
+                            theme_slug: slug.clone(),
+                        })
+                    },
+                ));
         if installed_detail.is_some() {
             let pid_apply = manifest.id.as_str().to_string();
             let b_apply = bridge.clone();
@@ -1137,6 +1116,11 @@ fn render_settings_tab(
 ) -> AnyElement {
     let plugin = &detail.plugin;
     let pid = plugin.plugin_id.as_str().to_string();
+    let any_busy = snap.plugins.busy_action.is_some();
+    let oauth_connecting = super::is_plugin_action_busy(&snap.plugins, &pid, "oauth");
+    let oauth_disconnecting = super::is_plugin_action_busy(&snap.plugins, &pid, "oauth_disconnect");
+    let saving_secret = super::is_plugin_action_busy(&snap.plugins, &pid, "save_secret");
+    let saving_settings = super::is_plugin_action_busy(&snap.plugins, &pid, "save_settings");
     let mut col = view().w_full().flex_col().gap(px(16.0));
 
     // General runtime toggles (Agent tools exposure & Auto-update policy).
@@ -1158,7 +1142,7 @@ fn render_settings_tab(
                     )
                     .to_string(),
             ),
-            toggle_switch(plugin.expose_tools_to_agents, false, theme, move || {
+            toggle_switch(plugin.expose_tools_to_agents, any_busy, theme, move || {
                 b_t.send(ManagementCommand::SetPluginToolsExposed {
                     plugin_id: pid_t.clone(),
                     expose: next_expose,
@@ -1187,7 +1171,7 @@ fn render_settings_tab(
             i18n::plugin_auto_update_label(policy, locale),
             None,
             plugin.auto_update_policy == policy,
-            policy_locked,
+            policy_locked || any_busy,
             26.0,
             theme,
             move || {
@@ -1322,10 +1306,12 @@ fn render_settings_tab(
                     true,
                     theme,
                 ))
-                .child(secondary_btn(
+                .child(super::loading_secondary_btn(
                     locale.tr("Disconnect", "断开连接", "中斷連線"),
+                    locale.tr("Disconnecting...", "断开中...", "中斷中..."),
                     None,
-                    false,
+                    oauth_disconnecting,
+                    any_busy,
                     false,
                     28.0,
                     theme,
@@ -1337,15 +1323,17 @@ fn render_settings_tab(
                 ))
                 .into_element()
         } else {
-            accent_cta_btn(
+            super::loading_accent_cta_btn(
                 locale.tr_fmt(
                     "Connect {provider}",
                     "连接 {provider}",
                     "連線 {provider}",
                     &[("provider", oauth.provider_name.clone())],
                 ),
+                locale.tr("Connecting...", "连接中...", "連線中..."),
                 Some(icons::check()),
-                false,
+                oauth_connecting,
+                any_busy,
                 28.0,
                 theme,
                 move || {
@@ -1437,10 +1425,12 @@ fn render_settings_tab(
                         },
                         None,
                     ))
-                    .child(secondary_btn(
+                    .child(super::loading_secondary_btn(
                         locale.tr("Save", "保存", "儲存"),
+                        locale.tr("Saving...", "保存中...", "儲存中..."),
                         None,
-                        false,
+                        saving_secret,
+                        any_busy,
                         false,
                         28.0,
                         theme,
@@ -1472,7 +1462,7 @@ fn render_settings_tab(
                 form_rows.push(setting_row(
                     title,
                     desc,
-                    toggle_switch(current_bool, false, theme, move || {
+                    toggle_switch(current_bool, any_busy, theme, move || {
                         let mut values = BTreeMap::new();
                         values.insert(k_b.clone(), Value::Bool(!current_bool));
                         b_b.send(ManagementCommand::SavePluginSettings {
@@ -1524,9 +1514,9 @@ fn render_settings_tab(
                         let b_e = bridge.clone();
                         let val_e = choice.clone();
                         pills = pills.child(if active {
-                            accent_cta_btn(choice, None, false, 26.0, theme, || {})
+                            accent_cta_btn(choice, None, any_busy, 26.0, theme, || {})
                         } else {
-                            secondary_btn(choice, None, false, false, 26.0, theme, move || {
+                            secondary_btn(choice, None, any_busy, false, 26.0, theme, move || {
                                 let mut values = BTreeMap::new();
                                 values.insert(k_e.clone(), Value::String(val_e.clone()));
                                 b_e.send(ManagementCommand::SavePluginSettings {
@@ -1584,10 +1574,12 @@ fn render_settings_tab(
                             }
                         },
                     ))
-                    .child(secondary_btn(
+                    .child(super::loading_secondary_btn(
                         locale.tr("Save", "保存", "儲存"),
+                        locale.tr("Saving...", "保存中...", "儲存中..."),
                         None,
-                        false,
+                        saving_settings,
+                        any_busy,
                         false,
                         28.0,
                         theme,
@@ -1681,7 +1673,7 @@ fn render_settings_tab(
             schedule_rows.push(setting_row(
                 title,
                 Some(subtitle),
-                toggle_switch(enabled_now, false, theme, move || {
+                toggle_switch(enabled_now, any_busy, theme, move || {
                     let mut values = BTreeMap::new();
                     values.insert(setting_key.clone(), Value::Bool(!enabled_now));
                     b_sched.send(ManagementCommand::SavePluginSettings {
@@ -1901,12 +1893,14 @@ fn render_settings_tab(
 }
 
 fn render_permissions_tab(
+    plugins: &crate::bridge::PluginsSlice,
     manifest: &PluginManifest,
     installed_detail: Option<&PluginDetailResponse>,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
+    let any_busy = plugins.busy_action.is_some();
     let keys = manifest.capabilities.canonical_keys();
     let has_stdio_mcp = manifest
         .contributes
@@ -1954,7 +1948,7 @@ fn render_permissions_tab(
             let pid = detail.plugin.plugin_id.as_str().to_string();
             let k = key.clone();
             let b = bridge.clone();
-            toggle_switch(granted, false, theme, move || {
+            toggle_switch(granted, any_busy, theme, move || {
                 let mut grants = BTreeMap::new();
                 grants.insert(k.clone(), !granted);
                 b.send(ManagementCommand::SetPluginPermissions {
@@ -2106,13 +2100,11 @@ fn render_versions_tab(
                 let target = ver.version.clone();
                 let b = bridge.clone();
                 let switching = super::is_plugin_action_busy(plugins, &pid, "switch");
-                secondary_btn(
-                    if switching {
-                        locale.tr("Switching...", "切换中...", "切換中...")
-                    } else {
-                        locale.tr("Switch to version", "切换至此版本", "切換至此版本")
-                    },
+                super::loading_secondary_btn(
+                    locale.tr("Switch to version", "切换至此版本", "切換至此版本"),
+                    locale.tr("Switching...", "切换中...", "切換中..."),
                     None,
+                    switching,
                     any_busy,
                     false,
                     26.0,
@@ -2129,15 +2121,18 @@ fn render_versions_tab(
                 let pid = m.entry.plugin_id.as_str().to_string();
                 let target = ver.version.clone();
                 let b = bridge.clone();
+                let inspecting = super::is_plugin_action_busy(plugins, &pid, "inspect");
                 let installing = super::is_plugin_action_busy(plugins, &pid, "install")
                     || super::is_plugin_action_busy(plugins, &pid, "install_apply");
-                secondary_btn(
-                    if installing {
-                        locale.tr("Installing...", "安装中...", "安裝中...")
+                super::loading_secondary_btn(
+                    locale.tr("Install", "安装", "安裝"),
+                    if inspecting {
+                        locale.tr("Checking...", "检查中...", "檢查中...")
                     } else {
-                        locale.tr("Install", "安装", "安裝")
+                        locale.tr("Installing...", "安装中...", "安裝中...")
                     },
                     None,
+                    inspecting || installing,
                     any_busy,
                     false,
                     26.0,
@@ -2191,10 +2186,13 @@ fn render_versions_tab(
                 )
                 .into_element()
             } else {
-                secondary_btn(
+                let switching = super::is_plugin_action_busy(plugins, &pid, "switch");
+                super::loading_secondary_btn(
                     locale.tr("Switch to version", "切换至此版本", "切換至此版本"),
+                    locale.tr("Switching...", "切换中...", "切換中..."),
                     None,
-                    false,
+                    switching,
+                    any_busy,
                     false,
                     26.0,
                     theme,
@@ -2311,6 +2309,7 @@ fn format_plugin_diagnostics_clipboard_text(
 }
 
 fn render_diagnostics_tab(
+    plugins: &crate::bridge::PluginsSlice,
     detail: &PluginDetailResponse,
     runtime_diagnostics: Option<&PluginRuntimeDiagnosticsView>,
     locale: NshLocale,
@@ -2319,6 +2318,8 @@ fn render_diagnostics_tab(
 ) -> AnyElement {
     let p: &InstalledPlugin = &detail.plugin;
     let pid = p.plugin_id.as_str().to_string();
+    let any_busy = plugins.busy_action.is_some();
+    let testing_webhook = super::is_plugin_action_busy(plugins, &pid, "webhook_test");
     let copy_payload = format_plugin_diagnostics_clipboard_text(detail, runtime_diagnostics);
     let has_logs = runtime_diagnostics.is_some_and(|rt| !rt.recent_logs.is_empty());
     let pid_copy = pid.clone();
@@ -2569,11 +2570,13 @@ fn render_diagnostics_tab(
                             )
                             .child(text(route).text_size(px(11.0)).text_color(theme.fg_muted)),
                     )
-                    .child(secondary_btn(
+                    .child(super::loading_secondary_btn(
                         locale.tr("Send test event", "模拟触发", "模擬觸發"),
+                        locale.tr("Sending...", "触发中...", "觸發中..."),
                         None,
+                        testing_webhook,
+                        p.lifecycle_state != PluginLifecycleState::Enabled || any_busy,
                         false,
-                        p.lifecycle_state != PluginLifecycleState::Enabled,
                         24.0,
                         theme,
                         move || {
