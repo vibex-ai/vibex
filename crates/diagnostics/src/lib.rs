@@ -1391,6 +1391,7 @@ fn performance_baseline_temp_base_from(
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                #[cfg_attr(not(unix), allow(unused_mut))]
                 let mut builder = fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
@@ -1441,6 +1442,7 @@ impl BaselineRootGuard {
         for _ in 0..1024 {
             let seq = PERFORMANCE_BASELINE_ROOT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let candidate = base.join(format!("vibex-perf-baseline-{pid}-{seq}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {

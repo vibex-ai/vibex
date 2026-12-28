@@ -352,6 +352,7 @@ impl PdfWorkerTempDir {
             "vibex-pdf-worker-{}-{timestamp}-{counter}",
             std::process::id()
         ));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {

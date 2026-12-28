@@ -2666,14 +2666,16 @@ fn move_entry_to_host_trash(workspace_root: &Path, entry: &Path) -> VibexResult<
         ));
     };
     let stamp = unix_timestamp_ms();
+    #[cfg(not(unix))]
+    let candidate_dirs = vec![workspace_root.join(".vibex-trash")];
+    #[cfg(unix)]
     let candidate_dirs = {
-        #[allow(clippy::vec_init_then_push)]
         let mut dirs = Vec::new();
         #[cfg(target_os = "macos")]
         if let Some(home) = std::env::var_os("HOME") {
             dirs.push(PathBuf::from(home).join(".Trash"));
         }
-        #[cfg(all(unix, not(target_os = "macos")))]
+        #[cfg(not(target_os = "macos"))]
         {
             if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
                 dirs.push(PathBuf::from(xdg).join("Trash").join("files"));

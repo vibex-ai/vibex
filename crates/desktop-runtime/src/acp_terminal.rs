@@ -42,6 +42,7 @@ fn default_acp_terminal_fallback_dir_from(
         if home_tmp.is_dir() {
             return home_tmp;
         }
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

@@ -1719,10 +1719,10 @@ mod frame_tests {
         assert!(loaded.contains("dev-1"));
         assert!(loaded.contains("dev-2"));
 
-        let path = dir.path().join(PHONE_ALLOWLIST_FILE);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
+            let path = dir.path().join(PHONE_ALLOWLIST_FILE);
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }

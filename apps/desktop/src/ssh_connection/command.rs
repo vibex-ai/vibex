@@ -1164,13 +1164,13 @@ mod tests {
             .unwrap()
             .with_managed_control_master();
         assert!(command.allow_interactive_retry);
-        let args = command
-            .args
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
         #[cfg(unix)]
         {
+            let args = command
+                .args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
             assert!(has_pair(&args, "-o", "ControlMaster=auto"));
             assert!(has_pair(&args, "-o", "ControlPersist=60"));
             assert!(!has_pair(&args, "-o", "ControlMaster=no"));

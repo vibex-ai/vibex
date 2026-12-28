@@ -305,6 +305,7 @@ impl AcpLifecycleTempRoot {
             "vibex-acp-lifecycle-{}",
             vibex_core::RequestId::new().as_str()
         ));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {

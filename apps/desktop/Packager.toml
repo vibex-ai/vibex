@@ -48,7 +48,7 @@ main = false
 [[deepLinkProtocols]]
 name = "Vibex Protocol"
 schemes = ["vibex"]
-role = "Viewer"
+role = "viewer"
 
 [deb]
 depends = [

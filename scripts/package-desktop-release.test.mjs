@@ -169,6 +169,11 @@ test("desktop packaging registers vibex:// custom URL scheme across macOS, Windo
   const packagerToml = readFileSync(join(root, "apps/desktop/Packager.toml"), "utf8");
   assert.match(packagerToml, /\[\[deepLinkProtocols\]\]/);
   assert.match(packagerToml, /schemes\s*=\s*\[\s*"vibex"\s*\]/);
+  assert.match(
+    packagerToml,
+    /^\s*role\s*=\s*"viewer"\s*$/m,
+    "cargo-packager expects camelCase BundleTypeRole variant `viewer` (not `Viewer`)"
+  );
 
   const nsis = readFileSync(join(root, "apps/desktop/packaging/nsis/installer.nsi"), "utf8");
   const nsisCode = nsis

@@ -11012,6 +11012,14 @@ mod tests {
                 "{spelling} did not resolve"
             );
         }
+        let file_uri_path = |path: &std::path::Path| {
+            let text = path.display().to_string();
+            if text.starts_with('/') {
+                text
+            } else {
+                format!("/{text}")
+            }
+        };
         let url = format!("file://{}", plain.display());
         assert_eq!(
             App::image_paths_from_paste(&url),
@@ -11022,7 +11030,7 @@ mod tests {
             App::image_paths_from_paste(&encoded_spaces_url),
             vec![display.clone()]
         );
-        let localhost_url = format!("file://localhost{}", plain.display());
+        let localhost_url = format!("file://localhost{}", file_uri_path(&plain));
         assert_eq!(
             App::image_paths_from_paste(&localhost_url),
             vec![plain.display().to_string()]
@@ -11030,8 +11038,9 @@ mod tests {
         let cjk = directory.path().join("中文 截图.png");
         std::fs::write(&cjk, b"png").unwrap();
         let cjk_url = format!(
-            "file://{}/%E4%B8%AD%E6%96%87%20%E6%88%AA%E5%9B%BE.png",
-            directory.path().display()
+            "file://{}{}%E4%B8%AD%E6%96%87%20%E6%88%AA%E5%9B%BE.png",
+            file_uri_path(directory.path()),
+            std::path::MAIN_SEPARATOR
         );
         assert_eq!(
             App::image_paths_from_paste(&cjk_url),

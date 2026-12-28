@@ -698,9 +698,28 @@ mod tests {
         let mut watcher = PluginDevWatcher::start(tx);
         watcher.watch_plugin(pid.clone(), dir.path().to_path_buf(), manifest);
 
-        // Allow worker thread to enter idle `Condvar::wait`.
-        std::thread::sleep(Duration::from_millis(60));
-        let wakeups_before = watcher.state.0.lock().unwrap().worker_wakeups;
+        // Wait until the worker enters idle `Condvar::wait` and any initial OS
+        // filesystem events from fixture creation (e.g. macOS FSEvents replay)
+        // have finished debouncing.
+        let wait_for_idle_settle = |state: &Arc<(Mutex<WatcherInner>, Condvar)>| {
+            let settle_deadline = Instant::now() + Duration::from_secs(2);
+            let mut last = state.0.lock().unwrap().worker_wakeups;
+            let mut quiet_since = Instant::now();
+            while Instant::now() < settle_deadline {
+                std::thread::sleep(Duration::from_millis(50));
+                let inner = state.0.lock().unwrap();
+                let busy = inner.entries.values().any(|e| e.pending_since.is_some());
+                if busy || inner.worker_wakeups != last {
+                    last = inner.worker_wakeups;
+                    quiet_since = Instant::now();
+                } else if quiet_since.elapsed() >= Duration::from_millis(200) {
+                    return last;
+                }
+            }
+            state.0.lock().unwrap().worker_wakeups
+        };
+
+        let wakeups_before = wait_for_idle_settle(&watcher.state);
 
         // While idle for 350ms, the worker must suffer ZERO periodic wakeups.
         std::thread::sleep(Duration::from_millis(350));
@@ -743,9 +762,8 @@ mod tests {
         );
 
         // Once settled back to idle, verify zero additional periodic wakeups.
-        std::thread::sleep(Duration::from_millis(60));
-        let settled_wakeups = watcher.state.0.lock().unwrap().worker_wakeups;
-        std::thread::sleep(Duration::from_millis(300));
+        let settled_wakeups = wait_for_idle_settle(&watcher.state);
+        std::thread::sleep(Duration::from_millis(350));
         assert_eq!(
             watcher.state.0.lock().unwrap().worker_wakeups,
             settled_wakeups,

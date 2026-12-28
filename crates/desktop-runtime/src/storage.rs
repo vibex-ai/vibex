@@ -45,7 +45,10 @@ fn collect_storage_usage(root: &Path, path: &Path, usage: &mut StorageUsage) -> 
         }
         let bytes = entry.metadata()?.len();
         let relative = path.strip_prefix(root).unwrap_or(&path);
-        let folded = relative.to_string_lossy().to_ascii_lowercase();
+        let folded = relative
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
         match storage_bucket(&folded) {
             StorageBucket::Database => {
                 usage.database_bytes = usage.database_bytes.saturating_add(bytes)
@@ -89,7 +92,10 @@ pub fn storage_bucket(relative_path: &str) -> StorageBucket {
         || relative_path.ends_with("vibex.db-shm")
     {
         StorageBucket::Database
-    } else if relative_path == "acp-agents" || relative_path.starts_with("acp-agents/") {
+    } else if relative_path == "acp-agents"
+        || relative_path.starts_with("acp-agents/")
+        || relative_path.starts_with("acp-agents\\")
+    {
         StorageBucket::AgentInstallation
     } else if relative_path.contains("attachment") || relative_path.contains("upload") {
         StorageBucket::Attachment
@@ -418,5 +424,9 @@ mod tests {
         assert_eq!(usage.diagnostic_bytes, 10);
         assert_eq!(usage.other_bytes, 7);
         assert_eq!(usage.total_bytes(), 192);
+        assert_eq!(
+            storage_bucket(r"acp-agents\codex\bin"),
+            StorageBucket::AgentInstallation
+        );
     }
 }

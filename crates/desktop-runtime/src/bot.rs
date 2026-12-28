@@ -3087,6 +3087,7 @@ fn write_private_file_atomic(path: &std::path::Path, bytes: &[u8]) -> VibexResul
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         #[cfg(windows)]
         {
+            let _ = err;
             let _ = std::fs::remove_file(path);
             if let Err(err2) = std::fs::rename(&tmp_path, path) {
                 let _ = std::fs::remove_file(&tmp_path);
