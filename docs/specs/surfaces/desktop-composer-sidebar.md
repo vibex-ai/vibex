@@ -26,7 +26,7 @@ change what that pane renders. The render pass is not the whole frame, though:
 virtual lists and custom elements build their rows during layout and prepaint,
 after the workspace already handed the borrowed view back. Code that renders or
 measures a pane's rows there has to borrow that pane's own view first
-(`with_session_view_for_render` in `apps/desktop/src/app.rs`). Resolving
+(`with_session_view_for_render` in `apps/desktop/src/app/delegation_and_stall.rs`). Resolving
 payloads, expansion state, workspace paths, or row heights against whichever
 view happens to be borrowed paints the focused session inside another pane and
 leaves that pane's layout frozen at its first estimates, which shows up as a
@@ -69,7 +69,7 @@ its own borrow back once it has been built, and the workspace drops the pane
 views the layout no longer has.
 
 A group pane owns its element tree behind a cached view boundary
-(`SessionGroupPaneView` in `apps/desktop/src/app.rs`). The workbench is a single
+(`SessionGroupPaneView` in `apps/desktop/src/app/pane_and_workbench_types.rs`). The workbench is a single
 entity, so building the panes inline made every repaint cost N panes and made
 one pane's animation everyone's problem: `Window::request_animation_frame`
 notifies the view whose tree holds the animated element, and that view was
@@ -89,7 +89,7 @@ contains the pointer may claim the shared drop target. GPUI dispatches a typed
 `on_drag_move` callback to every rendered target that listens for that drag
 type, so each pane measures the same pointer against its own bounds; the
 ownership check and the region both live in `session_group_pane_drop_region` in
-`apps/desktop/src/app.rs`. A pane the pointer is not inside must neither claim
+`apps/desktop/src/app/pane_and_workbench_types.rs`. A pane the pointer is not inside must neither claim
 the target nor clear a claim another pane just made — release it only while it
 still owns it. Without that check the pane painted last won every move: a tab
 dragged inside its own pane resolved to the "merge into this pane" region, which
@@ -255,7 +255,7 @@ div().flex_none().child(Popover::new("runtime-menu").trigger(trigger));
 The trigger gap is `Popover::offset`, not a `top`/`bottom` inset. Since GPUI Kit
 0.7.0 the popover subtracts `offset` (default `0.25rem`) from the trigger edge
 itself, so a legacy `.top(px(gap))` / `.bottom(px(gap))` adds to that default
-and doubles the gap. `RuntimePopoverLayoutProbe` in `apps/desktop/src/app.rs`
+and doubles the gap. `RuntimePopoverLayoutProbe` in `apps/desktop/src/app/tests/mod.rs`
 measures the real laid-out gap for the runtime menus and fails when it drifts:
 
 ```rust

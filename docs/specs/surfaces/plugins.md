@@ -161,7 +161,7 @@ All `nsh(js)` plugin UIs mount through `PluginHost` (`apps/desktop/src/plugin_ho
 
 | Slot (`PluginSlotKind`) | Desktop Host Integration | Lifecycle & Layout Rules |
 | --- | --- | --- |
-| `RightRail` | Dynamic entries appended after built-in `RightRailActivity` items in `apps/desktop/src/app.rs` (order persisted by stable `plugin:<id>:<view>` key) | Paints `right-rail-surface`; hidden panel pauses visibility-bound JS timers without destroying state |
+| `RightRail` | Dynamic entries appended after built-in `RightRailActivity` items in `apps/desktop/src/app/timeline_model.rs` (order persisted by stable `plugin:<id>:<view>` key) | Paints `right-rail-surface`; hidden panel pauses visibility-bound JS timers without destroying state |
 | `WorkbenchTab` | Openable tab inside `CodeWorkbench` (`apps/desktop/src/code_workbench.rs`) | Supports tab close, dirty-close prompt, and split pane coexistence |
 | `CustomEditor` | Associated with matching `filePatterns` in `CodeWorkbench`; users can toggle between default code editor and plugin custom editor | Receives scoped read/write handle for the opened file only |
 | `BotStage` / `BotInspector` | Mounts as a dedicated slot inside `BotStageManager` (`apps/desktop/src/bot_stage.rs`) or collapsible card in Bot Inspector (`crates/vibex-bot-ui`) | Never opens Project `CodeWorkbench` while in Bot mode |

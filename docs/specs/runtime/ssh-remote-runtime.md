@@ -3,7 +3,7 @@
 The desktop can provision `vibex-server` on another host over SSH, or inside a
 local WSL2 distro, and drive it as the authoritative runtime through Remote v2.
 Code lives in `apps/desktop/src/ssh_connection/`; the workbench wiring is in
-`apps/desktop/src/app.rs`. User-facing behaviour is documented in
+`apps/desktop/src/app/` (`remote_provisioning.rs`, `workbench_init.rs`, and `foundation_settings.rs`). User-facing behaviour is documented in
 [docs/remote/ssh-runtime.md](../../remote/ssh-runtime.md).
 
 ## Scenario: Remote instance entry points
@@ -16,7 +16,7 @@ Code lives in `apps/desktop/src/ssh_connection/`; the workbench wiring is in
 ### 2. Signatures
 
 ```rust
-// apps/desktop/src/app.rs
+// apps/desktop/src/app/workbench_init.rs & helpers_layout_composer.rs
 VibexWorkbench::boot_remote_runtime(&self) -> Option<RegisteredRuntime>
 settings_search_candidates_for_query(query, strings) -> Vec<SettingsSearchCandidate>
 settings_section_for_query(query: &str) -> Option<SettingsSection>
@@ -291,7 +291,7 @@ console::hidden_command(program: impl AsRef<OsStr>) -> std::process::Command
 wsl::list_distros(program: &Path) -> Result<Vec<String>, WslError> // LIST_TIMEOUT = 15s
 wsl::parse_distro_output(bytes: &[u8]) -> Vec<String>
 
-// apps/desktop/src/app.rs — FoundationSettings
+// apps/desktop/src/app/foundation_settings.rs — FoundationSettings
 FoundationSettings::load_wsl_distros(&mut self, cx: &mut Context<Self>)
 ```
 
@@ -401,7 +401,7 @@ ProvisioningService::start(
 ) -> Result<ProvisioningService<E>, ProvisioningServiceError>
 ProvisioningService::start_with_cancellation(/* …, cancel: RunCancellation */)
 
-// apps/desktop/src/app.rs
+// apps/desktop/src/app/remote_provisioning.rs
 VibexWorkbench::start_ssh_provisioning(/* … */)   // gpui_tokio::Tokio::handle(cx)
 ```
 
@@ -470,7 +470,7 @@ VibexWorkbench::start_ssh_provisioning(/* … */)   // gpui_tokio::Tokio::handle
 // apps/desktop/src/ssh_connection/provisioning.rs
 ProvisioningSnapshot::preparing(profile_id, attempt_id, detail, now_ms) -> ProvisioningSnapshot
 
-// apps/desktop/src/app.rs
+// apps/desktop/src/app/remote_provisioning.rs
 const PREPARING_ATTEMPT_ID: u64 = 0;
 VibexWorkbench::begin_ssh_provisioning_preparing(profile_id, stage, cx)
 VibexWorkbench::poll_ssh_provisioning_preparing(&stage, cx) -> Option<bool>
@@ -551,7 +551,7 @@ pub const VERSION_ENV: &str = "VIBEX_DEV_SERVER_VERSION";
 from_environment(os, arch, fallback_version) -> Result<Option<LocalArtifact>, DevArtifactError>
 from_path(path, version, fallback_version, os, arch) -> Result<LocalArtifact, DevArtifactError>
 
-// apps/desktop/src/app.rs
+// apps/desktop/src/app/pane_and_workbench_types.rs
 development_server_artifact(os, arch) -> Result<Option<ResolvedServerArtifact>, String>
 release_server_artifact(runtime, artifact_os, arch, cache_dir, on_stage) -> Result<ResolvedServerArtifact, String>
 
@@ -657,7 +657,7 @@ DesktopRuntimeRegistryStore::load_or_migrate() -> DesktopRuntimeRegistry
 DesktopRuntimeRegistry::upsert(credential, now_ms) -> String
 DesktopRuntimeRegistry::validate() -> BackendResult<()>
 
-// apps/desktop/src/app.rs
+// apps/desktop/src/app/remote_provisioning.rs
 VibexWorkbench::install_remote_client(client, cx)
 VibexWorkbench::mark_runtime_active(id, cx)
 ```

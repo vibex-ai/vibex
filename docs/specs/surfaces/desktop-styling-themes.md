@@ -88,7 +88,7 @@ and it is installed through `load_selected_font_families`.
   ```
 
   Desktop source-contract coverage must reject `IconName::Delete` in
-  `apps/desktop/src/app.rs` and `apps/desktop/src/management.rs`.
+  `apps/desktop/src/app.rs`, `apps/desktop/src/app/*.rs`, and `apps/desktop/src/management.rs`.
 - Do not default to flat, generic layouts when implementing new screens. Follow
   the current GPUI Desktop workbench and its domain-component language.
 

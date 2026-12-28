@@ -75,7 +75,7 @@ Published over a `tokio::sync::watch` channel by `AgentUpdateMonitor`:
 
 ## 4. Desktop Presentation & Interaction (`apps/desktop`, `crates/vibex-settings-ui`)
 
-1. **Unified Title-Bar Update Entry (`apps/desktop/src/app.rs` & `agent_updates.rs`)**
+1. **Unified Title-Bar Update Entry (`apps/desktop/src/app/session_archive_and_theme.rs`, `types_and_constants.rs` & `agent_updates.rs`)**
    - Reuses the existing title-bar green `ArrowDown` trigger (`open-update`) and deferred floating panel (`UPDATE_PANEL_PRIORITY`, always below modal dialogs; never auto-opens on background checks; `Escape` or clicking outside dismisses).
    - Hidden when neither Vibex nor any managed Agent has an actionable update (or when both prompt switches are disabled). Completed `Updated` items remain visible while the panel stays open so rollback is immediately reachable, and are automatically cleared when the panel is dismissed.
    - Hydrates pending local SQLite `UpdateAvailable` records and `managed_installed_count` on desktop startup without issuing network calls, and automatically refreshes the workbench Agent overview and Management → Agents view after updates complete.
@@ -104,5 +104,5 @@ Published over a `tokio::sync::watch` channel by `AgentUpdateMonitor`:
      - Per-Agent mode override segmented control (`Follow global` / `Notify only` / `Verified` / `Latest`, disabled while pinned),
      - `Pin current version` toggle (pauses background checks, prompts, and auto-updates and surfaces a `Pinned` status badge in the card header),
      - Conditional `Skipped version` strip showing the muted version pill and a `Restore` action that clears `ignored_version` and immediately reconciles the Agent back into the title-bar update panel when an update is still available.
-6. **Contextual Model Picker Update Row (`apps/desktop/src/app.rs` & `agent_updates.rs`)**
+6. **Contextual Model Picker Update Row (`apps/desktop/src/app/new_session_render.rs` & `agent_updates.rs`)**
    - When the local desktop authority has an actionable managed adapter update (`UpdateAvailable`, `PendingIdle`, `Updating`, or `Failed`) for the Agent selected in the composer or new-session model picker (outside the cross-Agent Favorites view), the model picker footer shows a compact inline update row (`Newer models may be available`, version delta, and a one-click `Update` / `Retry` / `Cancel` button) directly above `Configure Agent`. Completing the update automatically refreshes the Agent's model catalog in place.

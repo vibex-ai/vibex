@@ -73,7 +73,7 @@ because an unregistered icon path renders as nothing with no error.
 ### Window Caption Controls
 
 The workbench draws its own minimize/maximize/close buttons only when it owns
-the caption. The decision is one platform policy in `apps/desktop/src/app.rs`
+the caption. The decision is one platform policy in `apps/desktop/src/app/helpers_layout_composer.rs`
 (`resolve_window_controls`); the title bar only renders what that policy returns.
 
 - macOS keeps its AppKit traffic lights, so the workbench draws nothing.
@@ -426,7 +426,7 @@ Rules that keep the pattern consistent:
   on the kit's `Notification` instead paints plain, unselectable, uncopyable
   content — including the error text the user most often needs to paste
   somewhere else — and brings back the close button the card deliberately omits.
-  A source contract in `apps/desktop/src/app.rs` rejects the kit's card in every
+  A source contract in `apps/desktop/src/app/tests/` rejects the kit's card in every
   file that raises hints.
 - Set `Theme::global_mut(cx).notification.placement = Anchor::TopCenter` before
   pushing, and give each hint family its own private zero-sized id type so
@@ -491,7 +491,7 @@ animation because the manager unmounts an ending hint on its own clock
   so the notice never outlives the answer to it.
 
 The copy button owns two interactions that a hint must not lose, and each one is
-covered by a test in `apps/desktop/src/app.rs`:
+covered by a test in `apps/desktop/src/app/tests/`:
 
 - A press on the button is also a click on the card, and the card dismisses
   itself on any click. The press stops propagating at the button, so copying a

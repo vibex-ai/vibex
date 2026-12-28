@@ -20,7 +20,7 @@
 
 ## 1. Problem Statement & Design Thesis
 
-Project sessions expose Embedded Browser, Computer Use, and Phone Control through IDE-oriented chrome: the persistent `RightRailActivity` icon strip and multi-tab `CodeWorkbench` editor (`apps/desktop/src/app.rs`, `apps/desktop/src/code_workbench.rs`).
+Project sessions expose Embedded Browser, Computer Use, and Phone Control through IDE-oriented chrome: the persistent `RightRailActivity` icon strip and multi-tab `CodeWorkbench` editor (`apps/desktop/src/app/timeline_model.rs`, `apps/desktop/src/code_workbench.rs`).
 
 Vibex Bot sessions intentionally omit the IDE right rail, file tree, Git panel, Terminal strip, and `CodeWorkbench` so Bot Space remains a calm, human-first conversational workspace. However, Bots can invoke the same Browser (`browser_*`), Computer (`computer_*`), and Phone (`phone_*`) MCP tools as Project agents. Without a Bot-native visual host:
 
@@ -51,7 +51,7 @@ Vibex Bot sessions intentionally omit the IDE right rail, file tree, Git panel, 
 4. **Hidden equals zero capture/encode cost**:
    - Collapsing `Bot Live Stage` or switching away from a Bot **never cancels** the Bot's running device control session, **but MUST immediately pause/stop live frame streaming**:
      - `BrowserSurface`: pauses screencast ack credit so Chrome's encoder idles at zero cost (`docs/specs/runtime/embedded-browser.md` §Invariants 2–3).
-     - `PhoneSurface`: drops the embedded live stream immediately (matching `drop_embedded_phone_panel` in `apps/desktop/src/app.rs` — never encode phone video when nobody is watching).
+     - `PhoneSurface`: drops the embedded live stream immediately (matching `drop_embedded_phone_panel` in `apps/desktop/src/app/workbench_init.rs` — never encode phone video when nobody is watching).
      - `ComputerSurface`: detaches live frame rendering when hidden while preserving session state and emergency-stop reachability.
    - Every removed/replaced `BrowserSurface`, `ComputerSurface`, or `PhoneSurface` texture MUST drop cleanly via `Window::drop_image` / shared `OrphanTextures` (`apps/desktop/src/browser_surface.rs`).
 5. **GPUI Kit & Vibex surface discipline**:

@@ -428,7 +428,7 @@ components to read provider-native child-turn payloads.
   collapse, both reasoning display/expansion modes, and explicit choices across
   streamed updates. Assert partial disclosure heights, reversal continuity,
   immediate motion disable, and no idle animation. Preference roundtrip/default
-  tests live in `interface_prefs.rs` and `app.rs`; real mouse and keyboard
+  tests live in `interface_prefs.rs` and `apps/desktop/src/app/tests/`; real mouse and keyboard
   disclosure tests live in `run.rs`.
 - Run affected Rust tests and Clippy. TUI changes also run
   `cargo test -p vibex-tui --features pty-harness --test pty --locked`. Shared

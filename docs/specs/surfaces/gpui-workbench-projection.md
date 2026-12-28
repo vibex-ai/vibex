@@ -31,7 +31,7 @@ pub(crate) fn update_timeline_text(
     cx: &mut gpui::Context<TextViewState>,
 );
 
-// apps/desktop/src/app.rs — bounded session-view presentation cache
+// apps/desktop/src/app/types_and_constants.rs — bounded session-view presentation cache
 const AGENT_SESSION_VIEW_CACHE_LIMIT: usize = 20;
 const AGENT_SESSION_VIEW_CACHE_MIN_VIEWS: usize = 3;
 const AGENT_SESSION_VIEW_CACHE_BYTES: usize = 128 * 1024 * 1024;

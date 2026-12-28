@@ -173,7 +173,7 @@ pub struct TurnExecutionAttributionView {
     pub model_label: String,
 }
 
-// apps/desktop/src/app.rs
+// apps/desktop/src/app/composer_render.rs
 fn timeline_turn_execution_attribution(
     &self,
     turn: &TimelineConversationTurn,

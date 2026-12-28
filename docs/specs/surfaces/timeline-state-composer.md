@@ -815,7 +815,7 @@ the head-only queue selection, active-turn admission, edits,
 reordering/send-now, draft consumption, the row's countdown shape, the name a
 waiting schedule gives its session, and the persisted-entry round trip, plus
 real dialog keyboard/pointer interaction including invalid input, confirmation,
-dismissal, and removing a schedule. `app.rs` covers the fence's admission
+dismissal, and removing a schedule. `apps/desktop/src/app/tests/` covers the fence's admission
 matrix — pending submission, running turn, parked Agent, initializing session,
 settled/closed/archived/untracked session — and the per-behavior admission of
 `AfterCompletion`, `AfterInterrupt`, `Automatic`, `ForceNext` and `Scheduled`.

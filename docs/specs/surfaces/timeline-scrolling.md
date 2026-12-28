@@ -73,7 +73,7 @@ whichever session happens to be focused over another pane's `ListState`.
 
 ## 4. Row Synchronization, Splicing, Seeding & Width Changes
 
-`sync_timeline_list_rows` (`apps/desktop/src/app.rs`) reconciles `ListState`
+`sync_timeline_list_rows` (`apps/desktop/src/app/delegation_and_stall.rs`) reconciles `ListState`
 against `timeline_list_synced_turn_ids` and `timeline_row_sizes`. Every row
 mutation must preserve the reader's position and avoid resetting measured rows
 unnecessarily:

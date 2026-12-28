@@ -16,7 +16,7 @@ prompt rephraser and commit-message generation build on it; see
 | Wire contracts (`HelperTarget`, `HelperCompletionRequest`, `HelperCompletion`, `helper_*` codes) | `crates/core/src/helper_ai.rs` |
 | The one-shot client (`helper_ai::complete`) | `crates/desktop-runtime/src/helper_ai.rs` |
 | The backend entry point (`ManagementBackend::helper_complete`) | `crates/vibex-backend` (native implementation only) |
-| Settings → Helper AI page and its Test button | `apps/desktop/src/app.rs` (`render_helper_ai_page`) |
+| Settings → Helper AI page and its Test button | `crates/vibex-settings-ui/src/sections_workspace.rs` (`render_helper_ai_page`), wired in `apps/desktop/src/app/foundation_settings.rs` |
 
 A client never builds an upstream request itself. It sends a
 `HelperCompletionRequest` through the backend and renders the answer or the
@@ -191,7 +191,7 @@ against the remote authority; on older runtimes without `helper_ai` it shows the
 The localized copy for the Helper AI's own failures (`helper_not_configured`,
 `helper_gateway_unavailable`, `helper_timeout`, `helper_upstream`,
 `helper_empty_reply`) lives once in `helper_ai_error_copy` next to
-`helper_ai_target` in `apps/desktop/src/app.rs`, for every helper to share;
+`helper_ai_target` in `apps/desktop/src/app/foundation_settings.rs`, for every helper to share;
 `helper_unavailable` is phrased by each feature, since it is the feature that
 is unavailable on a remote runtime.
 
@@ -207,7 +207,7 @@ is unavailable on a remote runtime.
 - `crates/model-gateway/tests/gateway.rs`
   (`a_helper_call_is_served_and_attributed_to_the_helper_identity`): a real
   gateway serves the helper's non-streaming call and records it as `helper`.
-- `apps/desktop/src/app.rs`: section order, icon assets, localized page source,
+- `apps/desktop/src/app/tests/settings_and_helper_ai.rs`: section order, icon assets, localized page source,
   search routing, and the Test request built from preferences.
 - `apps/desktop/src/code_workbench/commit_message.rs`: prompt building (cap
   never overrun at any budget, file headers kept, recent subjects,
