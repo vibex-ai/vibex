@@ -9791,6 +9791,8 @@ impl VibexWorkbench {
         let rename_rt_id = runtime_id.clone();
         let archive_session_id = session.id.clone();
         let archive_rt_id = runtime_id.clone();
+        let context_auto_continue_id = session.id.clone();
+        let context_fork_id = session.id.clone();
         // Every value below describes the rows the menu would act on: the whole
         // shift/ctrl selection when the right click landed inside one, and this
         // row alone otherwise. A batch reads its own state, so a check mark, a
@@ -10397,8 +10399,6 @@ impl VibexWorkbench {
                         }
                     }))
                     .context_menu({
-                        let context_auto_continue_id = session.id.clone();
-                        let context_fork_id = session.id.clone();
                         let menu_spec = SidebarSessionContextMenuSpec {
                             workbench: workbench.clone(),
                             runtime_id: runtime_id.clone(),

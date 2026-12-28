@@ -7619,7 +7619,7 @@ fn sidebar_session_menu_archives_the_row_or_the_selection() {
     assert!(archive.contains(".icon(sidebar_icon(\"icons/vibex/package.svg\"))"));
     assert!(archive.contains(".disabled(!editable || archive_pending)"));
     assert!(archive.contains("archive_targets.clone()"));
-    assert!(archive.contains("Some(session_ids) => {"));
+    assert!(archive.contains("Some(session_ids) =>"));
     assert!(archive.contains("this.archive_sessions(session_ids, cx)"));
     assert!(archive.contains(".archive_session(archive_id.clone(), cx)"));
 }

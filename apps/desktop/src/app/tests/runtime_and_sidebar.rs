@@ -1524,7 +1524,7 @@ fn created_session_consumes_its_draft_before_the_initial_turn_completes() {
     let source = crate::app::app_source();
     let submit = source
         .split_once("    fn submit_new_session(")
-        .and_then(|(_, tail)| tail.split_once("\n    fn choose_runtime_selection("))
+        .and_then(|(_, tail)| tail.split_once("\n    fn spawn_new_session_creation_runner("))
         .map(|(body, _)| body)
         .expect("new-session submission should remain inspectable");
     let session_ready = submit
@@ -1544,7 +1544,7 @@ fn created_session_consumes_its_draft_before_the_initial_turn_completes() {
         .find("self.clear_new_session_message_draft(window, cx);")
         .expect("submission should clear the captured message draft immediately");
     let dispatch = submit
-        .find("let runner = gpui_tokio::Tokio::spawn")
+        .find("let runner = Self::spawn_new_session_creation_runner(")
         .expect("session creation should remain asynchronous");
     assert!(immediate_clear < dispatch);
     assert_eq!(
@@ -1745,8 +1745,14 @@ fn new_session_submission_opens_the_conversation_before_background_creation() {
         .find("self.open_pending_new_session(")
         .expect("submission should immediately open the pending conversation");
     let background_creation = submit
-        .find("let runner = gpui_tokio::Tokio::spawn")
+        .find("let runner = Self::spawn_new_session_creation_runner(")
         .expect("authoritative creation should remain asynchronous");
+    assert!(
+        source
+            .split_once("    fn spawn_new_session_creation_runner(")
+            .is_some_and(|(_, tail)| tail.contains("gpui_tokio::Tokio::spawn(cx, async move")),
+        "new-session runner must spawn onto Tokio"
+    );
 
     assert!(optimistic_message < open && open < background_creation);
     // The first message is a durable submission, so its outcome is
@@ -9642,11 +9648,17 @@ fn the_computer_switch_is_disabled_until_a_driver_can_answer() {
     assert!(page.contains("SettingsCommand::SetComputerEnabled(!enabled)"));
 
     let source = crate::app::app_source();
-    let handler = source
+    let dispatch = source
         .split_once("SettingsCommand::SetComputerEnabled(enabled) =>")
         .and_then(|(_, tail)| tail.split_once("SettingsCommand::SetComputerVirtualDesktop("))
         .map(|(body, _)| body)
         .expect("SetComputerEnabled handler should remain inspectable");
+    assert!(dispatch.contains("self.handle_nsh_set_computer_enabled(enabled, cx)"));
+    let handler = source
+        .split_once("    fn handle_nsh_set_computer_enabled(")
+        .and_then(|(_, tail)| tail.split_once("\n    fn handle_nsh_set_speech_enabled("))
+        .map(|(body, _)| body)
+        .expect("handle_nsh_set_computer_enabled should remain inspectable");
     assert!(handler.contains(".installs_driver()"));
     assert!(handler.contains("SettingsOperationNotice::info(computer_driver_gate_tip())"));
 

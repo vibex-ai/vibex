@@ -8,9 +8,12 @@ pub(crate) fn app_source() -> &'static str {
     static SOURCE: OnceLock<String> = OnceLock::new();
     SOURCE.get_or_init(|| {
         let app_root = include_str!("../app.rs");
-        let (app_header, sv_and_wb) = app_root
+        let (app_header_raw, sv_and_wb) = app_root
             .split_once("pub struct SessionView {")
             .expect("app.rs contains SessionView");
+        let app_header = app_header_raw
+            .split_once("\n#[cfg(test)]\n")
+            .map_or(app_header_raw, |(head, _)| head);
         let (sv_body, wb_body) = sv_and_wb
             .split_once("pub struct VibexWorkbench {")
             .expect("app.rs contains VibexWorkbench");
@@ -58,6 +61,7 @@ pub(crate) fn app_source() -> &'static str {
             combined.push_str(part);
             combined.push('\n');
         }
+        combined.push_str("#[cfg(test)]\nmod tests {\n}\n");
         combined.replace("pub(in crate::app) ", "")
     })
 }

@@ -740,9 +740,7 @@ fn general_settings_offer_the_close_behavior_as_two_named_outcomes() {
         .map(|(head, _)| head)
         .unwrap_or(source);
     let setter = prod
-        .rsplit_once(
-            "    fn set_close_behavior(&mut self, behavior: CloseBehavior, cx: &mut Context<Self>) {",
-        )
+        .rsplit_once("    fn set_close_behavior(")
         .and_then(|(_, tail)| tail.split_once("\n    fn set_network_proxy_mode("))
         .map(|(body, _)| body)
         .expect("the close behaviour setter should remain inspectable");
@@ -4466,18 +4464,25 @@ fn worktree_new_session_flow_preserves_authoritative_stage_order() {
         .and_then(|(_, tail)| tail.split_once("\n    fn choose_runtime_selection("))
         .map(|(body, _)| body)
         .expect("new-session submission should remain inspectable");
-    let worktree_create = submit
+    let runner = source
+        .split_once("    fn spawn_new_session_creation_runner(")
+        .and_then(|(_, tail)| {
+            tail.split_once("\n    fn clear_runtime_provider_keyboard_selection(")
+        })
+        .map(|(body, _)| body)
+        .expect("new-session creation runner should remain inspectable");
+    let worktree_create = runner
         .find("git_worktree_create(request).await")
         .expect("Worktree mutation should use the Backend facade");
-    let workspace_ready = submit
+    let workspace_ready = runner
         .find("NewSessionCreateSignal::WorkspaceReady")
         .expect("authoritative Workspace should be announced immediately");
-    let session_create = submit
+    let session_create = runner
         .find(".create_session(")
         .expect("Session creation should follow the Workspace announcement");
     assert!(worktree_create < workspace_ready);
     assert!(workspace_ready < session_create);
-    assert!(submit.contains(".create_session("));
+    assert!(runner.contains(".create_session("));
     assert!(submit.contains(".with_idempotency_key("));
     assert!(submit.contains(".with_expected_revision("));
     assert!(submit.contains("mark_workspace_ready(workspace.clone())"));
