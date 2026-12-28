@@ -137,6 +137,8 @@ pub struct VibexUseService {
     peer_pool: std::sync::OnceLock<crate::PeerPoolHandle>,
     compute: std::sync::OnceLock<Arc<crate::ComputeRuntime>>,
     plugin_tools: std::sync::OnceLock<Arc<dyn PluginAgentToolRuntime>>,
+    plugin_change_observer:
+        std::sync::OnceLock<Arc<dyn Fn(vibex_core::RemotePluginChangedEvent) + Send + Sync>>,
 }
 
 impl VibexUseService {
@@ -167,6 +169,7 @@ impl VibexUseService {
             peer_pool: std::sync::OnceLock::new(),
             compute: std::sync::OnceLock::new(),
             plugin_tools: std::sync::OnceLock::new(),
+            plugin_change_observer: std::sync::OnceLock::new(),
         })
     }
 
@@ -192,6 +195,13 @@ impl VibexUseService {
 
     pub fn attach_plugin_tools(&self, runtime: Arc<dyn PluginAgentToolRuntime>) {
         let _ = self.plugin_tools.set(runtime);
+    }
+
+    pub fn attach_plugin_change_observer(
+        &self,
+        observer: Arc<dyn Fn(vibex_core::RemotePluginChangedEvent) + Send + Sync>,
+    ) {
+        let _ = self.plugin_change_observer.set(observer);
     }
 
     pub fn plugin_tool_runtime(&self) -> Option<Arc<dyn PluginAgentToolRuntime>> {
@@ -7062,7 +7072,7 @@ impl VibexUseService {
         let db_path = self.db_path.clone();
         let tool_name_owned = tool_name.to_owned();
         let session_id = actor.session_id.as_str().to_owned();
-        tokio::task::spawn_blocking(move || {
+        let value = tokio::task::spawn_blocking(move || {
             let svc = vibex_config_switch::PluginConfigService::new(home_dir, db_path);
             svc.execute_authoring_tool_for_session(&tool_name_owned, arguments, Some(&session_id))
         })
@@ -7072,7 +7082,13 @@ impl VibexUseService {
                 "plugin_authoring_task_failed",
                 format!("plugin authoring task failed: {err}"),
             )
-        })?
+        })??;
+        if vibex_config_switch::is_mutating_plugin_authoring_tool(tool_name)
+            && let Some(observer) = self.plugin_change_observer.get()
+        {
+            observer(vibex_core::RemotePluginChangedEvent::CatalogChanged);
+        }
+        Ok(value)
     }
 
     fn compute_runtime(&self) -> VibexResult<Arc<crate::ComputeRuntime>> {

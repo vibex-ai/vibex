@@ -422,7 +422,7 @@ You are authoring a Vibex plugin (`vibex-plugin.v1`).
 - `types/vibex-api.d.ts`: auto-generated `@vibex/api` and `@vibex/ui` TypeScript definitions for Vibex's host-injected virtual modules, `HostChannel` RPCs, and host events.
 - Native UI plugins (`contributes.views`): UTF-8 ESM JS source bundle (`ui/bundle.js`) importing `{ host, vibex } from "@vibex/api"` and UI primitives from `"@vibex/ui"` (legacy `import { host } from "nsh"` remains supported). Include a sidecar `ui/bundle.js.map` (or inline SourceMap v3) when building from TypeScript/TSX so runtime errors remap to original `.ts`/`.tsx` line/column numbers. Vibex compiles and caches engine-matched QuickJS bytecode locally per host; never ship raw `.nshc` bytecode inside `.vbxpkg` packages.
 - Headless background plugins (`contributes.backgroundEntry`): pure JS connectors/tools without UI views can declare `backgroundEntry: "bg/worker.js"`. Vibex keeps warm QuickJS workers pooled across invocations (up to 5m idle TTL) on both desktop and `vibex-server` with full non-GUI workspace/git/agent RPC parity.
-- Theme plugins (`contributes.themes`): `vibex-theme-file.v1` JSON with paired light/dark semantic colors meeting ≥ 4.5:1 WCAG AA contrast on all text/background pairs.
+- Theme plugins (`contributes.themes`): `vibex-theme-file.v1` JSON with paired light/dark semantic colors meeting ≥ 4.5:1 WCAG AA contrast on all text/background pairs. Optional Theme Pack v2 enhancements (`wallpaper`, `iconOverrides`, `decorations`, `effects.composerBorder`, `effects.ambient`) live-reload in Vibex as you save each step and call `plugin_preview_load`.
 - Connector plugins (`category: "connector"`): combine `contributes.views` (or `contributes.backgroundEntry`), `contributes.agentTools`, `contributes.settingsSchema` (`format: "secret"` fields), and optional `contributes.oauth`, `contributes.webhooks`, `contributes.schedules`, and `contributes.imChannels`. Route external calls through `vibex.http.request` with host-injected `${secret:<key>}` / `${oauth:access_token}` placeholders and explicit `capabilities.network.http` or `capabilities.network.privateHosts` rules.
 - Model Gateway Wasm filters (`contributes.gatewayFilters` + `capabilities.gateway: ["filter"]`): deterministic sandboxed `.wasm` modules implementing `vibex:gateway/filter@1.0.0` (`memory`, `vibex_alloc`, `vibex_on_request` / `vibex_on_response`) with zero host imports, bounded memory (<= 16 MiB), and fuel metering.
 - Workflow bundles: `contributes.mcpServers`, `contributes.agentTools`, `contributes.skills`, `contributes.prompts`, `contributes.hooks`.
@@ -1161,11 +1161,29 @@ impl PluginConfigService {
                             "`directory` string is required",
                         )
                     })?;
+                // Preserve already-granted permissions for this plugin while keeping
+                // any newly added capabilities fail-closed until user approval.
+                let approved_permissions = self
+                    .check_local_plugin(Path::new(dir))
+                    .ok()
+                    .and_then(|report| report.manifest)
+                    .and_then(|manifest| {
+                        let conn = self.open_migrated_db().ok()?;
+                        PluginRepository::list_permissions(&conn, &manifest.id).ok()
+                    })
+                    .map(|grants| {
+                        grants
+                            .into_iter()
+                            .filter(|grant| grant.granted)
+                            .map(|grant| grant.capability_key)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
                 let installed = self.attach_local_plugin(PluginLocalAttachRequest {
                     directory: dir.to_owned(),
                     created_by_session_id: session_id
                         .and_then(|s| vibex_core::VibexSessionId::parse(s).ok()),
-                    approved_permissions: Vec::new(),
+                    approved_permissions,
                 })?;
                 serde_json::to_value(installed)
                     .map_err(|err| VibexError::storage("plugin_serialize_failed", err.to_string()))
@@ -2125,5 +2143,77 @@ mod tests {
         for def in &defs {
             assert!(is_plugin_authoring_tool(&def.name));
         }
+    }
+
+    #[test]
+    fn plugin_preview_load_preserves_granted_permissions_and_denies_new_capabilities() {
+        let dir = home_tmp_dir("vibex-preview-load-perms-");
+        let home = dir.path().join("home");
+        let db_path = home.join("vibex.db");
+        fs::create_dir_all(&home).expect("home");
+        let service = PluginConfigService::new(&home, &db_path);
+
+        let scaffold = service
+            .scaffold_plugin(PluginScaffoldRequest {
+                template: PluginStarterTemplate::Theme,
+                slug: "live-skin".to_owned(),
+                name: "Live Skin".to_owned(),
+                publisher: Some("local".to_owned()),
+                description: None,
+                target_parent_dir: Some(dir.path().to_string_lossy().into_owned()),
+            })
+            .expect("scaffold");
+        let initial_keys: Vec<String> = scaffold
+            .manifest
+            .capabilities
+            .canonical_keys()
+            .into_iter()
+            .collect();
+        service
+            .attach_local_plugin(PluginLocalAttachRequest {
+                directory: scaffold.directory.clone(),
+                created_by_session_id: None,
+                approved_permissions: initial_keys.clone(),
+            })
+            .expect("initial attach");
+
+        // Add a new capability (`storage: true`) in manifest; `plugin_preview_load`
+        // must keep `theme.provide` granted while keeping `storage` fail-closed.
+        let manifest_path = Path::new(&scaffold.directory).join("vibex-plugin.json");
+        let mut manifest_val: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest_val["capabilities"]["storage"] = json!(true);
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest_val).unwrap(),
+        )
+        .unwrap();
+
+        service
+            .execute_authoring_tool(
+                "plugin_preview_load",
+                json!({ "directory": scaffold.directory }),
+            )
+            .expect("plugin_preview_load");
+
+        let conn = service.open_migrated_db().expect("db");
+        let grants =
+            PluginRepository::list_permissions(&conn, &scaffold.plugin_id).expect("grants");
+        let granted_map: std::collections::BTreeMap<String, bool> = grants
+            .into_iter()
+            .map(|g| (g.capability_key, g.granted))
+            .collect();
+        for key in &initial_keys {
+            assert_eq!(
+                granted_map.get(key),
+                Some(&true),
+                "previously granted permission {key} should be preserved"
+            );
+        }
+        assert_eq!(
+            granted_map.get("storage"),
+            Some(&false),
+            "newly added capability must stay fail-closed"
+        );
     }
 }

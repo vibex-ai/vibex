@@ -15706,6 +15706,10 @@ enum NewSessionOpenTarget {
 }
 
 enum NewSessionCreateSignal {
+    PluginAuthoringReady {
+        plugin_id: Option<vibex_core::PluginId>,
+        directory: Option<String>,
+    },
     WorkspaceReady(WorkspaceRecord),
     SessionReady(
         AgentSession,
@@ -19315,6 +19319,11 @@ impl VibexWorkbench {
                 ManagementEvent::PluginSettingsChanged { .. } => {}
                 ManagementEvent::PluginsCatalogChanged
                 | ManagementEvent::ThemeAppearanceChanged => {
+                    if matches!(event, ManagementEvent::ThemeAppearanceChanged)
+                        && this.management_view.read(cx).has_active_theme_preview()
+                    {
+                        this.mark_live_theme_authoring_user_override();
+                    }
                     this.sync_workbench_window_backdrop(window, cx);
                     this.settings_view.update(cx, |settings, cx| {
                         settings.reload_theme_palette_cards(cx);
@@ -20509,6 +20518,53 @@ impl VibexWorkbench {
             return None;
         }
         self.runtime.as_ref()
+    }
+
+    pub(crate) fn plugin_authority_generation(&self) -> u64 {
+        self.authority_generation
+    }
+
+    pub(crate) fn plugin_local_home_dir(&self) -> Option<PathBuf> {
+        self.config.as_ref().map(|config| config.home_dir.clone())
+    }
+
+    pub(crate) fn sync_remote_plugin_themes_for_authoring(&mut self, cx: &mut Context<Self>) {
+        self.sync_remote_plugin_themes(cx);
+    }
+
+    /// Persists and applies an AI-authored theme plugin's Light/Dark palette
+    /// pair into `ui_state.appearance.theme_selection` without tripping the
+    /// user-override guard.
+    pub(crate) fn commit_authored_plugin_theme_pair(
+        &mut self,
+        light_id: Option<&str>,
+        dark_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if light_id.is_none() && dark_id.is_none() {
+            return;
+        }
+        let selection = &mut self.ui_state.appearance.theme_selection;
+        if let Some(light) = light_id {
+            selection.select_light(light);
+        }
+        if let Some(dark) = dark_id {
+            selection.select_dark(dark);
+        }
+        let backdrop = self.backdrop();
+        theme::apply_appearance(&self.ui_state.appearance, backdrop, None, cx);
+        self.sync_workbench_window_backdrop_from_handle(cx);
+        self.queue_ui_state();
+        self.settings_view.update(cx, |settings, cx| {
+            settings.reload_theme_palette_cards(cx);
+            settings.notify_settings_changed(cx);
+        });
+        if self.management_matches_active_authority() {
+            self.management_view.update(cx, |management, cx| {
+                management.refresh_plugins_from_runtime_event(true, cx);
+            });
+        }
+        cx.notify();
     }
 
     pub(crate) fn plugin_reduced_motion(&self) -> bool {
@@ -28257,9 +28313,7 @@ impl VibexWorkbench {
                         return;
                     }
                     if let Ok(Ok(payloads)) = outcome {
-                        theme::reapply_remote_plugin_themes(&local_home, payloads, None, cx);
-                        this.reload_settings_theme_palette_cards(cx);
-                        this.sync_workbench_window_backdrop_from_handle(cx);
+                        this.apply_remote_plugin_themes_with_authoring(&local_home, payloads, cx);
                     }
                 });
             },
@@ -35772,6 +35826,7 @@ impl VibexWorkbench {
         self.pending_remote_new_session_filings.clear();
         self.park_active_optimistic_submissions(&active_authority);
         self.authority_generation = self.authority_generation.wrapping_add(1);
+        self.clear_live_theme_authoring(false, cx);
         // Per-runtime sidebar mutation queues and tasks live in `sidebar_store`
         // and survive focal workbench switches so edits on an online runtime
         // finish draining even if the user immediately focuses another machine.
@@ -57994,6 +58049,10 @@ impl VibexWorkbench {
         if unread_changed || pending_requests_changed {
             self.publish_sidebar_invalidation();
         }
+        // Advance progressive live theme authoring as soon as AI work begins on
+        // the authored theme session (leaving the pre-send skin untouched until
+        // actual AI activity arrives).
+        self.on_live_theme_authoring_timeline_events(&events, cx);
         // Group the batch by session. Every session on screen owns its own view,
         // so the batch has to be routed per session instead of being filtered
         // down to whichever one the sidebar selected: that filter is what used
@@ -58754,9 +58813,17 @@ impl VibexWorkbench {
                         existing.state != session.state
                             || existing.updated_at_ms != session.updated_at_ms
                     });
+                let theme_authoring_turn_finished = !hidden
+                    && previous_session.is_some_and(|existing| {
+                        existing.display_state() == AgentSessionState::Running
+                    })
+                    && session.display_state() == AgentSessionState::Idle;
                 if let Some(payload) = turn_completed_hook_payload {
                     self.plugin_slots
                         .enqueue_hook_event("session.turnCompleted", payload);
+                }
+                if theme_authoring_turn_finished {
+                    self.on_live_theme_authoring_turn_completed(&session_id, cx);
                 }
                 let bot_topic_changed =
                     !hidden && self.bot_shell.sync_home_session_snapshot(&session);
@@ -58851,6 +58918,7 @@ impl VibexWorkbench {
                     .as_ref()
                     .is_some_and(|selected| removed.contains(selected.as_str()));
                 self.deleted_session_ids.extend(removed.iter().cloned());
+                self.on_live_theme_authoring_sessions_removed(&removed, cx);
                 self.optimistically_removed_session_ids
                     .retain(|session_id| !removed.contains(session_id));
                 self.pending_session_deletion_ids
@@ -58989,13 +59057,15 @@ impl VibexWorkbench {
                 match event {
                     vibex_core::RemotePluginChangedEvent::CatalogChanged => {
                         self.refresh_plugin_slots(cx);
-                        if let Some(runtime) = self.plugin_runtime() {
-                            let home_dir = runtime.config().home_dir.clone();
-                            theme::reapply_installed_themes(&home_dir, None, cx);
-                            self.reload_settings_theme_palette_cards(cx);
-                            self.sync_workbench_window_backdrop_from_handle(cx);
-                        } else {
-                            self.sync_remote_plugin_themes(cx);
+                        if !self.handle_plugins_catalog_changed_for_theme_authoring(cx) {
+                            if let Some(runtime) = self.plugin_runtime() {
+                                let home_dir = runtime.config().home_dir.clone();
+                                theme::reapply_installed_themes(&home_dir, None, cx);
+                                self.reload_settings_theme_palette_cards(cx);
+                                self.sync_workbench_window_backdrop_from_handle(cx);
+                            } else {
+                                self.sync_remote_plugin_themes(cx);
+                            }
                         }
                         if self.management_matches_active_authority() {
                             self.management_view.update(cx, |management, cx| {
@@ -73814,6 +73884,12 @@ impl VibexWorkbench {
         let initial_optimistic_submit_key = initial_message_idempotency_key.clone();
         let submission_message_idempotency_key = initial_message_idempotency_key;
         let plugin_authoring_submitted = plugin_authoring.is_some();
+        let plugin_authoring_is_theme = plugin_authoring.as_ref().is_some_and(|authoring| {
+            authoring.template == vibex_core::PluginStarterTemplate::Theme
+        });
+        if let Some(authoring) = plugin_authoring.as_ref() {
+            self.begin_live_theme_authoring(optimistic_session_id.clone(), authoring);
+        }
         let (created_tx, mut created_rx) = mpsc::unbounded_channel();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let _remote_disconnect_guard = remote_disconnect_guard;
@@ -73884,6 +73960,12 @@ impl VibexWorkbench {
             } else {
                 (None, None)
             };
+            if plugin_authoring_submitted {
+                let _ = created_tx.send(NewSessionCreateSignal::PluginAuthoringReady {
+                    plugin_id: plugin_authoring_id.clone(),
+                    directory: plugin_authoring_dir.clone(),
+                });
+            }
             let workspace = if let Some(workspace) = selected_workspace {
                 Some(workspace)
             } else if let Some(request) = worktree_mutation {
@@ -74264,6 +74346,22 @@ impl VibexWorkbench {
             let mut initial_turn_interrupt_settled = false;
             while let Some(signal) = created_rx.recv().await {
                 match signal {
+                    NewSessionCreateSignal::PluginAuthoringReady {
+                        plugin_id,
+                        directory,
+                    } => {
+                        let _ = entity.update_in(cx, |this, _window, cx| {
+                            if this.authority_generation != authority_generation {
+                                return;
+                            }
+                            this.on_live_theme_authoring_scaffold_ready(
+                                &pending_session_id,
+                                plugin_id,
+                                directory,
+                                cx,
+                            );
+                        });
+                    }
                     NewSessionCreateSignal::WorkspaceReady(workspace) => {
                         let _ = entity.update_in(cx, |this, _window, cx| {
                             if this.authority_generation != authority_generation {
@@ -74306,7 +74404,8 @@ impl VibexWorkbench {
                             }
                             if plugin_authoring_submitted {
                                 this.management_view.update(cx, |management, cx| {
-                                    management.notify_plugin_authored(cx);
+                                    management
+                                        .notify_plugin_authored(!plugin_authoring_is_theme, cx);
                                 });
                             }
                             let session_id = session.id.clone();
@@ -74558,6 +74657,9 @@ impl VibexWorkbench {
                         let interrupted = this
                             .composer_queue_interrupted_session_ids
                             .remove(session_id.as_str());
+                        if initial_message_completed {
+                            this.on_live_theme_authoring_turn_completed(&session_id, cx);
+                        }
                         if initial_message_completed || interrupted {
                             this.maybe_dispatch_next_composer_queue_message(
                                 Some(&session_id),
@@ -74583,6 +74685,7 @@ impl VibexWorkbench {
                             this.reconcile_sidebar_state();
                             this.refresh_workspace_contexts(cx);
                         } else {
+                            this.on_live_theme_authoring_submit_failed(&pending_session_id);
                             this.fail_pending_new_session(
                                 &pending_session_id,
                                 generation,
@@ -74605,6 +74708,7 @@ impl VibexWorkbench {
                             this.reconcile_sidebar_state();
                             this.refresh_workspace_contexts(cx);
                         } else {
+                            this.on_live_theme_authoring_submit_failed(&pending_session_id);
                             this.fail_pending_new_session(
                                 &pending_session_id,
                                 generation,
@@ -84384,6 +84488,7 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mark_live_theme_authoring_user_override();
         let selection = &mut self.ui_state.appearance.theme_selection;
         match mode {
             GpuiThemeMode::Light => selection.select_light(id),
@@ -84405,6 +84510,7 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mark_live_theme_authoring_user_override();
         let selection = &mut self.ui_state.appearance.theme_selection;
         selection.select_light(light_id);
         selection.select_dark(dark_id);

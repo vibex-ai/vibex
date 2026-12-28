@@ -31,6 +31,15 @@ use vibex_ui::{GpuiThemeMode, PluginThemeRegistration};
 
 const DYNAMIC_ASSET_PREFIX: &str = "plugin-theme-asset/";
 
+fn short_svg_content_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(bytes);
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
 /// Opens a plugin theme SVG asset once without following symlinks or blocking
 /// on FIFOs, verifies it is a regular file, and reads at most
 /// [`PLUGIN_THEME_MAX_SVG_BYTES`] bytes before SVG sanitization runs.
@@ -253,7 +262,8 @@ pub fn collect_visuals_for_optional_source(
             if !is_safe_plugin_svg_bytes(&bytes) {
                 continue;
             }
-            let asset_key = format!("{DYNAMIC_ASSET_PREFIX}{theme_id}/icon/{slot}.svg");
+            let hash = short_svg_content_hash(&bytes);
+            let asset_key = format!("{DYNAMIC_ASSET_PREFIX}{theme_id}/icon/{slot}-{hash}.svg");
             batch.svg_assets.insert(asset_key.clone(), bytes);
             icon_overrides.insert(slot.clone(), asset_key);
         }
@@ -276,7 +286,8 @@ pub fn collect_visuals_for_optional_source(
                 if !is_safe_plugin_svg_bytes(&bytes) {
                     continue;
                 }
-                let asset_key = format!("{DYNAMIC_ASSET_PREFIX}{theme_id}/deco/{idx}.svg");
+                let hash = short_svg_content_hash(&bytes);
+                let asset_key = format!("{DYNAMIC_ASSET_PREFIX}{theme_id}/deco/{idx}-{hash}.svg");
                 batch.svg_assets.insert(asset_key.clone(), bytes);
                 DecorationMedia::SvgAsset(asset_key)
             } else if [".png", ".webp", ".gif", ".jpg", ".jpeg"]

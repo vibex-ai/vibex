@@ -468,6 +468,34 @@ impl Drop for PluginDevWatcher {
     }
 }
 
+fn hash_theme_asset_ref(
+    directory: &Path,
+    files: &BTreeMap<String, Vec<u8>>,
+    rel: &str,
+    theme_hasher: &mut Sha256,
+) {
+    theme_hasher.update(rel.as_bytes());
+    theme_hasher.update([0u8]);
+    if let Some(bytes) = files.get(rel) {
+        theme_hasher.update(bytes);
+    } else if vibex_core::is_safe_plugin_relative_path(rel)
+        && let Ok(meta) = fs::symlink_metadata(directory.join(rel))
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+    {
+        // Large theme assets (for example >2 MiB wallpapers) exceed
+        // `MAX_DEV_WATCH_FILE_BYTES` and are omitted from `files`; hash their
+        // length and mtime so edits still trigger `themes_changed`.
+        theme_hasher.update(meta.len().to_le_bytes());
+        if let Ok(modified) = meta.modified()
+            && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            theme_hasher.update(dur.as_nanos().to_le_bytes());
+        }
+    }
+    theme_hasher.update([0xffu8]);
+}
+
 fn compute_directory_digests(directory: &Path, manifest: &PluginManifest) -> (String, String) {
     let mut files = BTreeMap::new();
     let mut total_bytes = 0usize;
@@ -484,10 +512,27 @@ fn compute_directory_digests(directory: &Path, manifest: &PluginManifest) -> (St
 
     let mut theme_hasher = Sha256::new();
     for contrib in &manifest.contributes.themes {
-        theme_hasher.update(contrib.path.as_bytes());
-        theme_hasher.update([0u8]);
-        if let Some(bytes) = files.get(&contrib.path) {
-            theme_hasher.update(bytes);
+        // Hash full Theme Pack v2 contribution metadata (wallpaper settings,
+        // icon overrides, decorations, composer border & ambient effects) plus
+        // the referenced palette JSON and visual asset files.
+        if let Ok(meta_json) = serde_json::to_vec(contrib) {
+            theme_hasher.update(&meta_json);
+        }
+        theme_hasher.update([0xfeu8]);
+        hash_theme_asset_ref(directory, &files, &contrib.path, &mut theme_hasher);
+        if let Some(wp) = contrib.wallpaper.as_ref() {
+            if let Some(light) = wp.light.as_deref() {
+                hash_theme_asset_ref(directory, &files, light, &mut theme_hasher);
+            }
+            if let Some(dark) = wp.dark.as_deref() {
+                hash_theme_asset_ref(directory, &files, dark, &mut theme_hasher);
+            }
+        }
+        for rel in contrib.icon_overrides.values() {
+            hash_theme_asset_ref(directory, &files, rel, &mut theme_hasher);
+        }
+        for deco in &contrib.decorations {
+            hash_theme_asset_ref(directory, &files, &deco.asset, &mut theme_hasher);
         }
         theme_hasher.update([0xffu8]);
     }
@@ -894,5 +939,123 @@ mod tests {
             (15..=16).contains(&chunk_count),
             "expected 15..=16 2 MiB chunks within 32 MiB budget, got {chunk_count}"
         );
+    }
+
+    #[test]
+    fn evaluate_local_plugin_change_detects_theme_v2_manifest_and_asset_edits() {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-watch-theme-v2-")
+            .tempdir_in(base)
+            .expect("tempdir");
+        fs::create_dir_all(dir.path().join("themes")).expect("themes");
+        fs::create_dir_all(dir.path().join("assets")).expect("assets");
+        fs::write(
+            dir.path().join("themes/demo.json"),
+            r#"{"schemaVersion":"vibex-theme-file.v1","themes":[]}"#,
+        )
+        .expect("theme json");
+        fs::write(
+            dir.path().join("assets/send.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="4"/></svg>"#,
+        )
+        .expect("svg v1");
+
+        let manifest_v1 = serde_json::json!({
+            "schemaVersion": "vibex-plugin.v1",
+            "id": "local.watch-theme-v2",
+            "slug": "watch-theme-v2",
+            "name": "Watch Theme V2",
+            "version": "0.1.0",
+            "minVibexVersion": "0.2.0",
+            "publisher": "local",
+            "license": "MIT",
+            "description": "progressive theme test",
+            "category": "theme",
+            "contributes": {
+                "themes": [{
+                    "path": "themes/demo.json",
+                    "iconOverrides": { "composer_send": "assets/send.svg" }
+                }]
+            },
+            "capabilities": { "theme": ["provide"] }
+        });
+        fs::write(
+            dir.path().join("vibex-plugin.json"),
+            serde_json::to_string_pretty(&manifest_v1).unwrap(),
+        )
+        .expect("manifest v1");
+        let approved: PluginManifest = serde_json::from_value(manifest_v1).expect("parse v1");
+        let (digest_v1, theme_digest_v1) = compute_directory_digests(dir.path(), &approved);
+
+        // 1. Adding ambient effects in `vibex-plugin.json` without editing `themes/demo.json`
+        // must still set `themes_changed = true`.
+        let manifest_v2 = serde_json::json!({
+            "schemaVersion": "vibex-plugin.v1",
+            "id": "local.watch-theme-v2",
+            "slug": "watch-theme-v2",
+            "name": "Watch Theme V2",
+            "version": "0.1.0",
+            "minVibexVersion": "0.2.0",
+            "publisher": "local",
+            "license": "MIT",
+            "description": "progressive theme test",
+            "category": "theme",
+            "contributes": {
+                "themes": [{
+                    "path": "themes/demo.json",
+                    "iconOverrides": { "composer_send": "assets/send.svg" },
+                    "effects": {
+                        "ambient": { "kind": "snowfall", "colors": ["#ffffff"], "density": 0.5 }
+                    }
+                }]
+            },
+            "capabilities": { "theme": ["provide"] }
+        });
+        fs::write(
+            dir.path().join("vibex-plugin.json"),
+            serde_json::to_string_pretty(&manifest_v2).unwrap(),
+        )
+        .expect("manifest v2");
+        let (ev_v2, digest_v2, theme_digest_v2) = evaluate_local_plugin_change(
+            &approved.id,
+            dir.path(),
+            &approved,
+            &digest_v1,
+            &theme_digest_v1,
+        )
+        .expect("v2 event");
+        assert!(matches!(
+            ev_v2,
+            PluginDevWatchEvent::HotReload {
+                themes_changed: true,
+                ..
+            }
+        ));
+
+        // 2. Updating a referenced SVG icon asset in place must also set `themes_changed = true`.
+        fs::write(
+            dir.path().join("assets/send.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>"#,
+        )
+        .expect("svg v2");
+        let (ev_v3, _, _) = evaluate_local_plugin_change(
+            &approved.id,
+            dir.path(),
+            &approved,
+            &digest_v2,
+            &theme_digest_v2,
+        )
+        .expect("v3 event");
+        assert!(matches!(
+            ev_v3,
+            PluginDevWatchEvent::HotReload {
+                themes_changed: true,
+                ..
+            }
+        ));
     }
 }

@@ -6022,6 +6022,15 @@ impl DesktopRuntime {
             broadcast::Sender<DesktopEvent>,
             RemoteGateway,
         )>::new());
+        {
+            let sink = Arc::clone(&plugin_change_cell);
+            vibex_use.attach_plugin_change_observer(Arc::new(move |event| {
+                if let Some((events, gateway)) = sink.get() {
+                    let _ = events.send(DesktopEvent::PluginsChanged(event.clone()));
+                    let _ = gateway.publish_plugin_invalidation(&event);
+                }
+            }));
+        }
         struct DesktopRemotePluginChangeObserver {
             sink: Arc<std::sync::OnceLock<(broadcast::Sender<DesktopEvent>, RemoteGateway)>>,
         }

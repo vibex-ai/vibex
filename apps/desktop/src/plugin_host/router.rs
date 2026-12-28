@@ -66,7 +66,7 @@ pub(super) enum BoundedPluginReadError {
 
 /// Error returned by [`read_regular_file_utf8_bounded`].
 #[derive(Debug)]
-pub(super) enum BoundedPluginUtf8ReadError {
+pub(crate) enum BoundedPluginUtf8ReadError {
     TooLarge,
     NotRegularFile,
     InvalidUtf8(std::string::FromUtf8Error),
@@ -144,7 +144,7 @@ pub(super) fn read_regular_file_bounded(
 }
 
 /// Reads a regular non-symlink UTF-8 file once up to `max_bytes` bytes.
-pub(super) fn read_regular_file_utf8_bounded(
+pub(crate) fn read_regular_file_utf8_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> Result<String, BoundedPluginUtf8ReadError> {

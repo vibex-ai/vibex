@@ -578,23 +578,6 @@ pub fn render_create_with_ai_modal(
         plugins.create_ai_validation_error.is_some() || plugins.create_ai_conflict.is_some();
     let slug_now = local.create_slug.get();
     let slug_trimmed = slug_now.trim().to_ascii_lowercase();
-    let parent_now = local.create_parent_dir.get();
-    let effective_parent = if parent_now.trim().is_empty() {
-        plugins.create_ai_default_parent_dir.as_str()
-    } else {
-        parent_now.trim()
-    };
-    let preview_slug = if slug_trimmed.is_empty() {
-        slug_placeholder
-    } else {
-        slug_trimmed.as_str()
-    };
-    let target_dir_preview = if effective_parent.is_empty() {
-        format!("plugins/dev/{preview_slug}")
-    } else {
-        format!("{}/{preview_slug}", effective_parent.trim_end_matches('/'))
-    };
-
     let b_clear_slug = bridge.clone();
     let b_clear_dir = bridge.clone();
     let b_pick_dir = bridge.clone();
@@ -709,17 +692,23 @@ pub fn render_create_with_ai_modal(
                         move || b_pick_dir.send(ManagementCommand::PickCreatePluginParentFolder),
                     )),
             )
-            .child(
-                text(locale.tr_fmt(
-                    "Will be created at {path} when you send your first prompt.",
-                    "发送第一条需求时将在 {path} 创建插件工程；中途退出不会生成文件。",
-                    "送出第一則需求時將在 {path} 建立外掛專案；中途退出不會產生檔案。",
-                    &[("path", target_dir_preview)],
-                ))
-                .text_size(px(11.0))
-                .text_color(theme.fg_muted),
-            )
     } else {
+        let parent_now = local.create_parent_dir.get();
+        let effective_parent = if parent_now.trim().is_empty() {
+            plugins.create_ai_default_parent_dir.as_str()
+        } else {
+            parent_now.trim()
+        };
+        let preview_slug = if slug_trimmed.is_empty() {
+            slug_placeholder
+        } else {
+            slug_trimmed.as_str()
+        };
+        let target_dir_preview = if effective_parent.is_empty() {
+            format!("plugins/dev/{preview_slug}")
+        } else {
+            format!("{}/{preview_slug}", effective_parent.trim_end_matches('/'))
+        };
         view()
             .w_full()
             .flex_col()
@@ -732,9 +721,9 @@ pub fn render_create_with_ai_modal(
             )
             .child(
                 text(locale.tr_fmt(
-                    "Remote runtime managed directory: {path} (created when you send your first prompt).",
-                    "远程运行时托管目录：{path}（发送第一条需求时创建，中途退出不会生成文件）。",
-                    "遠端執行階段受管目錄：{path}（送出第一則需求時建立，中途退出不會產生檔案）。",
+                    "Remote runtime managed directory: {path}",
+                    "远程运行时托管目录：{path}",
+                    "遠端執行階段受管目錄：{path}",
                     &[("path", target_dir_preview)],
                 ))
                 .text_size(px(11.5))

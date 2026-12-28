@@ -184,9 +184,15 @@ impl ManagementCenter {
         cx.notify();
     }
 
-    pub(crate) fn notify_plugin_authored(&mut self, cx: &mut Context<Self>) {
-        self.reload_desktop_plugin_themes(None, cx);
+    pub(crate) fn notify_plugin_authored(&mut self, reload_themes: bool, cx: &mut Context<Self>) {
+        if reload_themes {
+            self.reload_desktop_plugin_themes(None, cx);
+        }
         self.refresh_plugins_installed(cx);
+    }
+
+    pub(crate) fn has_active_theme_preview(&self) -> bool {
+        self.plugins.theme_preview.is_some()
     }
 
     fn plugin_favorites_dir(&self) -> Option<PathBuf> {

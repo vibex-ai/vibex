@@ -39,10 +39,11 @@ use serde_json::json;
 use vibex_backend::{BackendFacade, MutationRequest};
 use vibex_core::{
     InstalledPlugin, PLUGIN_MAX_ARCHIVE_BYTES, PLUGIN_MAX_ICON_BYTES, PluginCustomEditorPriority,
-    PluginDetailRequest, PluginHookRule, PluginId, PluginLifecycleState,
-    PluginPermissionsUpdateRequest, PluginSecretSetRequest, PluginSetEnabledRequest,
-    PluginSlotKind, PluginUiBundleRequest, PluginViewContribution, WorkspaceId,
-    is_safe_plugin_relative_path, is_safe_plugin_svg_bytes,
+    PluginDetailRequest, PluginHookRule, PluginId, PluginLifecycleState, PluginLocalAttachRequest,
+    PluginManifest, PluginPermissionsUpdateRequest, PluginSecretSetRequest,
+    PluginSetEnabledRequest, PluginSlotKind, PluginStarterTemplate, PluginUiBundleRequest,
+    PluginViewContribution, TimelineLiveEvent, TimelinePayload, ToolCallStatus, VibexSessionId,
+    WorkspaceId, is_safe_plugin_relative_path, is_safe_plugin_svg_bytes,
 };
 
 use crate::app::VibexWorkbench;
@@ -298,6 +299,73 @@ pub struct PluginSlotManager {
     pub loaded_hooks: HashMap<String, Vec<PluginHookRule>>,
     pub timeline_subscribers: HashSet<PluginSlotKey>,
     pub refresh_generation: u64,
+    pub(crate) live_theme_authoring: Option<LiveThemeAuthoringSession>,
+}
+
+/// Lifecycle phase of an AI theme-plugin authoring session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveThemeAuthoringStage {
+    /// Prompt was just submitted; Vibex keeps its pre-send skin untouched until
+    /// the AI actually begins working.
+    WaitingForAiStart,
+    /// AI is actively working on the theme plugin; Vibex has put on the starter
+    /// template (or existing theme) and live-updates step by step on every
+    /// valid edit.
+    ActivePreview,
+    /// AI finished a turn and the final generated theme has been persisted as
+    /// Vibex's active theme. Subsequent follow-up edits in the same session
+    /// continue live-updating unless the user manually switches themes.
+    Committed,
+}
+
+/// Tracks one active AI theme-plugin creation/refinement session so Vibex's
+/// skin evolves smoothly from unchanged -> template -> progressive live steps
+/// -> committed final theme.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveThemeAuthoringSession {
+    pub session_id: VibexSessionId,
+    pub plugin_id: Option<PluginId>,
+    pub plugin_slug: String,
+    pub directory: Option<PathBuf>,
+    pub is_local: bool,
+    pub stage: LiveThemeAuthoringStage,
+    pub held_theme_pair: (String, String),
+    pub commit_generation: u64,
+    pub user_overrode_theme: bool,
+}
+
+pub(crate) fn timeline_payload_indicates_ai_work(payload: &TimelinePayload) -> bool {
+    matches!(
+        payload,
+        TimelinePayload::Reasoning(_)
+            | TimelinePayload::Plan(_)
+            | TimelinePayload::Goal(_)
+            | TimelinePayload::ToolCall(_)
+            | TimelinePayload::Command(_)
+            | TimelinePayload::FileOperation(_)
+            | TimelinePayload::AgentMessageDelta(_)
+            | TimelinePayload::AgentMessage(_)
+            | TimelinePayload::TodoUpdate(_)
+            | TimelinePayload::ImageGeneration(_)
+    )
+}
+
+fn read_validated_local_plugin_manifest(directory: &Path) -> Option<PluginManifest> {
+    const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+    let raw = crate::plugin_host::router::read_regular_file_utf8_bounded(
+        &directory.join("vibex-plugin.json"),
+        MAX_MANIFEST_BYTES,
+    )
+    .ok()?;
+    let manifest: PluginManifest = serde_json::from_str(&raw).ok()?;
+    let findings = manifest.validate();
+    if findings
+        .iter()
+        .any(|f| f.severity == vibex_core::PluginCheckSeverity::Error)
+    {
+        return None;
+    }
+    Some(manifest)
 }
 
 impl PluginSlotManager {
@@ -332,6 +400,7 @@ impl PluginSlotManager {
             loaded_hooks: HashMap::new(),
             timeline_subscribers: HashSet::new(),
             refresh_generation: 0,
+            live_theme_authoring: None,
         };
         (manager, ui_rx, watch_rx)
     }
@@ -2901,6 +2970,531 @@ impl VibexWorkbench {
         }
     }
 
+    pub(crate) fn begin_live_theme_authoring(
+        &mut self,
+        session_id: VibexSessionId,
+        draft: &crate::management::PluginAuthoringDraft,
+    ) {
+        if draft.template != PluginStarterTemplate::Theme {
+            return;
+        }
+        let held_theme_pair = crate::theme::current_displayed_theme_pair();
+        let directory = draft
+            .is_local
+            .then(|| PathBuf::from(&draft.target_dir_display))
+            .filter(|path| path.is_absolute());
+        self.plugin_slots.live_theme_authoring = Some(LiveThemeAuthoringSession {
+            session_id,
+            plugin_id: None,
+            plugin_slug: draft.slug.clone(),
+            directory,
+            is_local: draft.is_local,
+            stage: LiveThemeAuthoringStage::WaitingForAiStart,
+            held_theme_pair,
+            commit_generation: 0,
+            user_overrode_theme: false,
+        });
+    }
+
+    pub(crate) fn on_live_theme_authoring_scaffold_ready(
+        &mut self,
+        session_id: &VibexSessionId,
+        plugin_id: Option<PluginId>,
+        directory: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.plugin_slots.live_theme_authoring.as_mut() else {
+            return;
+        };
+        if live.session_id != *session_id {
+            return;
+        }
+        if plugin_id.is_some() {
+            live.plugin_id = plugin_id;
+        }
+        if live.is_local
+            && let Some(dir) = directory
+            && Path::new(&dir).is_absolute()
+        {
+            live.directory = Some(PathBuf::from(dir));
+        }
+        // Start watching the newly scaffolded plugin directory immediately so
+        // the AI's very first file write triggers a live hot reload.
+        self.refresh_plugin_slots(cx);
+        if self
+            .plugin_slots
+            .live_theme_authoring
+            .as_ref()
+            .is_some_and(|live| live.stage == LiveThemeAuthoringStage::ActivePreview)
+        {
+            self.apply_live_authored_theme_preview(None, cx);
+        }
+    }
+
+    pub(crate) fn on_live_theme_authoring_submit_failed(&mut self, session_id: &VibexSessionId) {
+        if self
+            .plugin_slots
+            .live_theme_authoring
+            .as_ref()
+            .is_some_and(|live| {
+                live.session_id == *session_id
+                    && live.stage == LiveThemeAuthoringStage::WaitingForAiStart
+            })
+        {
+            self.plugin_slots.live_theme_authoring = None;
+        }
+    }
+
+    pub(crate) fn mark_live_theme_authoring_user_override(&mut self) {
+        if let Some(live) = self.plugin_slots.live_theme_authoring.as_mut() {
+            live.user_overrode_theme = true;
+            live.commit_generation = live.commit_generation.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn clear_live_theme_authoring(
+        &mut self,
+        revert_preview: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(previous) = self.plugin_slots.live_theme_authoring.take() else {
+            return;
+        };
+        if revert_preview
+            && !previous.user_overrode_theme
+            && previous.stage == LiveThemeAuthoringStage::ActivePreview
+            && let Some(home_dir) = self.plugin_local_home_dir()
+        {
+            crate::theme::revert_live_plugin_theme_preview(&home_dir, None, cx);
+            self.reload_settings_theme_palette_cards(cx);
+            self.sync_workbench_window_backdrop_from_handle(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn on_live_theme_authoring_sessions_removed(
+        &mut self,
+        removed_ids: &std::collections::BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let should_clear = self
+            .plugin_slots
+            .live_theme_authoring
+            .as_ref()
+            .is_some_and(|live| removed_ids.contains(live.session_id.as_str()));
+        if should_clear {
+            self.clear_live_theme_authoring(true, cx);
+        }
+    }
+
+    pub(crate) fn on_live_theme_authoring_timeline_events(
+        &mut self,
+        events: &[TimelineLiveEvent],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.plugin_slots.live_theme_authoring.as_ref() else {
+            return;
+        };
+        if live.user_overrode_theme {
+            return;
+        }
+        let session_id = live.session_id.clone();
+        let stage = live.stage;
+        let is_local = live.is_local;
+
+        let mut ai_work_started = false;
+        let mut remote_edit_settled = false;
+        for event in events {
+            if event.session_id != session_id {
+                continue;
+            }
+            if timeline_payload_indicates_ai_work(&event.item.payload) {
+                ai_work_started = true;
+            }
+            if !is_local {
+                match &event.item.payload {
+                    TimelinePayload::ToolCall(tool)
+                        if matches!(tool.status, ToolCallStatus::Completed) =>
+                    {
+                        remote_edit_settled = true;
+                    }
+                    TimelinePayload::FileOperation(_) => {
+                        remote_edit_settled = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if stage == LiveThemeAuthoringStage::WaitingForAiStart && ai_work_started {
+            if let Some(live) = self.plugin_slots.live_theme_authoring.as_mut() {
+                live.stage = LiveThemeAuthoringStage::ActivePreview;
+            }
+            self.apply_live_authored_theme_preview(None, cx);
+        } else if !is_local
+            && remote_edit_settled
+            && matches!(
+                stage,
+                LiveThemeAuthoringStage::ActivePreview | LiveThemeAuthoringStage::Committed
+            )
+        {
+            self.sync_remote_plugin_themes_for_authoring(cx);
+        }
+    }
+
+    pub(crate) fn apply_live_authored_theme_preview(
+        &mut self,
+        manifest_override: Option<PluginManifest>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.plugin_slots.live_theme_authoring.clone() else {
+            return;
+        };
+        if live.user_overrode_theme {
+            return;
+        }
+        if !live.is_local {
+            self.sync_remote_plugin_themes_for_authoring(cx);
+            return;
+        }
+        let Some(runtime) = self.plugin_runtime() else {
+            return;
+        };
+        let home_dir = runtime.config().home_dir.clone();
+        let installed_match =
+            self.plugin_slots.installed.iter().find(|p| {
+                live.plugin_id.as_ref() == Some(&p.plugin_id) || p.slug == live.plugin_slug
+            });
+        let Some(dir) = live
+            .directory
+            .clone()
+            .or_else(|| {
+                installed_match
+                    .and_then(|p| p.source_uri.as_deref())
+                    .map(PathBuf::from)
+            })
+            .filter(|dir| dir.is_dir())
+        else {
+            return;
+        };
+        let Some(manifest) = manifest_override
+            .or_else(|| read_validated_local_plugin_manifest(&dir))
+            .or_else(|| installed_match.map(|p| p.manifest.clone()))
+        else {
+            return;
+        };
+        let plugin_id = live
+            .plugin_id
+            .clone()
+            .unwrap_or_else(|| manifest.id.clone());
+        let plugin_slug = if manifest.slug.is_empty() {
+            live.plugin_slug.clone()
+        } else {
+            manifest.slug.clone()
+        };
+        if let Some(current) = self.plugin_slots.live_theme_authoring.as_mut() {
+            if current.plugin_id.is_none() {
+                current.plugin_id = Some(plugin_id.clone());
+            }
+            if current.directory.is_none() {
+                current.directory = Some(dir.clone());
+            }
+            current.plugin_slug = plugin_slug.clone();
+        }
+        if let Ok((light_id, dark_id)) = crate::theme::preview_live_plugin_theme_from_dir(
+            &home_dir,
+            &plugin_id,
+            &plugin_slug,
+            &dir,
+            &manifest,
+            None,
+            cx,
+        ) {
+            if live.stage == LiveThemeAuthoringStage::Committed {
+                self.commit_authored_plugin_theme_pair(light_id.as_deref(), dark_id.as_deref(), cx);
+            } else {
+                self.reload_settings_theme_palette_cards(cx);
+                self.sync_workbench_window_backdrop_from_handle(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Handles `DesktopEvent::PluginsChanged(CatalogChanged)` while an AI theme
+    /// authoring session is active. Returns `true` when theme reloading was
+    /// handled here so the caller does not overwrite the held or live preview
+    /// appearance.
+    pub(crate) fn handle_plugins_catalog_changed_for_theme_authoring(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(live) = self.plugin_slots.live_theme_authoring.clone() else {
+            return false;
+        };
+        if live.user_overrode_theme {
+            return false;
+        }
+        if let Some(runtime) = self.plugin_runtime() {
+            let home_dir = runtime.config().home_dir.clone();
+            match live.stage {
+                LiveThemeAuthoringStage::WaitingForAiStart => {
+                    let (held_light, held_dark) = live.held_theme_pair;
+                    crate::theme::reload_installed_themes_keeping_active_pair(
+                        &home_dir,
+                        &held_light,
+                        &held_dark,
+                        None,
+                        cx,
+                    );
+                    self.reload_settings_theme_palette_cards(cx);
+                    self.sync_workbench_window_backdrop_from_handle(cx);
+                    cx.notify();
+                }
+                LiveThemeAuthoringStage::ActivePreview | LiveThemeAuthoringStage::Committed => {
+                    self.apply_live_authored_theme_preview(None, cx);
+                }
+            }
+            return true;
+        }
+        self.sync_remote_plugin_themes_for_authoring(cx);
+        true
+    }
+
+    /// Applies remote enabled theme payloads while respecting any active AI
+    /// theme authoring session (`WaitingForAiStart` holds the pre-send skin,
+    /// `ActivePreview` previews the authored theme live, `Committed` keeps the
+    /// authored theme synced even if palette IDs changed).
+    pub(crate) fn apply_remote_plugin_themes_with_authoring(
+        &mut self,
+        local_home: &Path,
+        payloads: Vec<vibex_core::PluginEnabledThemePayload>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(live) = self.plugin_slots.live_theme_authoring.clone()
+            && !live.user_overrode_theme
+        {
+            match live.stage {
+                LiveThemeAuthoringStage::WaitingForAiStart => {
+                    let (held_light, held_dark) = live.held_theme_pair;
+                    crate::theme::reload_remote_plugin_themes_keeping_active_pair(
+                        local_home,
+                        payloads,
+                        &held_light,
+                        &held_dark,
+                        None,
+                        cx,
+                    );
+                }
+                LiveThemeAuthoringStage::ActivePreview => {
+                    if crate::theme::preview_live_plugin_theme_from_remote_payloads(
+                        local_home,
+                        live.plugin_id.as_ref(),
+                        &live.plugin_slug,
+                        payloads,
+                        None,
+                        cx,
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                }
+                LiveThemeAuthoringStage::Committed => {
+                    crate::theme::reapply_remote_plugin_themes(local_home, payloads, None, cx);
+                    let (light_id, dark_id) =
+                        crate::theme::resolved_plugin_theme_pair(&live.plugin_slug);
+                    if light_id.is_some() || dark_id.is_some() {
+                        self.commit_authored_plugin_theme_pair(
+                            light_id.as_deref(),
+                            dark_id.as_deref(),
+                            cx,
+                        );
+                        return;
+                    }
+                }
+            }
+            self.reload_settings_theme_palette_cards(cx);
+            self.sync_workbench_window_backdrop_from_handle(cx);
+            cx.notify();
+            return;
+        }
+        crate::theme::reapply_remote_plugin_themes(local_home, payloads, None, cx);
+        self.reload_settings_theme_palette_cards(cx);
+        self.sync_workbench_window_backdrop_from_handle(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_live_theme_authoring_turn_completed(
+        &mut self,
+        session_id: &VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.plugin_slots.live_theme_authoring.as_mut() else {
+            return;
+        };
+        if live.session_id != *session_id || live.user_overrode_theme {
+            return;
+        }
+        if live.stage == LiveThemeAuthoringStage::WaitingForAiStart {
+            live.stage = LiveThemeAuthoringStage::ActivePreview;
+        }
+        live.commit_generation = live.commit_generation.wrapping_add(1);
+        let commit_generation = live.commit_generation;
+        let plugin_id = live.plugin_id.clone();
+        let plugin_slug = live.plugin_slug.clone();
+        let directory = live.directory.clone();
+        let is_local = live.is_local;
+        let authority_generation = self.plugin_authority_generation();
+
+        let Some(backend) = self.plugin_backend() else {
+            return;
+        };
+
+        if is_local {
+            let Some(home_dir) = self
+                .plugin_runtime()
+                .map(|runtime| runtime.config().home_dir.clone())
+            else {
+                return;
+            };
+            let dir = directory.or_else(|| {
+                self.plugin_slots
+                    .installed
+                    .iter()
+                    .find(|p| plugin_id.as_ref() == Some(&p.plugin_id) || p.slug == plugin_slug)
+                    .and_then(|p| p.source_uri.as_deref())
+                    .map(PathBuf::from)
+            });
+            let resolved_plugin_id = plugin_id.or_else(|| {
+                dir.as_deref()
+                    .and_then(read_validated_local_plugin_manifest)
+                    .map(|manifest| manifest.id)
+            });
+            let sid = session_id.clone();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                // Sync the final on-disk `vibex-plugin.json` into SQLite while
+                // preserving already-granted permissions (keeping any escalated
+                // capabilities fail-closed) so Theme Pack v2 visuals persist
+                // across app restarts.
+                if let Some(dir_path) = dir.as_deref().filter(|p| p.is_dir()) {
+                    let approved_permissions = if let Some(pid) = resolved_plugin_id {
+                        backend
+                            .plugin()
+                            .get_plugin_detail(PluginDetailRequest { plugin_id: pid })
+                            .await
+                            .ok()
+                            .map(|detail| {
+                                detail
+                                    .permissions
+                                    .into_iter()
+                                    .filter(|grant| grant.granted)
+                                    .map(|grant| grant.capability_key)
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = backend
+                        .plugin()
+                        .attach_local_plugin(MutationRequest::new(PluginLocalAttachRequest {
+                            directory: dir_path.to_string_lossy().into_owned(),
+                            created_by_session_id: Some(sid),
+                            approved_permissions,
+                        }))
+                        .await;
+                }
+                dir
+            });
+            cx.spawn(async move |this, cx| {
+                let synced_dir = runner.await.ok().flatten();
+                let _ = this.update(cx, |this, cx| {
+                    if this.plugin_authority_generation() != authority_generation {
+                        return;
+                    }
+                    let still_valid =
+                        this.plugin_slots
+                            .live_theme_authoring
+                            .as_ref()
+                            .is_some_and(|live| {
+                                live.commit_generation == commit_generation
+                                    && !live.user_overrode_theme
+                            });
+                    if !still_valid {
+                        return;
+                    }
+                    let _ = crate::theme::reload_installed_themes(&home_dir);
+                    let mut effective_slug = plugin_slug.clone();
+                    if let Some(dir_path) = synced_dir.as_deref()
+                        && let Some(manifest) = read_validated_local_plugin_manifest(dir_path)
+                        && !manifest.slug.is_empty()
+                    {
+                        effective_slug = manifest.slug;
+                    }
+                    let (light_id, dark_id) =
+                        crate::theme::resolved_plugin_theme_pair(&effective_slug);
+                    if light_id.is_some() || dark_id.is_some() {
+                        if let Some(live) = this.plugin_slots.live_theme_authoring.as_mut() {
+                            live.stage = LiveThemeAuthoringStage::Committed;
+                            live.plugin_slug = effective_slug;
+                        }
+                        this.commit_authored_plugin_theme_pair(
+                            light_id.as_deref(),
+                            dark_id.as_deref(),
+                            cx,
+                        );
+                        this.refresh_plugin_slots(cx);
+                    } else {
+                        this.apply_live_authored_theme_preview(None, cx);
+                    }
+                });
+            })
+            .detach();
+        } else {
+            let Some(local_home) = self.plugin_local_home_dir() else {
+                return;
+            };
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend.plugin().list_enabled_plugin_themes().await
+            });
+            cx.spawn(async move |this, cx| {
+                let outcome = runner.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.plugin_authority_generation() != authority_generation {
+                        return;
+                    }
+                    let still_valid =
+                        this.plugin_slots
+                            .live_theme_authoring
+                            .as_ref()
+                            .is_some_and(|live| {
+                                live.commit_generation == commit_generation
+                                    && !live.user_overrode_theme
+                            });
+                    if !still_valid {
+                        return;
+                    }
+                    if let Ok(Ok(payloads)) = outcome {
+                        crate::theme::reapply_remote_plugin_themes(&local_home, payloads, None, cx);
+                        let (light_id, dark_id) =
+                            crate::theme::resolved_plugin_theme_pair(&plugin_slug);
+                        if light_id.is_some() || dark_id.is_some() {
+                            if let Some(live) = this.plugin_slots.live_theme_authoring.as_mut() {
+                                live.stage = LiveThemeAuthoringStage::Committed;
+                            }
+                            this.commit_authored_plugin_theme_pair(
+                                light_id.as_deref(),
+                                dark_id.as_deref(),
+                                cx,
+                            );
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
     pub(crate) fn handle_plugin_dev_watch_event(
         &mut self,
         event: PluginDevWatchEvent,
@@ -2913,18 +3507,66 @@ impl VibexWorkbench {
                 themes_changed,
                 ..
             } => {
+                let watched_dir = self
+                    .plugin_slots
+                    .installed
+                    .iter()
+                    .find(|p| p.plugin_id == plugin_id)
+                    .and_then(|p| p.source_uri.as_deref().map(PathBuf::from));
                 if let Some(installed) = self
                     .plugin_slots
                     .installed
                     .iter_mut()
                     .find(|p| p.plugin_id == plugin_id)
                 {
-                    installed.manifest = *manifest;
+                    installed.manifest = (*manifest).clone();
                 }
-                if themes_changed && let Some(runtime) = self.plugin_runtime() {
-                    crate::theme::reapply_installed_themes(&runtime.config().home_dir, None, cx);
-                    self.reload_settings_theme_palette_cards(cx);
-                    self.sync_workbench_window_backdrop_from_handle(cx);
+                if themes_changed {
+                    let matches_live_authoring = self
+                        .plugin_slots
+                        .live_theme_authoring
+                        .as_ref()
+                        .is_some_and(|live| {
+                            !live.user_overrode_theme
+                                && (live.plugin_id.as_ref() == Some(&plugin_id)
+                                    || live.plugin_slug == plugin_id.slug())
+                        });
+                    if matches_live_authoring {
+                        if let Some(live) = self.plugin_slots.live_theme_authoring.as_mut() {
+                            if live.plugin_id.is_none() {
+                                live.plugin_id = Some(plugin_id.clone());
+                            }
+                            if live.directory.is_none() {
+                                live.directory = watched_dir.clone();
+                            }
+                            if live.stage == LiveThemeAuthoringStage::WaitingForAiStart {
+                                live.stage = LiveThemeAuthoringStage::ActivePreview;
+                            }
+                        }
+                        self.apply_live_authored_theme_preview(Some((*manifest).clone()), cx);
+                    } else if let Some(runtime) = self.plugin_runtime() {
+                        let home_dir = runtime.config().home_dir.clone();
+                        if let Some(dir) = watched_dir.as_deref().filter(|d| d.is_dir()) {
+                            if crate::theme::reapply_installed_themes_with_live_dir_override(
+                                &home_dir,
+                                &plugin_id,
+                                plugin_id.slug(),
+                                dir,
+                                &manifest,
+                                None,
+                                cx,
+                            )
+                            .is_err()
+                            {
+                                crate::theme::reapply_installed_themes(&home_dir, None, cx);
+                            }
+                        } else {
+                            crate::theme::reapply_installed_themes(&home_dir, None, cx);
+                        }
+                        self.reload_settings_theme_palette_cards(cx);
+                        self.sync_workbench_window_backdrop_from_handle(cx);
+                        cx.notify();
+                    }
                 }
                 let keys: Vec<PluginSlotKey> = self
                     .plugin_slots

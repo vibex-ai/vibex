@@ -350,6 +350,14 @@ static LAST_APPLIED_APPEARANCE: std::sync::LazyLock<
 static ACTIVE_LIVE_PREVIEW_PAIR: std::sync::LazyLock<std::sync::Mutex<Option<(String, String)>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
 
+/// Returns the theme IDs currently displayed for `(Light, Dark)`.
+pub fn current_displayed_theme_pair() -> (String, String) {
+    (
+        active_theme(GpuiThemeMode::Light).id.to_string(),
+        active_theme(GpuiThemeMode::Dark).id.to_string(),
+    )
+}
+
 /// Returns `true` while a transient plugin theme try-on preview is active.
 pub fn has_live_plugin_theme_preview() -> bool {
     ACTIVE_LIVE_PREVIEW_PAIR
@@ -401,17 +409,65 @@ pub fn reapply_installed_themes(home: &std::path::Path, window: Option<&mut Wind
     }
 }
 
-/// Loads enabled plugin themes received from a remote authority alongside the
-/// desktop's local user themes and immediately reapplies the active appearance.
-pub fn reapply_remote_plugin_themes(
+/// Reloads user + enabled plugin themes from disk while preserving the exact
+/// `(active_light_id, active_dark_id)` theme pair currently painted on screen
+/// (without clearing an active live preview or snapping onto a newly scaffolded
+/// theme before the AI begins working).
+pub fn reload_installed_themes_keeping_active_pair(
     home: &std::path::Path,
-    payloads: Vec<vibex_core::PluginEnabledThemePayload>,
+    active_light_id: &str,
+    active_dark_id: &str,
     window: Option<&mut Window>,
     cx: &mut App,
 ) {
-    *ACTIVE_LIVE_PREVIEW_PAIR
+    if has_live_plugin_theme_preview() {
+        return;
+    }
+    let _ = reload_installed_themes(home);
+    let saved = LAST_APPLIED_APPEARANCE
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some((mut appearance, backdrop)) = saved {
+        appearance.theme_selection.light = Some(active_light_id.to_owned());
+        appearance.theme_selection.dark = Some(active_dark_id.to_owned());
+        apply_appearance_inner(&appearance, backdrop, window, cx, false);
+    }
+}
+
+/// Reloads enabled remote plugin themes while preserving the exact
+/// `(active_light_id, active_dark_id)` theme pair currently painted on screen.
+pub fn reload_remote_plugin_themes_keeping_active_pair(
+    home: &std::path::Path,
+    payloads: Vec<vibex_core::PluginEnabledThemePayload>,
+    active_light_id: &str,
+    active_dark_id: &str,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    if has_live_plugin_theme_preview() {
+        return;
+    }
+    let (registrations, visuals_batch) = compile_remote_plugin_theme_payloads(payloads);
+    crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
+    let _ = reload_user_and_plugin_themes(home, registrations);
+    let saved = LAST_APPLIED_APPEARANCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some((mut appearance, backdrop)) = saved {
+        appearance.theme_selection.light = Some(active_light_id.to_owned());
+        appearance.theme_selection.dark = Some(active_dark_id.to_owned());
+        apply_appearance_inner(&appearance, backdrop, window, cx, false);
+    }
+}
+
+fn compile_remote_plugin_theme_payloads(
+    payloads: Vec<vibex_core::PluginEnabledThemePayload>,
+) -> (
+    Vec<vibex_ui::PluginThemeRegistration>,
+    crate::plugin_theme_visuals::ThemeVisualsRegistry,
+) {
     let mut registrations = Vec::new();
     let mut visuals_batch = crate::plugin_theme_visuals::ThemeVisualsRegistry::default();
     for payload in payloads {
@@ -446,6 +502,21 @@ pub fn reapply_remote_plugin_themes(
             }
         }
     }
+    (registrations, visuals_batch)
+}
+
+/// Loads enabled plugin themes received from a remote authority alongside the
+/// desktop's local user themes and immediately reapplies the active appearance.
+pub fn reapply_remote_plugin_themes(
+    home: &std::path::Path,
+    payloads: Vec<vibex_core::PluginEnabledThemePayload>,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    *ACTIVE_LIVE_PREVIEW_PAIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    let (registrations, visuals_batch) = compile_remote_plugin_theme_payloads(payloads);
     crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
     let _ = reload_user_and_plugin_themes(home, registrations);
     let saved = LAST_APPLIED_APPEARANCE
@@ -455,6 +526,244 @@ pub fn reapply_remote_plugin_themes(
     if let Some((appearance, backdrop)) = saved {
         apply_appearance_inner(&appearance, backdrop, window, cx, false);
     }
+}
+
+/// Reads and compiles all theme contributions from a live local plugin
+/// directory and its current `manifest` (strictly confined to `directory`).
+fn compile_live_plugin_themes_from_dir(
+    plugin_id: &vibex_core::PluginId,
+    plugin_slug: &str,
+    directory: &std::path::Path,
+    manifest: &vibex_core::PluginManifest,
+    visuals_batch: &mut crate::plugin_theme_visuals::ThemeVisualsRegistry,
+) -> Result<Vec<vibex_ui::PluginThemeRegistration>, String> {
+    const MAX_LIVE_THEME_JSON_BYTES: usize = 2 * 1024 * 1024;
+    let canonical_root = std::fs::canonicalize(directory).map_err(|err| err.to_string())?;
+    let mut compiled_all = Vec::new();
+    let mut last_error: Option<String> = None;
+
+    for contrib in &manifest.contributes.themes {
+        if !vibex_core::is_safe_plugin_relative_path(&contrib.path) {
+            continue;
+        }
+        let candidate = directory.join(&contrib.path);
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(resolved) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !resolved.starts_with(&canonical_root) {
+            continue;
+        }
+        let theme_json = match crate::plugin_host::router::read_regular_file_utf8_bounded(
+            &resolved,
+            MAX_LIVE_THEME_JSON_BYTES,
+        ) {
+            Ok(raw) => raw,
+            Err(err) => {
+                last_error = Some(format!("{err:?}"));
+                continue;
+            }
+        };
+        match vibex_ui::load_plugin_themes_str(
+            plugin_id.as_str(),
+            plugin_slug,
+            &manifest.version,
+            &theme_json,
+        ) {
+            Ok((compiled, errors)) => {
+                if compiled.is_empty() {
+                    if let Some(err) = errors.first() {
+                        last_error = Some(err.to_string());
+                    }
+                    continue;
+                }
+                crate::plugin_theme_visuals::collect_visuals_for_source(
+                    visuals_batch,
+                    directory,
+                    contrib,
+                    &compiled,
+                );
+                compiled_all.extend(compiled);
+            }
+            Err(err) => {
+                last_error = Some(err.to_string());
+            }
+        }
+    }
+
+    if compiled_all.is_empty() {
+        return Err(
+            last_error.unwrap_or_else(|| "theme plugin produced no valid palettes".to_owned())
+        );
+    }
+    Ok(compiled_all)
+}
+
+/// Live-previews a local theme plugin straight from `directory` and its latest
+/// validated `manifest` (including Theme Pack v2 wallpapers, decorations,
+/// icon overrides, and border/ambient effects) without modifying persisted
+/// appearance selection.
+///
+/// When the files on disk are temporarily invalid (mid-edit), returns `Err`
+/// without altering the currently displayed theme or visuals.
+pub fn preview_live_plugin_theme_from_dir(
+    home: &std::path::Path,
+    plugin_id: &vibex_core::PluginId,
+    plugin_slug: &str,
+    directory: &std::path::Path,
+    manifest: &vibex_core::PluginManifest,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) -> Result<(Option<String>, Option<String>), String> {
+    let (mut registrations, mut visuals_batch) = collect_enabled_plugin_themes_and_visuals(home);
+    registrations.retain(|reg| reg.plugin_id != plugin_id.as_str());
+    let compiled = compile_live_plugin_themes_from_dir(
+        plugin_id,
+        plugin_slug,
+        directory,
+        manifest,
+        &mut visuals_batch,
+    )?;
+
+    let light_id = compiled
+        .iter()
+        .find(|r| r.definition.mode == GpuiThemeMode::Light)
+        .map(|r| r.definition.id.as_ref().to_owned());
+    let dark_id = compiled
+        .iter()
+        .find(|r| r.definition.mode == GpuiThemeMode::Dark)
+        .map(|r| r.definition.id.as_ref().to_owned());
+
+    crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
+    registrations.extend(compiled);
+    let _ = reload_user_and_plugin_themes(home, registrations);
+
+    let (mut appearance, backdrop) = LAST_APPLIED_APPEARANCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_else(|| (AppearanceUiState::default(), Backdrop::Theme));
+    let preview_light = light_id
+        .clone()
+        .or_else(|| appearance.theme_selection.light.clone())
+        .unwrap_or_else(|| vibex_ui::default_theme_id(GpuiThemeMode::Light).to_owned());
+    let preview_dark = dark_id
+        .clone()
+        .or_else(|| appearance.theme_selection.dark.clone())
+        .unwrap_or_else(|| vibex_ui::default_theme_id(GpuiThemeMode::Dark).to_owned());
+
+    *ACTIVE_LIVE_PREVIEW_PAIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some((preview_light.clone(), preview_dark.clone()));
+
+    appearance.theme_selection.light = Some(preview_light);
+    appearance.theme_selection.dark = Some(preview_dark);
+    apply_appearance_inner(&appearance, backdrop, window, cx, false);
+    Ok((light_id, dark_id))
+}
+
+/// Reloads installed themes with one local dev plugin's live on-disk `manifest`
+/// overriding the SQLite snapshot, and reapplies the active appearance (useful
+/// for hot-reloading Theme Pack v2 manifest edits even outside AI authoring).
+pub fn reapply_installed_themes_with_live_dir_override(
+    home: &std::path::Path,
+    plugin_id: &vibex_core::PluginId,
+    plugin_slug: &str,
+    directory: &std::path::Path,
+    manifest: &vibex_core::PluginManifest,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) -> Result<(Option<String>, Option<String>), String> {
+    let (mut registrations, mut visuals_batch) = collect_enabled_plugin_themes_and_visuals(home);
+    registrations.retain(|reg| reg.plugin_id != plugin_id.as_str());
+    let compiled = compile_live_plugin_themes_from_dir(
+        plugin_id,
+        plugin_slug,
+        directory,
+        manifest,
+        &mut visuals_batch,
+    )?;
+    let light_id = compiled
+        .iter()
+        .find(|r| r.definition.mode == GpuiThemeMode::Light)
+        .map(|r| r.definition.id.as_ref().to_owned());
+    let dark_id = compiled
+        .iter()
+        .find(|r| r.definition.mode == GpuiThemeMode::Dark)
+        .map(|r| r.definition.id.as_ref().to_owned());
+
+    crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
+    registrations.extend(compiled);
+    let _ = reload_user_and_plugin_themes(home, registrations);
+
+    let saved = LAST_APPLIED_APPEARANCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some((appearance, backdrop)) = saved {
+        apply_appearance_inner(&appearance, backdrop, window, cx, false);
+    }
+    Ok((light_id, dark_id))
+}
+
+/// Live-previews an AI-authored theme plugin from remote enabled theme payloads
+/// without modifying persisted appearance selection.
+pub fn preview_live_plugin_theme_from_remote_payloads(
+    home: &std::path::Path,
+    plugin_id: Option<&vibex_core::PluginId>,
+    plugin_slug: &str,
+    payloads: Vec<vibex_core::PluginEnabledThemePayload>,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) -> Result<(Option<String>, Option<String>), String> {
+    let (registrations, visuals_batch) = compile_remote_plugin_theme_payloads(payloads);
+    let matches_target = |reg: &vibex_ui::PluginThemeRegistration| -> bool {
+        plugin_id.is_some_and(|pid| reg.plugin_id == pid.as_str()) || reg.plugin_slug == plugin_slug
+    };
+    let light_id = registrations
+        .iter()
+        .find(|r| matches_target(r) && r.definition.mode == GpuiThemeMode::Light)
+        .map(|r| r.definition.id.as_ref().to_owned());
+    let dark_id = registrations
+        .iter()
+        .find(|r| matches_target(r) && r.definition.mode == GpuiThemeMode::Dark)
+        .map(|r| r.definition.id.as_ref().to_owned());
+    if light_id.is_none() && dark_id.is_none() {
+        return Err("remote theme plugin produced no valid palettes".to_owned());
+    }
+
+    crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
+    let _ = reload_user_and_plugin_themes(home, registrations);
+
+    let (mut appearance, backdrop) = LAST_APPLIED_APPEARANCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_else(|| (AppearanceUiState::default(), Backdrop::Theme));
+    let preview_light = light_id
+        .clone()
+        .or_else(|| appearance.theme_selection.light.clone())
+        .unwrap_or_else(|| vibex_ui::default_theme_id(GpuiThemeMode::Light).to_owned());
+    let preview_dark = dark_id
+        .clone()
+        .or_else(|| appearance.theme_selection.dark.clone())
+        .unwrap_or_else(|| vibex_ui::default_theme_id(GpuiThemeMode::Dark).to_owned());
+
+    *ACTIVE_LIVE_PREVIEW_PAIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some((preview_light.clone(), preview_dark.clone()));
+
+    appearance.theme_selection.light = Some(preview_light);
+    appearance.theme_selection.dark = Some(preview_dark);
+    apply_appearance_inner(&appearance, backdrop, window, cx, false);
+    Ok((light_id, dark_id))
 }
 
 /// Temporarily paints a candidate plugin theme live across the desktop without
@@ -2428,6 +2737,196 @@ mod tests {
             assert!(crate::plugin_theme_visuals::active_wallpaper(true).is_none());
             assert!(crate::plugin_theme_visuals::themed_icon_path("composer_send", true).is_none());
             assert!(crate::plugin_theme_visuals::composer_glow_shadows(true, true).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn preview_live_plugin_theme_from_dir_tracks_progressive_edits_and_ignores_broken_mid_edit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = slot_guard();
+        let _slots = SlotRestore::capture();
+        cx.update(gpui_component::init);
+
+        let base = std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || std::fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let root = tempfile::Builder::new()
+            .prefix("vibex-theme-progressive-")
+            .tempdir_in(base)
+            .unwrap();
+        let home = root.path().join("home");
+        let plugin_dir = root.path().join("my-custom-theme");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(plugin_dir.join("themes")).unwrap();
+        std::fs::create_dir_all(plugin_dir.join("assets")).unwrap();
+
+        let starter_json = r##"{
+            "schemaVersion": "vibex-theme-file.v1",
+            "themes": [
+                {
+                    "id": "my-custom-theme-light",
+                    "name": "Starter Light",
+                    "mode": "light",
+                    "semanticColors": { "background": "#f8f9fb", "foreground": "#111827", "primary": "#1d4ed8" }
+                },
+                {
+                    "id": "my-custom-theme-dark",
+                    "name": "Starter Dark",
+                    "mode": "dark",
+                    "semanticColors": { "background": "#0f141c", "foreground": "#f3f6fc", "primary": "#60a5fa" }
+                }
+            ]
+        }"##;
+        std::fs::write(plugin_dir.join("themes/my-custom-theme.json"), starter_json).unwrap();
+        let manifest_v1: vibex_core::PluginManifest = serde_json::from_value(serde_json::json!({
+            "schemaVersion": "vibex-plugin.v1",
+            "id": "local.my-custom-theme",
+            "slug": "my-custom-theme",
+            "name": "My Custom Theme",
+            "version": "0.1.0",
+            "minVibexVersion": "0.2.0",
+            "publisher": "local",
+            "license": "MIT",
+            "description": "starter",
+            "category": "theme",
+            "contributes": { "themes": [{ "path": "themes/my-custom-theme.json" }] },
+            "capabilities": { "theme": ["provide"] }
+        }))
+        .unwrap();
+
+        let saved_appearance = AppearanceUiState {
+            theme: ThemeMode::Dark,
+            ..Default::default()
+        };
+        let plugin_id = manifest_v1.id.clone();
+
+        cx.update(|cx| {
+            apply_appearance(&saved_appearance, Backdrop::Theme, None, cx);
+            let before_pair = current_displayed_theme_pair();
+
+            // Holding the pre-send theme pair keeps Vibex visually unchanged.
+            reload_installed_themes_keeping_active_pair(
+                &home,
+                &before_pair.0,
+                &before_pair.1,
+                None,
+                cx,
+            );
+            assert_eq!(current_displayed_theme_pair(), before_pair);
+            assert!(!has_live_plugin_theme_preview());
+
+            // Step 1: AI starts -> starter template applies live.
+            let (light1, dark1) = preview_live_plugin_theme_from_dir(
+                &home,
+                &plugin_id,
+                "my-custom-theme",
+                &plugin_dir,
+                &manifest_v1,
+                None,
+                cx,
+            )
+            .expect("starter template preview");
+            assert_eq!(light1.as_deref(), Some("my-custom-theme--my-custom-theme-light"));
+            assert_eq!(dark1.as_deref(), Some("my-custom-theme--my-custom-theme-dark"));
+            assert_eq!(active_theme(GpuiThemeMode::Dark).id.as_ref(), "my-custom-theme--my-custom-theme-dark");
+
+            // Step 2: AI renames theme IDs + adds Theme Pack v2 wallpaper & SVG icon override.
+            let refined_json = r##"{
+                "schemaVersion": "vibex-theme-file.v1",
+                "themes": [
+                    {
+                        "id": "aurora-light",
+                        "name": "Aurora Light",
+                        "mode": "light",
+                        "semanticColors": { "background": "#f4fbf8", "foreground": "#0d261f", "primary": "#0f766e" }
+                    },
+                    {
+                        "id": "aurora-dark",
+                        "name": "Aurora Dark",
+                        "mode": "dark",
+                        "semanticColors": { "background": "#081519", "foreground": "#e6f9f4", "primary": "#2dd4bf" }
+                    }
+                ]
+            }"##;
+            std::fs::write(plugin_dir.join("themes/my-custom-theme.json"), refined_json).unwrap();
+            std::fs::write(plugin_dir.join("assets/wp-dark.png"), b"\x89PNG\r\n\x1a\nwp").unwrap();
+            let svg_v1 = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="4"/></svg>"#;
+            std::fs::write(plugin_dir.join("assets/send.svg"), svg_v1).unwrap();
+            let manifest_v2: vibex_core::PluginManifest = serde_json::from_value(serde_json::json!({
+                "schemaVersion": "vibex-plugin.v1",
+                "id": "local.my-custom-theme",
+                "slug": "my-custom-theme",
+                "name": "Aurora",
+                "version": "0.1.0",
+                "minVibexVersion": "0.2.0",
+                "publisher": "local",
+                "license": "MIT",
+                "description": "refined",
+                "category": "theme",
+                "contributes": {
+                    "themes": [{
+                        "path": "themes/my-custom-theme.json",
+                        "wallpaper": { "dark": "assets/wp-dark.png", "dimPercent": 40 },
+                        "iconOverrides": { "composer_send": "assets/send.svg" }
+                    }]
+                },
+                "capabilities": { "theme": ["provide"] }
+            }))
+            .unwrap();
+            let (light2, dark2) = preview_live_plugin_theme_from_dir(
+                &home,
+                &plugin_id,
+                "my-custom-theme",
+                &plugin_dir,
+                &manifest_v2,
+                None,
+                cx,
+            )
+            .expect("refined preview");
+            assert_eq!(light2.as_deref(), Some("my-custom-theme--aurora-light"));
+            assert_eq!(dark2.as_deref(), Some("my-custom-theme--aurora-dark"));
+            assert_eq!(active_theme(GpuiThemeMode::Dark).id.as_ref(), "my-custom-theme--aurora-dark");
+            assert!(crate::plugin_theme_visuals::active_wallpaper(true).is_some());
+            let icon_key_v1 = crate::plugin_theme_visuals::themed_icon_path("composer_send", true)
+                .expect("icon v1");
+
+            // Step 2b: In-place SVG edit generates a fresh content-hashed asset key.
+            let svg_v2 = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>"#;
+            std::fs::write(plugin_dir.join("assets/send.svg"), svg_v2).unwrap();
+            preview_live_plugin_theme_from_dir(
+                &home,
+                &plugin_id,
+                "my-custom-theme",
+                &plugin_dir,
+                &manifest_v2,
+                None,
+                cx,
+            )
+            .expect("svg edit preview");
+            let icon_key_v2 = crate::plugin_theme_visuals::themed_icon_path("composer_send", true)
+                .expect("icon v2");
+            assert_ne!(icon_key_v1, icon_key_v2);
+
+            // Step 3: Temporarily invalid JSON during an AI edit must NOT clobber the active skin.
+            std::fs::write(plugin_dir.join("themes/my-custom-theme.json"), "{ broken").unwrap();
+            assert!(
+                preview_live_plugin_theme_from_dir(
+                    &home,
+                    &plugin_id,
+                    "my-custom-theme",
+                    &plugin_dir,
+                    &manifest_v2,
+                    None,
+                    cx,
+                )
+                .is_err()
+            );
+            assert_eq!(active_theme(GpuiThemeMode::Dark).id.as_ref(), "my-custom-theme--aurora-dark");
+            assert!(crate::plugin_theme_visuals::active_wallpaper(true).is_some());
+
+            revert_live_plugin_theme_preview(&home, None, cx);
         });
     }
 }

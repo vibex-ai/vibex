@@ -160,10 +160,17 @@ fn resolve_plugin_authoring_prompt_context(
     {
         lines.push(format!("- Plugin directory: `{dir}`"));
     }
-    lines.push(
-        "Follow the built-in `vibex-plugin-dev` guidelines and `types/vibex-api.d.ts` inside the plugin directory. Implement and refine the plugin according to the user's message, keep `vibex-plugin.json` metadata (`name`, `description`, `capabilities`) aligned, run `plugin_check` after edits, and use `plugin_preview_load` when needed so the user can preview live changes in Vibex. Reply in the user's language."
-            .to_owned(),
-    );
+    if plugin.category == vibex_core::PluginCategory::Theme {
+        lines.push(
+            "Live theme preview is active in Vibex while you work: the desktop shell starts from the starter template as you begin and updates Vibex's live appearance step-by-step on every valid save, then applies the final theme automatically when you finish. Craft the theme progressively in visible stages (for example: first update Light/Dark semantic palette tokens in `themes/*.json`, then add any wallpaper, decorations, icon overrides, or border/ambient effects in `assets/` and `vibex-plugin.json`), keeping each saved step valid, and run `plugin_check` + `plugin_preview_load` after major stages and before finishing. Follow the built-in `vibex-plugin-dev` guidelines, keep `vibex-plugin.json` metadata (`name`, `description`, `capabilities`) aligned, and reply in the user's language."
+                .to_owned(),
+        );
+    } else {
+        lines.push(
+            "Follow the built-in `vibex-plugin-dev` guidelines and `types/vibex-api.d.ts` inside the plugin directory. Implement and refine the plugin according to the user's message, keep `vibex-plugin.json` metadata (`name`, `description`, `capabilities`) aligned, run `plugin_check` after edits, and use `plugin_preview_load` when needed so the user can preview live changes in Vibex. Reply in the user's language."
+                .to_owned(),
+        );
+    }
     Ok(Some(lines.join("\n")))
 }
 
