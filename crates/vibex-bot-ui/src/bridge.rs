@@ -1986,6 +1986,7 @@ pub struct SidebarHoverPreview {
 pub enum RevealInspectorTarget {
     Activity,
     Item(BotItemId),
+    SettingsRoot,
     Settings(crate::inspector::BotSettingsPage),
 }
 

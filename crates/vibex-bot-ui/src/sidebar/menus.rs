@@ -12,7 +12,7 @@ use vibex_core::BotId;
 use crate::{
     bridge::{
         BotSidebarMultiInstanceMode, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale,
-        BotSpaceSnapshot,
+        BotSpaceSnapshot, RevealInspectorRequest, RevealInspectorTarget,
     },
     controls::is_default_bot_home_title,
     icons,
@@ -491,7 +491,7 @@ pub(crate) fn render_context_menu_overlay(
 ) -> impl IntoElement {
     let menu_w = 196.0_f32;
     let estimated_h = match &menu_state.target {
-        SidebarContextTarget::Bot(_) => 252.0 + (snap.custom_groups.len() as f32) * 30.0,
+        SidebarContextTarget::Bot(_) => 282.0 + (snap.custom_groups.len() as f32) * 30.0,
         SidebarContextTarget::Topic { bot_id, session_id } => {
             let is_archived = snap
                 .topics_for_bot(bot_id)
@@ -826,6 +826,24 @@ pub(crate) fn render_context_menu_overlay(
                         b_pause.send(BotSpaceCommand::SetBotPaused {
                             bot_id: bid_pause.clone(),
                             paused: !is_paused,
+                        });
+                        signals.context_menu.set(None);
+                    },
+                ));
+
+                let b_settings = bridge.clone();
+                let bid_settings = bot_id.clone();
+                card = card.child(render_menu_row(
+                    locale.tr("Settings", "设置", "設定"),
+                    Some(icons::settings()),
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        b_settings.send(BotSpaceCommand::SelectBot(bid_settings.clone()));
+                        b_settings.reveal_inspector(RevealInspectorRequest {
+                            bot_id: bid_settings.clone(),
+                            target: RevealInspectorTarget::SettingsRoot,
                         });
                         signals.context_menu.set(None);
                     },
@@ -1519,4 +1537,197 @@ pub(crate) fn render_sidebar_overlays(
         }
         layer.into_element()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+
+    use nsh_core::{
+        AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size, TextEngine,
+        TextLayout,
+        element::{Root, component},
+    };
+    use vibex_core::{
+        AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy, BotExpressionState,
+        BotLookAroundConfig, BotMemoryConfig, BotRecord, BotReplyStyle, BotStatusSnapshot,
+        SessionToolSettings, VibexSessionId, WorkspaceId,
+    };
+
+    use super::*;
+
+    struct FixedTextEngine;
+    impl TextEngine for FixedTextEngine {
+        type Prepared = usize;
+        fn prepare(&self, text: &AttributedText) -> usize {
+            text.text.chars().count()
+        }
+        fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+            Size {
+                width: Points((chars as f32) * 7.0),
+                height: Points(18.0),
+            }
+        }
+        fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+            TextLayout(Arc::new(()))
+        }
+    }
+
+    type MenuFactory = Box<dyn FnOnce() -> View>;
+
+    thread_local! {
+        static TEST_MENU_FACTORY: RefCell<Option<MenuFactory>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn MenuHarness() -> impl IntoElement {
+        let factory = TEST_MENU_FACTORY
+            .with(|slot| slot.borrow_mut().take())
+            .expect("test menu factory populated");
+        factory()
+    }
+
+    fn make_status(bot_id: BotId) -> BotStatusSnapshot {
+        BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id,
+                slug: "capsule".to_string(),
+                name: "胶囊".to_string(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(VibexSessionId::parse("session_capsule_home").unwrap()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            pending_offers: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: String::new(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            managed_sessions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn bot_context_menu_settings_action_selects_bot_and_reveals_settings_root() {
+        let bot_id = BotId::parse("bot_ctx_settings").unwrap();
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(make_status(bot_id.clone()));
+        let (bridge, mut cmd_rx) = BotSpaceBridge::new(snap.clone());
+        let mut reveal_rx = bridge.subscribe_reveal_inspector();
+
+        let menu_state = SidebarContextMenuState {
+            target: SidebarContextTarget::Bot(bot_id.clone()),
+            x: 120.0,
+            y: 220.0,
+            delete_armed: false,
+        };
+        let bridge_for_view = bridge.clone();
+        TEST_MENU_FACTORY.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let signals = BotSidebarSignals::new();
+                signals.context_menu.set(Some(menu_state.clone()));
+                let theme = SpaceTheme::for_mode(false);
+                view().size_full().child(render_context_menu_overlay(
+                    &menu_state,
+                    &snap,
+                    &[],
+                    false,
+                    snap.locale,
+                    theme,
+                    bridge_for_view,
+                    signals,
+                ))
+            }));
+        });
+
+        let mut core = Core::new(
+            FixedTextEngine,
+            Size {
+                width: Points(800.0),
+                height: Points(600.0),
+            },
+        );
+        let root = Root::new::<MenuHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut pressable: HashSet<NodeId> = HashSet::new();
+        let mut ordered_texts: Vec<(NodeId, String)> = Vec::new();
+        for _ in 0..4 {
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                match item {
+                    MountItem::Insert { parent, child, .. } => {
+                        parents.insert(child, parent);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        ordered_texts.push((id, text.text.to_string()));
+                    }
+                    MountItem::Events { id, events } => {
+                        if events.contains(EventKind::Press) {
+                            pressable.insert(id);
+                        } else {
+                            pressable.remove(&id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut cur = ordered_texts
+            .iter()
+            .find_map(|(id, text)| (text == "设置").then_some(*id))
+            .expect("Bot sidebar context menu should include a Settings entry");
+        while !pressable.contains(&cur) {
+            cur = *parents
+                .get(&cur)
+                .expect("Settings label should live inside a clickable menu row");
+        }
+        core.component_event(cur, EventKind::Press, &EventPayload::None);
+        let _ = core.commit();
+
+        let cmd = cmd_rx
+            .try_recv()
+            .expect("clicking Settings should select the Bot");
+        assert!(matches!(cmd, BotSpaceCommand::SelectBot(id) if id == bot_id));
+
+        let reveal = reveal_rx
+            .try_recv()
+            .expect("clicking Settings should request revealing SettingsRoot");
+        assert_eq!(reveal.bot_id, bot_id);
+        assert_eq!(reveal.target, RevealInspectorTarget::SettingsRoot);
+    }
 }

@@ -552,6 +552,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     });
 
     // Apply pending cross-panel reveal requests once the target Bot stage is active.
+    let bridge_reveal = bridge.clone();
     effect(move || {
         let Some(req) = pending_reveal.get() else {
             return;
@@ -561,9 +562,18 @@ pub fn BotMainRoot() -> impl IntoElement {
         {
             pending_reveal.set(None);
             inspector_signals.reset_transient_overlays();
-            match req.target {
+            let (has_doc, has_preview) = snapshot
+                .with_untracked(|snap| (snap.doc_editor.is_some(), snap.file_preview.is_some()));
+            if has_doc {
+                bridge_reveal.send(BotSpaceCommand::CloseDocEditor);
+            }
+            if has_preview {
+                bridge_reveal.send(BotSpaceCommand::CloseFilePreview);
+            }
+            let highlight = match req.target {
                 RevealInspectorTarget::Activity => {
                     inspector_signals.open_work_tab(0);
+                    true
                 }
                 RevealInspectorTarget::Item(item_id) => {
                     inspector_signals
@@ -572,6 +582,16 @@ pub fn BotMainRoot() -> impl IntoElement {
                     inspector_signals
                         .route
                         .set(BotInspectorRoute::ItemDetail(item_id));
+                    true
+                }
+                RevealInspectorTarget::SettingsRoot => {
+                    inspector_signals.settings_root_scroll_y.set(0.0);
+                    inspector_signals.restore_settings_scroll.set(false);
+                    inspector_signals
+                        .route_preserved_for_bot
+                        .set(Some(req.bot_id.clone()));
+                    inspector_signals.route.set(BotInspectorRoute::SettingsRoot);
+                    false
                 }
                 RevealInspectorTarget::Settings(page) => {
                     inspector_signals
@@ -580,9 +600,12 @@ pub fn BotMainRoot() -> impl IntoElement {
                     inspector_signals
                         .route
                         .set(BotInspectorRoute::SettingsSubpage(page));
+                    true
                 }
+            };
+            if highlight {
+                inspector_signals.trigger_reveal_highlight();
             }
-            inspector_signals.trigger_reveal_highlight();
             inspector_open.set(true);
         }
     });

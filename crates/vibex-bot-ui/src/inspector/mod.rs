@@ -360,9 +360,10 @@ impl BotInspectorSignals {
     pub fn sync_for_bot(&self, status: &BotStatusSnapshot, current_tag: &str) {
         if self.profile_synced_bot.get().as_ref() != Some(&status.bot.id) {
             self.profile_synced_bot.set(Some(status.bot.id.clone()));
-            if self.route_preserved_for_bot.get_untracked().as_ref() == Some(&status.bot.id) {
-                self.route_preserved_for_bot.set(None);
-            } else {
+            let preserve_route =
+                self.route_preserved_for_bot.get_untracked().as_ref() == Some(&status.bot.id);
+            self.route_preserved_for_bot.set(None);
+            if !preserve_route {
                 self.route.set(BotInspectorRoute::WorkTabs);
             }
             self.compact_header.set(false);
@@ -1294,6 +1295,8 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Nova"));
         assert!(texts.iter().any(|t| t == "设置"));
         assert!(texts.iter().any(|t| t == "形象与行为"));
+        assert!(texts.iter().any(|t| t == "SayGo 与互联"));
+        assert!(!texts.iter().any(|t| t == "SayGo 与运行环境"));
         assert!(texts.iter().any(|t| t == "SayGo 与本机环境"));
 
         // Clicking an Inset row drills into its SettingsSubpage.
@@ -2532,6 +2535,10 @@ mod tests {
         });
         bridge.reveal_inspector(crate::bridge::RevealInspectorRequest {
             bot_id: bid.clone(),
+            target: crate::bridge::RevealInspectorTarget::SettingsRoot,
+        });
+        bridge.reveal_inspector(crate::bridge::RevealInspectorRequest {
+            bot_id: bid.clone(),
             target: crate::bridge::RevealInspectorTarget::Settings(BotSettingsPage::Automation),
         });
 
@@ -2542,6 +2549,10 @@ mod tests {
         assert_eq!(
             reveal_rx.try_recv().unwrap().target,
             crate::bridge::RevealInspectorTarget::Item(iid)
+        );
+        assert_eq!(
+            reveal_rx.try_recv().unwrap().target,
+            crate::bridge::RevealInspectorTarget::SettingsRoot
         );
         assert_eq!(
             reveal_rx.try_recv().unwrap().target,

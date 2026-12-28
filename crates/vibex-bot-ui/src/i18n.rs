@@ -3840,14 +3840,14 @@ const ROWS: &[TranslationRow] = &[
         "Выбор среды выполнения"
     ),
     row!(
-        "SayGo & Environment",
-        "SayGo と環境",
-        "SayGo 및 환경",
-        "SayGo & Umgebung",
-        "SayGo et environnement",
-        "SayGo y entorno",
-        "SayGo e ambiente",
-        "SayGo и окружение"
+        "SayGo & Links",
+        "SayGo と連携",
+        "SayGo 및 연동",
+        "SayGo & Verknüpfungen",
+        "SayGo et liaisons",
+        "SayGo y enlaces",
+        "SayGo e vínculos",
+        "SayGo и связи"
     ),
     row!(
         "SayGo & Host",

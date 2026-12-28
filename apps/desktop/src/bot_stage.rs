@@ -354,6 +354,168 @@ impl BotStageManager {
         let next = self.resolve_width_px(modality) + delta_px;
         self.set_width_px(modality, next);
     }
+
+    fn apply_computer_service_event(
+        &mut self,
+        event: &ComputerServiceEvent,
+        is_bot_session: impl Fn(&VibexSessionId) -> bool,
+    ) -> BotComputerEventOutcome {
+        match event {
+            ComputerServiceEvent::AgentSessionStarted {
+                session_id,
+                agent_session_id,
+            } => {
+                if !is_bot_session(agent_session_id) {
+                    return BotComputerEventOutcome::Ignored;
+                }
+                self.computer_session_by_agent
+                    .insert(agent_session_id.clone(), session_id.clone());
+                self.computer_active_sessions
+                    .insert(agent_session_id.clone());
+                self.computer_paused_sessions.remove(agent_session_id);
+                BotComputerEventOutcome::AgentSessionStarted {
+                    session_id: session_id.clone(),
+                    agent_session_id: agent_session_id.clone(),
+                }
+            }
+            ComputerServiceEvent::AgentControlChanged {
+                agent_session_id,
+                active,
+            } => {
+                if !is_bot_session(agent_session_id) {
+                    return BotComputerEventOutcome::Ignored;
+                }
+                if *active {
+                    self.computer_active_sessions
+                        .insert(agent_session_id.clone());
+                    self.computer_paused_sessions.remove(agent_session_id);
+                } else {
+                    // Only clear the active flag here: `pause()` and disconnect
+                    // policy emit `Paused` -> `SessionChanged(Paused*)` ->
+                    // `AgentControlChanged(false)`, so keeping
+                    // `computer_paused_sessions` intact preserves the paused
+                    // Resume bar until `Stopped` / `Ended` / `Resumed`.
+                    self.computer_active_sessions.remove(agent_session_id);
+                }
+                BotComputerEventOutcome::Updated
+            }
+            ComputerServiceEvent::SessionChanged(session) => {
+                let Some(agent_sid) = session.agent_session_id.as_ref() else {
+                    return BotComputerEventOutcome::Ignored;
+                };
+                if !is_bot_session(agent_sid) {
+                    return BotComputerEventOutcome::Ignored;
+                }
+                self.computer_session_by_agent
+                    .insert(agent_sid.clone(), session.session_id.clone());
+                if let Some(target) = session.target.as_ref() {
+                    let label = if !target.display_name.trim().is_empty() {
+                        target.display_name.clone()
+                    } else {
+                        target.app_id.clone()
+                    };
+                    self.computer_target_by_session
+                        .insert(agent_sid.clone(), label);
+                }
+                // `ensure_session` / `adopt_session` emit `SessionChanged(Running)`
+                // during MCP `tools/list` token resolution before the Agent ever
+                // runs a computer-use tool (for example when a newly created Bot
+                // starts up to send its initial greeting). Never promote an
+                // unannounced session into active/paused computer control here;
+                // genuine activation always arrives via `AgentSessionStarted`,
+                // `AgentControlChanged { active: true }`, or `InitialActive`.
+                let was_tracked = self.computer_active_sessions.contains(agent_sid)
+                    || self.computer_paused_sessions.contains(agent_sid);
+                match session.state {
+                    ComputerSessionState::PausedByUser | ComputerSessionState::PausedOffline => {
+                        if was_tracked {
+                            self.computer_active_sessions.remove(agent_sid);
+                            self.computer_paused_sessions.insert(agent_sid.clone());
+                        }
+                    }
+                    ComputerSessionState::Running => {
+                        if self.computer_paused_sessions.remove(agent_sid) {
+                            self.computer_active_sessions.insert(agent_sid.clone());
+                        }
+                    }
+                    ComputerSessionState::StoppedByUser | ComputerSessionState::Ended => {
+                        self.computer_active_sessions.remove(agent_sid);
+                        self.computer_paused_sessions.remove(agent_sid);
+                    }
+                }
+                if was_tracked {
+                    BotComputerEventOutcome::Updated
+                } else {
+                    BotComputerEventOutcome::Ignored
+                }
+            }
+            ComputerServiceEvent::Paused { session_id, .. } => {
+                let Some(agent_sid) = self
+                    .computer_session_by_agent
+                    .iter()
+                    .find(|(_, cid)| *cid == session_id)
+                    .map(|(aid, _)| aid.clone())
+                else {
+                    return BotComputerEventOutcome::Ignored;
+                };
+                if self.computer_active_sessions.remove(&agent_sid)
+                    || self.computer_paused_sessions.contains(&agent_sid)
+                {
+                    self.computer_paused_sessions.insert(agent_sid);
+                    BotComputerEventOutcome::Updated
+                } else {
+                    BotComputerEventOutcome::Ignored
+                }
+            }
+            ComputerServiceEvent::Resumed { session_id } => {
+                let Some(agent_sid) = self
+                    .computer_session_by_agent
+                    .iter()
+                    .find(|(_, cid)| *cid == session_id)
+                    .map(|(aid, _)| aid.clone())
+                else {
+                    return BotComputerEventOutcome::Ignored;
+                };
+                if self.computer_paused_sessions.remove(&agent_sid) {
+                    self.computer_active_sessions.insert(agent_sid);
+                    BotComputerEventOutcome::Updated
+                } else {
+                    BotComputerEventOutcome::Ignored
+                }
+            }
+            ComputerServiceEvent::Stopped { session_id, .. } => {
+                let Some(agent_sid) = self
+                    .computer_session_by_agent
+                    .iter()
+                    .find(|(_, cid)| *cid == session_id)
+                    .map(|(aid, _)| aid.clone())
+                else {
+                    return BotComputerEventOutcome::Ignored;
+                };
+                let changed = self.computer_active_sessions.remove(&agent_sid)
+                    | self.computer_paused_sessions.remove(&agent_sid);
+                if changed {
+                    BotComputerEventOutcome::Updated
+                } else {
+                    BotComputerEventOutcome::Ignored
+                }
+            }
+            ComputerServiceEvent::Action(_)
+            | ComputerServiceEvent::Frame(_)
+            | ComputerServiceEvent::Availability(_)
+            | ComputerServiceEvent::ApprovalsInvalidated { .. }
+            | ComputerServiceEvent::LoopWarning { .. } => BotComputerEventOutcome::Ignored,
+        }
+    }
+}
+
+enum BotComputerEventOutcome {
+    Ignored,
+    Updated,
+    AgentSessionStarted {
+        session_id: ComputerSessionId,
+        agent_session_id: VibexSessionId,
+    },
 }
 
 pub(super) fn bot_stage_min_width_px(modality: BotStageModality) -> f32 {
@@ -1606,33 +1768,22 @@ impl VibexWorkbench {
         event: ComputerServiceEvent,
         cx: &mut Context<Self>,
     ) {
-        match event {
-            ComputerServiceEvent::AgentSessionStarted {
+        let session_to_bot = &self.bot_shell.session_to_bot;
+        match self
+            .bot_shell
+            .stage_manager
+            .apply_computer_service_event(&event, |sid| session_to_bot.contains_key(sid))
+        {
+            BotComputerEventOutcome::Ignored => {}
+            BotComputerEventOutcome::Updated => {
+                cx.notify();
+            }
+            BotComputerEventOutcome::AgentSessionStarted {
                 session_id,
                 agent_session_id,
             } => {
-                if !self
-                    .bot_shell
-                    .session_to_bot
-                    .contains_key(&agent_session_id)
-                {
-                    return;
-                }
                 let suppress_for_saygo = self
                     .should_suppress_computer_panel_for_saygo(Some(&session_id), &agent_session_id);
-                self.bot_shell
-                    .stage_manager
-                    .computer_session_by_agent
-                    .insert(agent_session_id.clone(), session_id);
-                self.bot_shell
-                    .stage_manager
-                    .computer_active_sessions
-                    .insert(agent_session_id.clone());
-                self.bot_shell
-                    .stage_manager
-                    .computer_paused_sessions
-                    .remove(&agent_session_id);
-
                 if self.bot_shell.stage_manager.auto_open_on_control
                     && !suppress_for_saygo
                     && self.bot_shell.bot_mode
@@ -1648,143 +1799,6 @@ impl VibexWorkbench {
                     cx.notify();
                 }
             }
-            ComputerServiceEvent::AgentControlChanged {
-                agent_session_id,
-                active,
-            } => {
-                if !self
-                    .bot_shell
-                    .session_to_bot
-                    .contains_key(&agent_session_id)
-                {
-                    return;
-                }
-                if active {
-                    self.bot_shell
-                        .stage_manager
-                        .computer_active_sessions
-                        .insert(agent_session_id);
-                } else {
-                    self.bot_shell
-                        .stage_manager
-                        .computer_active_sessions
-                        .remove(&agent_session_id);
-                    self.bot_shell
-                        .stage_manager
-                        .computer_paused_sessions
-                        .remove(&agent_session_id);
-                }
-                cx.notify();
-            }
-            ComputerServiceEvent::SessionChanged(session) => {
-                let Some(agent_sid) = session.agent_session_id.clone() else {
-                    return;
-                };
-                if !self.bot_shell.session_to_bot.contains_key(&agent_sid) {
-                    return;
-                }
-                self.bot_shell
-                    .stage_manager
-                    .computer_session_by_agent
-                    .insert(agent_sid.clone(), session.session_id.clone());
-                if let Some(target) = session.target.as_ref() {
-                    let label = if !target.display_name.trim().is_empty() {
-                        target.display_name.clone()
-                    } else {
-                        target.app_id.clone()
-                    };
-                    self.bot_shell
-                        .stage_manager
-                        .computer_target_by_session
-                        .insert(agent_sid.clone(), label);
-                }
-                match session.state {
-                    ComputerSessionState::PausedByUser | ComputerSessionState::PausedOffline => {
-                        self.bot_shell
-                            .stage_manager
-                            .computer_paused_sessions
-                            .insert(agent_sid);
-                    }
-                    ComputerSessionState::Running => {
-                        self.bot_shell
-                            .stage_manager
-                            .computer_active_sessions
-                            .insert(agent_sid.clone());
-                        self.bot_shell
-                            .stage_manager
-                            .computer_paused_sessions
-                            .remove(&agent_sid);
-                    }
-                    ComputerSessionState::StoppedByUser | ComputerSessionState::Ended => {
-                        self.bot_shell
-                            .stage_manager
-                            .computer_active_sessions
-                            .remove(&agent_sid);
-                        self.bot_shell
-                            .stage_manager
-                            .computer_paused_sessions
-                            .remove(&agent_sid);
-                    }
-                }
-                cx.notify();
-            }
-            ComputerServiceEvent::Paused { session_id, .. } => {
-                if let Some(agent_sid) = self
-                    .bot_shell
-                    .stage_manager
-                    .computer_session_by_agent
-                    .iter()
-                    .find(|(_, cid)| *cid == &session_id)
-                    .map(|(aid, _)| aid.clone())
-                {
-                    self.bot_shell
-                        .stage_manager
-                        .computer_paused_sessions
-                        .insert(agent_sid);
-                    cx.notify();
-                }
-            }
-            ComputerServiceEvent::Resumed { session_id } => {
-                if let Some(agent_sid) = self
-                    .bot_shell
-                    .stage_manager
-                    .computer_session_by_agent
-                    .iter()
-                    .find(|(_, cid)| *cid == &session_id)
-                    .map(|(aid, _)| aid.clone())
-                {
-                    self.bot_shell
-                        .stage_manager
-                        .computer_paused_sessions
-                        .remove(&agent_sid);
-                    cx.notify();
-                }
-            }
-            ComputerServiceEvent::Stopped { session_id, .. } => {
-                if let Some(agent_sid) = self
-                    .bot_shell
-                    .stage_manager
-                    .computer_session_by_agent
-                    .iter()
-                    .find(|(_, cid)| *cid == &session_id)
-                    .map(|(aid, _)| aid.clone())
-                {
-                    self.bot_shell
-                        .stage_manager
-                        .computer_active_sessions
-                        .remove(&agent_sid);
-                    self.bot_shell
-                        .stage_manager
-                        .computer_paused_sessions
-                        .remove(&agent_sid);
-                    cx.notify();
-                }
-            }
-            ComputerServiceEvent::Action(_)
-            | ComputerServiceEvent::Frame(_)
-            | ComputerServiceEvent::Availability(_)
-            | ComputerServiceEvent::ApprovalsInvalidated { .. }
-            | ComputerServiceEvent::LoopWarning { .. } => {}
         }
     }
 
@@ -4163,5 +4177,162 @@ mod tests {
             !inline_web.contains("cx.open_url("),
             "Bot Space inline http(s) tokens must not bypass open_bot_web_link"
         );
+    }
+
+    fn make_computer_session(
+        session_id: ComputerSessionId,
+        agent_session_id: VibexSessionId,
+        state: ComputerSessionState,
+    ) -> vibex_core::ComputerSession {
+        vibex_core::ComputerSession {
+            session_id,
+            agent_session_id: Some(agent_session_id),
+            workspace_id: None,
+            state,
+            target: None,
+            delivery_mode: None,
+            tier: vibex_core::ComputerToolTier::Visual,
+            started_at_ms: 1_000,
+            last_activity_at_ms: 1_000,
+            paused_reason: None,
+        }
+    }
+
+    #[test]
+    fn unannounced_computer_session_handshake_does_not_activate_bot_control_bar() {
+        let mut mgr = BotStageManager::default();
+        let csid = ComputerSessionId::new();
+        let agent_sid = VibexSessionId::parse("session_new_bot_home").unwrap();
+
+        // MCP `tools/list` token resolution creates a dormant Running session
+        // and emits `SessionChanged(Running)` without `AgentSessionStarted`.
+        let session = make_computer_session(
+            csid.clone(),
+            agent_sid.clone(),
+            ComputerSessionState::Running,
+        );
+        let outcome = mgr.apply_computer_service_event(
+            &ComputerServiceEvent::SessionChanged(Box::new(session)),
+            |sid| sid == &agent_sid,
+        );
+        assert!(matches!(outcome, BotComputerEventOutcome::Ignored));
+        assert!(!mgr.computer_active_sessions.contains(&agent_sid));
+        assert!(!mgr.computer_paused_sessions.contains(&agent_sid));
+
+        // Disconnect/pause sweeps on an unannounced session must also stay hidden.
+        let paused_session = make_computer_session(
+            csid.clone(),
+            agent_sid.clone(),
+            ComputerSessionState::PausedOffline,
+        );
+        assert!(matches!(
+            mgr.apply_computer_service_event(
+                &ComputerServiceEvent::Paused {
+                    session_id: csid.clone(),
+                    reason: "offline".to_string(),
+                },
+                |sid| sid == &agent_sid,
+            ),
+            BotComputerEventOutcome::Ignored
+        ));
+        assert!(matches!(
+            mgr.apply_computer_service_event(
+                &ComputerServiceEvent::SessionChanged(Box::new(paused_session)),
+                |sid| sid == &agent_sid,
+            ),
+            BotComputerEventOutcome::Ignored
+        ));
+        assert!(!mgr.computer_active_sessions.contains(&agent_sid));
+        assert!(!mgr.computer_paused_sessions.contains(&agent_sid));
+    }
+
+    #[test]
+    fn announced_computer_control_tracks_active_pause_resume_and_stop_lifecycle() {
+        let mut mgr = BotStageManager::default();
+        let csid = ComputerSessionId::new();
+        let agent_sid = VibexSessionId::parse("session_active_bot").unwrap();
+
+        // First real tool call announces the session and activates control.
+        let started = mgr.apply_computer_service_event(
+            &ComputerServiceEvent::AgentSessionStarted {
+                session_id: csid.clone(),
+                agent_session_id: agent_sid.clone(),
+            },
+            |sid| sid == &agent_sid,
+        );
+        assert!(matches!(
+            started,
+            BotComputerEventOutcome::AgentSessionStarted { .. }
+        ));
+        mgr.apply_computer_service_event(
+            &ComputerServiceEvent::AgentControlChanged {
+                agent_session_id: agent_sid.clone(),
+                active: true,
+            },
+            |sid| sid == &agent_sid,
+        );
+        assert!(mgr.computer_active_sessions.contains(&agent_sid));
+
+        // Pausing emits Paused -> SessionChanged(PausedByUser) -> AgentControlChanged(false);
+        // the session must stay in `computer_paused_sessions` so the Resume button remains visible.
+        mgr.apply_computer_service_event(
+            &ComputerServiceEvent::Paused {
+                session_id: csid.clone(),
+                reason: "user paused".to_string(),
+            },
+            |sid| sid == &agent_sid,
+        );
+        mgr.apply_computer_service_event(
+            &ComputerServiceEvent::SessionChanged(Box::new(make_computer_session(
+                csid.clone(),
+                agent_sid.clone(),
+                ComputerSessionState::PausedByUser,
+            ))),
+            |sid| sid == &agent_sid,
+        );
+        mgr.apply_computer_service_event(
+            &ComputerServiceEvent::AgentControlChanged {
+                agent_session_id: agent_sid.clone(),
+                active: false,
+            },
+            |sid| sid == &agent_sid,
+        );
+        assert!(!mgr.computer_active_sessions.contains(&agent_sid));
+        assert!(mgr.computer_paused_sessions.contains(&agent_sid));
+
+        // Resuming returns the session to active.
+        mgr.apply_computer_service_event(
+            &ComputerServiceEvent::Resumed {
+                session_id: csid.clone(),
+            },
+            |sid| sid == &agent_sid,
+        );
+        mgr.apply_computer_service_event(
+            &ComputerServiceEvent::AgentControlChanged {
+                agent_session_id: agent_sid.clone(),
+                active: true,
+            },
+            |sid| sid == &agent_sid,
+        );
+        assert!(mgr.computer_active_sessions.contains(&agent_sid));
+        assert!(!mgr.computer_paused_sessions.contains(&agent_sid));
+
+        // Emergency stop clears both active and paused state.
+        mgr.apply_computer_service_event(
+            &ComputerServiceEvent::Stopped {
+                session_id: csid,
+                reason: "emergency stop".to_string(),
+            },
+            |sid| sid == &agent_sid,
+        );
+        mgr.apply_computer_service_event(
+            &ComputerServiceEvent::AgentControlChanged {
+                agent_session_id: agent_sid.clone(),
+                active: false,
+            },
+            |sid| sid == &agent_sid,
+        );
+        assert!(!mgr.computer_active_sessions.contains(&agent_sid));
+        assert!(!mgr.computer_paused_sessions.contains(&agent_sid));
     }
 }
