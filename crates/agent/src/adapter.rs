@@ -930,6 +930,24 @@ pub trait AgentProvider: Send + Sync {
     }
 }
 
+/// Diagnostic key set by a provider runtime when a turn failed before
+/// producing any user-visible output or side effects because the worker
+/// process/attachment was half-initialized and has already been detached.
+///
+/// When present with value `"true"` on a `Provider` error and the session has
+/// not been interrupted or produced any timeline output in the failed attempt,
+/// `AgentManager` performs a single bounded runtime re-materialization and
+/// prompt retry without duplicating the user message timeline entry.
+pub const PROVIDER_TURN_REBUILD_RETRYABLE_DIAGNOSTIC_KEY: &str = "runtimeRebuildRetryable";
+
+pub fn provider_error_allows_runtime_rebuild_retry(error: &VibexError) -> bool {
+    error.category == vibex_core::ErrorCategory::Provider
+        && error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == PROVIDER_TURN_REBUILD_RETRYABLE_DIAGNOSTIC_KEY
+                && diagnostic.value == "true"
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

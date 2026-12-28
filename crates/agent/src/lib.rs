@@ -26,13 +26,14 @@ pub(crate) mod test_support;
 
 pub use adapter::{
     AgentProvider, AgentUsageTelemetryEvent, CACHED_SESSION_COMMAND_CATALOG_SOURCE,
-    LIVE_SESSION_COMMAND_CATALOG_SOURCE, ProviderCreateRequest, ProviderElicitationResolution,
-    ProviderEvent, ProviderGoalControlResult, ProviderPermissionResolution,
-    ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport, ProviderRuntimeResources,
-    ProviderRuntimeSkill, ProviderSessionEvent, ProviderSessionHandle, ProviderSteerOutcome,
-    ProviderSteerRequest, ProviderTurnAttachment, ProviderTurnExecutionIdentity,
-    ProviderTurnRequest, ProviderTurnResult, legacy_provider_runtime_binding_id,
-    materialize_provider_attachments, validate_legacy_provider_turn_execution_identity,
+    LIVE_SESSION_COMMAND_CATALOG_SOURCE, PROVIDER_TURN_REBUILD_RETRYABLE_DIAGNOSTIC_KEY,
+    ProviderCreateRequest, ProviderElicitationResolution, ProviderEvent, ProviderGoalControlResult,
+    ProviderPermissionResolution, ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport,
+    ProviderRuntimeResources, ProviderRuntimeSkill, ProviderSessionEvent, ProviderSessionHandle,
+    ProviderSteerOutcome, ProviderSteerRequest, ProviderTurnAttachment,
+    ProviderTurnExecutionIdentity, ProviderTurnRequest, ProviderTurnResult,
+    legacy_provider_runtime_binding_id, materialize_provider_attachments,
+    provider_error_allows_runtime_rebuild_retry, validate_legacy_provider_turn_execution_identity,
 };
 pub use automation::{AutomationGraphRunner, DEFAULT_AUTOMATION_STALE_AFTER_MS};
 pub use context_bridge::{CONTEXT_BRIDGE_VERSION, ContextBridgeService, PreparedContextBridge};

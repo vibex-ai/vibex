@@ -3679,6 +3679,33 @@ fn codex_unattributed_advisory(text: &str) -> Option<(SystemNoticeLevel, String)
 /// Recognize those error envelopes so the runtime surfaces them as `Provider`
 /// turn failures rather than promoting them into completed final Agent replies
 /// (which hides the error state and suppresses auto-continue).
+fn strip_antigravity_warning_prefix(trimmed: &str) -> &str {
+    trimmed
+        .strip_prefix("⚠️")
+        .or_else(|| trimmed.strip_prefix('⚠'))
+        .unwrap_or(trimmed)
+        .trim_start()
+}
+
+/// Recognizes Antigravity's cold-start executor construction failure envelope
+/// (for example `⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found`)
+/// emitted when `session/resume` succeeded despite an upstream `loadCodeAssist`
+/// EOF that left the worker's in-memory model catalogue empty.
+fn antigravity_failed_to_construct_executor_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains("```") || trimmed.starts_with('#') {
+        return false;
+    }
+    strip_antigravity_warning_prefix(trimmed)
+        .to_ascii_lowercase()
+        .starts_with("failed to construct executor:")
+}
+
+fn antigravity_failed_to_construct_executor_error(error: &VibexError) -> bool {
+    error.code == ANTIGRAVITY_EXECUTION_ERROR_CODE
+        && antigravity_failed_to_construct_executor_text(&error.message)
+}
+
 fn antigravity_terminal_error_text(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -3686,6 +3713,7 @@ fn antigravity_terminal_error_text(text: &str) -> bool {
     }
     if trimmed.starts_with("Agent execution error:")
         || trimmed.starts_with("Agent connection was lost and could not be re-established:")
+        || antigravity_failed_to_construct_executor_text(trimmed)
         || trimmed.starts_with(
             "Usage Limit Reached\n\nYou have reached your current quota for this period.",
         )
@@ -3773,7 +3801,8 @@ fn antigravity_terminal_error(text: &str) -> Option<VibexError> {
 /// stream/API/execution error after which `localharness_external` may
 /// auto-continue in the background.
 ///
-/// Deterministic terminal failures (evicted connection, invalid/expired API
+/// Deterministic terminal failures (evicted connection, cold-start executor
+/// construction failure on an uninitialized model table, invalid/expired API
 /// key, quota/usage limits, Google account verification/appeal prompts,
 /// browser/MCP initialization failures, content safety filter blocks, or
 /// payload/token hard limits) fail immediately without incurring the
@@ -3816,10 +3845,11 @@ fn antigravity_error_eligible_for_background_continuation(error: &VibexError) ->
 /// looping on `Internal error: Session not found` against the dead handle.
 fn acp_prompt_error_evicted_session(error: &VibexError) -> bool {
     if error.code == ANTIGRAVITY_EXECUTION_ERROR_CODE
-        && error
+        && (error
             .message
             .trim()
             .starts_with("Agent connection was lost and could not be re-established:")
+            || antigravity_failed_to_construct_executor_error(error))
     {
         return true;
     }
@@ -27795,12 +27825,22 @@ impl AcpClient for AcpRuntimeClient {
         payload.emit_pi_retry_exhausted();
         if !has_pending_permissions
             && !user_initiated_stop
-            && let Some(error) =
+            && let Some(mut error) =
                 antigravity_continuation_error_override.or_else(|| payload.terminal_turn_error())
         {
+            let turn_output_seen = payload.has_turn_output();
             turn_guard.abort(false, AgentUsageExecutionStatus::Failed);
             if detach_antigravity_continuation || acp_prompt_error_evicted_session(&error) {
                 self.detach_wedged_attachment(attachment.fence()).await;
+            }
+            if process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+                && !turn_output_seen
+                && antigravity_failed_to_construct_executor_error(&error)
+            {
+                error = error.with_diagnostic(
+                    vibex_agent::PROVIDER_TURN_REBUILD_RETRYABLE_DIAGNOSTIC_KEY,
+                    "true",
+                );
             }
             return Err(error);
         }
@@ -32472,6 +32512,10 @@ mod tests {
             "Agent execution error: iterateResponseStream: invalid stream chunk: HTTP/1.0 502 Bad Gateway\r\nServer: BaseHTTP/0.6 Python/3.14.8",
             "Agent execution error: Harness process exited unexpectedly (WS close code 1011).",
             "Agent connection was lost and could not be re-established: connection closed",
+            "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n",
+            "⚠️ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+            "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+            "⚠ failed to construct executor: model provider unavailable",
             "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 2 hours.",
             "The MCP server 'broken' failed to initialize: EOF. Fix the MCP server, or remove it from your configuration and start a new session, to continue.",
             "Browser automation could not start (the chrome-devtools-mcp tool provider failed to launch), so this request could not be completed.",
@@ -32502,10 +32546,28 @@ mod tests {
             "```\nRequest contains an invalid argument.\n```",
             "```\nThe response was blocked by content safety filters.\n```",
             "Please verify your account.\n\nVerify your account: https://example.com/verify",
+            "The logs showed ⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found on cold start.",
+            "# ⚠ failed to construct executor: analysis",
+            "# failed to construct executor: analysis",
+            "```\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n```",
+            "```\nfailed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n```",
+            "failed to construct executor without a colon",
             "model stream recovered",
         ] {
             assert!(!antigravity_terminal_error_text(prose), "{prose}");
         }
+
+        let executor_err = antigravity_terminal_error(
+            "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n",
+        )
+        .expect("failed to construct executor envelope must produce a Provider error");
+        assert_eq!(executor_err.category, vibex_core::ErrorCategory::Provider);
+        assert_eq!(executor_err.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        assert_eq!(
+            executor_err.message,
+            "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+        );
+        assert!(executor_err.recovery_hint.is_some());
     }
 
     #[test]
@@ -32513,6 +32575,16 @@ mod tests {
         assert!(acp_prompt_error_evicted_session(&VibexError::provider(
             ANTIGRAVITY_EXECUTION_ERROR_CODE,
             "Agent connection was lost and could not be re-established: Failed to rebuild agent: received 1000 (OK); then sent 1000 (OK)",
+        )));
+        assert!(acp_prompt_error_evicted_session(
+            &antigravity_terminal_error(
+                "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n",
+            )
+            .unwrap()
+        ));
+        assert!(acp_prompt_error_evicted_session(&VibexError::provider(
+            ANTIGRAVITY_EXECUTION_ERROR_CODE,
+            "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
         )));
         assert!(!acp_prompt_error_evicted_session(&VibexError::provider(
             ANTIGRAVITY_EXECUTION_ERROR_CODE,
@@ -40262,6 +40334,8 @@ for line in sys.stdin:
             "empty_end_turn",
             "empty_end_turn_after_cancel",
             "activity_only_end_turn",
+            "antigravity_failed_to_construct_executor",
+            "antigravity_failed_to_construct_executor_once",
         ):
             send({
                 "jsonrpc": "2.0",
@@ -40538,6 +40612,63 @@ for line in sys.stdin:
                         "content": {
                             "type": "text",
                             "text": "Agent connection was lost and could not be re-established: Failed to rebuild agent: received 1000 (OK); then sent 1000 (OK)",
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if prompt_mode in (
+            "antigravity_failed_to_construct_executor",
+            "antigravity_failed_to_construct_executor_after_thinking",
+        ):
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n",
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if prompt_mode == "antigravity_failed_to_construct_executor_once":
+            marker_path = (request_log_path + ".antigravity_executor_failed_once") if request_log_path else ""
+            if marker_path and not os.path.exists(marker_path):
+                with open(marker_path, "w", encoding="utf-8") as handle:
+                    handle.write("1")
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {
+                                "type": "text",
+                                "text": "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n",
+                            },
+                        },
+                    },
+                })
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "recovered reply after worker rebuild",
                         },
                     },
                 },
@@ -52317,6 +52448,634 @@ for line in sys.stdin:
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_failed_to_construct_executor_detaches_attachment_and_tags_retryable() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-failed-to-construct-executor",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_failed_to_construct_executor");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+
+        let error = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger Antigravity cold-start executor error".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.category, vibex_core::ErrorCategory::Provider);
+        assert_eq!(error.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        assert_eq!(
+            error.message,
+            "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+        );
+        assert!(error.recovery_hint.is_some());
+        assert!(
+            vibex_agent::provider_error_allows_runtime_rebuild_retry(&error),
+            "zero-output cold-start executor failure should be tagged retryable"
+        );
+        assert!(
+            client.current_attachment(&session_id).is_none(),
+            "broken Antigravity attachment must be detached immediately"
+        );
+
+        // Once the turn has already emitted thinking/output, the attachment is
+        // still detached, but automatic rebuild retry must NOT be offered.
+        fixture.set_prompt_mode("antigravity_failed_to_construct_executor_after_thinking");
+        let after_output_error = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger executor error after thinking".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(after_output_error.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        assert!(
+            !vibex_agent::provider_error_allows_runtime_rebuild_retry(&after_output_error),
+            "turn with prior output must not be tagged for automatic rebuild retry"
+        );
+        assert!(
+            client.current_attachment(&session_id).is_none(),
+            "broken Antigravity attachment must still be detached"
+        );
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    struct AntigravityLifecycleFixture {
+        fixture: MockAcpFixture,
+        client: Arc<AcpRuntimeClient>,
+        manager: Arc<AgentManager>,
+        bridge: Arc<AcpRuntimeSwitchBridge>,
+        runtime_selection: Arc<vibex_agent::RuntimeSelectionService>,
+        message_submission: Arc<vibex_agent::MessageSubmissionCoordinator>,
+        lifecycle: Arc<RuntimeLifecycleService>,
+        session: vibex_core::AgentSession,
+        selection: SessionRuntimeSelection,
+    }
+
+    async fn antigravity_lifecycle_fixture(label: &str) -> Option<AntigravityLifecycleFixture> {
+        use vibex_agent::{
+            MessageSubmissionCoordinator, MessageSubmissionCoordinatorConfig,
+            RuntimeSelectionService, RuntimeSelectionServiceConfig, RuntimeSwitchCoordinator,
+            RuntimeSwitchCoordinatorConfig, manager_message_dispatcher,
+        };
+        use vibex_core::{AgentUpdateConfigRequest, CreateAgentSessionRequest};
+
+        let agent_id = AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap();
+        let fixture = MockAcpFixture::create_for_agent(label, Some(agent_id.clone()))?;
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        let service = fixture.service();
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: agent_id.clone(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: None,
+                program_preference: None,
+            })
+            .unwrap();
+        let mut config = service
+            .get_acp_profile_config_for_launch(fixture.profile_id.clone())
+            .unwrap();
+        config.models = vec!["mock/model-1".to_string(), "mock/model-2".to_string()];
+        config.modes = vec!["build".to_string(), "review".to_string()];
+        service
+            .update_acp_profile_config(vibex_core::AcpProviderProfileUpdateRequest {
+                provider_profile_id: fixture.profile_id.clone(),
+                config,
+            })
+            .unwrap();
+
+        let observability = Arc::new(RuntimeObservability::new());
+        let client = Arc::new(AcpRuntimeClient::new_with_observability(
+            fixture.service(),
+            observability.clone(),
+        ));
+        let provider_client: Arc<dyn AcpClient> = client.clone();
+        let provider: Arc<dyn AgentProvider> = Arc::new(
+            crate::AcpAgentProvider::with_config_service(provider_client, fixture.service()),
+        );
+        let mut manager = AgentManager::new(&fixture.db_path).unwrap();
+        manager
+            .register_runtime(client.route_key_for_agent(&agent_id), provider)
+            .unwrap();
+        let manager = Arc::new(manager);
+        let bridge = Arc::new(
+            AcpRuntimeSwitchBridge::new(
+                &fixture.db_path,
+                Arc::clone(&client),
+                Arc::clone(&manager),
+            )
+            .unwrap(),
+        );
+        let coordinator = RuntimeSwitchCoordinator::new_with_observability(
+            &fixture.db_path,
+            bridge.clone(),
+            bridge.clone(),
+            RuntimeSwitchCoordinatorConfig::default(),
+            observability.clone(),
+        )
+        .unwrap();
+        let runtime_selection = Arc::new(
+            RuntimeSelectionService::new(
+                coordinator,
+                bridge.clone(),
+                RuntimeSelectionServiceConfig::default(),
+            )
+            .unwrap(),
+        );
+        manager
+            .install_runtime_selection_service(&runtime_selection)
+            .unwrap();
+        let lifecycle = Arc::new(
+            RuntimeLifecycleService::new(
+                Arc::new(AcpRuntimeLifecycleBackend::new(bridge.clone())),
+                vibex_agent::RuntimeLifecycleConfig::default(),
+            )
+            .unwrap(),
+        );
+        manager.install_runtime_lifecycle(&lifecycle).unwrap();
+        bridge.install_runtime_lifecycle(&lifecycle).unwrap();
+        lifecycle
+            .install_runtime_selection_service(&runtime_selection)
+            .unwrap();
+        let message_submission = Arc::new(
+            MessageSubmissionCoordinator::new_with_observability(
+                &fixture.db_path,
+                runtime_selection.clone(),
+                manager_message_dispatcher(&manager),
+                MessageSubmissionCoordinatorConfig::default(),
+                observability,
+            )
+            .unwrap(),
+        );
+        message_submission
+            .install_runtime_lifecycle(lifecycle.clone())
+            .unwrap();
+        manager
+            .install_message_submission_coordinator(&message_submission)
+            .unwrap();
+
+        let selection = SessionRuntimeSelection {
+            mode_id: Some("build".to_string()),
+            ..SessionRuntimeSelection::provider(
+                agent_id,
+                fixture.profile_id.clone(),
+                "mock/model-1",
+            )
+        };
+        let session = manager
+            .create_session(CreateAgentSessionRequest {
+                session_id: None,
+                defer_runtime_materialization: false,
+                runtime: selection.clone(),
+                workspace_root: fixture.workspace.display().to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("antigravity lifecycle fixture".to_string()),
+                safety: None,
+                tools: Default::default(),
+                side_chat_parent_session_id: None,
+            })
+            .await
+            .unwrap();
+
+        Some(AntigravityLifecycleFixture {
+            fixture,
+            client,
+            manager,
+            bridge,
+            runtime_selection,
+            message_submission,
+            lifecycle,
+            session,
+            selection,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn antigravity_failed_to_construct_executor_rebuilds_worker_and_recovers_transparently() {
+        use vibex_agent::MessageDispatchExecutor;
+        use vibex_core::{
+            AgentMessagePayload, FetchTimelineRequest, MessageSubmissionId,
+            SendAgentMessageRequest, TimelinePayload,
+        };
+
+        let Some(fixture) =
+            antigravity_lifecycle_fixture("antigravity-executor-recover-once").await
+        else {
+            return;
+        };
+        let initial_attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .expect("session should start with a live attachment");
+        let initial_process_id = initial_attachment.fence().process_instance_id.clone();
+        let initial_generation = AgentSessionRuntimeRepository::get_runtime_state(
+            &open_database(&fixture.fixture.db_path).unwrap(),
+            &fixture.session.id,
+        )
+        .unwrap()
+        .unwrap()
+        .activation_generation;
+
+        fixture
+            .fixture
+            .set_prompt_mode("antigravity_failed_to_construct_executor_once");
+        let appended = MessageDispatchExecutor::dispatch_message(
+            fixture.manager.as_ref(),
+            MessageSubmissionId::new(),
+            SendAgentMessageRequest {
+                mentions: Vec::new(),
+                session_id: fixture.session.id.clone(),
+                message_idempotency_key: "antigravity-executor-recover-turn".to_string(),
+                desired_runtime: fixture.selection.clone(),
+                text: "please recover transparently".to_string(),
+                attachments: Vec::new(),
+                reasoning_effort: fixture.selection.reasoning_effort.clone(),
+                correlation_id: None,
+                delivery: UserMessageDelivery::Prompt,
+                prompt_context: None,
+                provenance: vibex_core::MessageProvenance::HumanInput,
+            },
+        )
+        .await
+        .expect("single cold-start executor failure should rebuild worker and recover");
+
+        let next_generation = AgentSessionRuntimeRepository::get_runtime_state(
+            &open_database(&fixture.fixture.db_path).unwrap(),
+            &fixture.session.id,
+        )
+        .unwrap()
+        .unwrap()
+        .activation_generation;
+        assert_eq!(
+            next_generation,
+            initial_generation + 1,
+            "worker rebuild must advance activation_generation by 1"
+        );
+        let recovered_attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .expect("rebuilt worker should stay attached after recovery");
+        assert_ne!(
+            recovered_attachment.fence().process_instance_id,
+            initial_process_id,
+            "recovery must spawn a fresh worker process instead of reusing the broken one"
+        );
+        assert_eq!(
+            fixture
+                .manager
+                .get_session(&fixture.session.id)
+                .await
+                .unwrap()
+                .state,
+            AgentSessionState::Idle
+        );
+
+        let timeline = fixture
+            .manager
+            .fetch_timeline(FetchTimelineRequest {
+                session_id: fixture.session.id.clone(),
+                after_sequence: Some(0),
+                before_sequence: None,
+                limit: 200,
+                max_turns: None,
+                max_bytes: None,
+            })
+            .await
+            .unwrap();
+        let user_messages: Vec<_> = timeline
+            .items
+            .iter()
+            .filter(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+            .collect();
+        assert_eq!(
+            user_messages.len(),
+            1,
+            "transparent retry must not duplicate user_message timeline items"
+        );
+        assert!(
+            timeline.items.iter().any(|item| matches!(
+                &item.payload,
+                TimelinePayload::AgentMessage(AgentMessagePayload { text, is_final: true, .. })
+                    if text.contains("recovered reply after worker rebuild")
+            )),
+            "timeline must contain the recovered final reply: {:?}",
+            appended
+        );
+        assert!(
+            !timeline.items.iter().any(|item| match &item.payload {
+                TimelinePayload::AgentMessage(msg) => {
+                    msg.text.contains("failed to construct executor")
+                }
+                TimelinePayload::Error(_) => true,
+                _ => false,
+            }),
+            "timeline must not leak the first failed executor chunk or any error item"
+        );
+
+        let prompt_calls = fixture
+            .fixture
+            .request_log()
+            .into_iter()
+            .filter(|entry| entry.get("method").and_then(Value::as_str) == Some("session/prompt"))
+            .count();
+        assert_eq!(
+            prompt_calls, 2,
+            "expected exactly 1 initial prompt + 1 transparent retry"
+        );
+
+        drop(fixture.message_submission);
+        drop(fixture.lifecycle);
+        drop(fixture.runtime_selection);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn antigravity_failed_to_construct_executor_stops_after_one_retry_and_errors() {
+        use vibex_agent::MessageDispatchExecutor;
+        use vibex_core::{
+            FetchTimelineRequest, MessageSubmissionId, SendAgentMessageRequest, TimelinePayload,
+        };
+
+        let Some(fixture) = antigravity_lifecycle_fixture("antigravity-executor-fail-twice").await
+        else {
+            return;
+        };
+        let initial_generation = AgentSessionRuntimeRepository::get_runtime_state(
+            &open_database(&fixture.fixture.db_path).unwrap(),
+            &fixture.session.id,
+        )
+        .unwrap()
+        .unwrap()
+        .activation_generation;
+
+        fixture
+            .fixture
+            .set_prompt_mode("antigravity_failed_to_construct_executor");
+        let error = MessageDispatchExecutor::dispatch_message(
+            fixture.manager.as_ref(),
+            MessageSubmissionId::new(),
+            SendAgentMessageRequest {
+                mentions: Vec::new(),
+                session_id: fixture.session.id.clone(),
+                message_idempotency_key: "antigravity-executor-fail-twice-turn".to_string(),
+                desired_runtime: fixture.selection.clone(),
+                text: "fail on both workers".to_string(),
+                attachments: Vec::new(),
+                reasoning_effort: fixture.selection.reasoning_effort.clone(),
+                correlation_id: None,
+                delivery: UserMessageDelivery::Prompt,
+                prompt_context: None,
+                provenance: vibex_core::MessageProvenance::HumanInput,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.category, vibex_core::ErrorCategory::Provider);
+        assert_eq!(error.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        assert!(error.recovery_hint.is_some());
+        let next_generation = AgentSessionRuntimeRepository::get_runtime_state(
+            &open_database(&fixture.fixture.db_path).unwrap(),
+            &fixture.session.id,
+        )
+        .unwrap()
+        .unwrap()
+        .activation_generation;
+        assert_eq!(
+            next_generation,
+            initial_generation + 1,
+            "automatic recovery must be bounded to at most 1 rebuild/retry"
+        );
+        assert!(
+            fixture
+                .client
+                .current_attachment(&fixture.session.id)
+                .is_none(),
+            "second broken worker attachment must also be detached"
+        );
+        assert_eq!(
+            fixture
+                .manager
+                .get_session(&fixture.session.id)
+                .await
+                .unwrap()
+                .state,
+            AgentSessionState::Error
+        );
+
+        let timeline = fixture
+            .manager
+            .fetch_timeline(FetchTimelineRequest {
+                session_id: fixture.session.id.clone(),
+                after_sequence: Some(0),
+                before_sequence: None,
+                limit: 200,
+                max_turns: None,
+                max_bytes: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            timeline
+                .items
+                .iter()
+                .filter(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+                .count(),
+            1,
+            "failing after retry must not duplicate user_message timeline items"
+        );
+        assert!(
+            !timeline
+                .items
+                .iter()
+                .any(|item| matches!(item.payload, TimelinePayload::AgentMessage(_))),
+            "failed to construct executor envelope must never be persisted as an agent_message"
+        );
+        assert!(
+            timeline.items.iter().any(|item| matches!(
+                &item.payload,
+                TimelinePayload::Error(err)
+                    if err.code == ANTIGRAVITY_EXECUTION_ERROR_CODE
+                        && err.message.contains("failed to construct executor")
+            )),
+            "timeline must surface antigravity_agent_execution_error"
+        );
+
+        let prompt_calls = fixture
+            .fixture
+            .request_log()
+            .into_iter()
+            .filter(|entry| entry.get("method").and_then(Value::as_str) == Some("session/prompt"))
+            .count();
+        assert_eq!(
+            prompt_calls, 2,
+            "expected exactly 1 initial prompt + 1 retry before stopping"
+        );
+
+        drop(fixture.message_submission);
+        drop(fixture.lifecycle);
+        drop(fixture.runtime_selection);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn antigravity_non_retryable_terminal_error_does_not_auto_retry() {
+        use vibex_agent::MessageDispatchExecutor;
+        use vibex_core::{
+            FetchTimelineRequest, MessageSubmissionId, SendAgentMessageRequest, TimelinePayload,
+        };
+
+        let Some(fixture) = antigravity_lifecycle_fixture("antigravity-non-retryable-error").await
+        else {
+            return;
+        };
+        let initial_generation = AgentSessionRuntimeRepository::get_runtime_state(
+            &open_database(&fixture.fixture.db_path).unwrap(),
+            &fixture.session.id,
+        )
+        .unwrap()
+        .unwrap()
+        .activation_generation;
+
+        fixture
+            .fixture
+            .set_prompt_mode("antigravity_connection_lost");
+        let error = MessageDispatchExecutor::dispatch_message(
+            fixture.manager.as_ref(),
+            MessageSubmissionId::new(),
+            SendAgentMessageRequest {
+                mentions: Vec::new(),
+                session_id: fixture.session.id.clone(),
+                message_idempotency_key: "antigravity-non-retryable-turn".to_string(),
+                desired_runtime: fixture.selection.clone(),
+                text: "trigger non-retryable terminal error".to_string(),
+                attachments: Vec::new(),
+                reasoning_effort: fixture.selection.reasoning_effort.clone(),
+                correlation_id: None,
+                delivery: UserMessageDelivery::Prompt,
+                prompt_context: None,
+                provenance: vibex_core::MessageProvenance::HumanInput,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.category, vibex_core::ErrorCategory::Provider);
+        assert_eq!(error.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        let next_generation = AgentSessionRuntimeRepository::get_runtime_state(
+            &open_database(&fixture.fixture.db_path).unwrap(),
+            &fixture.session.id,
+        )
+        .unwrap()
+        .unwrap()
+        .activation_generation;
+        assert_eq!(
+            next_generation, initial_generation,
+            "non-retryable Antigravity terminal errors must not trigger worker rebuild"
+        );
+        let prompt_calls = fixture
+            .fixture
+            .request_log()
+            .into_iter()
+            .filter(|entry| entry.get("method").and_then(Value::as_str) == Some("session/prompt"))
+            .count();
+        assert_eq!(
+            prompt_calls, 1,
+            "non-retryable Antigravity terminal errors must not resend the prompt"
+        );
+        let timeline = fixture
+            .manager
+            .fetch_timeline(FetchTimelineRequest {
+                session_id: fixture.session.id.clone(),
+                after_sequence: Some(0),
+                before_sequence: None,
+                limit: 200,
+                max_turns: None,
+                max_bytes: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            timeline
+                .items
+                .iter()
+                .filter(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+                .count(),
+            1
+        );
+        assert!(timeline.items.iter().any(|item| matches!(
+            &item.payload,
+            TimelinePayload::Error(err) if err.code == ANTIGRAVITY_EXECUTION_ERROR_CODE
+        )));
+
+        drop(fixture.message_submission);
+        drop(fixture.lifecycle);
+        drop(fixture.runtime_selection);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prompt_session_not_found_detaches_stale_attachment_for_recovery() {
         let Some(fixture) = MockAcpFixture::create_for_agent(
             "prompt-session-not-found",
@@ -53133,6 +53892,8 @@ for line in sys.stdin:
             "The response was blocked by content safety filters.",
             "The request was blocked by content safety filters.",
             "Agent connection was lost and could not be re-established: eof",
+            "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n",
+            "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
         ] {
             let err = antigravity_terminal_error(non_continuable).unwrap();
             assert!(
