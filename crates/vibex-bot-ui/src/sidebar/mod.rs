@@ -1122,8 +1122,11 @@ pub fn render_sidebar_root(
     avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement + use<> {
     let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+    let sidebar_body_memo =
+        computed(move || snapshot.with(BotSpaceSnapshot::sidebar_body_projection));
 
     let b_header = bridge.clone();
+    let b_fav = bridge.clone();
     let b_body = bridge.clone();
     let b_drop = bridge.clone();
     let b_drag_hover = bridge.clone();
@@ -1132,9 +1135,17 @@ pub fn render_sidebar_root(
     let b_blank_ctx = bridge.clone();
     let b_dismiss_main = bridge;
 
+    let favorites_host = favorites::render_persistent_favorites_host(
+        sidebar_body_memo,
+        theme_memo,
+        b_fav,
+        signals,
+        avatar_clock,
+    );
+
     let scroll_body = dynamic(move || {
-        let snap = snapshot.get();
-        let theme = SpaceTheme::from_snapshot(&snap);
+        let snap = sidebar_body_memo.get();
+        let theme = theme_memo.get();
         let now_ms = chrono::Utc::now().timestamp_millis();
         render_sidebar_scroll_body(&snap, now_ms, theme, b_body.clone(), signals, avatar_clock)
     });
@@ -1365,7 +1376,7 @@ pub fn render_sidebar_root(
                     signals.clear_hovered_row();
                     hover_card::clear_hover_immediately(signals, &b_scroll_hover);
                 })
-                .child(scroll_body),
+                .child(view().w_full().child(favorites_host).child(scroll_body)),
         )
         .child(when(
             move || {
@@ -1547,8 +1558,6 @@ fn render_single_instance_body(
 
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
         snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
-    let room_by_id: HashMap<&str, &BotRoomRecord> =
-        snap.rooms.iter().map(|r| (r.id.as_str(), r)).collect();
 
     let valid_selected_ids: Vec<BotId> = signals
         .selected_bot_ids
@@ -1596,9 +1605,6 @@ fn render_single_instance_body(
     };
     sort_rooms(&mut matching_rooms, active_sort);
 
-    let matching_bot_ids: HashSet<&BotId> = matching_bots.iter().map(|s| &s.bot.id).collect();
-    let matching_room_ids: HashSet<&str> = matching_rooms.iter().map(|r| r.id.as_str()).collect();
-
     let valid_group_ids: HashSet<&str> = snap.custom_groups.iter().map(|g| g.id.as_str()).collect();
     let mut bots_by_group: HashMap<&str, Vec<&BotStatusSnapshot>> = HashMap::new();
     let mut ungrouped_bots: Vec<&BotStatusSnapshot> = Vec::new();
@@ -1627,37 +1633,6 @@ fn render_single_instance_body(
         visible_order_vec.push(s.bot.id.clone());
     }
     let visible_bot_order = Arc::new(visible_order_vec);
-
-    let mut favorite_entries: Vec<favorites::FavoriteEntry<'_>> = Vec::new();
-    for key in &snap.pinned_keys {
-        if let Some(raw_bid) = key.strip_prefix("bot:") {
-            if let Some(status) = snap
-                .statuses
-                .iter()
-                .find(|s| s.bot.id.as_str() == raw_bid)
-                .filter(|s| matching_bot_ids.contains(&s.bot.id))
-            {
-                favorite_entries.push(favorites::FavoriteEntry::Bot(status));
-            }
-        } else if let Some(raw_rid) = key.strip_prefix("room:")
-            && let Some(room) = room_by_id
-                .get(raw_rid)
-                .copied()
-                .filter(|r| matching_room_ids.contains(r.id.as_str()))
-        {
-            favorite_entries.push(favorites::FavoriteEntry::Room(room));
-        }
-    }
-
-    let favorites_section = favorites::render_favorites_section(
-        &favorite_entries,
-        snap,
-        &status_by_id,
-        theme,
-        bridge.clone(),
-        signals,
-        avatar_clock,
-    );
 
     let mut list_col = view().w_full().px(px(8.0)).pb(px(16.0)).gap(px(1.5));
     let has_any_visible = !matching_bots.is_empty()
@@ -2019,11 +1994,7 @@ fn render_single_instance_body(
     let colleagues_section =
         render_linked_colleagues_section(snap, locale, theme, bridge, signals, avatar_clock);
 
-    view()
-        .w_full()
-        .child(favorites_section)
-        .child(list_col)
-        .child(colleagues_section)
+    view().w_full().child(list_col).child(colleagues_section)
 }
 
 /// Renders the collapsible `互联联系人` (`Linked Colleagues`) section at the
@@ -2464,8 +2435,6 @@ fn render_non_focal_tab_body(
 
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
         section.statuses.iter().map(|s| (&s.bot.id, s)).collect();
-    let room_by_id: HashMap<&str, &BotRoomRecord> =
-        section.rooms.iter().map(|r| (r.id.as_str(), r)).collect();
 
     let mut matching_bots: Vec<&BotStatusSnapshot> = if active_filter == 2 {
         Vec::new()
@@ -2511,9 +2480,6 @@ fn render_non_focal_tab_body(
     };
     sort_rooms(&mut matching_rooms, active_sort);
 
-    let matching_bot_ids: HashSet<&BotId> = matching_bots.iter().map(|s| &s.bot.id).collect();
-    let matching_room_ids: HashSet<&str> = matching_rooms.iter().map(|r| r.id.as_str()).collect();
-
     let valid_group_ids: HashSet<&str> = section
         .custom_groups
         .iter()
@@ -2533,37 +2499,6 @@ fn render_non_focal_tab_body(
             ungrouped_bots.push(s);
         }
     }
-
-    let mut favorite_entries: Vec<favorites::FavoriteEntry<'_>> = Vec::new();
-    for key in &section.pinned_keys {
-        if let Some(raw_bid) = key.strip_prefix("bot:") {
-            if let Some(status) = section
-                .statuses
-                .iter()
-                .find(|s| s.bot.id.as_str() == raw_bid)
-                .filter(|s| matching_bot_ids.contains(&s.bot.id))
-            {
-                favorite_entries.push(favorites::FavoriteEntry::Bot(status));
-            }
-        } else if let Some(raw_rid) = key.strip_prefix("room:")
-            && let Some(room) = room_by_id
-                .get(raw_rid)
-                .copied()
-                .filter(|r| matching_room_ids.contains(r.id.as_str()))
-        {
-            favorite_entries.push(favorites::FavoriteEntry::Room(room));
-        }
-    }
-
-    let favorites_section = favorites::render_mirrored_favorites_section(
-        &favorite_entries,
-        section,
-        &status_by_id,
-        theme,
-        bridge.clone(),
-        signals,
-        avatar_clock,
-    );
 
     let mut list_col = view().w_full().px(px(8.0)).pb(px(16.0)).gap(px(3.0));
     if let Some(banner) =
@@ -2765,7 +2700,7 @@ fn render_non_focal_tab_body(
         }
     }
 
-    view().w_full().child(favorites_section).child(list_col)
+    view().w_full().child(list_col)
 }
 
 fn render_grouped_multi_instance_body(
@@ -4314,6 +4249,224 @@ mod tests {
                 runtime_id: Some("remote-a".to_string()),
                 bot_id: remote_collapsed.bot.id.clone(),
             }]
+        );
+    }
+
+    #[test]
+    fn sidebar_body_and_favorites_horizontal_scroll_persist_across_streaming_and_updates() {
+        use std::{cell::RefCell, sync::Mutex};
+
+        use crate::bridge::BotSpaceViewTarget;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout,
+            element::{Root, component},
+        };
+
+        struct DummyTextEngine;
+        impl TextEngine for DummyTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points((chars as f32) * 7.0),
+                    height: Points(14.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        type HarnessSetup = (
+            BotSpaceSnapshot,
+            Arc<BotSpaceBridge>,
+            Arc<Mutex<Option<BotSpaceSnapshot>>>,
+        );
+        thread_local! {
+            static FAV_HARNESS_SETUP: RefCell<Option<HarnessSetup>> = const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn FavoritesPersistHarness() -> impl IntoElement {
+            let (initial_snap, bridge, pending_snap) = FAV_HARNESS_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("favorites harness setup");
+            let snapshot = signal(initial_snap);
+            let signals = BotSidebarSignals::new();
+            let avatar_clock = crate::avatar::use_avatar_clock();
+
+            view()
+                .relative()
+                .size_full()
+                .on_press(move || {
+                    if let Some(next) = pending_snap.lock().unwrap().take() {
+                        snapshot.set(next);
+                    }
+                })
+                .child(render_sidebar_root(
+                    snapshot,
+                    bridge.clone(),
+                    signals,
+                    avatar_clock,
+                ))
+        }
+
+        let mut snap = BotSpaceSnapshot {
+            revision: 1,
+            locale: BotSpaceLocale::ZhCn,
+            ..Default::default()
+        };
+        for (idx, (id, name)) in [
+            ("b1", "Alpha"),
+            ("b2", "Beta"),
+            ("b3", "Gamma"),
+            ("b4", "Delta"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let st = make_bot_status(id, name, 2_000 + (idx as i64) * 100);
+            snap.pinned_keys.push(format!("bot:{}", st.bot.id.as_str()));
+            snap.statuses.push(st);
+        }
+        snap.target = BotSpaceViewTarget::Bot(snap.statuses[0].bot.id.clone());
+
+        let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+        let pending_snap: Arc<Mutex<Option<BotSpaceSnapshot>>> = Arc::new(Mutex::new(None));
+        FAV_HARNESS_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((snap.clone(), bridge, pending_snap.clone()));
+        });
+
+        let mut core = Core::new(
+            DummyTextEngine,
+            Size {
+                width: Points(240.0),
+                height: Points(640.0),
+            },
+        );
+        let root = Root::new::<FavoritesPersistHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut trigger_id: Option<NodeId> = None;
+        let mut scroll_ids: Vec<NodeId> = Vec::new();
+        for _ in 0..4 {
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    if let MountItem::Create { id, kind } = item {
+                        if trigger_id.is_none() && kind == nsh_core::ViewKind::View {
+                            trigger_id = Some(id);
+                        }
+                        if format!("{kind:?}").contains("Scroll") {
+                            scroll_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        let trigger_id = trigger_id.expect("root view mounted");
+        assert_eq!(
+            scroll_ids.len(),
+            2,
+            "4+ pinned favorites must mount one outer vertical scroll and one persistent horizontal favorites scroll"
+        );
+        let outer_scroll_id = scroll_ids[0];
+        let fav_horizontal_scroll_id = scroll_ids[1];
+
+        // 1. Streaming timeline deltas & composer draft edits must cause ZERO node churn in sidebar.
+        let mut stream_snap = snap.clone();
+        stream_snap.revision = 2;
+        stream_snap.direct_session_running = Some(true);
+        stream_snap.composer_drafts.insert(
+            format!("bot:{}", stream_snap.statuses[0].bot.id.as_str()),
+            "draft keystroke".to_string(),
+        );
+        stream_snap.direct_timeline.push(vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: vibex_core::VibexSessionId::new(),
+            sequence: 1,
+            timestamp_ms: 3_000,
+            source: vibex_core::TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::AgentMessageDelta,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Summary,
+            payload: vibex_core::TimelinePayload::AgentMessageDelta(
+                vibex_core::AgentMessageDeltaPayload {
+                    text_delta: "token delta".to_string(),
+                    chunk_index: 0,
+                    phase: Some(vibex_core::AgentMessagePhase::FinalAnswer),
+                },
+            ),
+        });
+        *pending_snap.lock().unwrap() = Some(stream_snap.clone());
+        core.component_event(trigger_id, EventKind::Press, &EventPayload::None);
+        if let Some(batch) = core.commit() {
+            let churn = batch
+                .items
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item,
+                        MountItem::Create { .. }
+                            | MountItem::Remove { .. }
+                            | MountItem::Delete { .. }
+                    )
+                })
+                .count();
+            assert_eq!(
+                churn, 0,
+                "chat timeline deltas and composer draft edits must not rebuild any sidebar nodes"
+            );
+        }
+
+        // 2. Updating list activity timestamp, preview, unread badge, expression, and selection
+        //    must NEVER unmount either the outer vertical scroll or the favorites horizontal scroll.
+        let mut activity_snap = stream_snap.clone();
+        activity_snap.revision = 3;
+        activity_snap
+            .bot_last_activity_ms
+            .insert(activity_snap.statuses[3].bot.id.clone(), 9_000);
+        activity_snap.bot_previews.insert(
+            activity_snap.statuses[3].bot.id.clone(),
+            "New reply".to_string(),
+        );
+        activity_snap.statuses[3].unread_count = 2;
+        activity_snap.statuses[1].expression = BotExpressionState::Working;
+        activity_snap.target = BotSpaceViewTarget::Bot(activity_snap.statuses[2].bot.id.clone());
+        *pending_snap.lock().unwrap() = Some(activity_snap);
+        core.component_event(trigger_id, EventKind::Press, &EventPayload::None);
+
+        let mut removed_or_deleted = Vec::new();
+        let mut created_scrolls = Vec::new();
+        if let Some(batch) = core.commit() {
+            for item in batch.items {
+                match item {
+                    MountItem::Remove { id, .. } | MountItem::Delete { id } => {
+                        removed_or_deleted.push(id);
+                    }
+                    MountItem::Create { id, kind } if format!("{kind:?}").contains("Scroll") => {
+                        created_scrolls.push(id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            !removed_or_deleted.contains(&outer_scroll_id),
+            "outer vertical scroll must remain mounted across activity and badge updates"
+        );
+        assert!(
+            !removed_or_deleted.contains(&fav_horizontal_scroll_id),
+            "favorites horizontal scroll must remain mounted across activity, expression, unread, and target updates"
+        );
+        assert!(
+            created_scrolls.is_empty(),
+            "must not recreate horizontal favorites scroll container on routine updates"
         );
     }
 }

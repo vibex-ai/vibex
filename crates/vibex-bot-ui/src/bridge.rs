@@ -1278,6 +1278,41 @@ impl BotSpaceSnapshot {
             ..Self::default()
         }
     }
+
+    /// Projects only the fields rendered inside the left sidebar body
+    /// (favorites, custom groups, Bot/topic rows, room rows, linked colleagues,
+    /// and multi-instance runtime sections), stripping high-frequency chat
+    /// stream, composer, and inspector fields so token deltas and draft edits
+    /// never tear down and recreate sidebar rows mid-click.
+    pub fn sidebar_body_projection(&self) -> Self {
+        Self {
+            locale: self.locale,
+            dark_mode: self.dark_mode,
+            theme_palette: self.theme_palette,
+            appearance: self.appearance.clone(),
+            sending_session_ids: self.sending_session_ids.clone(),
+            statuses: self.statuses.clone(),
+            rooms: self.rooms.clone(),
+            pinned_keys: self.pinned_keys.clone(),
+            custom_groups: self.custom_groups.clone(),
+            bot_group_assignments: self.bot_group_assignments.clone(),
+            bot_tags: self.bot_tags.clone(),
+            bot_previews: self.bot_previews.clone(),
+            bot_last_activity_ms: self.bot_last_activity_ms.clone(),
+            selected_session_by_bot: self.selected_session_by_bot.clone(),
+            bot_topics: self.bot_topics.clone(),
+            direct_home_sessions: self.direct_home_sessions.clone(),
+            room_previews: self.room_previews.clone(),
+            room_unread_counts: self.room_unread_counts.clone(),
+            target: self.target.clone(),
+            peer_instances: self.peer_instances.clone(),
+            remote_peer_bots: self.remote_peer_bots.clone(),
+            multi_instance_mode: self.multi_instance_mode,
+            selected_runtime_id: self.selected_runtime_id.clone(),
+            runtime_sections: self.runtime_sections.clone(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Commands emitted from NSH Bot roots to the GPUI host (`VibexWorkbench`).
@@ -2725,5 +2760,86 @@ mod tests {
 
         bridge.set_animations_paused(true);
         assert_eq!(pause_rx.try_recv().ok(), Some(true));
+    }
+
+    #[test]
+    fn sidebar_body_projection_ignores_chat_stream_and_composer_churn() {
+        let bot_id = BotId::new();
+        let sid = VibexSessionId::new();
+        let mut snap = BotSpaceSnapshot {
+            revision: 1,
+            ..Default::default()
+        };
+
+        let base_proj = snap.sidebar_body_projection();
+
+        // High-frequency chat stream, composer, and inspector updates must NOT dirty the sidebar body projection.
+        snap.revision = 100;
+        snap.direct_session_running = Some(true);
+        snap.direct_timeline.push(vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: sid.clone(),
+            sequence: 1,
+            timestamp_ms: 1_000,
+            source: vibex_core::TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::AgentMessageDelta,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Summary,
+            payload: vibex_core::TimelinePayload::AgentMessageDelta(
+                vibex_core::AgentMessageDeltaPayload {
+                    text_delta: "streaming chunk".to_string(),
+                    chunk_index: 0,
+                    phase: Some(vibex_core::AgentMessagePhase::FinalAnswer),
+                },
+            ),
+        });
+        snap.composer_drafts
+            .insert(format!("bot:{}", bot_id.as_str()), "typing...".to_string());
+        snap.room_streaming_replies.push(BotRoomStreamingReply {
+            room_id: "room-1".to_string(),
+            bot_id: bot_id.clone(),
+            sender_label: "Alpha".to_string(),
+            text: "reply chunk".to_string(),
+        });
+        snap.direct_offers.push(BotOfferCard {
+            offer_id: "offer-sb".to_string(),
+            kind: "forge_default_branch_ci_fix".to_string(),
+            title: "Fix CI".to_string(),
+            description: "Run failed".to_string(),
+            action_label: "Fix".to_string(),
+            payload: serde_json::json!({}),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: 1_000,
+            session_id: Some(sid.clone()),
+        });
+        snap.file_preview = Some(BotFilePreviewSnapshot {
+            name: "README.md".to_string(),
+            path: "README.md".to_string(),
+            content: "# hi".to_string(),
+            truncated: false,
+        });
+
+        assert_eq!(
+            snap.sidebar_body_projection(),
+            base_proj,
+            "chat timeline deltas, composer drafts, room streaming chunks, and inspector updates must not invalidate sidebar_body_projection"
+        );
+
+        // Sidebar-visible updates (e.g. preview text, pinned keys, or target switch) MUST dirty the projection.
+        snap.bot_previews
+            .insert(bot_id.clone(), "Finished check".to_string());
+        let after_preview = snap.sidebar_body_projection();
+        assert_ne!(after_preview, base_proj);
+
+        snap.pinned_keys.push(format!("bot:{}", bot_id.as_str()));
+        let after_pin = snap.sidebar_body_projection();
+        assert_ne!(after_pin, after_preview);
+
+        snap.sending_session_ids.push(sid);
+        assert_ne!(snap.sidebar_body_projection(), after_pin);
     }
 }
