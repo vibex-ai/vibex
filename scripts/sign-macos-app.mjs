@@ -25,11 +25,13 @@ import {
   mkdtempSync,
   openSync,
   readdirSync,
+  readlinkSync,
   readSync,
   renameSync,
   rmSync,
   rmdirSync,
-  statSync
+  statSync,
+  symlinkSync
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
@@ -154,12 +156,49 @@ function nestedCode(app, directory, mainExecutable) {
   return found;
 }
 
+// Creates the relative multicall symlink `Contents/MacOS/vibex -> <main>`
+// before bundle signing so macOS ships one Mach-O binary instead of a second
+// ~200 MiB standalone `vibex` copy while keeping `Vibex.app/Contents/MacOS/vibex`
+// working identically (including user symlinks on PATH).
+//
+// The symlink stays relative and strictly inside `Contents/MacOS`, which
+// satisfies `codesign --verify --deep --strict`, and `nestedCode` skips
+// symlinks so only the real Mach-O binary is signed.
+export function ensureMacosMulticallLinks(appPath, mainExecutableName) {
+  const app = resolve(appPath);
+  const mainName = mainExecutableName ?? infoPlistValue(app, "CFBundleExecutable");
+  if (!mainName || mainName.includes("/") || mainName.includes("\\")) {
+    fail(`${app} has an invalid CFBundleExecutable value: ${mainName}`);
+  }
+  const macosDir = join(app, "Contents", "MacOS");
+  const mainExecutable = join(macosDir, mainName);
+  const mainStat = lstatSync(mainExecutable, { throwIfNoEntry: false });
+  if (!mainStat || !mainStat.isFile()) {
+    fail(`${app} has no main executable at ${mainExecutable}`);
+  }
+  if (mainName === "vibex") {
+    return false;
+  }
+  const linkPath = join(macosDir, "vibex");
+  const existing = lstatSync(linkPath, { throwIfNoEntry: false });
+  if (existing) {
+    if (existing.isSymbolicLink() && readlinkSync(linkPath) === mainName) {
+      return false;
+    }
+    rmSync(linkPath, { force: true, recursive: true });
+  }
+  symlinkSync(mainName, linkPath);
+  return true;
+}
+
 export function signMacosApp(appPath) {
   const app = resolve(appPath);
   ensureMacosUrlScheme(app, "vibex");
   const identifier = infoPlistValue(app, "CFBundleIdentifier");
-  const mainExecutable = join(app, "Contents", "MacOS", infoPlistValue(app, "CFBundleExecutable"));
+  const mainExecutableName = infoPlistValue(app, "CFBundleExecutable");
+  const mainExecutable = join(app, "Contents", "MacOS", mainExecutableName);
   if (!existsSync(mainExecutable)) fail(`${app} has no main executable at ${mainExecutable}`);
+  ensureMacosMulticallLinks(app, mainExecutableName);
   // codesign refuses a bundle whose files carry extended attributes such as
   // Finder information.
   run("xattr", ["-cr", app]);

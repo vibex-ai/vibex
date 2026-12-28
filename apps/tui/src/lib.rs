@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
-//! Seat resolution shared by every Vibex character-grid entry point.
+//! Seat resolution and CLI dispatch shared by every Vibex character-grid
+//! entry point.
 //!
-//! The `vibex` binary, `vibex-server tui`, and `vibex-desktop tui` all need to
-//! answer the same question — *which runtime does this client talk to, and
-//! how* — so the answer lives here rather than being re-derived three times.
-//! `crates/vibex-tui` itself stays ignorant of all of it.
+//! The standalone `vibex` binary, `vibex-server tui`, and the multicall
+//! `vibex-desktop` binary all share seat resolution and command-line handling
+//! here rather than re-deriving them. `crates/vibex-tui` itself stays ignorant
+//! of all of it.
 
+pub mod cli;
 pub mod seat;

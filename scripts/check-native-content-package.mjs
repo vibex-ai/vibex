@@ -143,12 +143,11 @@ function validate() {
     assert(JSON.stringify(debProbe) === JSON.stringify(appImageProbe),
       ".deb and AppImage probes differ");
 
-    // The character-grid client ships as a second, non-main binary. It has to
-    // reach PATH in the package, otherwise `vibex` is only available from a
-    // source checkout. `vibex status` prints one `key=value` line per fact, not
-    // JSON, so it is read as such.
+    // On Linux, `vibex` and `vibex-tui` are multicall launchers beside
+    // `vibex-desktop` that forward into `--vibex-cli`. Both must reach PATH in
+    // the package, and `vibex status` prints one `key=value` line per fact.
     const debClient = join(debRoot, "usr/bin/vibex");
-    assert(existsSync(debClient), ".deb is missing the vibex terminal client");
+    assert(existsSync(debClient), ".deb is missing the vibex multicall launcher");
     const clientStatus = parseStatus(run(debClient, ["status"]));
     assert(typeof clientStatus.home === "string" && clientStatus.home.length > 0,
       "the packaged vibex client does not report a home directory");
@@ -157,9 +156,11 @@ function validate() {
       `the preview .deb client reports channel ${clientStatus.channel}`);
     assert(clientStatus["channel-source"] === "packaged",
       "the packaged client does not answer from its compiled channel");
+    const appImageClient = join(appImageRoot, "usr/bin/vibex");
+    assert(existsSync(appImageClient), "the AppImage is missing the vibex multicall launcher");
 
-    // The explicit name is a launcher installed beside the client, and it must
-    // reach the same binary the package put on PATH.
+    // The explicit name is a launcher installed beside `vibex`, and it must
+    // reach the same multicall binary the package put on PATH.
     const debLauncher = join(debRoot, "usr/bin/vibex-tui");
     assert(existsSync(debLauncher), ".deb is missing the vibex-tui launcher");
     const launcherStatus = parseStatus(run(debLauncher, ["status"]));

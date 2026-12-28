@@ -212,6 +212,21 @@ function withoutResources(source) {
   return source.replace(pattern, "");
 }
 
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function withoutBinary(source, binaryPath) {
+  const pattern = new RegExp(
+    `(?:^#.*\\n)*^\\[\\[binaries\\]\\]\\n(?:^(?!\\[)[^\\n]*\\n)*?^path\\s*=\\s*"${escapeRegExp(binaryPath)}"\\n(?:^(?!\\[)[^\\n]*\\n)*`,
+    "m"
+  );
+  if (!pattern.test(source)) {
+    fail(`generic Packager configuration is missing binary ${binaryPath}`);
+  }
+  return source.replace(pattern, "");
+}
+
 function shellQuoted(value) {
   return `'${value.split("'").join("'\\''")}'`;
 }
@@ -246,6 +261,10 @@ function writePlatformConfig(platform, arch, channel, triple, cross, packageDire
     }
     if (platform === "macos") {
       config = withIcons(config, MACOS_ICON_INPUTS);
+      // macOS dispatches `vibex` through the multicall `vibex-desktop` binary
+      // via a relative `Contents/MacOS/vibex -> vibex-desktop` symlink created
+      // before bundle signing, avoiding a second ~200 MiB static Mach-O copy.
+      config = withoutBinary(config, "vibex");
       // The Windows launcher is a batch file, so it only belongs to the NSIS
       // package. macOS and Linux add their own launcher, and a `.cmd` inside an
       // `.app` would be dead weight the signature has to seal.

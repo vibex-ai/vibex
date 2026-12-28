@@ -28,21 +28,15 @@ const LINUX_ICF_TARGETS = [
   "aarch64-unknown-linux-gnu"
 ];
 
-// Both binaries the Packager configs declare must be built here: the desktop
-// GUI, and the standalone `vibex` character-grid client from `vibex-client`.
-// `vibex-desktop` only depends on `vibex-client` as a library, so building the
-// desktop package alone never produces `target/release/vibex` and cargo
-// packager fails to copy it into the package.
-//
-// The Windows NSIS template delegates that package's PATH edits to
-// `vibex-installer-env`, so it is built for Windows targets too. Linux and
-// macOS have no use for a Windows registry helper and keep their existing
-// package contents.
-const needsInstallerEnv = target?.includes("windows") ?? process.platform === "win32";
+// Linux and macOS packages dispatch `vibex` through the multicall
+// `vibex-desktop` binary, so only Windows needs the standalone console
+// `vibex.exe` from `vibex-client` (alongside `vibex-installer-env` for NSIS
+// PATH edits). `cargo build -p vibex-client` remains available on every
+// platform for standalone CLI builds.
+const isWindowsTarget = target?.includes("windows") ?? process.platform === "win32";
 const packages = [
   "vibex-desktop",
-  "vibex-client",
-  ...(needsInstallerEnv ? ["vibex-installer-env"] : [])
+  ...(isWindowsTarget ? ["vibex-client", "vibex-installer-env"] : [])
 ];
 const nativeBuildResult = spawnSync(
   process.env.CARGO || "cargo",

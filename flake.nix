@@ -155,9 +155,10 @@
           # fixup from rewriting it beyond the patchelf step.
           dontStrip = true;
           # Only the GUI needs the GTK/GIO/GDK-PixBuf environment. Wrapping the
-          # terminal client with it would put a GTK environment in front of a
+          # terminal launchers with it would put a GTK environment in front of a
           # character-grid program that never touches GTK, so the hook is
-          # switched off and `postFixup` wraps the desktop binary itself.
+          # switched off and `postFixup` wraps the desktop binary itself (while
+          # `usr/bin/vibex` prefers `.vibex-desktop-wrapped --vibex-cli`).
           dontWrapGApps = true;
 
           unpackPhase = ''

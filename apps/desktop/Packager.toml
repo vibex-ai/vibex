@@ -31,11 +31,11 @@ resources = [
 path = "vibex-desktop"
 main = true
 
-# The character-grid client ships alongside the GUI so a shell user never has to
-# install anything extra. On macOS and Windows the GUI binary cannot host a
-# console (the Windows release entry uses the `windows` subsystem and the macOS
-# binary lives inside the `.app`), so this second, non-main binary is the one
-# that lands on PATH.
+# Windows release builds set `windows_subsystem = "windows"` on `vibex-desktop`,
+# so Windows keeps this standalone console `vibex.exe` beside the GUI. macOS
+# packaging strips this entry in `scripts/package-desktop-release.mjs` and
+# creates a relative `Contents/MacOS/vibex -> vibex-desktop` multicall symlink
+# before bundle signing.
 [[binaries]]
 path = "vibex"
 main = false

@@ -1,0 +1,53 @@
+#!/bin/sh
+# `vibex` — multicall launcher for the character-grid client.
+#
+# Linux packages ship a single `vibex-desktop` binary that also hosts the full
+# `vibex` CLI/TUI via `--vibex-cli`, avoiding a second ~200 MiB static copy of
+# the runtime.
+#
+# The neighbour wins over PATH so AppImage, Nix, and system installs each stay
+# inside their own package. On NixOS `wrapGApp` moves the unwrapped ELF to
+# `.vibex-desktop-wrapped`; preferring it keeps GTK wrapper env vars out of the
+# terminal client while running the exact same binary.
+#
+# `$0` may be a bare command name when the shell found this file on PATH. It is
+# then looked up once, because `dirname` of a bare name is the working
+# directory, which is not where the binary lives.
+exec_sibling() {
+  candidate_dir="$1"
+  shift
+  if [ -x "$candidate_dir/.vibex-desktop-wrapped" ]; then
+    exec "$candidate_dir/.vibex-desktop-wrapped" --vibex-cli "$@"
+  fi
+  if [ -x "$candidate_dir/vibex-desktop" ]; then
+    exec "$candidate_dir/vibex-desktop" --vibex-cli "$@"
+  fi
+}
+
+dir=$(dirname "$0")
+if [ "$dir" = "." ]; then
+  resolved=$(command -v -- "$0" 2>/dev/null || true)
+  case "$resolved" in
+    */*) dir=$(dirname "$resolved") ;;
+  esac
+fi
+exec_sibling "$dir" "$@"
+
+# A symlink elsewhere skips the neighbour check above; the link's own target is
+# the last place to look before trusting PATH.
+resolved=$(command -v -- "$0" 2>/dev/null || true)
+if [ -L "$resolved" ]; then
+  target=$(readlink "$resolved")
+  case "$target" in
+    /*) ;;
+    *) target=$(dirname "$resolved")/$target ;;
+  esac
+  exec_sibling "$(dirname "$target")" "$@"
+fi
+
+if command -v -- vibex-desktop >/dev/null 2>&1; then
+  exec vibex-desktop --vibex-cli "$@"
+fi
+
+echo "vibex: the Vibex desktop binary is not installed; reinstall the Vibex package" >&2
+exit 127

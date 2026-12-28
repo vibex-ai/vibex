@@ -28,14 +28,9 @@ resources = [
 path = "vibex-desktop"
 main = true
 
-# The character-grid client ships alongside the GUI so a shell user never has to
-# install anything extra. On macOS and Windows the GUI binary cannot host a
-# console (the Windows release entry uses the `windows` subsystem and the macOS
-# binary lives inside the `.app`), so this second, non-main binary is the one
-# that lands on PATH.
-[[binaries]]
-path = "vibex"
-main = false
+# Linux packages dispatch `vibex` and `vibex-tui` through `vibex-desktop`
+# (`--vibex-cli`) via the launchers below instead of shipping a second static
+# copy of the runtime.
 
 [deb]
 depends = [
@@ -55,8 +50,9 @@ section = "devel"
 
 [deb.files]
 "packaging/dev.vibex.desktop.desktop" = "/usr/share/applications/dev.vibex.desktop.desktop"
-# `vibex-tui` is the explicit name for the character-grid client; the
-# launcher forwards to the `vibex` binary shipped beside it.
+# `vibex` and `vibex-tui` are multicall launchers forwarding to the
+# `vibex-desktop` binary shipped beside them.
+"packaging/vibex" = "/usr/bin/vibex"
 "packaging/vibex-tui" = "/usr/bin/vibex-tui"
 
 [appimage]
@@ -64,4 +60,5 @@ excludedLibs = ["libpdfium.so", "libwayland*"]
 
 [appimage.files]
 "packaging/dev.vibex.desktop.desktop" = "/usr/share/applications/dev.vibex.desktop.desktop"
+"packaging/vibex" = "/usr/bin/vibex"
 "packaging/vibex-tui" = "/usr/bin/vibex-tui"

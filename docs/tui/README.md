@@ -84,20 +84,23 @@ explicit development opt-in.
 
 ## Packaging
 
-The standalone client ships inside the desktop packages as a second, non-main
-binary so a shell user never installs anything extra:
+Desktop packages ship the character-grid client alongside the GUI so a shell
+user never installs anything extra. On Linux and macOS, `vibex` dispatches
+through the multicall `vibex-desktop` binary (eliminating a duplicate static
+runtime); on Windows, it ships as a standalone console `vibex.exe`:
 
 | Platform | How the client is reached |
 | --- | --- |
-| Linux | `/usr/bin/vibex`, plus the `/usr/bin/vibex-tui` launcher, from the `.deb` or inside the AppImage |
-| macOS | `Vibex.app/Contents/MacOS/vibex`; the package does not install a `PATH` entry, so link it once: `ln -s "/Applications/Vibex.app/Contents/MacOS/vibex" ~/.local/bin/vibex` |
+| Linux | `/usr/bin/vibex` and `/usr/bin/vibex-tui` multicall launchers forwarding to `vibex-desktop`, from the `.deb`, `.rpm`, Nix flake, or inside the AppImage |
+| macOS | `Vibex.app/Contents/MacOS/vibex` (relative multicall symlink to `vibex-desktop`); the package does not install a `PATH` entry, so link it once: `ln -s "/Applications/Vibex.app/Contents/MacOS/vibex" ~/.local/bin/vibex` |
 | Windows | `vibex.exe` beside `vibex-desktop.exe` in the NSIS install directory, which the installer adds to the user `PATH`; the GUI binary uses the `windows` subsystem and cannot host a console, so always start the client, never the GUI |
 | AUR `vibex-bin` | `/usr/bin/vibex` and `/usr/bin/vibex-tui`, unpacked from the stable `.deb` |
 | Containers | `docker exec -it <container> vibex-server tui` |
 
-`vibex-tui` is a launcher next to the client, not a second copy: it runs the
+`vibex-tui` is a launcher next to `vibex`, not a second copy: it runs the
 `vibex` that shipped beside it and falls back to `PATH`. AUR, the `.deb`, the
-AppImage and the NSIS installer all carry it.
+AppImage and the NSIS installer all carry it. Standalone builds remain available
+via `cargo build -p vibex-client`.
 
 Both names serve the channel the package was built as. `--channel` (or
 `VIBEX_CHANNEL`) picks a different one, and `--home` still wins over both.

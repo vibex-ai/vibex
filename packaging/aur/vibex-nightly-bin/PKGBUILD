@@ -78,6 +78,7 @@ prepare() {
   fi
   bsdtar -xf "${payload}" -C "${srcdir}/pkg"
 
+  # `vibex` and `vibex-tui` are multicall launchers forwarding to `vibex-desktop`.
   for binary in vibex-desktop vibex vibex-tui; do
     if [[ ! -x "${srcdir}/pkg/usr/bin/${binary}" ]]; then
       echo "the .deb payload is missing usr/bin/${binary}" >&2

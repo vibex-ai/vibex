@@ -77,24 +77,36 @@ embeds the other product's assets.
 
 ## Terminal Client Rules
 
-- The character-grid client is a second, non-main `vibex` binary in every
-  desktop package, and it answers from the channel that package was built as
-  (`VIBEX_CHANNEL` is exported by `scripts/build-channel.mjs` before cargo
-  runs). `VIBEX_CHANNEL` still overrides it at runtime, and `--channel` is the
-  one-run flag; `--home` wins over all of them.
-- `vibex-tui` is a launcher, not a second copy: `apps/desktop/packaging/vibex-tui`
-  on Linux (installed to `/usr/bin/vibex-tui` by the deb and AppImage configs,
-  and copied out of the `.deb` by the AUR `PKGBUILD`) and
-  `apps/desktop/packaging/vibex-tui.cmd` on Windows (a resource that lands next
-  to `vibex.exe`). Both forward to the `vibex` beside them before falling back
-  to `PATH`.
+- On Linux and macOS, the desktop package ships a single multicall
+  `vibex-desktop` binary rather than a second ~200 MiB static copy of the
+  runtime. Both platforms dispatch `vibex` into the shared `vibex_client::cli`
+  entry point before any GUI initialization, and it still answers from the
+  channel that package was built as (`VIBEX_CHANNEL` is exported by
+  `scripts/build-channel.mjs` before cargo runs). `VIBEX_CHANNEL` still
+  overrides it at runtime, and `--channel` is the one-run flag; `--home` wins
+  over all of them.
+- On Linux, `apps/desktop/packaging/vibex` (`/usr/bin/vibex`) forwards to the
+  sibling `vibex-desktop` binary (preferring `.vibex-desktop-wrapped` on NixOS)
+  with `--vibex-cli`, and `apps/desktop/packaging/vibex-tui`
+  (`/usr/bin/vibex-tui`) forwards to the sibling `vibex` launcher. Both are
+  installed by the deb and AppImage configs and copied out of the `.deb` by the
+  RPM builder, Nix flake, and AUR `PKGBUILD`.
+- On macOS, `scripts/package-desktop-release.mjs` strips the standalone `vibex`
+  binary entry and `scripts/sign-macos-app.mjs` creates a relative internal
+  symlink `Vibex.app/Contents/MacOS/vibex -> vibex-desktop` before bundle
+  signing, so the signature seals the bundle and `argv[0]` dispatches directly
+  into CLI mode. macOS still does not install a PATH entry: a dmg is a
+  drag-to-Applications bundle with no installer script of its own.
+- On Windows, the release GUI binary sets `windows_subsystem = "windows"` and
+  cannot host a console cleanly, so Windows keeps a standalone `vibex.exe`
+  binary (built from `vibex-client` by `scripts/build-channel.mjs` for Windows
+  targets) beside `vibex-desktop.exe`, plus `apps/desktop/packaging/vibex-tui.cmd`
+  forwarding to `vibex.exe`. Standalone `cargo build -p vibex-client` remains
+  supported on every platform.
 - Windows reaches PATH through the vendored `apps/desktop/packaging/nsis/installer.nsi`,
   which adds the per-user install directory on install and removes it on
   uninstall. Re-sync that file when `CARGO_PACKAGER_VERSION` moves; only the two
   PATH functions differ from cargo-packager's template.
-- macOS does not install a PATH entry: a dmg is a drag-to-Applications bundle
-  and has no installer script of its own. The client lives at
-  `Vibex.app/Contents/MacOS/vibex`, which the bundle signature already covers.
 
 ## Windows PATH Rules
 

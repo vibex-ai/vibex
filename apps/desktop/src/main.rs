@@ -73,54 +73,23 @@ fn configure_allocator() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn configure_allocator() {}
 
-/// Run the terminal client from the desktop binary.
-///
-/// The desktop home is channel-scoped (stable / rc / preview), so the resolver
-/// is given the same home the workbench would use. Without `--local` an already
-/// running desktop is attached to over loopback; with it, this process insists
-/// on owning the runtime and reports the actionable error when it cannot.
-fn run_tui(local: bool) {
-    let mut request = vibex_client::seat::SeatRequest {
-        connect: None,
-        home: None,
-        channel: None,
-        prefer_authority: local,
-        // The desktop hands its home over by restarting itself, not by asking
-        // the seat resolver for it, so this entry point never takes over.
-        take_over: false,
-    };
-    if let Ok(home) = vibex_client::seat::resolve_home(None) {
-        request.home = Some(home);
+/// Resolves multicall CLI arguments when `vibex-desktop` is invoked as `vibex`
+/// or `vibex-tui` (e.g. via the macOS bundle symlink) or forwarded through the
+/// Linux multicall launcher (`--vibex-cli`).
+fn multicall_cli_arguments(
+    argv0: Option<&std::ffi::OsStr>,
+    raw_arguments: &[String],
+) -> Option<Vec<String>> {
+    if raw_arguments.first().map(String::as_str) == Some(vibex_client::cli::MULTICALL_CLI_FLAG) {
+        return Some(raw_arguments[1..].to_vec());
     }
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("could not start the runtime: {error}");
-            std::process::exit(1);
-        }
-    };
-    let seat = match runtime.block_on(vibex_client::seat::Seat::resolve(request)) {
-        Ok(seat) => seat,
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-    };
-    let options = vibex_tui::TuiOptions {
-        seat: seat.kind,
-        runtime_kind: seat.runtime_kind,
-        ..vibex_tui::TuiOptions::default()
-    };
-    let result = vibex_tui::run(seat.facade.clone(), options);
-    runtime.block_on(seat.shutdown());
-    if let Err(error) = result {
-        eprintln!("{}: {}", error.code, error.message);
-        std::process::exit(1);
+    if vibex_client::cli::is_multicall_cli_argv0(argv0) {
+        return Some(raw_arguments.to_vec());
     }
+    if raw_arguments.first().map(String::as_str) == Some("tui") {
+        return Some(raw_arguments.to_vec());
+    }
+    None
 }
 
 /// Runs the computer-use helper until its parent goes away.
@@ -140,7 +109,17 @@ fn resolve_desktop_sentinel_home() -> std::path::PathBuf {
         .unwrap_or_else(|_| std::env::temp_dir().join("vibex-home"))
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    configure_allocator();
+    let argv0 = std::env::args_os().next();
+    let raw_arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    if let Some(cli_arguments) = multicall_cli_arguments(argv0.as_deref(), &raw_arguments) {
+        return vibex_client::cli::run_main(
+            cli_arguments,
+            vibex_client::cli::InvocationMode::MulticallDesktop,
+        );
+    }
+
     // GPUI's Windows startup path needs more than the default 1 MiB main
     // stack. Run the real entry point on a named thread with a bounded but
     // generous stack so a debug build does not overflow before the first
@@ -150,21 +129,20 @@ fn main() {
         let handle = std::thread::Builder::new()
             .name("vibex-main".to_string())
             .stack_size(32 * 1024 * 1024)
-            .spawn(run)
+            .spawn(move || run(raw_arguments))
             .expect("the Vibex main thread could not start");
         if handle.join().is_err() {
-            std::process::exit(1);
+            return std::process::ExitCode::FAILURE;
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        run();
+        run(raw_arguments);
     }
+    std::process::ExitCode::SUCCESS
 }
 
-fn run() {
-    configure_allocator();
-    let raw_arguments = std::env::args().skip(1).collect::<Vec<_>>();
+fn run(raw_arguments: Vec<String>) {
     let mut arguments = Vec::with_capacity(raw_arguments.len());
     let mut arg_iter = raw_arguments.into_iter();
     while let Some(arg) = arg_iter.next() {
@@ -291,13 +269,18 @@ fn run() {
             }
         }
     }
-    // The character-grid client runs before any GPUI setup: on Linux the
-    // packaged binary is already on PATH, so `vibex-desktop tui` is the
-    // zero-install way to reach the runtime from a shell. On Windows and macOS
-    // the GUI subsystem binary cannot host a console, so the packages ship the
-    // standalone `vibex` client instead.
+    // The character-grid client runs before any GPUI setup: Linux and macOS
+    // packages reach this multicall path via `vibex` / `vibex-tui` or
+    // `vibex-desktop tui`, while Windows ships a standalone console `vibex.exe`
+    // because the release desktop binary uses `windows_subsystem = "windows"`.
     if arguments.first().is_some_and(|argument| argument == "tui") {
-        run_tui(arguments.iter().any(|argument| argument == "--local"));
+        let code = vibex_client::cli::run_exit_status(
+            arguments,
+            vibex_client::cli::InvocationMode::MulticallDesktop,
+        );
+        if code != 0 {
+            std::process::exit(code);
+        }
         return;
     }
     if arguments.iter().any(|argument| argument == "--probe") {
@@ -751,6 +734,52 @@ fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multicall_cli_arguments_dispatch_launcher_symlinks_and_tui_subcommand() {
+        let flag = vibex_client::cli::MULTICALL_CLI_FLAG.to_string();
+        assert_eq!(
+            multicall_cli_arguments(
+                Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")),
+                &[flag.clone(), "status".to_string()],
+            ),
+            Some(vec!["status".to_string()])
+        );
+        assert_eq!(
+            multicall_cli_arguments(
+                Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")),
+                &[flag]
+            ),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            multicall_cli_arguments(
+                Some(std::ffi::OsStr::new(
+                    "/Applications/Vibex.app/Contents/MacOS/vibex"
+                )),
+                &["--version".to_string()],
+            ),
+            Some(vec!["--version".to_string()])
+        );
+        assert_eq!(
+            multicall_cli_arguments(
+                Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")),
+                &["tui".to_string(), "--local".to_string()],
+            ),
+            Some(vec!["tui".to_string(), "--local".to_string()])
+        );
+        assert_eq!(
+            multicall_cli_arguments(
+                Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")),
+                &["--probe".to_string()],
+            ),
+            None
+        );
+        assert_eq!(
+            multicall_cli_arguments(Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")), &[]),
+            None
+        );
+    }
 
     #[gpui::test]
     fn terminal_actions_are_registered_once(cx: &mut gpui::TestAppContext) {
