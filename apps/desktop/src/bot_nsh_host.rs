@@ -6145,6 +6145,7 @@ impl VibexWorkbench {
 
         let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
         let peer_name_for_task = display_name.clone();
+        let lan_peer_origin = direct_origin.clone();
         let is_remote_authority = self.local_authority().is_none();
         let existing_colleague_slots: std::collections::HashMap<String, String> = self
             .runtime_registry
@@ -6253,7 +6254,12 @@ impl VibexWorkbench {
                                 this.connect_pooled_runtime_in_background(runtime, cx);
                             }
                         }
-                        this.spawn_reciprocal_peer_link_push(peer_instance_id, default_preset, cx);
+                        this.spawn_reciprocal_peer_link_push(
+                            peer_instance_id,
+                            default_preset,
+                            Some(lan_peer_origin.clone()),
+                            cx,
+                        );
                         this.close_colleague_link_dialog_from_nsh(cx);
                         this.refresh_peer_catalog(cx);
                         if let Some(bot_id) = this.bot_shell.selected_bot_id.clone() {
@@ -6501,7 +6507,7 @@ impl VibexWorkbench {
                 .clone()
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| instance_id.clone());
-            let transport_kind = if credential.relay.is_some() {
+            let transport_kind = if credential.is_relay_only() {
                 vibex_core::PeerTransportKind::Relay
             } else {
                 vibex_core::PeerTransportKind::Direct
@@ -6530,6 +6536,10 @@ impl VibexWorkbench {
                 this.bot_shell.colleague_link_dialog.connect_busy = false;
                 match outcome {
                     Ok(Ok((peer_instance_id, credential))) => {
+                        let preferred_lan_origin = (!credential.is_relay_only()
+                            && url::Url::parse(&credential.record.server_url)
+                                .is_ok_and(|u| vibex_core::url_host_is_local_network(&u)))
+                        .then(|| credential.record.server_url.clone());
                         if !is_remote_authority {
                             let now_ms = unix_timestamp_ms();
                             let runtime_id = this.runtime_registry.upsert_colleague(
@@ -6544,7 +6554,12 @@ impl VibexWorkbench {
                                 this.connect_pooled_runtime_in_background(runtime, cx);
                             }
                         }
-                        this.spawn_reciprocal_peer_link_push(peer_instance_id, default_preset, cx);
+                        this.spawn_reciprocal_peer_link_push(
+                            peer_instance_id,
+                            default_preset,
+                            preferred_lan_origin,
+                            cx,
+                        );
                         this.bot_shell.colleague_link_dialog.open = false;
                         this.bot_shell.colleague_link_dialog.connect_error = None;
                         this.refresh_peer_catalog(cx);
@@ -6633,40 +6648,76 @@ impl VibexWorkbench {
         &mut self,
         peer_instance_id: String,
         default_preset: vibex_core::BotPeerLinkPreset,
+        preferred_lan_peer_origin: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let local_rt = self.local_authority();
         gpui_tokio::Tokio::spawn(cx, async move {
-            let Ok(offer_resp) = backend
-                .device()
-                .create_pairing_offer_v2(vibex_backend::MutationRequest::new(
-                    vibex_core::RemoteCreatePairingOfferRequest {
-                        permission_level: vibex_core::RemoteDevicePermissionLevel::PeerBotOnly,
-                        ttl_ms: Some(5 * 60 * 1000),
-                        direct_candidates: Vec::new(),
-                        relay_candidate: None,
-                    },
-                ))
-                .await
-            else {
-                return;
+            let lan_link = if let (Some(local_rt), Some(peer_origin)) =
+                (local_rt.as_ref(), preferred_lan_peer_origin.as_deref())
+                && let Some(lan_info) = local_rt.remote().gateway().local_lan_gateway_info()
+                && let Some(local_v4) = resolve_local_lan_ipv4_for_peer(
+                    peer_origin,
+                    lan_info.bound_addr.ip().is_loopback(),
+                ) {
+                let local_lan_origin = format!("https://{local_v4}:{}", lan_info.bound_addr.port());
+                local_rt
+                    .remote()
+                    .gateway()
+                    .create_reciprocal_lan_pairing_offer(
+                        vibex_core::RemoteDevicePermissionLevel::PeerBotOnly,
+                        5 * 60 * 1000,
+                        &local_lan_origin,
+                    )
+                    .ok()
+                    .and_then(|offer_resp| {
+                        format_colleague_invite_link(
+                            vibex_bot_ui::bridge::BotLinkRemoteMethod::DirectHttps,
+                            &offer_resp.launch_fragment,
+                        )
+                    })
+            } else {
+                None
             };
-            let offer_methods = colleague_offer_methods(&offer_resp.offer.summary);
-            let Some(chosen) = [
-                vibex_bot_ui::bridge::BotLinkRemoteMethod::OfficialRelay,
-                vibex_bot_ui::bridge::BotLinkRemoteMethod::SelfHostedRelay,
-                vibex_bot_ui::bridge::BotLinkRemoteMethod::TailscaleServe,
-                vibex_bot_ui::bridge::BotLinkRemoteMethod::DirectHttps,
-            ]
-            .into_iter()
-            .find(|m| offer_methods.contains(m)) else {
-                return;
-            };
-            let Some(link) = format_colleague_invite_link(chosen, &offer_resp.launch_fragment)
-            else {
-                return;
+            let link = match lan_link {
+                Some(link) => link,
+                None => {
+                    let Ok(offer_resp) = backend
+                        .device()
+                        .create_pairing_offer_v2(vibex_backend::MutationRequest::new(
+                            vibex_core::RemoteCreatePairingOfferRequest {
+                                permission_level:
+                                    vibex_core::RemoteDevicePermissionLevel::PeerBotOnly,
+                                ttl_ms: Some(5 * 60 * 1000),
+                                direct_candidates: Vec::new(),
+                                relay_candidate: None,
+                            },
+                        ))
+                        .await
+                    else {
+                        return;
+                    };
+                    let offer_methods = colleague_offer_methods(&offer_resp.offer.summary);
+                    let Some(chosen) = [
+                        vibex_bot_ui::bridge::BotLinkRemoteMethod::DirectHttps,
+                        vibex_bot_ui::bridge::BotLinkRemoteMethod::TailscaleServe,
+                        vibex_bot_ui::bridge::BotLinkRemoteMethod::SelfHostedRelay,
+                        vibex_bot_ui::bridge::BotLinkRemoteMethod::OfficialRelay,
+                    ]
+                    .into_iter()
+                    .find(|m| offer_methods.contains(m)) else {
+                        return;
+                    };
+                    let Some(link) =
+                        format_colleague_invite_link(chosen, &offer_resp.launch_fragment)
+                    else {
+                        return;
+                    };
+                    link
+                }
             };
             let sender_name = backend
                 .device()
@@ -7838,6 +7889,33 @@ fn colleague_offer_methods(
         }
     }
     out
+}
+
+fn resolve_local_lan_ipv4_for_peer(
+    peer_origin: &str,
+    gateway_loopback_only: bool,
+) -> Option<std::net::Ipv4Addr> {
+    let parsed = url::Url::parse(peer_origin.trim()).ok()?;
+    let url::Host::Ipv4(target_v4) = parsed.host()? else {
+        return None;
+    };
+    if gateway_loopback_only && !target_v4.is_loopback() {
+        return None;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((target_v4, port)).ok()?;
+    let std::net::IpAddr::V4(local_v4) = socket.local_addr().ok()?.ip() else {
+        return None;
+    };
+    if local_v4.is_unspecified()
+        || (gateway_loopback_only && !local_v4.is_loopback())
+        || (!gateway_loopback_only && local_v4.is_loopback() && !target_v4.is_loopback())
+        || !vibex_core::is_local_network_address(std::net::IpAddr::V4(local_v4))
+    {
+        return None;
+    }
+    Some(local_v4)
 }
 
 fn format_colleague_invite_link(

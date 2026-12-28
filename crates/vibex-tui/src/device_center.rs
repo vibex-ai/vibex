@@ -1221,6 +1221,7 @@ mod tests {
             offer: vibex_core::RemotePairingOffer {
                 summary,
                 one_time_challenge: "1234".to_string(),
+                pinned_tls_certificate_der: None,
             },
             launch_fragment: "#/pair/x".to_string(),
         }

@@ -119,6 +119,11 @@ impl PeerRuntimeClient for WebRemotePeerClient {
         )
     }
 
+    fn is_relay_route(&self) -> Option<bool> {
+        self.is_online()
+            .then(|| self.backend.transport().is_relay_route())
+    }
+
     fn capabilities(&self) -> Vec<String> {
         self.backend.server_capabilities()
     }
@@ -519,11 +524,26 @@ impl PeerRuntimePool for DesktopPeerPool {
                     .as_ref()
                     .map(|client| client.capabilities())
                     .unwrap_or_default();
+                let transport_kind = match (
+                    slot.transport_kind,
+                    online
+                        .then(|| {
+                            slot.client
+                                .as_ref()
+                                .and_then(|client| client.is_relay_route())
+                        })
+                        .flatten(),
+                ) {
+                    (PeerTransportKind::SshTunnel, _) => PeerTransportKind::SshTunnel,
+                    (_, Some(true)) => PeerTransportKind::Relay,
+                    (_, Some(false)) => PeerTransportKind::Direct,
+                    (kind, None) => kind,
+                };
                 PeerInstanceSummary {
                     instance_id: slot.instance_id.clone(),
                     server_id: slot.server_id.clone(),
                     display_name: slot.display_name.clone(),
-                    transport_kind: slot.transport_kind,
+                    transport_kind,
                     trust_tier: slot.trust_tier,
                     default_peer_link_preset: slot.default_peer_link_preset,
                     confirm_before_autonomous_ask: slot.confirm_before_autonomous_ask,

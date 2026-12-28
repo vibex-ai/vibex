@@ -325,6 +325,7 @@ fn offer_for(stub: &StubRelay) -> RemotePairingOffer {
             claimed_device_id: None,
         },
         one_time_challenge: "challenge-0123456789abcdef".to_string(),
+        pinned_tls_certificate_der: None,
     }
 }
 

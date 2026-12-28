@@ -834,6 +834,15 @@ pub fn claim_pairing_offer(
     request: RemoteClaimPairingOfferRequest,
     allow_insecure_local_dev: bool,
 ) -> BackendFuture<'static, RemoteClaimPairingOfferResponse> {
+    claim_pairing_offer_with_pinned_certificate(base_url, request, allow_insecure_local_dev, None)
+}
+
+pub fn claim_pairing_offer_with_pinned_certificate(
+    base_url: impl Into<String>,
+    request: RemoteClaimPairingOfferRequest,
+    allow_insecure_local_dev: bool,
+    pinned_tls_certificate_base64: Option<String>,
+) -> BackendFuture<'static, RemoteClaimPairingOfferResponse> {
     let base_url = base_url.into();
     Box::pin(async move {
         if request.one_time_challenge.trim().is_empty()
@@ -859,6 +868,13 @@ pub fn claim_pairing_offer(
                 "pairing claim requires an HTTP(S) URL without embedded credentials",
             ));
         }
+        let pinned_certificate_der = match pinned_tls_certificate_base64.as_deref() {
+            Some(encoded) => Some(decode_pinned_tls_certificate(encoded)?),
+            None => None,
+        };
+        if pinned_certificate_der.is_some() {
+            validate_pinned_claim_url(&url)?;
+        }
         let loopback = url
             .host_str()
             .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1"));
@@ -872,7 +888,7 @@ pub fn claim_pairing_offer(
         url.set_fragment(None);
         let endpoint = endpoint_url(&url, "/api/v2/pairing/claim")?;
         http_json(
-            remote_http_client_for_url(&url)?
+            remote_http_client_for_claim(&url, pinned_certificate_der.as_deref())?
                 .post(endpoint)
                 .json(&request),
         )

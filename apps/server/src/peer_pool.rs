@@ -276,6 +276,11 @@ impl PeerRuntimeClient for ServerPeerClient {
         )
     }
 
+    fn is_relay_route(&self) -> Option<bool> {
+        self.is_online()
+            .then(|| self.backend.transport().is_relay_route())
+    }
+
     fn capabilities(&self) -> Vec<String> {
         self.backend.server_capabilities()
     }
@@ -798,11 +803,28 @@ impl PeerRuntimePool for ServerPeerPool {
                     .as_ref()
                     .map(|client| client.capabilities())
                     .unwrap_or_default();
+                let transport_kind = match (
+                    slot.record.transport_kind,
+                    online
+                        .then(|| {
+                            slot.client
+                                .as_ref()
+                                .and_then(|client| client.is_relay_route())
+                        })
+                        .flatten(),
+                ) {
+                    (vibex_core::PeerTransportKind::SshTunnel, _) => {
+                        vibex_core::PeerTransportKind::SshTunnel
+                    }
+                    (_, Some(true)) => vibex_core::PeerTransportKind::Relay,
+                    (_, Some(false)) => vibex_core::PeerTransportKind::Direct,
+                    (kind, None) => kind,
+                };
                 PeerInstanceSummary {
                     instance_id: slot.record.instance_id.clone(),
                     server_id: slot.record.server_id.clone(),
                     display_name: slot.record.display_name.clone(),
-                    transport_kind: slot.record.transport_kind,
+                    transport_kind,
                     trust_tier: slot.record.trust_tier,
                     default_peer_link_preset: slot.record.default_peer_link_preset,
                     confirm_before_autonomous_ask: slot.record.confirm_before_autonomous_ask,
@@ -964,8 +986,9 @@ impl PeerRuntimePool for ServerPeerPool {
             };
             use vibex_remote_client::{
                 PAIRING_ENTRY_HINT_SCHEMA_VERSION, PairingClaimRoute, PairingEntryHint,
-                PairingEntryHintKind, claim_pairing_offer, claim_pairing_offer_via_relay,
-                pairing_claim_request, pairing_offer_link_transport, parse_pairing_offer_fragment,
+                PairingEntryHintKind, claim_pairing_offer_via_relay,
+                claim_pairing_offer_with_pinned_certificate, pairing_claim_request,
+                pairing_offer_link_transport, parse_pairing_offer_fragment,
                 select_pairing_claim_route,
             };
 
@@ -976,18 +999,31 @@ impl PeerRuntimePool for ServerPeerPool {
                 .map_err(backend_error_to_vibex)?
             {
                 Some(t) => t,
-                None => offer
-                    .summary
-                    .relay_candidate
-                    .as_ref()
-                    .map(|_| RemotePairingTransport::SelfHostedRelay)
-                    .or_else(|| offer.summary.direct_candidates.first().map(|c| c.transport))
-                    .ok_or_else(|| {
-                        VibexError::validation(
-                            "remote_pairing_offer_no_route",
-                            "reciprocal pairing offer carries no usable route",
-                        )
-                    })?,
+                None => [
+                    RemotePairingTransport::Direct,
+                    RemotePairingTransport::Tailnet,
+                ]
+                .into_iter()
+                .find(|candidate_transport| {
+                    offer
+                        .summary
+                        .direct_candidates
+                        .iter()
+                        .any(|candidate| candidate.transport == *candidate_transport)
+                })
+                .or_else(|| {
+                    offer
+                        .summary
+                        .relay_candidate
+                        .as_ref()
+                        .map(|_| RemotePairingTransport::SelfHostedRelay)
+                })
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        "remote_pairing_offer_no_route",
+                        "reciprocal pairing offer carries no usable route",
+                    )
+                })?,
             };
             let hint = PairingEntryHint {
                 schema_version: PAIRING_ENTRY_HINT_SCHEMA_VERSION.to_string(),
@@ -1017,16 +1053,30 @@ impl PeerRuntimePool for ServerPeerPool {
             )
             .map_err(backend_error_to_vibex)?;
 
-            let (server_url, response) = match route {
+            let (server_url, response, pinned_tls_certificate_der) = match route {
                 PairingClaimRoute::Direct { claim_base_url, .. } => {
-                    match claim_pairing_offer(
+                    let direct_pinned_cert =
+                        offer
+                            .pinned_tls_certificate_der
+                            .as_deref()
+                            .and_then(|cert| {
+                                reqwest::Url::parse(&claim_base_url)
+                                    .ok()
+                                    .filter(|u| {
+                                        u.scheme() == "https"
+                                            && vibex_core::url_host_is_local_network(u)
+                                    })
+                                    .map(|_| cert.to_string())
+                            });
+                    match claim_pairing_offer_with_pinned_certificate(
                         claim_base_url.clone(),
                         request.clone(),
                         allow_insecure,
+                        direct_pinned_cert.clone(),
                     )
                     .await
                     {
-                        Ok(resp) => (claim_base_url, resp),
+                        Ok(resp) => (claim_base_url, resp, direct_pinned_cert),
                         Err(direct_err)
                             if direct_err.kind == BackendErrorKind::Offline
                                 && relay_cfg.is_some() =>
@@ -1044,7 +1094,7 @@ impl PeerRuntimePool for ServerPeerPool {
                             )
                             .await
                             .map_err(|_| backend_error_to_vibex(direct_err))?;
-                            (r.url.clone(), resp)
+                            (r.url.clone(), resp, None)
                         }
                         Err(direct_err) => return Err(backend_error_to_vibex(direct_err)),
                     }
@@ -1068,7 +1118,7 @@ impl PeerRuntimePool for ServerPeerPool {
                     )
                     .await
                     .map_err(backend_error_to_vibex)?;
-                    (r.url.clone(), resp)
+                    (r.url.clone(), resp, None)
                 }
             };
 
@@ -1080,11 +1130,6 @@ impl PeerRuntimePool for ServerPeerPool {
             let display_name = sender_display_name
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| server_id.clone());
-            let transport_kind = if relay_cfg.is_some() {
-                PeerTransportKind::Relay
-            } else {
-                PeerTransportKind::Direct
-            };
             let endpoint_cfg = HeadlessPeerEndpointConfig {
                 url: server_url,
                 auth: RemoteAuthProof {
@@ -1097,9 +1142,14 @@ impl PeerRuntimePool for ServerPeerPool {
                 expected_server_identity_public_key: Some(
                     offer.summary.server_identity_public_key.clone(),
                 ),
-                pinned_tls_certificate_der: None,
+                pinned_tls_certificate_der,
                 allow_insecure_local_dev: allow_insecure,
                 relay: relay_cfg,
+            };
+            let transport_kind = if endpoint_cfg.is_relay_only() {
+                PeerTransportKind::Relay
+            } else {
+                PeerTransportKind::Direct
             };
             let endpoint_json = serde_json::to_value(&endpoint_cfg).map_err(|err| {
                 VibexError::process(

@@ -716,6 +716,7 @@ mod tests {
                 claimed_device_id: None,
             },
             one_time_challenge: "pairing-challenge-at-least-twenty-four-bytes".into(),
+            pinned_tls_certificate_der: None,
         }
     }
 }

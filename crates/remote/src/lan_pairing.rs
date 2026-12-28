@@ -661,6 +661,7 @@ mod tests {
                 claimed_device_id: None,
             },
             one_time_challenge: secure_secret("pair"),
+            pinned_tls_certificate_der: None,
         }
     }
 

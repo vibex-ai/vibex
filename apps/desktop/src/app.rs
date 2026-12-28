@@ -34397,7 +34397,7 @@ impl VibexWorkbench {
                         {
                             credential.display_name = Some(display_name.clone());
                         }
-                        let transport_kind = if credential.relay.is_some() {
+                        let transport_kind = if credential.is_relay_only() {
                             vibex_core::PeerTransportKind::Relay
                         } else {
                             vibex_core::PeerTransportKind::Direct
@@ -38532,7 +38532,8 @@ impl VibexWorkbench {
             RemoteRuntimeKind::Ssh => RuntimeRouteBadge::Ssh,
             RemoteRuntimeKind::Wsl => RuntimeRouteBadge::Wsl,
             RemoteRuntimeKind::DirectOrRelay => {
-                if client.credential.is_relay_only() {
+                if client.credential.is_relay_only() || client.backend.transport().is_relay_route()
+                {
                     RuntimeRouteBadge::Relay
                 } else {
                     RuntimeRouteBadge::LocalNetwork

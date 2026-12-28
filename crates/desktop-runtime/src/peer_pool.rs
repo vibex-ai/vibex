@@ -79,6 +79,11 @@ pub trait PeerRuntimeClient: Send + Sync {
     fn instance_id(&self) -> &str;
     fn display_name(&self) -> String;
     fn is_online(&self) -> bool;
+    /// Returns `Some(true)` when the active transport is currently routed over
+    /// Relay, `Some(false)` when Direct, or `None` when offline/unknown.
+    fn is_relay_route(&self) -> Option<bool> {
+        None
+    }
     /// Negotiated server capabilities advertised by this remote peer during hello.
     fn capabilities(&self) -> Vec<String> {
         Vec::new()
@@ -385,6 +390,9 @@ impl PeerPoolHandle {
                 .entry(live.instance_id.clone())
                 .and_modify(|existing| {
                     existing.online = live.online;
+                    if live.online {
+                        existing.transport_kind = live.transport_kind;
+                    }
                     let existing_placeholder = existing.display_name.trim().is_empty()
                         || existing
                             .display_name
@@ -7222,5 +7230,77 @@ mod tests {
 
         // Once settled, pump can cleanly exit as idle.
         assert!(runtime_a.peer_pool().try_exit_pump_if_idle("peer-dev"));
+    }
+
+    #[test]
+    fn list_peers_uses_live_transport_kind_when_online_and_preserves_db_when_offline() {
+        struct StaticPeerPool {
+            summary: Mutex<PeerInstanceSummary>,
+        }
+
+        impl PeerRuntimePool for StaticPeerPool {
+            fn list_peers(&self) -> Vec<PeerInstanceSummary> {
+                vec![self.summary.lock().unwrap().clone()]
+            }
+
+            fn get_peer(&self, _instance_id: &str) -> Option<Arc<dyn PeerRuntimeClient>> {
+                None
+            }
+
+            fn is_peer_online(&self, instance_id: &str) -> bool {
+                let summary = self.summary.lock().unwrap();
+                summary.instance_id == instance_id && summary.online
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("vibex.db");
+        let mut conn = open_database(&db_path).unwrap();
+        vibex_db::apply_migrations(&mut conn).unwrap();
+        PeerInstanceRepository::upsert(
+            &conn,
+            &UpsertPeerInstanceRequest {
+                instance_id: "peer-lan".to_string(),
+                server_id: "srv-lan".to_string(),
+                display_name: "LAN Peer".to_string(),
+                transport_kind: PeerTransportKind::Relay,
+                endpoint_json: serde_json::json!({}),
+                credential_ref: "dev-1".to_string(),
+                trust_tier: PeerTrustTier::RestrictedPeer,
+                default_peer_link_preset: vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
+                confirm_before_autonomous_ask: true,
+                enabled: true,
+            },
+        )
+        .unwrap();
+        drop(conn);
+
+        let handle = PeerPoolHandle::new(db_path);
+        let live_pool = Arc::new(StaticPeerPool {
+            summary: Mutex::new(PeerInstanceSummary {
+                instance_id: "peer-lan".to_string(),
+                server_id: "srv-lan".to_string(),
+                display_name: "LAN Peer".to_string(),
+                transport_kind: PeerTransportKind::Direct,
+                trust_tier: PeerTrustTier::RestrictedPeer,
+                default_peer_link_preset: vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
+                confirm_before_autonomous_ask: true,
+                online: true,
+                capabilities: Vec::new(),
+                last_seen_at_ms: Some(1_000),
+            }),
+        });
+        handle.attach_pool(live_pool.clone());
+
+        let peers_online = handle.list_peers();
+        assert_eq!(peers_online.len(), 1);
+        assert!(peers_online[0].online);
+        assert_eq!(peers_online[0].transport_kind, PeerTransportKind::Direct);
+
+        live_pool.summary.lock().unwrap().online = false;
+        let peers_offline = handle.list_peers();
+        assert_eq!(peers_offline.len(), 1);
+        assert!(!peers_offline[0].online);
+        assert_eq!(peers_offline[0].transport_kind, PeerTransportKind::Relay);
     }
 }

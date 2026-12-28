@@ -1892,6 +1892,13 @@ pub struct RemotePairingOffer {
     #[serde(flatten)]
     pub summary: RemotePairingOfferSummary,
     pub one_time_challenge: String,
+    /// Optional base64url DER certificate pinned by the runtime's local LAN
+    /// HTTPS gateway when this offer advertises a local-network Direct route
+    /// (such as reciprocal LAN Bot Link pairing). Clients MUST only attach this
+    /// pin to `https://` local-network IP candidates, never to public hosts or
+    /// Relay origins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_tls_certificate_der: Option<String>,
 }
 
 /// One of the three ways a runtime publishes itself so a device can reach it.
@@ -2289,6 +2296,10 @@ impl fmt::Debug for RemotePairingOffer {
             .field(
                 "has_one_time_challenge",
                 &!self.one_time_challenge.is_empty(),
+            )
+            .field(
+                "has_pinned_tls_certificate",
+                &self.pinned_tls_certificate_der.is_some(),
             )
             .finish()
     }
@@ -3877,6 +3888,7 @@ mod tests {
                 claimed_device_id: None,
             },
             one_time_challenge: "pairing-challenge-secret".to_string(),
+            pinned_tls_certificate_der: None,
         };
         assert!(!format!("{offer:?}").contains("pairing-challenge-secret"));
 
@@ -3935,6 +3947,7 @@ mod tests {
                 claimed_device_id: None,
             },
             one_time_challenge: "pairing-challenge-secret".to_string(),
+            pinned_tls_certificate_der: None,
         };
 
         let encoded = serde_json::to_string(&offer).unwrap();

@@ -27,6 +27,15 @@ impl RemoteTrustService {
         identity: &RemoteIdentity,
         request: RemoteCreatePairingOfferRequest,
     ) -> VibexResult<RemoteCreatePairingOfferResponse> {
+        Self::create_pairing_offer_with_pinned_certificate(conn, identity, request, None)
+    }
+
+    pub fn create_pairing_offer_with_pinned_certificate(
+        conn: &DbConnection,
+        identity: &RemoteIdentity,
+        request: RemoteCreatePairingOfferRequest,
+        pinned_tls_certificate_der: Option<String>,
+    ) -> VibexResult<RemoteCreatePairingOfferResponse> {
         let direct_candidates = request
             .direct_candidates
             .into_iter()
@@ -78,6 +87,7 @@ impl RemoteTrustService {
         let offer = RemotePairingOffer {
             summary: summary.clone(),
             one_time_challenge: challenge.clone(),
+            pinned_tls_certificate_der,
         };
 
         let transaction = conn.unchecked_transaction().map_err(|_| {

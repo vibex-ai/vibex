@@ -4314,6 +4314,7 @@ mod tests {
             offer: vibex_core::RemotePairingOffer {
                 summary,
                 one_time_challenge: "private-challenge-sentinel".to_string(),
+                pinned_tls_certificate_der: None,
             },
             launch_fragment: "#/pair/private-fragment-sentinel".to_string(),
         }
@@ -4796,6 +4797,7 @@ mod tests {
                 claimed_device_id: None,
             },
             one_time_challenge: format!("pair-{}", "B".repeat(43)),
+            pinned_tls_certificate_der: None,
         };
         let launch_fragment = format!(
             "#/pair/{}",

@@ -395,8 +395,18 @@ impl RemoteGatewayPairingRoutes {
 fn create_pairing_offer_with_routes(
     connection: &vibex_db::DbConnection,
     identity: &RemoteIdentity,
+    request: RemoteCreatePairingOfferRequest,
+    routes: &Arc<Mutex<RemoteGatewayPairingRoutes>>,
+) -> VibexResult<RemoteCreatePairingOfferResponse> {
+    create_pairing_offer_with_routes_and_certificate(connection, identity, request, routes, None)
+}
+
+fn create_pairing_offer_with_routes_and_certificate(
+    connection: &vibex_db::DbConnection,
+    identity: &RemoteIdentity,
     mut request: RemoteCreatePairingOfferRequest,
     routes: &Arc<Mutex<RemoteGatewayPairingRoutes>>,
+    pinned_tls_certificate_der: Option<String>,
 ) -> VibexResult<RemoteCreatePairingOfferResponse> {
     let routes = routes
         .lock()
@@ -410,7 +420,12 @@ fn create_pairing_offer_with_routes(
     }
     request.direct_candidates = routes.direct_candidates;
     request.relay_candidate = routes.relay_candidate;
-    RemoteTrustService::create_pairing_offer(connection, identity, request)
+    RemoteTrustService::create_pairing_offer_with_pinned_certificate(
+        connection,
+        identity,
+        request,
+        pinned_tls_certificate_der,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1588,6 +1603,83 @@ impl RemoteGateway {
         routes.direct_candidates.truncate(8);
         let routes = Arc::new(Mutex::new(routes));
         create_pairing_offer_with_routes(&connection, &identity, request, &routes)
+    }
+
+    /// Creates a pairing offer for reciprocal LAN Bot Link pairing that
+    /// prepends this gateway's reachable local-network HTTPS listener (with its
+    /// pinned TLS certificate) ahead of any configured Relay fallback.
+    pub fn create_reciprocal_lan_pairing_offer(
+        &self,
+        permission_level: RemoteDevicePermissionLevel,
+        ttl_ms: u32,
+        lan_origin: &str,
+    ) -> VibexResult<RemoteCreatePairingOfferResponse> {
+        let local = self.local_lan_gateway_info().ok_or_else(|| {
+            VibexError::capability(
+                "remote_local_lan_gateway_unavailable",
+                "reciprocal LAN pairing requires the local LAN Gateway",
+            )
+        })?;
+        let parsed = url::Url::parse(lan_origin.trim()).map_err(|_| {
+            VibexError::validation(
+                "remote_lan_origin_invalid",
+                "reciprocal LAN pairing origin is invalid",
+            )
+        })?;
+        let loopback_ok = !local.bound_addr.ip().is_loopback()
+            || matches!(parsed.host(), Some(url::Host::Ipv4(v4)) if v4.is_loopback());
+        if parsed.scheme() != "https"
+            || parsed.port() != Some(local.bound_addr.port())
+            || !vibex_core::url_host_is_local_network(&parsed)
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || parsed.path() != "/"
+            || !loopback_ok
+        {
+            return Err(VibexError::validation(
+                "remote_lan_origin_invalid",
+                "reciprocal LAN pairing origin must match this gateway's local HTTPS listener",
+            ));
+        }
+        let normalized_origin = parsed.origin().ascii_serialization();
+        let connection = open_migrated_database(&self.inner.db_path)?;
+        let identity = self.identity()?;
+        let request = RemoteCreatePairingOfferRequest {
+            permission_level,
+            ttl_ms: Some(ttl_ms),
+            direct_candidates: Vec::new(),
+            relay_candidate: None,
+        };
+        let mut routes = self
+            .inner
+            .pairing_routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        routes.direct_candidates.retain(|candidate| {
+            candidate.url.trim_end_matches('/') != normalized_origin.trim_end_matches('/')
+        });
+        routes.direct_candidates.insert(
+            0,
+            RemotePairingCandidate {
+                transport: RemotePairingTransport::Direct,
+                url: normalized_origin,
+                relay_room_id: None,
+                relay_pc_peer_id: None,
+                relay_pc_public_key: None,
+            },
+        );
+        routes.direct_candidates.truncate(8);
+        let routes = Arc::new(Mutex::new(routes));
+        create_pairing_offer_with_routes_and_certificate(
+            &connection,
+            &identity,
+            request,
+            &routes,
+            Some(local.tls_certificate_base64),
+        )
     }
 
     pub fn zero_config_lan_pairing_window_status(
@@ -12020,6 +12112,61 @@ mod tests {
         assert_eq!(
             gateway.local_lan_gateway_info().unwrap().bound_addr,
             local.bound_addr
+        );
+        gateway.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_reciprocal_lan_pairing_offer_prepends_local_lan_candidate_with_pinned_cert() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = test_gateway(
+            &directory,
+            RemoteGatewayConfig::loopback_enabled("127.0.0.1:0"),
+        );
+        let local = gateway.start_local_lan_gateway(0).await.unwrap();
+        let port = local.bound_addr.port();
+        let expected_origin = format!("https://127.0.0.1:{port}");
+
+        let response = gateway
+            .create_reciprocal_lan_pairing_offer(
+                RemoteDevicePermissionLevel::PeerBotOnly,
+                60_000,
+                &expected_origin,
+            )
+            .unwrap();
+        assert_eq!(
+            response.offer.summary.direct_candidates[0].transport,
+            RemotePairingTransport::Direct
+        );
+        assert_eq!(
+            response.offer.summary.direct_candidates[0]
+                .url
+                .trim_end_matches('/'),
+            expected_origin
+        );
+        assert_eq!(
+            response.offer.pinned_tls_certificate_der.as_deref(),
+            Some(local.tls_certificate_base64.as_str())
+        );
+
+        // Non-local hosts and mismatched ports must be rejected.
+        assert!(
+            gateway
+                .create_reciprocal_lan_pairing_offer(
+                    RemoteDevicePermissionLevel::PeerBotOnly,
+                    60_000,
+                    &format!("https://8.8.8.8:{port}"),
+                )
+                .is_err()
+        );
+        assert!(
+            gateway
+                .create_reciprocal_lan_pairing_offer(
+                    RemoteDevicePermissionLevel::PeerBotOnly,
+                    60_000,
+                    &format!("https://127.0.0.1:{}", port.wrapping_add(1)),
+                )
+                .is_err()
         );
         gateway.stop().await.unwrap();
     }

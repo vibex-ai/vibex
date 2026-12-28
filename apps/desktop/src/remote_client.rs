@@ -470,9 +470,9 @@ pub async fn claim_desktop_pairing_offer_as(
     use vibex_core::{RelayPeerId, RequestId};
     use vibex_remote_client::{
         PAIRING_ENTRY_HINT_SCHEMA_VERSION, PairingClaimRoute, PairingEntryHint,
-        PairingEntryHintKind, claim_pairing_offer, claim_pairing_offer_via_relay,
-        pairing_claim_request, pairing_offer_link_transport, parse_pairing_offer_fragment,
-        select_pairing_claim_route,
+        PairingEntryHintKind, claim_pairing_offer_via_relay,
+        claim_pairing_offer_with_pinned_certificate, pairing_claim_request,
+        pairing_offer_link_transport, parse_pairing_offer_fragment, select_pairing_claim_route,
     };
 
     let offer = parse_pairing_offer_fragment(&link, vibex_core::unix_timestamp_ms())?;
@@ -499,16 +499,28 @@ pub async fn claim_desktop_pairing_offer_as(
         identity.public_key_base64(),
         RequestId::new().into_string(),
     )?;
-    let (server_url, response) = match route {
+    let (server_url, response, pinned_tls_certificate_der) = match route {
         PairingClaimRoute::Direct { claim_base_url, .. } => {
-            match claim_pairing_offer(
+            let direct_pinned_cert = offer
+                .pinned_tls_certificate_der
+                .as_deref()
+                .and_then(|cert| {
+                    url::Url::parse(&claim_base_url)
+                        .ok()
+                        .filter(|u| {
+                            u.scheme() == "https" && vibex_core::url_host_is_local_network(u)
+                        })
+                        .map(|_| cert.to_string())
+                });
+            match claim_pairing_offer_with_pinned_certificate(
                 claim_base_url.clone(),
                 request.clone(),
                 allow_insecure_local_dev,
+                direct_pinned_cert.clone(),
             )
             .await
             {
-                Ok(response) => (claim_base_url, response),
+                Ok(response) => (claim_base_url, response, direct_pinned_cert),
                 Err(direct_err)
                     if direct_err.kind == vibex_backend::BackendErrorKind::Offline
                         && relay.is_some() =>
@@ -526,7 +538,7 @@ pub async fn claim_desktop_pairing_offer_as(
                     )
                     .await
                     .map_err(|_| direct_err)?;
-                    (relay_ref.url.clone(), response)
+                    (relay_ref.url.clone(), response, None)
                 }
                 Err(direct_err) => return Err(direct_err),
             }
@@ -544,7 +556,7 @@ pub async fn claim_desktop_pairing_offer_as(
                 allow_insecure_local_dev,
             )
             .await?;
-            (relay.url.clone(), response)
+            (relay.url.clone(), response, None)
         }
     };
     if response.device.status != vibex_core::RemoteDeviceStatus::Active
@@ -579,7 +591,7 @@ pub async fn claim_desktop_pairing_offer_as(
         // handshake fills both in through the registry's observe hooks.
         display_name: None,
         server_kind: vibex_core::RemoteServerKind::Unknown,
-        pinned_tls_certificate_der: None,
+        pinned_tls_certificate_der,
         relay,
     };
     credential.validate()?;
@@ -2040,6 +2052,7 @@ mod tests {
                 claimed_device_id: None,
             },
             one_time_challenge: "pairing-challenge-at-least-twenty-four-bytes".into(),
+            pinned_tls_certificate_der: None,
         }
     }
 
