@@ -66,7 +66,10 @@ impl DiffReviewAnnotation {
     }
 
     pub(super) fn to_diff_annotation(&self) -> DiffAnnotation {
-        DiffAnnotation::line(self.element_id(), self.anchor_position())
+        // Span both columns in Split diff mode so the review composer and saved
+        // comment card (bounded by max-width) stay legible instead of being
+        // squeezed into a narrow half-column.
+        DiffAnnotation::line(self.element_id(), self.anchor_position()).full_width()
     }
 
     pub(super) fn to_diff_decoration(&self, draft_bg: Hsla, saved_bg: Hsla) -> DiffDecoration {
@@ -1036,5 +1039,21 @@ mod tests {
         // New untracked files should return no hunk patches (whole-file stage applies).
         let untracked = "diff --git a/dev/null b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1 @@\n+hi\n";
         assert!(extract_single_file_hunk_patches(untracked).is_empty());
+    }
+
+    #[test]
+    fn review_annotations_span_full_width_in_split_diff() {
+        let note = DiffReviewAnnotation {
+            id: 7,
+            range: DiffLineRange::new("src/lib.rs", DiffSide::Modified, 10, 12),
+            excerpt: "let x = 1;".to_string(),
+            language: "rust",
+            scope: DiffAnnotationScope::WorkingTree { staged: false },
+            draft_input: None,
+            body: "Check overflow".to_string(),
+            _input_subscription: None,
+        };
+        let annotation = note.to_diff_annotation();
+        assert!(annotation.is_full_width());
     }
 }

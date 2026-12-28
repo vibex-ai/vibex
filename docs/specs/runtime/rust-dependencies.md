@@ -20,13 +20,13 @@ beyond one reviewed exception: the small first-party `gpui-tokio` bridge.
 ```toml
 # Cargo.toml
 [workspace.dependencies]
-gpui = { package = "gpui-fast", version = "=0.1.24" }
-gpui_platform = { package = "gpui-fast-platform", version = "=0.1.24", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+gpui = { package = "gpui-fast", version = "=0.1.25" }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.25", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 gpui_tokio = { package = "gpui-tokio", path = "crates/gpui-tokio" }
-gpui-component = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
-gpui-fps = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
-gpui-kit-assets = { version = "1.1.0", default-features = false, features = ["gpui-fast", "bundled"] }
-gpui-base = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
+gpui-component = { version = "1.2.0", default-features = false, features = ["gpui-fast"] }
+gpui-fps = { version = "1.2.0", default-features = false, features = ["gpui-fast"] }
+gpui-kit-assets = { version = "1.2.0", default-features = false, features = ["gpui-fast", "bundled"] }
+gpui-base = { version = "1.2.0", default-features = false, features = ["gpui-fast"] }
 ```
 
 ```toml
@@ -52,7 +52,7 @@ apps/mobile/scripts/check-upgrade.mjs
 
 ### 3. Contracts
 
-- The `gpui-fast` family resolves from crates.io at the exact `=0.1.24` pins. Do not
+- The `gpui-fast` family resolves from crates.io at the exact `=0.1.25` pins. Do not
   reintroduce a `[patch.crates-io]` block that redirects it to a local fork, and do
   not rename a fork to satisfy the version constraint.
 - The mobile client's framework is the published `nsh` family on crates.io at
@@ -72,7 +72,7 @@ apps/mobile/scripts/check-upgrade.mjs
   one renames a symbol the other side exports; `scripts/check-mobile-native.mjs`
   compares the two.
 - The gpui-kit family (`gpui-component`, `gpui-base`, `gpui-fps`, `gpui-kit-assets`)
-  resolves from crates.io on caret requirements (`"1.1.0"`) with
+  resolves from crates.io on caret requirements (`"1.2.0"`) with
   `default-features = false` and `features = ["gpui-fast"]` (plus `"bundled"` on
   `gpui-kit-assets`) so the graph compiles only `gpui-fast` and never pulls the
   default upstream `gpui` engine alongside it. A patch release is picked up by
@@ -181,9 +181,9 @@ This reintroduces a renamed GPUI fork and a vendored component tree.
 #### Correct
 
 ```toml
-gpui = { package = "gpui-fast", version = "=0.1.24" }
+gpui = { package = "gpui-fast", version = "=0.1.25" }
 gpui_tokio = { package = "gpui-tokio", path = "crates/gpui-tokio" }
-gpui-component = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
+gpui-component = { version = "1.2.0", default-features = false, features = ["gpui-fast"] }
 ```
 
 ## Scenario: Redistributed Native Runtime With A Bounded Package Transform

@@ -11825,15 +11825,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-base@1.1.0:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-base@1.2.0:c19b7c6f923b580a",
       "name": "gpui-base",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-base@1.1.0",
+      "purl": "pkg:cargo/gpui-base@1.2.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -11861,15 +11861,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-component@1.1.0:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-component@1.2.0:c19b7c6f923b580a",
       "name": "gpui-component",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-component@1.1.0",
+      "purl": "pkg:cargo/gpui-component@1.2.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -11897,15 +11897,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-component-macros@1.1.0:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-component-macros@1.2.0:c19b7c6f923b580a",
       "name": "gpui-component-macros",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-component-macros@1.1.0",
+      "purl": "pkg:cargo/gpui-component-macros@1.2.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -11927,21 +11927,21 @@
       "externalReferences": [
         {
           "type": "distribution",
-          "url": "https://crates.io/crates/gpui-component-macros/1.1.0"
+          "url": "https://crates.io/crates/gpui-component-macros/1.2.0"
         }
       ]
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
       "name": "gpui-fast",
-      "version": "0.1.24",
+      "version": "0.1.25",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-fast@0.1.24",
+      "purl": "pkg:cargo/gpui-fast@0.1.25",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -11969,15 +11969,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-fast-apple@0.1.24:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-fast-apple@0.1.25:c19b7c6f923b580a",
       "name": "gpui-fast-apple",
-      "version": "0.1.24",
+      "version": "0.1.25",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-fast-apple@0.1.24",
+      "purl": "pkg:cargo/gpui-fast-apple@0.1.25",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -12005,15 +12005,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-fast-d3d11@0.1.24:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-fast-d3d11@0.1.25:c19b7c6f923b580a",
       "name": "gpui-fast-d3d11",
-      "version": "0.1.24",
+      "version": "0.1.25",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-fast-d3d11@0.1.24",
+      "purl": "pkg:cargo/gpui-fast-d3d11@0.1.25",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -12041,15 +12041,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-fast-ios@0.1.24:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-fast-ios@0.1.25:c19b7c6f923b580a",
       "name": "gpui-fast-ios",
-      "version": "0.1.24",
+      "version": "0.1.25",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-fast-ios@0.1.24",
+      "purl": "pkg:cargo/gpui-fast-ios@0.1.25",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -12077,15 +12077,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-fast-linux@0.1.24:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-fast-linux@0.1.25:c19b7c6f923b580a",
       "name": "gpui-fast-linux",
-      "version": "0.1.24",
+      "version": "0.1.25",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-fast-linux@0.1.24",
+      "purl": "pkg:cargo/gpui-fast-linux@0.1.25",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -12113,15 +12113,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-fast-macos@0.1.24:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-fast-macos@0.1.25:c19b7c6f923b580a",
       "name": "gpui-fast-macos",
-      "version": "0.1.24",
+      "version": "0.1.25",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-fast-macos@0.1.24",
+      "purl": "pkg:cargo/gpui-fast-macos@0.1.25",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -12149,15 +12149,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-fast-macros@0.1.24:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-fast-macros@0.1.25:c19b7c6f923b580a",
       "name": "gpui-fast-macros",
-      "version": "0.1.24",
+      "version": "0.1.25",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-fast-macros@0.1.24",
+      "purl": "pkg:cargo/gpui-fast-macros@0.1.25",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -12185,15 +12185,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-fast-platform@0.1.24:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-fast-platform@0.1.25:c19b7c6f923b580a",
       "name": "gpui-fast-platform",
-      "version": "0.1.24",
+      "version": "0.1.25",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-fast-platform@0.1.24",
+      "purl": "pkg:cargo/gpui-fast-platform@0.1.25",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -12221,15 +12221,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-fast-scheduler@0.1.24:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-fast-scheduler@0.1.25:c19b7c6f923b580a",
       "name": "gpui-fast-scheduler",
-      "version": "0.1.24",
+      "version": "0.1.25",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-fast-scheduler@0.1.24",
+      "purl": "pkg:cargo/gpui-fast-scheduler@0.1.25",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -12257,15 +12257,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-fast-web@0.1.24:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-fast-web@0.1.25:c19b7c6f923b580a",
       "name": "gpui-fast-web",
-      "version": "0.1.24",
+      "version": "0.1.25",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-fast-web@0.1.24",
+      "purl": "pkg:cargo/gpui-fast-web@0.1.25",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -12293,15 +12293,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-fast-wgpu@0.1.24:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-fast-wgpu@0.1.25:c19b7c6f923b580a",
       "name": "gpui-fast-wgpu",
-      "version": "0.1.24",
+      "version": "0.1.25",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-fast-wgpu@0.1.24",
+      "purl": "pkg:cargo/gpui-fast-wgpu@0.1.25",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -12329,15 +12329,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-fast-windows@0.1.24:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-fast-windows@0.1.25:c19b7c6f923b580a",
       "name": "gpui-fast-windows",
-      "version": "0.1.24",
+      "version": "0.1.25",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-fast-windows@0.1.24",
+      "purl": "pkg:cargo/gpui-fast-windows@0.1.25",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -12365,15 +12365,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-fps@1.1.0:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-fps@1.2.0:c19b7c6f923b580a",
       "name": "gpui-fps",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-fps@1.1.0",
+      "purl": "pkg:cargo/gpui-fps@1.2.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -12401,15 +12401,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:gpui-kit-assets@1.1.0:c19b7c6f923b580a",
+      "bom-ref": "cargo:gpui-kit-assets@1.2.0:c19b7c6f923b580a",
       "name": "gpui-kit-assets",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/gpui-kit-assets@1.1.0",
+      "purl": "pkg:cargo/gpui-kit-assets@1.2.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -46512,7 +46512,7 @@
       ]
     },
     {
-      "ref": "cargo:gpui-base@1.1.0:c19b7c6f923b580a",
+      "ref": "cargo:gpui-base@1.2.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:aho-corasick@1.1.4:c19b7c6f923b580a",
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
@@ -46520,7 +46520,7 @@
         "cargo:async-channel@2.5.0:c19b7c6f923b580a",
         "cargo:data-url@0.3.2:c19b7c6f923b580a",
         "cargo:futures@0.3.34:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:gpui-pre-macros@0.3.16:c19b7c6f923b580a",
         "cargo:gpui_sum_tree@0.3.0:c19b7c6f923b580a",
         "cargo:html5ever@0.27.0:c19b7c6f923b580a",
@@ -46552,7 +46552,7 @@
       ]
     },
     {
-      "ref": "cargo:gpui-component-macros@1.1.0:c19b7c6f923b580a",
+      "ref": "cargo:gpui-component-macros@1.2.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:proc-macro-crate@3.5.0:c19b7c6f923b580a",
         "cargo:proc-macro2@1.0.106:c19b7c6f923b580a",
@@ -46561,15 +46561,15 @@
       ]
     },
     {
-      "ref": "cargo:gpui-component@1.1.0:c19b7c6f923b580a",
+      "ref": "cargo:gpui-component@1.2.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
         "cargo:core-text@21.0.0:c19b7c6f923b580a",
         "cargo:enum-iterator@2.3.0:c19b7c6f923b580a",
-        "cargo:gpui-base@1.1.0:c19b7c6f923b580a",
-        "cargo:gpui-component-macros@1.1.0:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-kit-assets@1.1.0:c19b7c6f923b580a",
+        "cargo:gpui-base@1.2.0:c19b7c6f923b580a",
+        "cargo:gpui-component-macros@1.2.0:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-kit-assets@1.2.0:c19b7c6f923b580a",
         "cargo:gpui-pre-macros@0.3.16:c19b7c6f923b580a",
         "cargo:gpui_sum_tree@0.3.0:c19b7c6f923b580a",
         "cargo:itertools@0.14.0:c19b7c6f923b580a",
@@ -46641,7 +46641,7 @@
       ]
     },
     {
-      "ref": "cargo:gpui-fast-apple@0.1.24:c19b7c6f923b580a",
+      "ref": "cargo:gpui-fast-apple@0.1.25:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
         "cargo:async-task@4.8.0:c19b7c6f923b580a",
@@ -46654,7 +46654,7 @@
         "cargo:dispatch2@0.3.1:c19b7c6f923b580a",
         "cargo:etagere@0.3.1:c19b7c6f923b580a",
         "cargo:futures@0.3.34:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:gpui_util@0.3.0:c19b7c6f923b580a",
         "cargo:image@0.25.10:c19b7c6f923b580a",
         "cargo:libc@0.2.191:c19b7c6f923b580a",
@@ -46677,12 +46677,12 @@
       ]
     },
     {
-      "ref": "cargo:gpui-fast-d3d11@0.1.24:c19b7c6f923b580a",
+      "ref": "cargo:gpui-fast-d3d11@0.1.25:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
         "cargo:etagere@0.3.1:c19b7c6f923b580a",
         "cargo:find-msvc-tools@0.1.15:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:gpui_util@0.3.0:c19b7c6f923b580a",
         "cargo:itertools@0.14.0:c19b7c6f923b580a",
         "cargo:log@0.4.33:c19b7c6f923b580a",
@@ -46692,13 +46692,13 @@
       ]
     },
     {
-      "ref": "cargo:gpui-fast-ios@0.1.24:c19b7c6f923b580a",
+      "ref": "cargo:gpui-fast-ios@0.1.25:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
         "cargo:block2@0.6.2:c19b7c6f923b580a",
         "cargo:futures@0.3.34:c19b7c6f923b580a",
-        "cargo:gpui-fast-apple@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-fast-apple@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:log@0.4.33:c19b7c6f923b580a",
         "cargo:objc2-core-foundation@0.3.2:c19b7c6f923b580a",
         "cargo:objc2-foundation@0.3.2:c19b7c6f923b580a",
@@ -46711,7 +46711,7 @@
       ]
     },
     {
-      "ref": "cargo:gpui-fast-linux@0.1.24:c19b7c6f923b580a",
+      "ref": "cargo:gpui-fast-linux@0.1.25:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:accesskit@0.25.2:c19b7c6f923b580a",
         "cargo:accesskit_unix@0.24.2:c19b7c6f923b580a",
@@ -46724,8 +46724,8 @@
         "cargo:calloop@0.14.4:c19b7c6f923b580a",
         "cargo:filedescriptor@0.8.3:c19b7c6f923b580a",
         "cargo:futures@0.3.34:c19b7c6f923b580a",
-        "cargo:gpui-fast-wgpu@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-fast-wgpu@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:gpui_http_client@0.3.0:c19b7c6f923b580a",
         "cargo:gpui_util@0.3.0:c19b7c6f923b580a",
         "cargo:libc@0.2.191:c19b7c6f923b580a",
@@ -46752,7 +46752,7 @@
       ]
     },
     {
-      "ref": "cargo:gpui-fast-macos@0.1.24:c19b7c6f923b580a",
+      "ref": "cargo:gpui-fast-macos@0.1.25:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:accesskit@0.25.2:c19b7c6f923b580a",
         "cargo:accesskit_macos@0.27.3:c19b7c6f923b580a",
@@ -46765,9 +46765,9 @@
         "cargo:dispatch2@0.3.1:c19b7c6f923b580a",
         "cargo:foreign-types@0.5.0:c19b7c6f923b580a",
         "cargo:futures@0.3.34:c19b7c6f923b580a",
-        "cargo:gpui-fast-apple@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast-scheduler@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-fast-apple@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast-scheduler@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:gpui_util@0.3.0:c19b7c6f923b580a",
         "cargo:image@0.25.10:c19b7c6f923b580a",
         "cargo:itertools@0.14.0:c19b7c6f923b580a",
@@ -46789,7 +46789,7 @@
       ]
     },
     {
-      "ref": "cargo:gpui-fast-macros@0.1.24:c19b7c6f923b580a",
+      "ref": "cargo:gpui-fast-macros@0.1.25:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:heck@0.5.0:c19b7c6f923b580a",
         "cargo:proc-macro2@1.0.106:c19b7c6f923b580a",
@@ -46798,20 +46798,20 @@
       ]
     },
     {
-      "ref": "cargo:gpui-fast-platform@0.1.24:c19b7c6f923b580a",
+      "ref": "cargo:gpui-fast-platform@0.1.25:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
         "cargo:console_error_panic_hook@0.1.7:c19b7c6f923b580a",
-        "cargo:gpui-fast-ios@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast-linux@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast-macos@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast-web@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast-windows@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a"
+        "cargo:gpui-fast-ios@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast-linux@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast-macos@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast-web@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast-windows@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a"
       ]
     },
     {
-      "ref": "cargo:gpui-fast-scheduler@0.1.24:c19b7c6f923b580a",
+      "ref": "cargo:gpui-fast-scheduler@0.1.25:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:async-task@4.8.0:c19b7c6f923b580a",
         "cargo:backtrace@0.3.76:c19b7c6f923b580a",
@@ -46824,15 +46824,15 @@
       ]
     },
     {
-      "ref": "cargo:gpui-fast-web@0.1.24:c19b7c6f923b580a",
+      "ref": "cargo:gpui-fast-web@0.1.25:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
         "cargo:async-channel@2.5.0:c19b7c6f923b580a",
         "cargo:console_error_panic_hook@0.1.7:c19b7c6f923b580a",
         "cargo:futures@0.3.34:c19b7c6f923b580a",
-        "cargo:gpui-fast-scheduler@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast-wgpu@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-fast-scheduler@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast-wgpu@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:gpui_http_client@0.3.0:c19b7c6f923b580a",
         "cargo:gpui_util@0.3.0:c19b7c6f923b580a",
         "cargo:js-sys@0.3.106:c19b7c6f923b580a",
@@ -46852,13 +46852,13 @@
       ]
     },
     {
-      "ref": "cargo:gpui-fast-wgpu@0.1.24:c19b7c6f923b580a",
+      "ref": "cargo:gpui-fast-wgpu@0.1.25:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
         "cargo:bytemuck@1.25.0:c19b7c6f923b580a",
         "cargo:cosmic-text@0.19.0:c19b7c6f923b580a",
         "cargo:etagere@0.3.1:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:gpui_util@0.3.0:c19b7c6f923b580a",
         "cargo:itertools@0.14.0:c19b7c6f923b580a",
         "cargo:js-sys@0.3.106:c19b7c6f923b580a",
@@ -46878,7 +46878,7 @@
       ]
     },
     {
-      "ref": "cargo:gpui-fast-windows@0.1.24:c19b7c6f923b580a",
+      "ref": "cargo:gpui-fast-windows@0.1.25:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:accesskit@0.25.2:c19b7c6f923b580a",
         "cargo:accesskit_windows@0.35.3:c19b7c6f923b580a",
@@ -46886,9 +46886,9 @@
         "cargo:dunce@1.0.5:c19b7c6f923b580a",
         "cargo:embed-resource@3.0.9:c19b7c6f923b580a",
         "cargo:futures@0.3.34:c19b7c6f923b580a",
-        "cargo:gpui-fast-d3d11@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast-scheduler@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-fast-d3d11@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast-scheduler@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:gpui_util@0.3.0:c19b7c6f923b580a",
         "cargo:image@0.25.10:c19b7c6f923b580a",
         "cargo:itertools@0.14.0:c19b7c6f923b580a",
@@ -46906,7 +46906,7 @@
       ]
     },
     {
-      "ref": "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+      "ref": "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:accesskit@0.25.2:c19b7c6f923b580a",
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
@@ -46920,8 +46920,8 @@
         "cargo:futures-concurrency@7.7.1:c19b7c6f923b580a",
         "cargo:futures@0.3.34:c19b7c6f923b580a",
         "cargo:getrandom@0.3.4:c19b7c6f923b580a",
-        "cargo:gpui-fast-macros@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast-scheduler@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-fast-macros@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast-scheduler@0.1.25:c19b7c6f923b580a",
         "cargo:gpui_bench_metrics@0.3.0:c19b7c6f923b580a",
         "cargo:gpui_http_client@0.3.0:c19b7c6f923b580a",
         "cargo:gpui_refineable@0.3.0:c19b7c6f923b580a",
@@ -46974,10 +46974,10 @@
       ]
     },
     {
-      "ref": "cargo:gpui-fps@1.1.0:c19b7c6f923b580a",
+      "ref": "cargo:gpui-fps@1.2.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:core-graphics@0.24.0:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:libc@0.2.191:c19b7c6f923b580a",
         "cargo:objc2-core-foundation@0.3.2:c19b7c6f923b580a",
         "cargo:objc2-io-kit@0.3.2:c19b7c6f923b580a",
@@ -46989,11 +46989,11 @@
       ]
     },
     {
-      "ref": "cargo:gpui-kit-assets@1.1.0:c19b7c6f923b580a",
+      "ref": "cargo:gpui-kit-assets@1.2.0:c19b7c6f923b580a",
       "dependsOn": [
         "asset:gpui-kit-lucide-icons:efafb5ab9a148d12",
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:log@0.4.33:c19b7c6f923b580a",
         "cargo:reqwest@0.12.28:c19b7c6f923b580a",
         "cargo:rust-embed@8.12.0:c19b7c6f923b580a",
@@ -47015,7 +47015,7 @@
       "ref": "cargo:gpui-tokio@0.2.1:a9a8ee941163297c",
       "dependsOn": [
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:gpui_util@0.3.0:c19b7c6f923b580a",
         "cargo:tokio@1.54.2:c19b7c6f923b580a"
       ]
@@ -48600,8 +48600,8 @@
         "cargo:fontdb@0.23.0:c19b7c6f923b580a",
         "cargo:futures-channel@0.3.34:c19b7c6f923b580a",
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
-        "cargo:gpui-fast-platform@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-fast-platform@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:image@0.25.10:c19b7c6f923b580a",
         "cargo:log@0.4.33:c19b7c6f923b580a",
         "cargo:nsh-base@0.11.1:c19b7c6f923b580a",
@@ -52445,13 +52445,13 @@
         "cargo:futures-channel@0.3.34:c19b7c6f923b580a",
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
         "cargo:glob@0.3.3:c19b7c6f923b580a",
-        "cargo:gpui-base@1.1.0:c19b7c6f923b580a",
-        "cargo:gpui-component@1.1.0:c19b7c6f923b580a",
-        "cargo:gpui-fast-platform@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast-wgpu@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
-        "cargo:gpui-fps@1.1.0:c19b7c6f923b580a",
-        "cargo:gpui-kit-assets@1.1.0:c19b7c6f923b580a",
+        "cargo:gpui-base@1.2.0:c19b7c6f923b580a",
+        "cargo:gpui-component@1.2.0:c19b7c6f923b580a",
+        "cargo:gpui-fast-platform@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast-wgpu@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
+        "cargo:gpui-fps@1.2.0:c19b7c6f923b580a",
+        "cargo:gpui-kit-assets@1.2.0:c19b7c6f923b580a",
         "cargo:gpui-tokio@0.2.1:a9a8ee941163297c",
         "cargo:gtk@0.19.0:c19b7c6f923b580a",
         "cargo:image@0.25.10:c19b7c6f923b580a",
@@ -52923,8 +52923,8 @@
       "ref": "cargo:vibex-ui@0.2.1:5b03b27578a01810",
       "dependsOn": [
         "asset:vibex-mobile-application-icons:b690a33c976cf781",
-        "cargo:gpui-component@1.1.0:c19b7c6f923b580a",
-        "cargo:gpui-fast@0.1.24:c19b7c6f923b580a",
+        "cargo:gpui-component@1.2.0:c19b7c6f923b580a",
+        "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:markdown@1.0.0:c19b7c6f923b580a",
         "cargo:percent-encoding@2.3.2:c19b7c6f923b580a",
         "cargo:regex@1.12.4:c19b7c6f923b580a",

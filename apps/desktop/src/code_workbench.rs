@@ -31,8 +31,8 @@ use std::time::Duration;
 
 use crate::markdown::{
     MarkdownLinkKind, MarkdownPresentation, MarkdownSourceEdit, RangeHighlight, RenderedText,
-    TaskToggleEvent, TextView, TextViewState, base_path_for_file, data_url_image, is_file_url,
-    is_windows_drive_path, local_file_path, map_prepared_source_range,
+    TaskToggleEvent, TextView, TextViewState, base_path_for_file, is_file_url,
+    is_windows_drive_path, is_within_data_image_budget, local_file_path, map_prepared_source_range,
     map_raw_source_range_to_prepared, markdown_link_kind, resolve_workspace_path,
     resources as markdown_resources, text_view_style,
 };
@@ -58,7 +58,7 @@ use gpui_component::{
     alert::Alert,
     button::{Button, ButtonVariants as _, DropdownButton},
     calendar::Date,
-    date_picker::{DatePicker, DatePickerEvent, DatePickerState},
+    date_picker::{DatePicker, DatePickerEvent, DatePickerState, DateTime as DatePickerDateTime},
     dialog::{DialogAction, DialogClose, DialogFooter},
     diff::{
         Diff as UpstreamDiff, DiffChangeIndicator, DiffConflictResolution, DiffEvent, DiffFile,
@@ -70,11 +70,12 @@ use gpui_component::{
     },
     h_flex,
     input::{
-        Editor, EditorState, GutterDecoration, GutterDecorationCollection, Input, InputEvent,
-        InputState, LineDecoration, LineDecorationCollection, LineDecorationProvider,
+        CopyLineDown, CopyLineUp, DeleteLine, Editor, EditorState, GutterDecoration,
+        GutterDecorationCollection, Input, InputEvent, InputState, LineDecoration,
+        LineDecorationCollection, LineDecorationProvider, MoveLineDown, MoveLineUp,
         OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position,
-        Replace, Search, TabSize, TextDecoration, TextDecorationCollection, Textarea,
-        TextareaState, default_context_menu,
+        Replace, Search, SelectAllOccurrences, SelectNextOccurrence, TabSize, TextDecoration,
+        TextDecorationCollection, Textarea, TextareaState, ToggleComments, default_context_menu,
     },
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     native_menu::NativeMenu,
@@ -1096,9 +1097,10 @@ struct EditorFindState {
     replace_input: Entity<InputState>,
     /// Whether the replace row is on screen.
     replace_open: bool,
-    /// Advanced find options. When all are false, the editor's native search
-    /// session drives matches; when any is enabled, custom match ranges drive
-    /// highlights and replacement.
+    /// Find options. Case-sensitive, whole-word, and regex search/replace run
+    /// directly on `EditorState`'s native search engine (including capture-group
+    /// expansion `$1`/`$name`/`$0`/`$$`); `in_selection` scopes matching to
+    /// `selection_scope` via `advanced_matches` + `replace_ranges`.
     case_sensitive: bool,
     whole_word: bool,
     regex: bool,
@@ -1126,7 +1128,7 @@ impl EditorFindState {
     }
 
     fn uses_advanced(&self) -> bool {
-        self.case_sensitive || self.whole_word || self.regex || self.in_selection
+        self.in_selection
     }
 
     fn options_key(&self) -> (bool, bool, bool, bool, Option<Range<usize>>) {
@@ -4049,16 +4051,24 @@ impl CodeWorkbench {
             find.advanced_matches.clear();
             find.advanced_current = 0;
             find.advanced_error = None;
-            input.update(cx, |input, cx| {
+            let case_insensitive = !find.case_sensitive;
+            let whole_word = find.whole_word;
+            let use_regex = find.regex;
+            let invalid_regex = input.update(cx, |input, cx| {
                 if query.is_empty() {
                     input.close_search(cx);
+                    false
                 } else {
-                    if !input.search_session().is_active() {
-                        input.open_search(false, cx);
-                    }
-                    input.set_search_query(query, true, cx);
+                    input.set_search_whole_word(whole_word, cx);
+                    input.set_search_regex(use_regex, cx);
+                    input.set_search_query(query, case_insensitive, cx);
+                    use_regex && input.search_session().matcher.is_invalid()
                 }
             });
+            if invalid_regex {
+                find.advanced_error =
+                    Some(locale::text("Invalid regex", "无效正则", "無效正則").to_string());
+            }
         }
         self.sync_editor_find_ruler(path, cx);
         cx.notify();
@@ -4189,10 +4199,6 @@ impl CodeWorkbench {
             {
                 return;
             }
-            let mut next_text = String::with_capacity(current_text.len() + replacement.len());
-            next_text.push_str(&current_text[..range.start]);
-            next_text.push_str(&replacement);
-            next_text.push_str(&current_text[range.end..]);
             let delta_len = replacement.len() as isize - (range.end - range.start) as isize;
             if let Some(scope) = find.selection_scope.as_mut() {
                 scope.end = (scope.end as isize + delta_len).max(scope.start as isize) as usize;
@@ -4200,7 +4206,7 @@ impl CodeWorkbench {
             let prev_idx = find.advanced_current;
             find.synced_query.clear();
             input.update(cx, |input, cx| {
-                input.set_value(next_text, window, cx);
+                input.replace_ranges([(range, replacement.as_str())], window, cx);
             });
             self.apply_editor_find_query(path, cx);
             if let Some(find) = self.editor_find.as_mut().filter(|f| f.path == path) {
@@ -4225,9 +4231,9 @@ impl CodeWorkbench {
             if !input.replace_current_search_match(&replacement, window, cx) {
                 return;
             }
-            if forward {
-                input.next_search_match(cx);
-            } else {
+            // `replace_current_search_match` already advances to the next match
+            // past the replacement; only step backward on reverse replace.
+            if !forward {
                 input.previous_search_match(cx);
             }
         });
@@ -4259,21 +4265,29 @@ impl CodeWorkbench {
             if find.advanced_matches.is_empty() {
                 return;
             }
-            let current_text = input.read(cx).value().to_string();
-            let mut next_text = String::with_capacity(current_text.len());
+            let current_len = input.read(cx).text().len();
+            let mut edits = Vec::with_capacity(find.advanced_matches.len());
             let mut cursor = 0usize;
-            let count = find.advanced_matches.len();
             for range in &find.advanced_matches {
-                if range.start >= cursor && range.end <= current_text.len() {
-                    next_text.push_str(&current_text[cursor..range.start]);
-                    next_text.push_str(&replacement);
+                if range.start >= cursor && range.end <= current_len {
+                    edits.push((range.clone(), replacement.as_str()));
                     cursor = range.end;
                 }
             }
-            next_text.push_str(&current_text[cursor..]);
+            let count = edits.len();
+            if count == 0 {
+                return;
+            }
+            if let Some(scope) = find.selection_scope.as_mut() {
+                let delta: isize = edits
+                    .iter()
+                    .map(|(r, rep)| rep.len() as isize - (r.end - r.start) as isize)
+                    .sum();
+                scope.end = (scope.end as isize + delta).max(scope.start as isize) as usize;
+            }
             find.synced_query.clear();
             input.update(cx, |input, cx| {
-                input.set_value(next_text, window, cx);
+                input.replace_ranges(edits, window, cx);
             });
             self.apply_editor_find_query(path, cx);
             self.pending_note = Some(format!("Replaced {count} occurrences"));
@@ -11399,12 +11413,8 @@ impl CodeWorkbench {
         if marker == replacement {
             return;
         }
-        let mut updated = String::with_capacity(current.len());
-        updated.push_str(&current[..raw_range.start]);
-        updated.push_str(replacement);
-        updated.push_str(&current[raw_range.end..]);
         binding.input.update(cx, |input, cx| {
-            input.set_value(updated, window, cx);
+            input.replace_ranges([(raw_range, replacement)], window, cx);
         });
     }
 
@@ -14809,7 +14819,12 @@ impl CodeWorkbench {
         };
         let prev_cursor = binding.input.read(cx).cursor_position();
         binding.input.update(cx, |state, cx| {
-            state.set_value(next_text.clone(), window, cx);
+            let current = state.value().to_string();
+            if current != next_text {
+                let (old_range, replacement_slice) =
+                    minimal_changed_utf8_span(&current, &next_text);
+                state.replace_ranges([(old_range, replacement_slice)], window, cx);
+            }
             if let Some(sel) = next_selection {
                 let clamped_start = sel.start.min(next_text.len());
                 let clamped_end = sel.end.min(next_text.len());
@@ -14841,6 +14856,20 @@ impl CodeWorkbench {
         Some(path)
     }
 
+    /// Dispatches a native `gpui-kit 1.2.0` editor action to the editor's
+    /// mounted focus node. Returns `true` when the editor's text changed.
+    fn dispatch_native_editor_edit_action(
+        input: &Entity<EditorState>,
+        action: &dyn gpui::Action,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let before = input.read(cx).value();
+        let focus = input.read(cx).focus_handle(cx);
+        focus.dispatch_action(action, window, cx);
+        input.read(cx).value() != before
+    }
+
     pub(crate) fn toggle_line_comment_active(
         &mut self,
         window: &mut Window,
@@ -14852,6 +14881,11 @@ impl CodeWorkbench {
         let Some(binding) = self.editor_bindings.get(&path).cloned() else {
             return;
         };
+        if Self::dispatch_native_editor_edit_action(&binding.input, &ToggleComments, window, cx) {
+            return;
+        }
+        // Fallback for languages outside `gpui-base`'s built-in comment table
+        // (e.g. Dockerfile, SCSS, Haskell, XML) or unmounted test fixtures.
         let text = binding.input.read(cx).value().to_string();
         let selection = binding.input.read(cx).selected_range();
         let lang = self
@@ -14876,6 +14910,14 @@ impl CodeWorkbench {
         let Some(binding) = self.editor_bindings.get(&path).cloned() else {
             return;
         };
+        let handled = if up {
+            Self::dispatch_native_editor_edit_action(&binding.input, &MoveLineUp, window, cx)
+        } else {
+            Self::dispatch_native_editor_edit_action(&binding.input, &MoveLineDown, window, cx)
+        };
+        if handled {
+            return;
+        }
         let text = binding.input.read(cx).value().to_string();
         let selection = binding.input.read(cx).selected_range();
         if let Some(result) = editor_commands::move_lines(&text, selection, up) {
@@ -14901,6 +14943,14 @@ impl CodeWorkbench {
         let Some(binding) = self.editor_bindings.get(&path).cloned() else {
             return;
         };
+        let handled = if up {
+            Self::dispatch_native_editor_edit_action(&binding.input, &CopyLineUp, window, cx)
+        } else {
+            Self::dispatch_native_editor_edit_action(&binding.input, &CopyLineDown, window, cx)
+        };
+        if handled {
+            return;
+        }
         let text = binding.input.read(cx).value().to_string();
         let selection = binding.input.read(cx).selected_range();
         let result = editor_commands::duplicate_lines(&text, selection, up);
@@ -14918,19 +14968,33 @@ impl CodeWorkbench {
         let Some(binding) = self.editor_bindings.get(&path).cloned() else {
             return;
         };
+        if Self::dispatch_native_editor_edit_action(&binding.input, &DeleteLine, window, cx) {
+            return;
+        }
         let text = binding.input.read(cx).value().to_string();
         let selection = binding.input.read(cx).selected_range();
         let result = editor_commands::delete_lines(&text, selection);
         self.apply_editor_text_mutation(&path, result.content, Some(result.selection), window, cx);
     }
 
-    pub(crate) fn select_next_occurrence_active(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn select_next_occurrence_active(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(path) = self.active_preview_file_path() else {
             return;
         };
         let Some(binding) = self.editor_bindings.get(&path).cloned() else {
             return;
         };
+        let before = binding.input.read(cx).selections();
+        let focus = binding.input.read(cx).focus_handle(cx);
+        focus.dispatch_action(&SelectNextOccurrence, window, cx);
+        if binding.input.read(cx).selections() != before {
+            cx.notify();
+            return;
+        }
         binding.input.update(cx, |state, cx| {
             let text = state.value().to_string();
             let sel = state.selected_range();
@@ -14953,13 +15017,24 @@ impl CodeWorkbench {
         cx.notify();
     }
 
-    pub(crate) fn select_all_occurrences_active(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn select_all_occurrences_active(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(path) = self.active_preview_file_path() else {
             return;
         };
         let Some(binding) = self.editor_bindings.get(&path).cloned() else {
             return;
         };
+        let before = binding.input.read(cx).selections();
+        let focus = binding.input.read(cx).focus_handle(cx);
+        focus.dispatch_action(&SelectAllOccurrences, window, cx);
+        if binding.input.read(cx).selections() != before {
+            cx.notify();
+            return;
+        }
         binding.input.update(cx, |state, cx| {
             let text = state.value().to_string();
             let mut sel = state.selected_range();
@@ -20843,8 +20918,15 @@ impl CodeWorkbench {
             }
         } else {
             let session = find.input.read(cx).search_session();
-            if session.query.is_empty() {
+            if let Some(err) = &find.advanced_error {
+                (err.clone(), false)
+            } else if session.query.is_empty() {
                 (String::new(), false)
+            } else if session.matcher.is_invalid() {
+                (
+                    locale::text("Invalid regex", "无效正则", "無效正則").to_string(),
+                    false,
+                )
             } else if session.matcher.is_empty() {
                 (
                     locale::text("No matches", "无匹配", "無相符").to_string(),
@@ -20874,7 +20956,8 @@ impl CodeWorkbench {
         let whole_word = find.whole_word;
         let regex = find.regex;
         let in_selection = find.in_selection;
-        let has_error = find.advanced_error.is_some();
+        let has_error = find.advanced_error.is_some()
+            || (!find.uses_advanced() && find.input.read(cx).search_session().matcher.is_invalid());
         let bar = v_flex()
             .id("editor-find")
             .debug_selector(|| "editor-find".to_string())
@@ -21183,53 +21266,56 @@ impl CodeWorkbench {
             } else {
                 Vec::new()
             };
-            let mut markdown_view =
-                TextView::new(&state)
-                    // The view scrolls the document itself, and a scrolling text
-                    // view lays out and paints the blocks on screen rather than the
-                    // whole file. A fit-content view repaints every block of the
-                    // document on every frame, which turns a large file into a
-                    // slideshow.
-                    .scrollable(true)
-                    .selectable(true)
-                    .text_sm()
-                    .line_height(px(22.0))
-                    .pl_4()
-                    .pr_5()
-                    .py_4()
-                    .link_tooltip(crate::markdown::link_tooltip)
-                    .code_block_actions(crate::markdown::code_block_actions)
-                    .table_actions(crate::markdown::table_actions)
-                    .markdown_extensions(crate::markdown::document_markdown_extensions_for_path(
-                        &path,
-                    ))
-                    .image_source(move |uri| {
-                        let uri = uri.as_ref();
-                        if let Some(image) = images.get(uri) {
-                            return ImageSource::Image(image.clone());
-                        }
-                        if let Some(stripped) = uri.strip_prefix("./")
-                            && let Some(image) = images.get(stripped)
-                        {
-                            return ImageSource::Image(image.clone());
-                        }
-                        if let Some(resolved) = resolve_workspace_path(&image_base_path, uri)
-                            && let Some(image) = images.get(&resolved)
-                        {
-                            return ImageSource::Image(image.clone());
-                        }
-                        if uri.starts_with("data:") {
-                            return data_url_image(uri).map(ImageSource::Image).unwrap_or_else(
-                                || ImageSource::Resource(Resource::Embedded(uri.into())),
-                            );
-                        }
-                        ImageSource::Resource(Resource::Uri(uri.into()))
-                    })
-                    .on_link_click(move |url, _, window, cx| {
-                        let _ = markdown_entity.update(cx, |this, cx| {
-                            this.open_markdown_link(url, &base_path, window, cx)
-                        });
+            let mut markdown_view = TextView::new(&state)
+                // The view scrolls the document itself, and a scrolling text
+                // view lays out and paints the blocks on screen rather than the
+                // whole file. A fit-content view repaints every block of the
+                // document on every frame, which turns a large file into a
+                // slideshow.
+                .scrollable(true)
+                .selectable(true)
+                .text_sm()
+                .line_height(px(22.0))
+                .pl_4()
+                .pr_5()
+                .py_4()
+                .link_tooltip(crate::markdown::link_tooltip)
+                .code_block_actions(crate::markdown::code_block_actions)
+                .table_actions(crate::markdown::table_actions)
+                .markdown_extensions(crate::markdown::document_markdown_extensions_for_path(
+                    &path,
+                ))
+                .image_source(move |raw_uri| {
+                    let uri = raw_uri.as_ref();
+                    if let Some(image) = images.get(uri) {
+                        return ImageSource::Image(image.clone());
+                    }
+                    if let Some(stripped) = uri.strip_prefix("./")
+                        && let Some(image) = images.get(stripped)
+                    {
+                        return ImageSource::Image(image.clone());
+                    }
+                    if let Some(resolved) = resolve_workspace_path(&image_base_path, uri)
+                        && let Some(image) = images.get(&resolved)
+                    {
+                        return ImageSource::Image(image.clone());
+                    }
+                    if uri.starts_with("data:") {
+                        return if is_within_data_image_budget(uri) {
+                            // GPUI Kit 1.2.0 decodes and caches unchanged `data:` URIs
+                            // returned from `image_source` natively.
+                            raw_uri.clone().into()
+                        } else {
+                            ImageSource::Resource(Resource::Embedded(SharedString::default()))
+                        };
+                    }
+                    ImageSource::Resource(Resource::Uri(uri.into()))
+                })
+                .on_link_click(move |url, _, window, cx| {
+                    let _ = markdown_entity.update(cx, |this, cx| {
+                        this.open_markdown_link(url, &base_path, window, cx)
                     });
+                });
             if task_toggle_editable {
                 markdown_view = markdown_view.on_task_toggle(move |event, window, cx| {
                     let _ = task_toggle_entity.update(cx, |this, cx| {
@@ -22430,11 +22516,11 @@ impl CodeWorkbench {
                         cx.stop_propagation();
                     }
                     "d" if primary && !shift && !alt => {
-                        this.select_next_occurrence_active(cx);
+                        this.select_next_occurrence_active(window, cx);
                         cx.stop_propagation();
                     }
                     "l" if primary && shift && !alt => {
-                        this.select_all_occurrences_active(cx);
+                        this.select_all_occurrences_active(window, cx);
                         cx.stop_propagation();
                     }
                     _ => {}
@@ -27181,8 +27267,9 @@ impl CodeRightRail {
         let history_author_select = cx.new(|cx| {
             SelectState::new(author_choices, author_selected, window, cx).searchable(true)
         });
-        let history_date_picker =
-            cx.new(|cx| DatePickerState::range(window, cx).date_format("%Y-%m-%d"));
+        let history_date_picker = cx.new(|cx| {
+            DatePickerState::range(window, cx).date_formatter(format_git_history_date_selection)
+        });
         let initial_date = git_history_filter_date(
             projection.git.history_authored_after_ms,
             projection.git.history_authored_before_ms,
@@ -37428,6 +37515,57 @@ fn open_tool_menu_item(tool_id: &'static str, label: &'static str) -> PopupMenuI
             )
             .child(label)
     })
+    .accessibility_label(label)
+}
+
+/// Formats a Git history date filter selection for `DatePickerState::date_formatter`,
+/// collapsing identical start/end days into a single date instead of repeating it.
+fn format_git_history_date_selection(value: DatePickerDateTime) -> SharedString {
+    match value {
+        DatePickerDateTime::Single(Some(date)) => date.strftime("%Y-%m-%d").to_string().into(),
+        DatePickerDateTime::Range(Some(start), Some(end)) if start.date() == end.date() => {
+            start.strftime("%Y-%m-%d").to_string().into()
+        }
+        DatePickerDateTime::Range(Some(start), Some(end)) => format!(
+            "{} – {}",
+            start.strftime("%Y-%m-%d"),
+            end.strftime("%Y-%m-%d")
+        )
+        .into(),
+        other => other.format("%Y-%m-%d").unwrap_or_default(),
+    }
+}
+
+/// Computes the minimal UTF-8 char-boundary-aligned changed span between `old`
+/// and `new` so `EditorState::replace_ranges` records a minimal single-step
+/// undo entry instead of replacing the entire document.
+fn minimal_changed_utf8_span<'a>(old: &str, new: &'a str) -> (Range<usize>, &'a str) {
+    let old_bytes = old.as_bytes();
+    let new_bytes = new.as_bytes();
+    let mut prefix = old_bytes
+        .iter()
+        .zip(new_bytes.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while prefix > 0 && (!old.is_char_boundary(prefix) || !new.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+
+    let mut old_end = old_bytes.len();
+    let mut new_end = new_bytes.len();
+    while old_end > prefix && new_end > prefix && old_bytes[old_end - 1] == new_bytes[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    while old_end < old.len()
+        && new_end < new.len()
+        && (!old.is_char_boundary(old_end) || !new.is_char_boundary(new_end))
+    {
+        old_end += 1;
+        new_end += 1;
+    }
+
+    (prefix..old_end, &new[prefix..new_end])
 }
 
 fn render_file_name_match(
@@ -47416,6 +47554,47 @@ mod tests {
                 read_regular_image_file_bounded(&fifo, IMAGE_SOURCE_MAX_BYTES).is_none(),
                 "FIFO must return None immediately without blocking"
             );
+        }
+    }
+
+    #[test]
+    fn git_history_date_formatter_collapses_same_day_range() {
+        let day_a = jiff::civil::date(2026, 12, 28).at(0, 0, 0, 0);
+        let day_b = jiff::civil::date(2026, 12, 31).at(0, 0, 0, 0);
+        assert_eq!(
+            format_git_history_date_selection(DatePickerDateTime::Single(Some(day_a))).as_ref(),
+            "2026-12-28"
+        );
+        assert_eq!(
+            format_git_history_date_selection(DatePickerDateTime::Range(Some(day_a), Some(day_a)))
+                .as_ref(),
+            "2026-12-28"
+        );
+        assert_eq!(
+            format_git_history_date_selection(DatePickerDateTime::Range(Some(day_a), Some(day_b)))
+                .as_ref(),
+            "2026-12-28 – 2026-12-31"
+        );
+    }
+
+    #[test]
+    fn minimal_changed_utf8_span_handles_multibyte_boundaries() {
+        let cases = [
+            ("alpha beta gamma", "alpha BETA gamma"),
+            ("中文测试", "中卭测试"),
+            ("prefix\nline\nsuffix", "prefix\n// line\nsuffix"),
+            ("abc", ""),
+            ("", "xyz"),
+        ];
+        for (old, new) in cases {
+            let (range, replacement) = minimal_changed_utf8_span(old, new);
+            assert!(old.is_char_boundary(range.start));
+            assert!(old.is_char_boundary(range.end));
+            let mut reconstructed = String::new();
+            reconstructed.push_str(&old[..range.start]);
+            reconstructed.push_str(replacement);
+            reconstructed.push_str(&old[range.end..]);
+            assert_eq!(reconstructed, new);
         }
     }
 }

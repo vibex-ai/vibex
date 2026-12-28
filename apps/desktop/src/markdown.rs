@@ -121,27 +121,16 @@ pub fn link_tooltip(
     .build(window, cx)
 }
 
-/// Decode an embedded `data:` image.
+/// Whether an embedded `data:` image URL fits within the preview's encoded-size
+/// budget.
 ///
-/// The text view decodes these itself only while it carries no image resolver;
-/// a preview that resolves workspace images installs one, so it has to keep the
-/// embedded case working on its own.
-pub fn data_url_image(url: &str) -> Option<std::sync::Arc<gpui::Image>> {
-    if url.len() > DATA_IMAGE_MAX_ENCODED_BYTES {
-        return None;
-    }
-    let (header, encoded) = url.split_once(',')?;
-    let (mime, encoding) = header.split_once(';')?;
-    if !encoding.eq_ignore_ascii_case("base64") {
-        return None;
-    }
-    let format = gpui::ImageFormat::from_mime_type(mime.strip_prefix("data:")?)?;
-    let bytes =
-        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded.trim()).ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    Some(std::sync::Arc::new(gpui::Image::from_bytes(format, bytes)))
+/// Since GPUI Kit 1.2.0 (`gpui-base`), returning an unchanged `data:` URI from
+/// `TextView::image_source` delegates decoding and per-node caching to the text
+/// view itself (covering both base64 raster images and inline UTF-8 SVGs). This
+/// guard keeps the 8 MiB encoded-size ceiling in place before handing the URI
+/// back to the text view.
+pub fn is_within_data_image_budget(url: &str) -> bool {
+    url.len() <= DATA_IMAGE_MAX_ENCODED_BYTES
 }
 
 /// Which surface a rendered document belongs to.
