@@ -750,12 +750,28 @@ pub(crate) fn sort_section_bots(
     });
 }
 
-/// Computes the full rendered Bot ID order across custom groups, ungrouped Bots,
-/// and Cloud Assistants so manual drag-and-drop anchors every Bot in its current
-/// visual position rather than letting unlisted Bots jump.
+/// Returns true when the sidebar is rendering multi-instance `Grouped` mode,
+/// where focal Bots appear in a single flat list without custom-group or Cloud
+/// Assistant partitioning.
+pub(crate) fn is_flat_grouped_multi_instance(snap: &BotSpaceSnapshot) -> bool {
+    !snap.runtime_sections.is_empty()
+        && snap.multi_instance_mode == BotSidebarMultiInstanceMode::Grouped
+}
+
+/// Computes the full rendered Bot ID order so manual drag-and-drop anchors
+/// every Bot in its current visual position rather than letting unlisted Bots
+/// jump.
+///
+/// In multi-instance `Grouped` mode, focal Bots are rendered as a flat list
+/// sorted by `snap.sort_mode`; in single-instance and `Tabs` modes, Bots are
+/// partitioned into `custom_groups -> ungrouped -> cloud_assistants`.
 pub(crate) fn compute_full_rendered_bot_order(snap: &BotSpaceSnapshot) -> Vec<BotId> {
     let mut all_bots: Vec<&BotStatusSnapshot> = snap.statuses.iter().collect();
     sort_bots(&mut all_bots, snap, snap.sort_mode);
+
+    if is_flat_grouped_multi_instance(snap) {
+        return all_bots.into_iter().map(|s| s.bot.id.clone()).collect();
+    }
 
     let valid_group_ids: HashSet<&str> = snap.custom_groups.iter().map(|g| g.id.as_str()).collect();
     let mut bots_by_group: HashMap<&str, Vec<&BotStatusSnapshot>> = HashMap::new();
@@ -958,6 +974,32 @@ pub fn drag_payload_bot_ids(bot_id: &BotId, multi_select: bool, selected: &[BotI
         selected.to_vec()
     } else {
         vec![bot_id.clone()]
+    }
+}
+
+/// Resolves which Bot IDs are carried when starting a drag on `bot_id`, keeping
+/// only Bots in the same `CloudAssistant` vs regular partition when the sidebar
+/// renders them in separate sections (`partition_by_backing_kind == true`).
+pub fn drag_payload_bot_ids_for_partition(
+    bot_id: &BotId,
+    multi_select: bool,
+    selected: &[BotId],
+    cloud_bot_ids: &HashSet<BotId>,
+    partition_by_backing_kind: bool,
+) -> Vec<BotId> {
+    let raw = drag_payload_bot_ids(bot_id, multi_select, selected);
+    if !partition_by_backing_kind {
+        return raw;
+    }
+    let target_is_cloud = cloud_bot_ids.contains(bot_id);
+    let filtered: Vec<BotId> = raw
+        .into_iter()
+        .filter(|id| cloud_bot_ids.contains(id) == target_is_cloud)
+        .collect();
+    if filtered.is_empty() {
+        vec![bot_id.clone()]
+    } else {
+        filtered
     }
 }
 
@@ -2198,7 +2240,7 @@ fn render_single_instance_body(
                             && signals
                                 .drag_payload
                                 .get_untracked()
-                                .is_some_and(|p| !p.is_cloud_assistant)
+                                .is_some_and(|p| !p.is_cloud_assistant && p.has_grouped_bot)
                         {
                             signals.drop_target.set(Some(SidebarDropTarget::Ungrouped));
                         }
@@ -2234,7 +2276,7 @@ fn render_single_instance_body(
                                 && signals
                                     .drag_payload
                                     .get_untracked()
-                                    .is_some_and(|p| !p.is_cloud_assistant)
+                                    .is_some_and(|p| !p.is_cloud_assistant && p.has_grouped_bot)
                             {
                                 let next = Some(SidebarDropTarget::Ungrouped);
                                 if signals.drop_target.get_untracked() != next {
@@ -2295,7 +2337,7 @@ fn render_single_instance_body(
                                     && signals
                                         .drag_payload
                                         .get_untracked()
-                                        .is_some_and(|p| !p.is_cloud_assistant)
+                                        .is_some_and(|p| !p.is_cloud_assistant && p.has_grouped_bot)
                                 {
                                     let next = Some(SidebarDropTarget::Ungrouped);
                                     if signals.drop_target.get_untracked() != next {
@@ -3474,6 +3516,7 @@ fn render_grouped_multi_instance_body(
                         .map(|s| s.bot.id.clone())
                         .collect::<Vec<_>>(),
                 );
+                let full_bot_order = Arc::new(compute_full_rendered_bot_order(snap));
                 if !matching_rooms.is_empty() {
                     body = body.child(render_section_label(
                         locale.tr("Groups", "群聊", "群聊"),
@@ -3529,7 +3572,7 @@ fn render_grouped_multi_instance_body(
                             snap,
                             now_ms,
                             visible_order.clone(),
-                            visible_order.clone(),
+                            full_bot_order.clone(),
                             None,
                             &valid_group_ids,
                             false,
@@ -4053,6 +4096,70 @@ mod tests {
                 after: false,
                 assign_group: Some(Some("grp-2".to_string())),
             })
+        );
+    }
+
+    #[test]
+    fn compute_full_rendered_bot_order_uses_flat_order_in_grouped_multi_instance_mode() {
+        let b_ungrouped = make_bot_status_with_times("u1", "EarlyUngrouped", 1_000, 1_000);
+        let mut b_cloud = make_bot_status_with_times("c1", "MidCloud", 2_000, 2_000);
+        b_cloud.bot.backing_kind = vibex_core::BotBackingKind::CloudAssistant;
+        let b_grouped = make_bot_status_with_times("g1", "LateGrouped", 3_000, 3_000);
+
+        let mut snap = BotSpaceSnapshot {
+            statuses: vec![b_grouped.clone(), b_cloud.clone(), b_ungrouped.clone()],
+            sort_mode: BotSidebarSort::Created,
+            custom_groups: vec![crate::bridge::BotSidebarGroup {
+                id: "grp-1".to_string(),
+                name: "Team".to_string(),
+                collapsed: false,
+            }],
+            bot_group_assignments: HashMap::from([(b_grouped.bot.id.clone(), "grp-1".to_string())]),
+            ..Default::default()
+        };
+
+        // Single-instance mode partitions: custom_groups -> ungrouped -> cloud.
+        assert_eq!(
+            compute_full_rendered_bot_order(&snap),
+            vec![bid("g1"), bid("u1"), bid("c1")]
+        );
+
+        // Multi-instance Grouped mode renders focal Bots as one flat sorted list.
+        snap.multi_instance_mode = BotSidebarMultiInstanceMode::Grouped;
+        snap.runtime_sections = vec![BotRuntimeSectionSnapshot {
+            runtime_id: "local".to_string(),
+            display_name: "Local".to_string(),
+            is_local: true,
+            is_focal: true,
+            is_online: true,
+            statuses: snap.statuses.clone(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            compute_full_rendered_bot_order(&snap),
+            vec![bid("u1"), bid("c1"), bid("g1")]
+        );
+    }
+
+    #[test]
+    fn drag_payload_bot_ids_for_partition_splits_mixed_regular_and_cloud_selection() {
+        let selected = vec![bid("r1"), bid("c1"), bid("r2"), bid("c2")];
+        let cloud_ids: HashSet<BotId> = [bid("c1"), bid("c2")].into_iter().collect();
+
+        // Partitioned layout: dragging a regular Bot excludes Cloud Assistants.
+        assert_eq!(
+            drag_payload_bot_ids_for_partition(&bid("r1"), true, &selected, &cloud_ids, true),
+            vec![bid("r1"), bid("r2")]
+        );
+        // Partitioned layout: dragging a Cloud Assistant excludes regular Bots.
+        assert_eq!(
+            drag_payload_bot_ids_for_partition(&bid("c1"), true, &selected, &cloud_ids, true),
+            vec![bid("c1"), bid("c2")]
+        );
+        // Flat grouped layout: mixed selection is preserved together.
+        assert_eq!(
+            drag_payload_bot_ids_for_partition(&bid("r1"), true, &selected, &cloud_ids, false),
+            selected
         );
     }
 

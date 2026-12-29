@@ -352,22 +352,17 @@ pub(crate) fn render_filter_menu_overlay(
     let b_topic_name = bridge.clone();
     let b_reset = bridge;
 
-    let mut menu = view()
-        .absolute()
-        .top(px(38.0))
-        .right(px(12.0))
-        .z_index(1)
-        .w(px(212.0))
+    let sidebar_h = signals.sidebar_size.get().1;
+    let max_menu_h = if sidebar_h.is_finite() && sidebar_h > 0.0 {
+        (sidebar_h - 46.0).max(160.0)
+    } else {
+        520.0
+    };
+
+    let mut menu_items = view()
+        .w_full()
         .p(px(6.0))
-        .rounded(px(12.0))
-        .bg(theme.surface_elevated)
-        .border_1()
-        .border_color(theme.border)
-        .shadow_xl()
         .gap(px(2.0))
-        .on_press_down(|_ev: &PressEvent| {})
-        .on_press(|_ev: &PressEvent| {})
-        .on_context_menu(|_ev: &ContextMenuEvent| {})
         .child(
             view().px(px(8.0)).pt(px(2.0)).pb(px(4.0)).child(
                 text(locale.tr("Show", "显示会话", "顯示會話"))
@@ -539,7 +534,7 @@ pub(crate) fn render_filter_menu_overlay(
         ));
 
     if has_resettable {
-        menu = menu
+        menu_items = menu_items
             .child(render_menu_divider(theme))
             .child(render_menu_row(
                 locale.tr("Clear filters", "清除筛选", "清除篩選"),
@@ -559,6 +554,23 @@ pub(crate) fn render_filter_menu_overlay(
                 },
             ));
     }
+
+    let menu = view()
+        .absolute()
+        .top(px(38.0))
+        .right(px(12.0))
+        .z_index(1)
+        .w(px(212.0))
+        .rounded(px(12.0))
+        .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_xl()
+        .overflow_hidden()
+        .on_press_down(|_ev: &PressEvent| {})
+        .on_press(|_ev: &PressEvent| {})
+        .on_context_menu(|_ev: &ContextMenuEvent| {})
+        .child(scroll().w_full().max_h(px(max_menu_h)).child(menu_items));
 
     view()
         .absolute()
@@ -1837,6 +1849,7 @@ mod tests {
         TEST_MENU_FACTORY.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move || {
                 let signals = BotSidebarSignals::new();
+                signals.sidebar_size.set((260.0, 560.0));
                 signals.filter_menu_open.set(true);
                 let theme = SpaceTheme::for_mode(false);
                 view().size_full().child(render_filter_menu_overlay(
@@ -1857,7 +1870,7 @@ mod tests {
             FixedTextEngine,
             Size {
                 width: Points(800.0),
-                height: Points(700.0),
+                height: Points(560.0),
             },
         );
         let root = Root::new::<MenuHarness>(|| ());
@@ -1866,12 +1879,16 @@ mod tests {
         let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
         let mut pressable: HashSet<NodeId> = HashSet::new();
         let mut ordered_texts: Vec<(NodeId, String)> = Vec::new();
+        let mut scroll_count = 0usize;
         for _ in 0..4 {
             let Some(batch) = core.commit() else {
                 break;
             };
             for item in batch.items {
                 match item {
+                    MountItem::Create { kind, .. } if format!("{kind:?}").contains("Scroll") => {
+                        scroll_count += 1;
+                    }
                     MountItem::Insert { parent, child, .. } => {
                         parents.insert(child, parent);
                     }
@@ -1889,6 +1906,10 @@ mod tests {
                 }
             }
         }
+        assert_eq!(
+            scroll_count, 1,
+            "filter/sort popover must wrap items in a bounded scroll() container"
+        );
 
         let labels: Vec<&str> = ordered_texts.iter().map(|(_, t)| t.as_str()).collect();
         assert!(labels.contains(&"列表排序"));
@@ -1916,27 +1937,40 @@ mod tests {
             BotSpaceCommand::SetBotSidebarSort(BotSidebarSort::Manual)
         ));
 
-        // Click the second "更新时间" (Last updated) in Topic sort section.
-        let topic_updated_ids: Vec<NodeId> = ordered_texts
+        // Both "更新时间" (Last updated) rows (List sort + Topic sort) dispatch their respective commands.
+        let updated_ids: Vec<NodeId> = ordered_texts
             .iter()
             .filter_map(|(id, text)| (text == "更新时间").then_some(*id))
             .collect();
-        assert_eq!(topic_updated_ids.len(), 2);
-        let mut cur = topic_updated_ids[1];
-        while !pressable.contains(&cur) {
-            cur = *parents
-                .get(&cur)
-                .expect("Topic Updated option inside pressable row");
+        assert_eq!(updated_ids.len(), 2);
+        let mut updated_cmds = Vec::new();
+        for id in updated_ids {
+            let mut cur = id;
+            while !pressable.contains(&cur) {
+                cur = *parents
+                    .get(&cur)
+                    .expect("Updated option inside pressable row");
+            }
+            core.component_event(cur, EventKind::Press, &EventPayload::None);
+            let _ = core.commit();
+            updated_cmds.push(
+                cmd_rx
+                    .try_recv()
+                    .expect("clicking Updated should emit a sort command"),
+            );
         }
-        core.component_event(cur, EventKind::Press, &EventPayload::None);
-        let _ = core.commit();
-
-        let cmd = cmd_rx
-            .try_recv()
-            .expect("clicking Topic Updated should emit SetBotTopicSort");
-        assert!(matches!(
-            cmd,
-            BotSpaceCommand::SetBotTopicSort(BotTopicSort::Updated)
-        ));
+        assert!(
+            updated_cmds.iter().any(|cmd| matches!(
+                cmd,
+                BotSpaceCommand::SetBotSidebarSort(BotSidebarSort::Updated)
+            )),
+            "expected List sort Updated command, got {updated_cmds:?}"
+        );
+        assert!(
+            updated_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, BotSpaceCommand::SetBotTopicSort(BotTopicSort::Updated))),
+            "expected Topic sort Updated command, got {updated_cmds:?}"
+        );
     }
 }

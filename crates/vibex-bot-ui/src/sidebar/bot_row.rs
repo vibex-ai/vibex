@@ -31,10 +31,12 @@ use crate::{
 
 use super::{
     BotDragPayload, BotSidebarSignals, BotTopicSort, SidebarContextMenuState, SidebarContextTarget,
-    SidebarDropTarget, SidebarHoveredRow, bot_activity_timestamp_ms, drag_payload_bot_ids,
+    SidebarDropTarget, SidebarHoveredRow, bot_activity_timestamp_ms,
+    drag_payload_bot_ids_for_partition,
     hover_card::{clear_hover_immediately, schedule_hover_clear, schedule_hover_preview},
-    is_bot_topics_expanded, render_inline_tag_pill, resolve_bot_row_drop_target,
-    section_bot_activity_timestamp_ms, select_bot_range, toggle_bot_selection,
+    is_bot_topics_expanded, is_flat_grouped_multi_instance, render_inline_tag_pill,
+    resolve_bot_row_drop_target, section_bot_activity_timestamp_ms, select_bot_range,
+    toggle_bot_selection,
     topics::{
         CollapsedSubtopicStatus, collapsed_subtopics_status, render_bot_topic_sublist,
         render_mirrored_topic_sublist,
@@ -410,6 +412,13 @@ pub(crate) fn render_bot_row(
     let b_select = bridge.clone();
     let bot_name_drag = s.bot.name.clone();
     let is_cloud_assistant = s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
+    let flat_grouped_mode = is_flat_grouped_multi_instance(snap);
+    let cloud_bot_ids: HashSet<BotId> = snap
+        .statuses
+        .iter()
+        .filter(|st| st.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant)
+        .map(|st| st.bot.id.clone())
+        .collect();
     let active_target_bot_id = match &snap.target {
         BotSpaceViewTarget::Bot(id) => Some(id.clone()),
         _ => None,
@@ -464,7 +473,7 @@ pub(crate) fn render_bot_row(
         .on_mouse_move(move |ev: &MouseEvent| {
             if signals.drag_active.get_untracked() {
                 if let Some(payload) = signals.drag_payload.get_untracked() {
-                    if payload.is_cloud_assistant != is_cloud_assistant {
+                    if !flat_grouped_mode && payload.is_cloud_assistant != is_cloud_assistant {
                         if matches!(
                             signals.drop_target.get_untracked(),
                             Some(SidebarDropTarget::BotRow {
@@ -598,7 +607,13 @@ pub(crate) fn render_bot_row(
             clear_hover_immediately(signals, &b_hover_down);
             let cur_multi = signals.multi_select_mode.get_untracked();
             let cur_selected = signals.selected_bot_ids.get_untracked();
-            let bot_ids = drag_payload_bot_ids(&bot_id_down, cur_multi, &cur_selected);
+            let bot_ids = drag_payload_bot_ids_for_partition(
+                &bot_id_down,
+                cur_multi,
+                &cur_selected,
+                &cloud_bot_ids,
+                !flat_grouped_mode,
+            );
             let has_grouped_bot =
                 !is_cloud_assistant && bot_ids.iter().any(|id| grouped_bot_ids.contains(id));
             let label = if bot_ids.len() > 1 {
