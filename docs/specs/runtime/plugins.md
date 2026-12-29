@@ -512,9 +512,9 @@ Designed to operate at **zero dedicated server and object-storage cost** while d
    - CI signs `catalog.v1.json`, `advisories.v1.json`, and `blocklist.v1.json` using the Ed25519 private key stored in `vibex-ai/vibex-plugins` GitHub Actions Secrets; Vibex binaries embed the corresponding Ed25519 public key and refuse unsigned or tampered feeds.
 3. **Resilient Multi-Endpoint Static Fetch**:
    - `DesktopRuntime` queries static endpoints in priority order (never calling GitHub Search API from end-user desktops):
-     1. Cloudflare Pages / official CDN (`https://plugins.vibex.ai/v1/catalog.v1.json`, optional custom domain backed by `dist`);
-     2. jsDelivr mirror (`https://cdn.jsdelivr.net/gh/vibex-ai/vibex-plugins@dist/catalog.v1.json`);
-     3. GitHub Raw fallback (`https://raw.githubusercontent.com/vibex-ai/vibex-plugins/dist/catalog.v1.json`).
+     1. jsDelivr mirror (`https://cdn.jsdelivr.net/gh/vibex-ai/vibex-plugins@dist/catalog.v1.json`);
+     2. GitHub Raw fallback (`https://raw.githubusercontent.com/vibex-ai/vibex-plugins/dist/catalog.v1.json`);
+     3. Optional future custom CDN domain (`https://plugins.vibex-ai.dev/v1/catalog.v1.json`, once deployed).
    - **Staleness guard**: A catalog whose `generatedAt` timestamp is older than `48 hours` is flagged stale so clients surface a clear freshness diagnostic rather than serving silently frozen data; on transient network outage, `DesktopRuntime` retains the last verified ETag cache without fabricating entries.
    - **Local search & filtering**: Because `catalog.v1.json` is compact (hundreds of KiB gzipped even at 1,000+ plugins), keyword search, category filtering, and sorting execute locally in `DesktopRuntime` at zero server compute cost.
 4. **Publisher-Hosted Package & Asset Distribution**:

@@ -63,6 +63,7 @@ const MAX_VERIFIED_CACHE_SIG_BYTES: usize = 16 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_millis(150);
 const ARCHIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SEARCH_LIMIT: usize = 50;
 const CATALOG_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -70,22 +71,122 @@ const STALE_FALLBACK_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 const ADVISORY_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
 const BLOCKLIST_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
 
-fn shared_marketplace_http_client() -> VibexResult<&'static Client> {
-    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
-    let res = CLIENT.get_or_init(|| {
-        Client::builder()
-            .redirect(Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(8)
-            .user_agent("vibex-plugin-client/1.0")
-            .build()
-            .map_err(|err| format!("failed to initialize HTTP client: {err}"))
-    });
-    match res {
-        Ok(client) => Ok(client),
-        Err(msg) => Err(remote_err("plugin_http_client_failed", msg.clone())),
+const PROXY_ENV_KEYS: [&str; 8] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxyEnvFingerprint {
+    values: [Option<String>; 8],
+}
+
+impl ProxyEnvFingerprint {
+    fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
+        let values = std::array::from_fn(|idx| lookup(PROXY_ENV_KEYS[idx]));
+        Self { values }
     }
+
+    fn current() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Returns `true` when Vibex Direct proxy mode has cleared all proxy
+    /// variables and set `NO_PROXY=*` / `no_proxy=*`, so OS-level system
+    /// proxies on macOS/Windows should also be disabled explicitly.
+    fn is_explicit_direct(&self) -> bool {
+        let has_proxy = [
+            &self.values[0],
+            &self.values[1],
+            &self.values[2],
+            &self.values[4],
+            &self.values[5],
+            &self.values[6],
+        ]
+        .into_iter()
+        .any(|val| val.as_deref().is_some_and(|v| !v.trim().is_empty()));
+        let bypass_all = [&self.values[3], &self.values[7]]
+            .into_iter()
+            .any(|val| val.as_deref().is_some_and(|v| v.trim() == "*"));
+        !has_proxy && bypass_all
+    }
+}
+
+fn build_marketplace_http_client(fingerprint: &ProxyEnvFingerprint) -> VibexResult<Client> {
+    let mut builder = Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .user_agent("vibex-plugin-client/1.0");
+    if fingerprint.is_explicit_direct() {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|err| {
+        remote_err(
+            "plugin_http_client_failed",
+            format!("failed to initialize HTTP client: {err}"),
+        )
+    })
+}
+
+fn marketplace_client_cache() -> &'static Mutex<Option<(ProxyEnvFingerprint, Client)>> {
+    static CLIENT: OnceLock<Mutex<Option<(ProxyEnvFingerprint, Client)>>> = OnceLock::new();
+    CLIENT.get_or_init(|| Mutex::new(None))
+}
+
+/// Returns a pooled HTTP client synchronized with the current process proxy
+/// environment (rebuilding automatically when Vibex proxy settings change).
+fn shared_marketplace_http_client() -> VibexResult<Client> {
+    let fingerprint = ProxyEnvFingerprint::current();
+    let cache = marketplace_client_cache();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_fp, client)) = guard.as_ref()
+            && *cached_fp == fingerprint
+        {
+            return Ok(client.clone());
+        }
+    }
+    let client = build_marketplace_http_client(&fingerprint)?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((fingerprint, client.clone()));
+    Ok(client)
+}
+
+/// Rebuilds the cached marketplace HTTP client so a retry after a transient
+/// proxy/connection reset does not reuse a dead pooled socket.
+fn rebuild_marketplace_http_client() -> VibexResult<Client> {
+    let fingerprint = ProxyEnvFingerprint::current();
+    let client = build_marketplace_http_client(&fingerprint)?;
+    let mut guard = marketplace_client_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some((fingerprint, client.clone()));
+    Ok(client)
+}
+
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    while let Some(source) = current {
+        let text = source.to_string();
+        if !text.is_empty() && parts.last().map(String::as_str) != Some(text.as_str()) {
+            parts.push(text);
+        }
+        current = source.source();
+    }
+    parts.join(": ")
+}
+
+fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout() || err.is_request()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -3104,21 +3205,40 @@ impl PluginConfigService {
         timeout: Duration,
     ) -> VibexResult<Vec<u8>> {
         self.validate_outbound_url(raw_url)?;
-        let client = shared_marketplace_http_client()?;
+        let mut client = shared_marketplace_http_client()?;
 
         let mut current_url = raw_url.to_owned();
         for _hop in 0..=MAX_REDIRECT_HOPS {
             self.validate_outbound_url(&current_url)?;
-            let response = client
-                .get(&current_url)
-                .timeout(timeout)
-                .send()
-                .map_err(|err| {
-                    remote_err(
+            let response = match client.get(&current_url).timeout(timeout).send() {
+                Ok(resp) => resp,
+                Err(first_err) if is_retryable_transport_error(&first_err) => {
+                    std::thread::sleep(TRANSIENT_RETRY_BACKOFF);
+                    client = rebuild_marketplace_http_client()?;
+                    client
+                        .get(&current_url)
+                        .timeout(timeout)
+                        .send()
+                        .map_err(|retry_err| {
+                            remote_err(
+                                "plugin_http_fetch_failed",
+                                format!(
+                                    "failed fetching marketplace resource: {}",
+                                    format_error_chain(&retry_err)
+                                ),
+                            )
+                        })?
+                }
+                Err(err) => {
+                    return Err(remote_err(
                         "plugin_http_fetch_failed",
-                        format!("failed fetching marketplace resource: {err}"),
-                    )
-                })?;
+                        format!(
+                            "failed fetching marketplace resource: {}",
+                            format_error_chain(&err)
+                        ),
+                    ));
+                }
+            };
             let status = response.status();
             if status.is_redirection() {
                 let location = response
@@ -6378,5 +6498,126 @@ mod tests {
             &notion,
             PluginCategory::Other
         ));
+    }
+
+    #[test]
+    fn default_catalog_endpoints_omit_unowned_vibex_ai_domain() {
+        assert_eq!(
+            crate::plugin::DEFAULT_PLUGIN_CATALOG_ENDPOINTS,
+            &[
+                "https://cdn.jsdelivr.net/gh/vibex-ai/vibex-plugins@dist",
+                "https://raw.githubusercontent.com/vibex-ai/vibex-plugins/dist",
+            ]
+        );
+        for endpoint in crate::plugin::DEFAULT_PLUGIN_CATALOG_ENDPOINTS {
+            assert!(
+                !endpoint.contains("vibex.ai"),
+                "unowned domain must not appear in default endpoints: {endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_env_fingerprint_tracks_changes_and_direct_mode() {
+        let sys_default = ProxyEnvFingerprint::from_lookup(|_| None);
+        assert!(!sys_default.is_explicit_direct());
+
+        let direct = ProxyEnvFingerprint::from_lookup(|key| match key {
+            "NO_PROXY" | "no_proxy" => Some("*".to_owned()),
+            _ => None,
+        });
+        assert!(direct.is_explicit_direct());
+        assert_ne!(sys_default, direct);
+
+        let custom = ProxyEnvFingerprint::from_lookup(|key| match key {
+            "HTTPS_PROXY" => Some("http://127.0.0.1:7890".to_owned()),
+            "NO_PROXY" => Some("*".to_owned()),
+            _ => None,
+        });
+        assert!(!custom.is_explicit_direct());
+        assert_ne!(direct, custom);
+    }
+
+    #[test]
+    fn format_error_chain_includes_nested_root_causes() {
+        #[derive(Debug)]
+        struct InnerError(&'static str);
+        impl std::fmt::Display for InnerError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for InnerError {}
+
+        #[derive(Debug)]
+        struct OuterError {
+            msg: &'static str,
+            source: InnerError,
+        }
+        impl std::fmt::Display for OuterError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.msg)
+            }
+        }
+        impl std::error::Error for OuterError {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.source)
+            }
+        }
+
+        let err = OuterError {
+            msg: "error sending request",
+            source: InnerError("connection reset by peer"),
+        };
+        assert_eq!(
+            format_error_chain(&err),
+            "error sending request: connection reset by peer"
+        );
+    }
+
+    #[test]
+    fn fetch_public_bytes_retries_once_after_transient_connection_drop() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_bg = Arc::clone(&attempts);
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let n = attempts_bg.fetch_add(1, AtomicOrdering::SeqCst);
+                if n == 0 {
+                    // Drop the first TCP connection immediately to simulate a
+                    // stale pooled socket or proxy hiccup.
+                    drop(stream);
+                    continue;
+                }
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let body = b"ok-after-retry";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let svc = PluginConfigService::new(temp.path(), temp.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![format!("http://{addr}")], String::new());
+        let bytes = svc
+            .fetch_public_bytes(&format!("http://{addr}/catalog.v1.json"), 1024)
+            .expect("retry should recover from dropped first connection");
+        assert_eq!(bytes, b"ok-after-retry");
+        assert_eq!(attempts.load(AtomicOrdering::SeqCst), 2);
+        let _ = server.join();
     }
 }
