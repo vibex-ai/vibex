@@ -53,6 +53,7 @@ const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ADVISORIES_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BLOCKLIST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 1024;
+const SIGNED_FEED_ENVELOPE_SCHEMA_VERSION: u32 = 1;
 const MAX_README_FETCH_BYTES: usize = 256 * 1024;
 const MAX_README_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_THEME_SWATCH_BYTES: usize = 2 * 1024 * 1024;
@@ -2729,11 +2730,9 @@ impl PluginConfigService {
         let mut last_error: Option<VibexError> = None;
         for base in &self.catalog_endpoints {
             let trimmed = base.trim_end_matches('/');
-            let json_url = format!("{trimmed}/catalog.v1.json");
-            let sig_url = format!("{trimmed}/catalog.v1.json.sig");
-            match self.fetch_signed_json::<SignedCatalogDocument>(
-                &json_url,
-                &sig_url,
+            match self.fetch_signed_feed::<SignedCatalogDocument>(
+                trimmed,
+                "catalog.v1.json",
                 MAX_CATALOG_BYTES,
             ) {
                 Ok((raw_json, raw_sig, doc)) => {
@@ -2756,7 +2755,7 @@ impl PluginConfigService {
                 }
                 Err(err) => {
                     eprintln!(
-                        "[vibex-plugin-market] catalog endpoint `{json_url}` failed ({}): {}",
+                        "[vibex-plugin-market] catalog endpoint `{trimmed}/catalog.v1.json` failed ({}): {}",
                         err.code, err.message
                     );
                     last_error = Some(err);
@@ -2832,12 +2831,10 @@ impl PluginConfigService {
                 let mut fetched_doc: Option<SignedAdvisoriesDocument> = None;
                 for base in &self.catalog_endpoints {
                     let trimmed = base.trim_end_matches('/');
-                    let json_url = format!("{trimmed}/advisories.v1.json");
-                    let sig_url = format!("{trimmed}/advisories.v1.json.sig");
                     if let Ok((raw_json, raw_sig, doc)) = self
-                        .fetch_signed_json::<SignedAdvisoriesDocument>(
-                            &json_url,
-                            &sig_url,
+                        .fetch_signed_feed::<SignedAdvisoriesDocument>(
+                            trimmed,
+                            "advisories.v1.json",
                             MAX_ADVISORIES_BYTES,
                         )
                         && doc.schema_version == PLUGIN_ADVISORIES_SCHEMA_VERSION
@@ -2976,11 +2973,9 @@ impl PluginConfigService {
 
         for base in &self.catalog_endpoints {
             let trimmed = base.trim_end_matches('/');
-            let json_url = format!("{trimmed}/blocklist.v1.json");
-            let sig_url = format!("{trimmed}/blocklist.v1.json.sig");
-            if let Ok((raw_json, raw_sig, doc)) = self.fetch_signed_json::<PluginBlocklistDocument>(
-                &json_url,
-                &sig_url,
+            if let Ok((raw_json, raw_sig, doc)) = self.fetch_signed_feed::<PluginBlocklistDocument>(
+                trimmed,
+                "blocklist.v1.json",
                 MAX_BLOCKLIST_BYTES,
             ) && doc.schema_version == PLUGIN_BLOCKLIST_SCHEMA_VERSION
             {
@@ -3107,6 +3102,81 @@ impl PluginConfigService {
             return Err(hit.to_error(plugin_id.as_str()));
         }
         Ok(())
+    }
+
+    /// Fetches a signed static marketplace feed atomically.
+    ///
+    /// Prefers the single-file signed envelope (`<stem>.signed.json`) so CDNs
+    /// cache payload and Ed25519 signature together with zero cache-skew
+    /// window, falling back to the legacy dual-file `<name>` + `<name>.sig`
+    /// pair ONLY when the envelope returns HTTP 404 (older mirrors/tests).
+    /// Tampered or malformed envelopes are rejected outright without downgrade.
+    fn fetch_signed_feed<T: serde::de::DeserializeOwned>(
+        &self,
+        base_url: &str,
+        file_name: &str,
+        max_bytes: usize,
+    ) -> VibexResult<(Vec<u8>, Vec<u8>, T)> {
+        let trimmed = base_url.trim_end_matches('/');
+        let envelope_name = signed_envelope_file_name(file_name);
+        let envelope_url = format!("{trimmed}/{envelope_name}");
+        let max_envelope_bytes = max_bytes.saturating_mul(2).saturating_add(4096);
+
+        match self.fetch_public_bytes(&envelope_url, max_envelope_bytes) {
+            Ok(envelope_bytes) => {
+                let envelope: SignedFeedEnvelope = serde_json::from_slice(&envelope_bytes)
+                    .map_err(|err| {
+                        VibexError::permission(
+                            "plugin_catalog_untrusted",
+                            format!("signed marketplace envelope failed JSON parsing: {err}"),
+                        )
+                    })?;
+                if envelope.schema_version != SIGNED_FEED_ENVELOPE_SCHEMA_VERSION {
+                    return Err(VibexError::permission(
+                        "plugin_catalog_untrusted",
+                        format!(
+                            "unexpected signed envelope schemaVersion `{}`",
+                            envelope.schema_version
+                        ),
+                    ));
+                }
+                if !envelope.algorithm.eq_ignore_ascii_case("ed25519") {
+                    return Err(VibexError::permission(
+                        "plugin_catalog_untrusted",
+                        format!(
+                            "unsupported signed envelope algorithm `{}`",
+                            envelope.algorithm
+                        ),
+                    ));
+                }
+                if envelope.payload.len() > max_bytes {
+                    return Err(VibexError::validation(
+                        "plugin_archive_unsafe",
+                        format!("signed envelope payload exceeded {max_bytes}-byte safety ceiling"),
+                    ));
+                }
+                verify_ed25519_signature(
+                    envelope.payload.as_bytes(),
+                    &envelope.signature,
+                    &self.catalog_public_key_b64,
+                )?;
+                let parsed: T = serde_json::from_str(&envelope.payload).map_err(|err| {
+                    VibexError::permission(
+                        "plugin_catalog_untrusted",
+                        format!("signed marketplace payload failed JSON parsing: {err}"),
+                    )
+                })?;
+                let mut sig_bytes = envelope.signature.trim().as_bytes().to_vec();
+                sig_bytes.push(b'\n');
+                Ok((envelope.payload.into_bytes(), sig_bytes, parsed))
+            }
+            Err(err) if is_http_not_found_error(&err) => {
+                let json_url = format!("{trimmed}/{file_name}");
+                let sig_url = format!("{trimmed}/{file_name}.sig");
+                self.fetch_signed_json(&json_url, &sig_url, max_bytes)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn fetch_signed_json<T: serde::de::DeserializeOwned>(
@@ -3305,6 +3375,26 @@ impl PluginConfigService {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SignedFeedEnvelope {
+    schema_version: u32,
+    algorithm: String,
+    signature: String,
+    payload: String,
+}
+
+fn signed_envelope_file_name(file_name: &str) -> String {
+    match file_name.strip_suffix(".json") {
+        Some(stem) => format!("{stem}.signed.json"),
+        None => format!("{file_name}.signed.json"),
+    }
+}
+
+fn is_http_not_found_error(err: &VibexError) -> bool {
+    err.code == "plugin_http_status_error" && err.message.contains("HTTP 404")
 }
 
 /// Verifies a standard Base64 64-byte Ed25519 signature over `payload` using a
@@ -6505,8 +6595,8 @@ mod tests {
         assert_eq!(
             crate::plugin::DEFAULT_PLUGIN_CATALOG_ENDPOINTS,
             &[
-                "https://cdn.jsdelivr.net/gh/vibex-ai/vibex-plugins@dist",
                 "https://raw.githubusercontent.com/vibex-ai/vibex-plugins/dist",
+                "https://cdn.jsdelivr.net/gh/vibex-ai/vibex-plugins@dist",
             ]
         );
         for endpoint in crate::plugin::DEFAULT_PLUGIN_CATALOG_ENDPOINTS {
@@ -6515,6 +6605,145 @@ mod tests {
                 "unowned domain must not appear in default endpoints: {endpoint}"
             );
         }
+    }
+
+    #[test]
+    fn fetch_signed_feed_prefers_atomic_envelope_and_blocks_downgrade_on_tamper() {
+        let spawn_routes = |routes: Vec<(String, Vec<u8>)>, expected_reqs: usize| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let map: BTreeMap<String, Vec<u8>> = routes.into_iter().collect();
+            let handle = thread::spawn(move || {
+                for stream in listener.incoming().flatten().take(expected_reqs) {
+                    let mut stream = stream;
+                    let mut req_buf = [0u8; 2048];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req_line = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req_line
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if let Some(body) = map.get(path) {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            });
+            (format!("http://{addr}"), handle)
+        };
+
+        let signing_key = SigningKey::from_bytes(&[77u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
+        let doc = SignedCatalogDocument {
+            schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
+            generated_at: Some("2026-12-29T00:00:00Z".to_owned()),
+            generated_at_ms: unix_timestamp_ms(),
+            entries: Vec::new(),
+            blocklist: PluginBlocklist::default(),
+        };
+        let payload_str = serde_json::to_string_pretty(&doc).unwrap();
+        let sig_b64 = BASE64_STANDARD.encode(signing_key.sign(payload_str.as_bytes()).to_bytes());
+        let valid_envelope = json!({
+            "schemaVersion": 1,
+            "algorithm": "ed25519",
+            "signature": sig_b64,
+            "payload": payload_str,
+        })
+        .to_string()
+        .into_bytes();
+
+        // 1. Atomic single-file envelope succeeds in 1 request without legacy files.
+        let (base_ok, server_ok) = spawn_routes(
+            vec![("/catalog.v1.signed.json".to_owned(), valid_envelope)],
+            1,
+        );
+        let temp1 = tempfile::tempdir().unwrap();
+        let svc1 = PluginConfigService::new(temp1.path(), temp1.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![base_ok.clone()], pub_b64.clone());
+        let (raw_json, raw_sig, parsed) = svc1
+            .fetch_signed_feed::<SignedCatalogDocument>(
+                &base_ok,
+                "catalog.v1.json",
+                MAX_CATALOG_BYTES,
+            )
+            .expect("atomic signed envelope should verify");
+        assert_eq!(raw_json, payload_str.as_bytes());
+        assert_eq!(std::str::from_utf8(&raw_sig).unwrap().trim(), sig_b64);
+        assert_eq!(parsed.schema_version, PLUGIN_CATALOG_SCHEMA_VERSION);
+        let _ = server_ok.join();
+
+        // 2. Tampered envelope is rejected outright and does NOT downgrade to legacy files.
+        let tampered_envelope = json!({
+            "schemaVersion": 1,
+            "algorithm": "ed25519",
+            "signature": sig_b64,
+            "payload": format!("{payload_str} "),
+        })
+        .to_string()
+        .into_bytes();
+        let (base_bad, server_bad) = spawn_routes(
+            vec![
+                ("/catalog.v1.signed.json".to_owned(), tampered_envelope),
+                (
+                    "/catalog.v1.json".to_owned(),
+                    payload_str.as_bytes().to_vec(),
+                ),
+                (
+                    "/catalog.v1.json.sig".to_owned(),
+                    sig_b64.as_bytes().to_vec(),
+                ),
+            ],
+            1,
+        );
+        let temp2 = tempfile::tempdir().unwrap();
+        let svc2 = PluginConfigService::new(temp2.path(), temp2.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![base_bad.clone()], pub_b64.clone());
+        let err = svc2
+            .fetch_signed_feed::<SignedCatalogDocument>(
+                &base_bad,
+                "catalog.v1.json",
+                MAX_CATALOG_BYTES,
+            )
+            .expect_err("tampered envelope must fail without falling back");
+        assert_eq!(err.code, "plugin_catalog_untrusted");
+        let _ = server_bad.join();
+
+        // 3. HTTP 404 on .signed.json seamlessly falls back to legacy .json + .sig.
+        let (base_legacy, server_legacy) = spawn_routes(
+            vec![
+                (
+                    "/catalog.v1.json".to_owned(),
+                    payload_str.as_bytes().to_vec(),
+                ),
+                (
+                    "/catalog.v1.json.sig".to_owned(),
+                    sig_b64.as_bytes().to_vec(),
+                ),
+            ],
+            3,
+        );
+        let temp3 = tempfile::tempdir().unwrap();
+        let svc3 = PluginConfigService::new(temp3.path(), temp3.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![base_legacy.clone()], pub_b64);
+        let (legacy_json, _, legacy_doc) = svc3
+            .fetch_signed_feed::<SignedCatalogDocument>(
+                &base_legacy,
+                "catalog.v1.json",
+                MAX_CATALOG_BYTES,
+            )
+            .expect("404 envelope should fall back cleanly to legacy dual-file feed");
+        assert_eq!(legacy_json, payload_str.as_bytes());
+        assert_eq!(legacy_doc.schema_version, PLUGIN_CATALOG_SCHEMA_VERSION);
+        let _ = server_legacy.join();
     }
 
     #[test]
