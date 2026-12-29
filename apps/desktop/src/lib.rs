@@ -38,6 +38,7 @@ pub mod motion;
 pub mod nsh_host;
 pub mod office_surface;
 pub mod onboarding;
+pub mod onboarding_nsh;
 pub mod pasted_text_preview;
 pub mod pdf_surface;
 #[allow(dead_code)]

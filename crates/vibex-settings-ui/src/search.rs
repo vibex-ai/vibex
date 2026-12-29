@@ -98,11 +98,19 @@ pub fn settings_search_candidates_with_visibility(
             section: SettingsSection::General,
             title: t("Setup guide", "新手引导", "設定指南"),
             description: t(
-                "Reopen the onboarding walkthrough",
-                "重新打开初始化引导",
-                "重新開啟引導流程",
+                "Reopen the NSH or GPUI onboarding walkthrough",
+                "重新打开 NSH 版或 GPUI 版初始化引导",
+                "重新開啟 NSH 版或 GPUI 版引導流程",
             ),
-            keywords: &["onboarding", "setup", "guide", "引导", "向导"],
+            keywords: &[
+                "onboarding",
+                "setup",
+                "guide",
+                "nsh",
+                "gpui",
+                "引导",
+                "向导",
+            ],
         },
         SettingsSearchCandidate {
             section: SettingsSection::General,

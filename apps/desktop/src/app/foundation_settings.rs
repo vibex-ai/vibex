@@ -5084,7 +5084,24 @@ impl FoundationSettings {
                 let workbench = self.workbench.clone();
                 window.defer(cx, move |window, cx| {
                     let _ = workbench.update(cx, |wb, cx| {
-                        wb.open_onboarding_reentry(window, cx);
+                        wb.open_onboarding_reentry_with_renderer(
+                            crate::onboarding_nsh::OnboardingRenderer::Gpui,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            }
+            SettingsCommand::OpenOnboardingNsh => {
+                self.close_settings_and_dialogs(window, cx);
+                let workbench = self.workbench.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = workbench.update(cx, |wb, cx| {
+                        wb.open_onboarding_reentry_with_renderer(
+                            crate::onboarding_nsh::OnboardingRenderer::Nsh,
+                            window,
+                            cx,
+                        );
                     });
                 });
             }
@@ -6907,8 +6924,11 @@ impl Render for VibexWorkbench {
         let startup_loading = self
             .startup_loading
             .then(|| startup_loading_overlay(self.startup_loading_indicator_visible, cx));
+        if !self.onboarding.open {
+            self.onboarding.stop_nsh_host(cx);
+        }
         let onboarding_overlay = (!self.startup_loading && self.onboarding.open)
-            .then(|| onboarding::render_onboarding_overlay(self, window, cx));
+            .then(|| self.render_active_onboarding_overlay(window, cx));
         // Full-screen opaque covers (`startup_loading_overlay` and
         // `onboarding_overlay`) hide the entire workbench. Skip mounting the
         // hidden shell and chrome underneath so startup avoids off-screen
@@ -7504,10 +7524,17 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn sync_onboarding_welcome_carousel(&mut self, cx: &mut Context<Self>) {
-        let should_run = self.onboarding.open
-            && self.onboarding.step == onboarding::OnboardingStep::Welcome
-            && !cx.reduce_motion()
-            && self.onboarding.welcome_showcase_hovered.is_none();
+        let on_welcome = match self.onboarding.renderer {
+            crate::onboarding_nsh::OnboardingRenderer::Nsh => {
+                self.onboarding.nsh_step == crate::onboarding_nsh::OnboardingNshStep::Welcome
+                    && self.onboarding.nsh_welcome_hovered.is_none()
+            }
+            crate::onboarding_nsh::OnboardingRenderer::Gpui => {
+                self.onboarding.step == onboarding::OnboardingStep::Welcome
+                    && self.onboarding.welcome_showcase_hovered.is_none()
+            }
+        };
+        let should_run = self.onboarding.open && on_welcome && !cx.reduce_motion();
         if !should_run {
             self.onboarding.welcome_carousel_task = None;
             return;
@@ -7522,16 +7549,37 @@ impl VibexWorkbench {
                     .await;
                 let keep_running = workbench.update(cx, |this, cx| {
                     let active = this.onboarding.open
-                        && this.onboarding.step == onboarding::OnboardingStep::Welcome
-                        && !cx.reduce_motion();
+                        && !cx.reduce_motion()
+                        && match this.onboarding.renderer {
+                            crate::onboarding_nsh::OnboardingRenderer::Nsh => {
+                                this.onboarding.nsh_step
+                                    == crate::onboarding_nsh::OnboardingNshStep::Welcome
+                            }
+                            crate::onboarding_nsh::OnboardingRenderer::Gpui => {
+                                this.onboarding.step == onboarding::OnboardingStep::Welcome
+                            }
+                        };
                     if !active {
                         this.onboarding.welcome_carousel_task = None;
                         return false;
                     }
-                    if this.onboarding.welcome_showcase_hovered.is_none() {
-                        this.onboarding.welcome_showcase_surface =
-                            this.onboarding.welcome_showcase_surface.next();
-                        cx.notify();
+                    match this.onboarding.renderer {
+                        crate::onboarding_nsh::OnboardingRenderer::Nsh => {
+                            if this.onboarding.nsh_welcome_hovered.is_none() {
+                                this.onboarding.nsh_welcome_tab =
+                                    this.onboarding.nsh_welcome_tab.next();
+                                this.onboarding.welcome_showcase_surface =
+                                    this.onboarding.nsh_welcome_tab.to_legacy();
+                                cx.notify();
+                            }
+                        }
+                        crate::onboarding_nsh::OnboardingRenderer::Gpui => {
+                            if this.onboarding.welcome_showcase_hovered.is_none() {
+                                this.onboarding.welcome_showcase_surface =
+                                    this.onboarding.welcome_showcase_surface.next();
+                                cx.notify();
+                            }
+                        }
                     }
                     true
                 });
@@ -7598,8 +7646,10 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.onboarding.step = step;
+        self.onboarding.nsh_step = crate::onboarding_nsh::OnboardingNshStep::from_legacy_step(step);
         if step != onboarding::OnboardingStep::Welcome {
             self.onboarding.welcome_showcase_hovered = None;
+            self.onboarding.nsh_welcome_hovered = None;
         }
         self.onboarding
             .scroll_handle
@@ -7631,7 +7681,9 @@ impl VibexWorkbench {
         self.onboarding.reentry = false;
         self.onboarding.suspended_for_config = false;
         self.onboarding.welcome_showcase_hovered = None;
+        self.onboarding.nsh_welcome_hovered = None;
         self.onboarding.welcome_carousel_task = None;
+        self.onboarding.stop_nsh_host(cx);
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -7655,7 +7707,9 @@ impl VibexWorkbench {
         self.onboarding.reentry = false;
         self.onboarding.suspended_for_config = false;
         self.onboarding.welcome_showcase_hovered = None;
+        self.onboarding.nsh_welcome_hovered = None;
         self.onboarding.welcome_carousel_task = None;
+        self.onboarding.stop_nsh_host(cx);
         let selected_workspace_path = self.onboarding.selected_workspace_path.take();
         let open_pairing_after_finish =
             std::mem::take(&mut self.onboarding.open_pairing_after_finish);
@@ -7681,15 +7735,42 @@ impl VibexWorkbench {
         let effective_action = post_action.or_else(|| {
             open_pairing_after_finish.then_some(onboarding::OnboardingPostAction::OpenPairing)
         });
+        let secondary_pairing = open_pairing_after_finish
+            && !matches!(
+                effective_action,
+                Some(onboarding::OnboardingPostAction::OpenPairing)
+            );
         if let Some(action) = effective_action {
             let workbench = cx.weak_entity();
             window.defer(cx, move |window, cx| {
-                let _ = workbench.update(cx, |this, cx| match action {
-                    onboarding::OnboardingPostAction::OpenPairing => {
-                        this.open_pairing(window, cx);
+                let _ = workbench.update(cx, |this, cx| {
+                    match action {
+                        onboarding::OnboardingPostAction::OpenPairing => {
+                            this.open_pairing(window, cx);
+                        }
+                        onboarding::OnboardingPostAction::OpenAgentAuth(agent_id) => {
+                            this.open_agent_auth_management(agent_id, cx);
+                        }
+                        onboarding::OnboardingPostAction::OpenBotSpace => {
+                            if !this.ui_state.bot_sidebar.enabled {
+                                this.ui_state.bot_sidebar.enabled = true;
+                                this.queue_ui_state();
+                            }
+                            this.enter_bot_mode(cx);
+                        }
+                        onboarding::OnboardingPostAction::OpenConfigCenter => {
+                            this.open_management(cx);
+                            this.management_view.update(cx, |management, cx| {
+                                management.select_section(
+                                    vibex_desktop_model::ManagementSection::Providers,
+                                    false,
+                                    cx,
+                                );
+                            });
+                        }
                     }
-                    onboarding::OnboardingPostAction::OpenAgentAuth(agent_id) => {
-                        this.open_agent_auth_management(agent_id, cx);
+                    if secondary_pairing {
+                        this.open_pairing(window, cx);
                     }
                 });
             });
@@ -7706,7 +7787,9 @@ impl VibexWorkbench {
         self.onboarding.open = false;
         self.onboarding.suspended_for_config = true;
         self.onboarding.welcome_showcase_hovered = None;
+        self.onboarding.nsh_welcome_hovered = None;
         self.onboarding.welcome_carousel_task = None;
+        self.onboarding.stop_nsh_host(cx);
         self.focus_handle.focus(window, cx);
         self.open_agent_auth_management(agent_id, cx);
         cx.notify();
@@ -7720,12 +7803,17 @@ impl VibexWorkbench {
         self.onboarding.suspended_for_config = false;
         self.onboarding.open = true;
         self.onboarding.step = onboarding::OnboardingStep::Agents;
+        self.onboarding.nsh_step = crate::onboarding_nsh::OnboardingNshStep::Agents;
         self.onboarding
             .scroll_handle
             .set_offset(point(px(0.0), px(0.0)));
         self.ui_state.workbench.active_tab = "agent".to_string();
         self.load_agent_overview(cx);
-        self.onboarding.focus_handle.focus(window, cx);
+        if self.onboarding.renderer == crate::onboarding_nsh::OnboardingRenderer::Nsh {
+            self.ensure_onboarding_nsh_host(window, cx);
+        } else {
+            self.onboarding.focus_handle.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -7743,7 +7831,9 @@ impl VibexWorkbench {
                 .mark_auto_skipped(Some(unix_timestamp_ms()));
             self.onboarding.open = false;
             self.onboarding.welcome_showcase_hovered = None;
+            self.onboarding.nsh_welcome_hovered = None;
             self.onboarding.welcome_carousel_task = None;
+            self.onboarding.stop_nsh_host(cx);
             self.queue_ui_state();
             return;
         }
@@ -7836,6 +7926,101 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.set_close_behavior(behavior, cx);
+    }
+
+    pub(crate) fn set_onboarding_nsh_step(
+        &mut self,
+        step: crate::onboarding_nsh::OnboardingNshStep,
+        cx: &mut Context<Self>,
+    ) {
+        self.onboarding.nsh_step = step;
+        self.onboarding.step = step.to_legacy_step();
+        if step != crate::onboarding_nsh::OnboardingNshStep::Welcome {
+            self.onboarding.nsh_welcome_hovered = None;
+            self.onboarding.welcome_showcase_hovered = None;
+        }
+        if !self.onboarding.reentry {
+            self.ui_state
+                .onboarding
+                .set_last_step(step.to_legacy_step().index());
+            self.queue_ui_state();
+        }
+        if step == crate::onboarding_nsh::OnboardingNshStep::Launchpad
+            && matches!(
+                self.onboarding.history_scan,
+                onboarding::OnboardingHistoryScanState::Idle
+            )
+        {
+            self.start_onboarding_history_scan(cx);
+        }
+        self.sync_onboarding_welcome_carousel(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn onboarding_set_sidebar_frosted_glass(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_sidebar_frosted_glass(enabled, window, cx);
+        self.settings_view.update(cx, |settings, cx| {
+            settings.notify_settings_changed(cx);
+        });
+    }
+
+    pub(crate) fn onboarding_set_bot_space_enabled(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui_state.bot_sidebar.enabled = enabled;
+        self.queue_ui_state();
+        self.settings_view.update(cx, |settings, cx| {
+            settings.notify_settings_changed(cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn onboarding_set_computer_use_enabled(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_computer_enabled(enabled, cx);
+        self.settings_view.update(cx, |settings, cx| {
+            settings.notify_settings_changed(cx);
+        });
+    }
+
+    pub(crate) fn onboarding_set_speech_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.ui_state.speech.enabled = enabled;
+        if enabled && self.ui_state.speech.stt_source == vibex_desktop_model::SpeechSttSource::Off {
+            self.ui_state.speech.stt_source = vibex_desktop_model::SpeechSttSource::Builtin;
+        }
+        self.ui_state.speech.normalize();
+        self.queue_ui_state();
+        self.settings_view.update(cx, |settings, cx| {
+            settings.notify_settings_changed(cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn onboarding_set_worktree_default(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui_state.workbench.default_new_session_location = if enabled {
+            vibex_desktop_model::NewSessionLocation::NewWorktree
+        } else {
+            vibex_desktop_model::NewSessionLocation::CurrentCheckout
+        };
+        self.queue_ui_state();
+        self.settings_view.update(cx, |settings, cx| {
+            settings.notify_settings_changed(cx);
+        });
+        cx.notify();
     }
 
     pub(crate) fn onboarding_apply_network_proxy(

@@ -59,14 +59,28 @@ pub enum DriverCommand {
     State,
     Appearance(ModelThemeMode),
     Theme(String),
-    Mode { bot_mode: bool },
-    Onboarding { open: bool },
-    Settings { open: bool },
+    Mode {
+        bot_mode: bool,
+    },
+    Onboarding {
+        open: bool,
+        renderer: Option<crate::onboarding_nsh::OnboardingRenderer>,
+    },
+    Settings {
+        open: bool,
+    },
     WhatsNew(WhatsNewDriverAction),
-    Resize { width: u32, height: u32 },
+    Resize {
+        width: u32,
+        height: u32,
+    },
     Inspector,
-    Wait { ms: u64 },
-    Screenshot { path: PathBuf },
+    Wait {
+        ms: u64,
+    },
+    Screenshot {
+        path: PathBuf,
+    },
     Quit,
 }
 
@@ -158,10 +172,24 @@ pub fn parse_driver_command(line: &str) -> Result<Option<DriverCommand>, String>
             other => Err(format!("mode expects `project` or `bot`, got `{other}`")),
         },
         "onboarding" => match rest.to_ascii_lowercase().as_str() {
-            "open" | "on" => Ok(Some(DriverCommand::Onboarding { open: true })),
-            "close" | "off" | "skip" => Ok(Some(DriverCommand::Onboarding { open: false })),
+            "open" | "on" => Ok(Some(DriverCommand::Onboarding {
+                open: true,
+                renderer: None,
+            })),
+            "nsh" | "open-nsh" => Ok(Some(DriverCommand::Onboarding {
+                open: true,
+                renderer: Some(crate::onboarding_nsh::OnboardingRenderer::Nsh),
+            })),
+            "gpui" | "open-gpui" => Ok(Some(DriverCommand::Onboarding {
+                open: true,
+                renderer: Some(crate::onboarding_nsh::OnboardingRenderer::Gpui),
+            })),
+            "close" | "off" | "skip" => Ok(Some(DriverCommand::Onboarding {
+                open: false,
+                renderer: None,
+            })),
             other => Err(format!(
-                "onboarding expects `open` or `close`, got `{other}`"
+                "onboarding expects `open`, `nsh`, `gpui`, or `close`, got `{other}`"
             )),
         },
         "settings" => match rest.to_ascii_lowercase().as_str() {
@@ -348,11 +376,17 @@ fn execute_sync_command(
                     "botMode": bot_mode,
                 }))
             }
-            DriverCommand::Onboarding { open } => {
+            DriverCommand::Onboarding { open, renderer } => {
                 let open = *open;
+                let renderer = *renderer;
                 entity.update(cx, |this, cx| {
+                    if let Some(target_renderer) = renderer {
+                        this.onboarding.stop_nsh_host(cx);
+                        this.onboarding.renderer = target_renderer;
+                    }
                     this.onboarding.open = open;
                     if !open {
+                        this.onboarding.stop_nsh_host(cx);
                         this.ui_state.onboarding.mark_auto_skipped(None);
                     }
                     cx.notify();

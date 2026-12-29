@@ -20,8 +20,8 @@ use crate::{
     },
     controls::{
         DropdownOption, SegmentItem, callout_banner, card_block, ghost_btn, muted_pill,
-        number_stepper, secondary_btn, segmented_control, select_dropdown, setting_row,
-        settings_card, slider_control, status_badge, text_field, toggle_switch,
+        number_stepper, primary_btn, secondary_btn, segmented_control, select_dropdown,
+        setting_row, settings_card, slider_control, status_badge, text_field, toggle_switch,
     },
     icons,
     state::{ActiveSettingsModal, SettingsUiSignals},
@@ -325,28 +325,43 @@ pub fn render_general_page(
             theme,
         );
 
-        let b_onboard = b_top.clone();
+        let b_onboard_nsh = b_top.clone();
+        let b_onboard_gpui = b_top.clone();
         let guide_title = locale.tr("Setup guide", "新手引导", "設定指南");
         let guide_row = setting_row(
             guide_title,
             Some(
                 locale
                     .tr(
-                        "Revisit the first-launch walkthrough for themes, agents, and providers.",
-                        "重新查看外观、Agent 与模型供应商初始化引导。",
-                        "重新檢視外觀、Agent 與模型供應商初始化引導。",
+                        "Revisit the first-launch walkthrough for themes, agents, capabilities, and workspace setup. Compare NSH and GPUI editions.",
+                        "重新查看外观、Agent、核心能力与工作区初始化引导，可分别体验 NSH 与 GPUI 两个版本进行对照。",
+                        "重新檢視外觀、Agent、核心能力與工作區初始化引導，可分別體驗 NSH 與 GPUI 兩個版本進行對照。",
                     )
                     .to_string(),
             ),
-            secondary_btn(
-                locale.tr("Open guide", "打开引导", "開啟引導"),
-                Some(icons::external_link()),
-                false,
-                true,
-                30.0,
-                theme,
-                move || b_onboard.send(SettingsCommand::OpenOnboarding),
-            ),
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(primary_btn(
+                    locale.tr("NSH guide", "新版引导 (NSH)", "新版引導 (NSH)"),
+                    Some(icons::sparkles()),
+                    false,
+                    30.0,
+                    theme,
+                    move || b_onboard_nsh.send(SettingsCommand::OpenOnboardingNsh),
+                ))
+                .child(secondary_btn(
+                    locale.tr("GPUI guide", "经典引导 (GPUI)", "經典引導 (GPUI)"),
+                    Some(icons::external_link()),
+                    false,
+                    true,
+                    30.0,
+                    theme,
+                    move || b_onboard_gpui.send(SettingsCommand::OpenOnboarding),
+                ))
+                .into_element(),
             stacked,
             is_highlighted(signals, guide_title),
             theme,

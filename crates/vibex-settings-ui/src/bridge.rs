@@ -1305,6 +1305,7 @@ pub enum SettingsCommand {
     SetStartupDestination(StartupDestination),
     SetLaunchAtLogin(bool),
     OpenOnboarding,
+    OpenOnboardingNsh,
     SetNetworkProxyMode(NetworkProxyMode),
     SetNetworkProxyUrl(String),
     SetNetworkProxyBypass(String),
