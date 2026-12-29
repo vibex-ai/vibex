@@ -13,10 +13,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement as _,
-    ObjectFit, ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, StyledText, WeakEntity, Window, div, img, point,
-    prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, App, Bounds, FontWeight, HighlightStyle, InteractiveElement as _,
+    IntoElement as _, ObjectFit, ParentElement as _, Pixels, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText, WeakEntity, Window,
+    div, img, point, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Rope, Sizable as _,
@@ -51,6 +51,32 @@ const MAX_HIGHLIGHT_CACHE_ENTRIES: usize = 16;
 const CODE_ROW_LINE_HEIGHT_PX: f32 = 19.0;
 const CODE_BODY_MAX_HEIGHT_PX: f32 = 296.0;
 const POPOVER_WIDTH_PX: f32 = 520.0;
+const POPOVER_MAX_HEIGHT_PX: f32 = 400.0;
+const POPOVER_GAP_PX: f32 = 4.0;
+const POPOVER_VIEWPORT_MARGIN_PX: f32 = 8.0;
+
+/// Chooses the vertical anchor for a file hover preview popover:
+/// defaults to opening downward (`Anchor::TopLeft`, attaching the card's
+/// top-left corner to the chip's bottom-left), and flips upward
+/// (`Anchor::BottomLeft`) only when the room below cannot fit the preview card
+/// and there is more room above.
+pub fn resolve_file_hover_anchor(
+    trigger_bounds: Option<Bounds<Pixels>>,
+    viewport_height: Pixels,
+) -> Anchor {
+    let Some(bounds) = trigger_bounds else {
+        return Anchor::TopLeft;
+    };
+    let margin = px(POPOVER_VIEWPORT_MARGIN_PX);
+    let required = px(POPOVER_MAX_HEIGHT_PX + POPOVER_GAP_PX);
+    let available_below = (viewport_height - bounds.bottom() - margin).max(px(0.0));
+    let available_above = (bounds.top() - margin).max(px(0.0));
+    if available_below >= required || available_below >= available_above {
+        Anchor::TopLeft
+    } else {
+        Anchor::BottomLeft
+    }
+}
 
 /// Target file or directory represented by an inline file chip.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -745,7 +771,7 @@ pub fn render_file_hover_preview_card(
         )))
         .w(px(POPOVER_WIDTH_PX))
         .max_w(px(540.0))
-        .max_h(px(400.0))
+        .max_h(px(POPOVER_MAX_HEIGHT_PX))
         .bg(surface)
         .text_color(fg)
         .overflow_hidden()
@@ -1320,6 +1346,44 @@ mod tests {
         assert!(
             !highlighted[0].is_empty(),
             "expected syntax highlight spans on rust signature line"
+        );
+    }
+
+    #[test]
+    fn resolve_file_hover_anchor_defaults_downward_and_flips_upward_near_bottom() {
+        use gpui::size;
+
+        let viewport_h = px(900.0);
+        // Unmeasured trigger defaults downward.
+        assert_eq!(resolve_file_hover_anchor(None, viewport_h), Anchor::TopLeft);
+
+        // Near top / middle with plenty of space below -> opens downward.
+        let top_chip = Bounds::new(point(px(120.0), px(180.0)), size(px(140.0), px(22.0)));
+        assert_eq!(
+            resolve_file_hover_anchor(Some(top_chip), viewport_h),
+            Anchor::TopLeft
+        );
+
+        let mid_chip = Bounds::new(point(px(120.0), px(460.0)), size(px(140.0), px(22.0)));
+        assert_eq!(
+            resolve_file_hover_anchor(Some(mid_chip), viewport_h),
+            Anchor::TopLeft
+        );
+
+        // Near bottom without room below -> flips upward.
+        let low_chip = Bounds::new(point(px(120.0), px(640.0)), size(px(140.0), px(22.0)));
+        assert_eq!(
+            resolve_file_hover_anchor(Some(low_chip), viewport_h),
+            Anchor::BottomLeft
+        );
+
+        // In a very short window where neither side fits 404px, picks whichever
+        // side has more space (downward when chip is in the upper half).
+        let short_viewport = px(500.0);
+        let upper_chip = Bounds::new(point(px(120.0), px(160.0)), size(px(140.0), px(22.0)));
+        assert_eq!(
+            resolve_file_hover_anchor(Some(upper_chip), short_viewport),
+            Anchor::TopLeft
         );
     }
 }

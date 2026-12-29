@@ -8,18 +8,20 @@
 //! - AI / Bot Markdown replies.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap},
     future::Future,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, Mutex, OnceLock},
 };
 
 use gpui::{
-    Anchor, AnyElement, App, Asset, ClipboardItem, ElementId, FontWeight, Hsla, ImageCacheError,
+    AnyElement, App, Asset, Bounds, ClipboardItem, ElementId, FontWeight, Hsla, ImageCacheError,
     InteractiveElement as _, IntoElement as _, MouseButton, ObjectFit, ParentElement as _, Pixels,
     RenderImage, Rgba, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px,
+    StyledImage as _, Window, canvas, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_base::text::{
     InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
@@ -48,7 +50,9 @@ use vibex_ui::{
 };
 
 use crate::assets::{agent_brand_icon, file_icon};
-use crate::file_hover_preview::{FILE_HOVER_CLOSE_DELAY, FILE_HOVER_OPEN_DELAY, FileHoverTarget};
+use crate::file_hover_preview::{
+    FILE_HOVER_CLOSE_DELAY, FILE_HOVER_OPEN_DELAY, FileHoverTarget, resolve_file_hover_anchor,
+};
 use crate::locale::{ResolvedLocale, text_for};
 
 const PLUGIN_NAME: &str = "vibex-inline-token";
@@ -933,7 +937,7 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
         &self,
         node: &MarkdownNode,
         context: &InlineRenderContext,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Option<InlineElement> {
         let parsed = node.data::<ParsedInlineToken>()?;
@@ -1207,8 +1211,28 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
             let render_preview = provider.render_preview.clone();
             let open_target = hover_target.clone();
             let render_target = hover_target;
+            let bounds_state = window.use_keyed_state(
+                SharedString::from(format!("file-hover-bounds:{id}")),
+                cx,
+                |_, _| Rc::new(Cell::new(None::<Bounds<Pixels>>)),
+            );
+            let bounds_cell = bounds_state.read(cx).clone();
+            let anchor =
+                resolve_file_hover_anchor(bounds_cell.get(), window.viewport_size().height);
+            let tracked_trigger = div().relative().child(element).child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(Some(bounds));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full()
+                .top_0()
+                .left_0(),
+            );
             HoverCard::new(SharedString::from(format!("file-hover-card:{id}")))
-                .anchor(Anchor::BottomLeft)
+                .anchor(anchor)
                 .open_delay(FILE_HOVER_OPEN_DELAY)
                 .close_delay(FILE_HOVER_CLOSE_DELAY)
                 .p_0()
@@ -1217,7 +1241,7 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
                         on_hover_open(open_target.clone(), cx);
                     }
                 })
-                .trigger(element)
+                .trigger(tracked_trigger)
                 .content(move |_, window, cx| {
                     let hover_entity = cx.entity().downgrade();
                     render_preview(render_target.clone(), hover_entity, window, cx)
