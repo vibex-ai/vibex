@@ -599,10 +599,6 @@ object LiveActivityPresentation {
         return out
     }
 
-    /** True when an active card includes at least one Bot whose 3D avatar can animate across keyframes. */
-    fun hasAnimatedBotParticipant(state: LiveActivityState): Boolean =
-        state.isActive && resolveParticipants(state).any { it.isBot }
-
     /**
      * Enables the live chronometer ONLY for a single running session without a
      * multi-step plan or specific detail line, so ColorOS 16 Fluid Cloud never

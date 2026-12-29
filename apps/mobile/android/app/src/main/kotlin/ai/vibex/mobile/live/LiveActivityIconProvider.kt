@@ -27,9 +27,10 @@ import java.util.concurrent.ConcurrentHashMap
  * Visual policy:
  * - Single Agent: follows the Agent's monochrome logo (`smallIcon`) and
  *   semantic ambient-glow badge (`largeIcon`) with corner status/count pill.
- * - Single Bot: renders the Bot's dynamic volumetric 3D avatar (full-color
- *   shaded 3D frame in `largeIcon`, white 3D eye-cutout silhouette in `smallIcon`)
- *   across animated keyframes.
+ * - Single Bot: renders the Bot's state-driven static volumetric 3D avatar
+ *   (full-color shaded 3D expression pose in `largeIcon`, white 3D eye-cutout
+ *   silhouette in `smallIcon`) that switches cleanly across states
+ *   (working / needs_you / waiting / celebration / paused).
  * - Multiple distinct Agents/Bots (2 or 3): composites up to 3 actual logos /
  *   3D Bot avatars in BOTH `smallIcon` (with clean knockout separation) and
  *   `largeIcon` (stacked cluster with transparent cutouts) instead of collapsing

@@ -13,7 +13,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.PowerManager
 import android.util.Log
 import androidx.annotation.RequiresApi
 import com.longbridge.nsh.ConnectionService
@@ -27,8 +26,9 @@ import com.longbridge.nsh.MainActivity
  * banners, notification shade cards, and lock-screen live cards stay in sync
  * without OEM SDKs.
  *
- * Also drives low-frequency cached 3D volumetric keyframe animation when an
- * active Bot session is featured on the Live Update card while the screen is on.
+ * Bot sessions render deterministic state-driven static 3D expression poses
+ * (working / needs-you / waiting / celebration / paused) instead of polling
+ * `NotificationManager.notify()` on a timer.
  *
  * Shares notification ID [LIVE_ACTIVITY_NOTIFICATION_ID] with
  * [ConnectionService] for single-card foreground attachment.
@@ -47,10 +47,6 @@ object LiveActivityController {
     private const val REQ_CODE_ALLOW = 91003
     private const val REQ_CODE_DENY = 91004
     private const val REQ_CODE_DISMISS = 91005
-
-    // Low-frequency Bot 3D volumetric keyframe animation while screen is interactive.
-    private const val BOT_ANIMATION_FRAMES = 6
-    private const val BOT_ANIMATION_INTERVAL_MS = 2_500L
 
     // ProgressStyle segment colors
     private const val COLOR_SEG_COMPLETED = 0xFF16A34A.toInt()
@@ -76,30 +72,11 @@ object LiveActivityController {
     private var activeNotification: Notification? = null
     private var activeIsOngoing: Boolean = false
     private var lastPostedAtMs: Long = 0L
-    private var botFrameIndex: Int = 0
 
     private val leaseRenewRunnable: Runnable = Runnable {
         val snapshot = synchronized(lock) { lastState } ?: return@Runnable
         if (snapshot.isActive) {
             render(snapshot, forceRepost = true)
-        }
-    }
-
-    private val botFrameRunnable: Runnable = Runnable {
-        val (ctx, snapshot) = synchronized(lock) { appContext to lastState }
-        if (ctx == null || snapshot == null || !LiveActivityPresentation.hasAnimatedBotParticipant(snapshot)) {
-            return@Runnable
-        }
-        if (isScreenInteractive(ctx)) {
-            synchronized(lock) {
-                botFrameIndex = (botFrameIndex + 1) % BOT_ANIMATION_FRAMES
-            }
-            render(snapshot, forceRepost = true)
-        } else {
-            // Pause gently while screen is off; onScreenWake() resumes immediately when lit.
-            synchronized(lock) {
-                mainHandler.removeCallbacks(botFrameRunnable)
-            }
         }
     }
 
@@ -146,32 +123,22 @@ object LiveActivityController {
         render(state, forceRepost = false)
     }
 
-    /** Resumes the low-frequency Bot 3D keyframe loop and refreshes system status when the display wakes. */
+    /** Refreshes Android Live Updates system permission status when the display wakes. */
     @JvmStatic
     fun onScreenWake() {
-        val (ctx, snapshot) = synchronized(lock) { appContext to lastState }
-        if (ctx == null) return
+        val ctx = synchronized(lock) { appContext } ?: return
         LiveActivityPlatform.reportSystemStatus(ctx)
-        if (snapshot == null) return
-        if (LiveActivityPresentation.hasAnimatedBotParticipant(snapshot) && isScreenInteractive(ctx)) {
-            synchronized(lock) {
-                mainHandler.removeCallbacks(botFrameRunnable)
-                mainHandler.postDelayed(botFrameRunnable, BOT_ANIMATION_INTERVAL_MS)
-            }
-        }
     }
 
     @JvmStatic
     fun cancel() {
         val ctx = synchronized(lock) {
             mainHandler.removeCallbacks(leaseRenewRunnable)
-            mainHandler.removeCallbacks(botFrameRunnable)
             lastState = null
             lastRenderFingerprint = null
             activeNotification = null
             activeIsOngoing = false
             lastPostedAtMs = 0L
-            botFrameIndex = 0
             appContext
         } ?: return
 
@@ -201,13 +168,6 @@ object LiveActivityController {
         val content = LiveActivityPresentation.buildRenderedContent(state)
         val progressSpec = LiveActivityPresentation.resolveProgressBarSpec(state)
         val actionsSpec = LiveActivityPresentation.resolveActions(state)
-        val hasAnimatedBot = LiveActivityPresentation.hasAnimatedBotParticipant(state)
-        val frameIdx = synchronized(lock) {
-            if (!hasAnimatedBot) {
-                botFrameIndex = 0
-            }
-            botFrameIndex
-        }
         val fingerprint = buildFingerprint(
             state = state,
             participants = participants,
@@ -215,7 +175,6 @@ object LiveActivityController {
             progressSpec = progressSpec,
             actionsSpec = actionsSpec,
             isDark = isDark,
-            botFrameIdx = frameIdx,
         )
 
         val shouldPost = synchronized(lock) {
@@ -242,7 +201,6 @@ object LiveActivityController {
             progressSpec = progressSpec,
             actionsSpec = actionsSpec,
             isDark = isDark,
-            botFrameIdx = frameIdx,
             nowMs = nowMs,
         )
 
@@ -257,12 +215,8 @@ object LiveActivityController {
             activeIsOngoing = state.isActive
             lastPostedAtMs = nowMs
             mainHandler.removeCallbacks(leaseRenewRunnable)
-            mainHandler.removeCallbacks(botFrameRunnable)
             if (state.isActive) {
                 mainHandler.postDelayed(leaseRenewRunnable, LiveActivityPresentation.ACTIVE_RENEW_INTERVAL_MS)
-            }
-            if (hasAnimatedBot && isScreenInteractive(ctx)) {
-                mainHandler.postDelayed(botFrameRunnable, BOT_ANIMATION_INTERVAL_MS)
             }
         }
 
@@ -288,16 +242,14 @@ object LiveActivityController {
         progressSpec: LiveProgressBarSpec?,
         actionsSpec: LiveActionsSpec,
         isDark: Boolean,
-        botFrameIdx: Int,
         nowMs: Long,
     ): Notification {
-        val smallIcon = icons.smallIcon(participants, botFrameIdx)
+        val smallIcon = icons.smallIcon(participants)
         val largeIcon = icons.largeIcon(
             participants = participants,
             phase = state.phase,
             totalActiveCount = state.totalActiveCount,
             isDark = isDark,
-            botFrameIndex = botFrameIdx,
         )
         val accentColor = LiveActivityPresentation.accentColorArgb(state.phase)
         val contentIntent = openSessionPendingIntent(context, state.leadSessionId, REQ_CODE_OPEN)
@@ -606,11 +558,6 @@ object LiveActivityController {
         return nightMask == Configuration.UI_MODE_NIGHT_YES
     }
 
-    private fun isScreenInteractive(context: Context): Boolean {
-        val pm = context.getSystemService(PowerManager::class.java) ?: return true
-        return pm.isInteractive
-    }
-
     private fun buildFingerprint(
         state: LiveActivityState,
         participants: List<LiveParticipant>,
@@ -618,7 +565,6 @@ object LiveActivityController {
         progressSpec: LiveProgressBarSpec?,
         actionsSpec: LiveActionsSpec,
         isDark: Boolean,
-        botFrameIdx: Int,
     ): String = listOf(
         state.phase.wireValue,
         state.leadKey,
@@ -640,6 +586,5 @@ object LiveActivityController {
         progressSpec.toString(),
         actionsSpec.toString(),
         isDark.toString(),
-        botFrameIdx.toString(),
     ).joinToString("|")
 }

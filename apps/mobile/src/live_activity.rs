@@ -1213,13 +1213,19 @@ pub fn render_agent_icon_png(
     rasterize_svg_to_png(&resolved_svg, clamped_size, mono_white, false)
 }
 
-/// Rasterizes a Bot's dynamic volumetric 3D avatar frame into PNG bytes.
+/// Rasterizes a Bot's volumetric 3D avatar into PNG bytes for the given state.
 ///
-/// - When `mono_white` is `false`, projects the Bot's 3D silhouette, shading,
-///   expressive eyes, and orbiting ribbons at `frame_index` (`0..6`).
-/// - When `mono_white` is `true`, renders a crisp pure-white 3D silhouette with
-///   anti-aliased transparent eye cutouts so the Bot character stays unmistakably
-///   legible inside the monochrome status bar and Dynamic Island capsule.
+/// - When `frame_index == 0` (used by Android Live Updates and notifications),
+///   renders the canonical static 3D expression pose (`reduced_motion = true`)
+///   so each Bot state (`working`, `needs_you`, `waiting`, `celebration`,
+///   `paused`, `idle`) displays a crisp, stable, recognizable 3D pose with its
+///   full silhouette visible (`needs_you` uses an attentive full-body eager pose
+///   rather than replacing the body with a `!` glyph, since the notification
+///   badge already carries the corner attention indicator).
+/// - When `frame_index > 0`, projects a dynamic keyframe pose for callers that
+///   drive explicit multi-frame animation.
+/// - When `mono_white` is `true`, renders a pure-white 3D silhouette with
+///   anti-aliased transparent eye cutouts for status-bar / capsule legibility.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn render_bot_avatar_png(
     bot_id: &str,
@@ -1232,30 +1238,67 @@ pub fn render_bot_avatar_png(
     let clamped_size = size_px.clamp(16, 256);
     let avatar = lookup_bot_avatar(bot_id);
     let expr = parse_bot_expression(expression);
-    let idx = frame_index % BOT_AVATAR_KEYFRAME_COUNT;
     let seed = hash_seed(if bot_id.trim().is_empty() {
         "vibex-bot"
     } else {
         bot_id.trim()
     });
-    let (mood, time_secs) = match expr {
-        BotExpressionState::Working => (AvatarMood::Eager, idx as f32 * 0.68 + 0.25),
-        BotExpressionState::Celebration => (AvatarMood::Happy, idx as f32 * 0.60 + 0.20),
-        BotExpressionState::NeedsYou | BotExpressionState::Waiting => {
-            (AvatarMood::Neutral, idx as f32 * 0.55 + 0.15)
-        }
-        BotExpressionState::Idle | BotExpressionState::Paused => {
-            (AvatarMood::Neutral, idx as f32 * 0.80 + 0.20)
-        }
-    };
 
     if !mono_white && matches!(avatar.kind, BotAvatarKind::Emoji { .. }) {
         let svg = render_bot_avatar_svg(&avatar, expr, dark_mode, clamped_size);
         return rasterize_svg_to_png(&svg, clamped_size, false, false);
     }
 
-    let frame =
-        project_bot_avatar_frame(&avatar, expr, time_secs, seed, mood, None, dark_mode, false);
+    let (pose_expr, mood, time_secs, reduced_motion) = if frame_index == 0 {
+        // Canonical static 3D pose per Bot state; keeps full 3D body visible for
+        // `NeedsYou` so both the full-color badge and monochrome capsule keep the
+        // Bot's silhouette recognizable alongside the amber/red corner badge.
+        match expr {
+            BotExpressionState::Working => {
+                (BotExpressionState::Working, AvatarMood::Eager, 0.0, true)
+            }
+            BotExpressionState::Celebration => (
+                BotExpressionState::Celebration,
+                AvatarMood::Cheering,
+                0.0,
+                true,
+            ),
+            BotExpressionState::NeedsYou => {
+                (BotExpressionState::Idle, AvatarMood::Eager, 0.0, true)
+            }
+            BotExpressionState::Waiting => {
+                (BotExpressionState::Waiting, AvatarMood::Neutral, 0.0, true)
+            }
+            BotExpressionState::Paused => {
+                (BotExpressionState::Paused, AvatarMood::Neutral, 0.0, true)
+            }
+            BotExpressionState::Idle => (BotExpressionState::Idle, AvatarMood::Neutral, 0.0, true),
+        }
+    } else {
+        let idx = frame_index % BOT_AVATAR_KEYFRAME_COUNT;
+        let (mood, time_secs) = match expr {
+            BotExpressionState::Working => (AvatarMood::Eager, idx as f32 * 0.68 + 0.25),
+            BotExpressionState::Celebration => (AvatarMood::Happy, idx as f32 * 0.60 + 0.20),
+            BotExpressionState::NeedsYou | BotExpressionState::Waiting => {
+                (AvatarMood::Neutral, idx as f32 * 0.55 + 0.15)
+            }
+            BotExpressionState::Idle | BotExpressionState::Paused => {
+                (AvatarMood::Neutral, idx as f32 * 0.80 + 0.20)
+            }
+        };
+        (expr, mood, time_secs, false)
+    };
+
+    let frame = project_bot_avatar_frame(
+        &avatar,
+        pose_expr,
+        time_secs,
+        seed,
+        mood,
+        None,
+        dark_mode,
+        reduced_motion,
+    );
 
     if mono_white {
         let svg = render_bot_mono_cutout_svg(&frame, clamped_size);
@@ -2041,12 +2084,31 @@ mod tests {
                 ..BotAvatar::default()
             },
         );
-        if let Some(bot_3d) = render_bot_avatar_png("bot_test_3d", "working", 2, 128, false, true) {
-            assert!(bot_3d.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+        let working_3d = render_bot_avatar_png("bot_test_3d", "working", 0, 128, false, true);
+        let needs_you_3d = render_bot_avatar_png("bot_test_3d", "needs_you", 0, 128, false, true);
+        let celebration_3d =
+            render_bot_avatar_png("bot_test_3d", "celebration", 0, 128, false, true);
+        if let (Some(w), Some(n), Some(c)) = (working_3d, needs_you_3d, celebration_3d) {
+            assert!(w.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+            assert!(n.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+            assert!(c.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+            assert_ne!(w, n, "working and needs_you static poses should differ");
+            assert_ne!(w, c, "working and celebration static poses should differ");
         }
-        if let Some(bot_mono) = render_bot_avatar_png("bot_test_3d", "needs_you", 1, 64, true, true)
-        {
-            assert!(bot_mono.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+        for expr in [
+            "working",
+            "needs_you",
+            "waiting",
+            "celebration",
+            "paused",
+            "idle",
+        ] {
+            if let Some(bot_mono) = render_bot_avatar_png("bot_test_3d", expr, 0, 64, true, true) {
+                assert!(
+                    bot_mono.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]),
+                    "mono cutout PNG for {expr} should be valid"
+                );
+            }
         }
     }
 

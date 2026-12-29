@@ -311,7 +311,7 @@ class LiveActivityTests {
     }
 
     @Test
-    fun botSessionEnables3DAvatarAnimationAndCleanSubText() {
+    fun botSessionUsesStateDriven3DExpressionsAndCleanSubText() {
         val state = LiveActivityState(
             phase = LiveActivityPhase.RUNNING,
             enabled = true,
@@ -336,11 +336,32 @@ class LiveActivityTests {
         assertTrue(participants[0].isBot)
         assertEquals("bot_nova", participants[0].id)
         assertEquals("working", participants[0].expression)
-        assertTrue(LiveActivityPresentation.hasAnimatedBotParticipant(state))
 
         val content = LiveActivityPresentation.buildRenderedContent(state)
         assertEquals("Nova", content.title)
         assertEquals("Bot · 公司", content.subText)
+
+        val waitingState = state.copy(
+            phase = LiveActivityPhase.WAITING,
+            leadBotExpression = null,
+            waitingCount = 1,
+            runningCount = 0,
+        )
+        assertEquals(
+            "needs_you",
+            LiveActivityPresentation.resolveParticipants(waitingState).first().expression,
+        )
+
+        val completedState = state.copy(
+            phase = LiveActivityPhase.COMPLETED,
+            leadBotExpression = null,
+            runningCount = 0,
+            totalActiveCount = 0,
+        )
+        assertEquals(
+            "celebration",
+            LiveActivityPresentation.resolveParticipants(completedState).first().expression,
+        )
     }
 
     @Test
