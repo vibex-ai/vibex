@@ -136,6 +136,8 @@ pub(super) struct ManagementNshState {
     pub skill_market_query_nonce: u64,
     pub skill_install_nonce: u64,
     pub prompt_editor_nonce: u64,
+    pub pending_discard_nonce: u64,
+    pub pending_discard_section: Option<ManagementSection>,
     // Phase 3: Providers & Gateway nonces, draft-fetch state, model import modal & live seq
     pub provider_form_nonce: u64,
     pub provider_create_nonce: u64,
@@ -212,6 +214,10 @@ impl ManagementNshState {
 
     pub fn bump_prompt_editor(&mut self) {
         self.prompt_editor_nonce = self.prompt_editor_nonce.wrapping_add(1);
+    }
+
+    pub fn bump_pending_discard(&mut self) {
+        self.pending_discard_nonce = self.pending_discard_nonce.wrapping_add(1);
     }
 
     pub fn bump_provider_form(&mut self) {
@@ -635,6 +641,9 @@ impl ManagementCenter {
             selected_id: self.selected_prompt_id.clone(),
             editor_nonce: self.nsh.prompt_editor_nonce,
             editor_init: prompt_editor_init,
+            dirty: self.navigation.is_dirty(ManagementSection::PromptsHooks),
+            pending_discard_nonce: self.nsh.pending_discard_nonce,
+            pending_discard_section: self.nsh.pending_discard_section,
         };
 
         let nav = ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_nav, nav_slice);

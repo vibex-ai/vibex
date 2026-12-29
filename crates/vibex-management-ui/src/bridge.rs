@@ -244,6 +244,12 @@ pub struct PromptsSlice {
     pub selected_id: Option<String>,
     pub editor_nonce: u64,
     pub editor_init: PromptEditorDraftInit,
+    /// Authoritative host-side unsaved flag for `ManagementSection::PromptsHooks`.
+    pub dirty: bool,
+    /// Bumped when a host-side section switch is blocked by unsaved prompt edits.
+    pub pending_discard_nonce: u64,
+    /// Target section that triggered the host-side unsaved-changes guard.
+    pub pending_discard_section: Option<ManagementSection>,
 }
 
 // ── Plugins Section Projections ──────────────────────────────────────────────
@@ -2800,6 +2806,10 @@ pub fn normalized_prompt_draft(name: &str, body: &str, locale: NshLocale) -> (St
     (display_name, body_value)
 }
 
+fn prompt_bodies_match(saved: &str, draft: &str) -> bool {
+    saved == draft || saved.replace("\r\n", "\n") == draft.replace("\r\n", "\n")
+}
+
 /// Compute whether the Prompt editor draft differs from the saved record.
 pub fn prompt_draft_differs_from(
     saved: Option<&Prompt>,
@@ -2810,8 +2820,13 @@ pub fn prompt_draft_differs_from(
     match saved {
         None => !name.trim().is_empty() || !body.trim().is_empty(),
         Some(prompt) => {
+            if prompt.display_name == name && prompt_bodies_match(&prompt.body, body) {
+                return false;
+            }
+            let (saved_name, saved_body) =
+                normalized_prompt_draft(&prompt.display_name, &prompt.body, locale);
             let (norm_name, norm_body) = normalized_prompt_draft(name, body, locale);
-            prompt.display_name != norm_name || prompt.body != norm_body
+            saved_name != norm_name || !prompt_bodies_match(&saved_body, &norm_body)
         }
     }
 }

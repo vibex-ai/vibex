@@ -309,12 +309,14 @@ impl ManagementCenter {
                     .find(|p| p.id.as_str() == id)
                     .cloned()
                 {
+                    self.nsh.pending_discard_section = None;
                     self.begin_prompt_edit(&prompt, window, cx);
                     self.nsh.bump_prompt_editor();
                     cx.notify();
                 }
             }
             ManagementCommand::NewPrompt => {
+                self.nsh.pending_discard_section = None;
                 self.begin_new_prompt(window, cx);
                 self.nsh.bump_prompt_editor();
                 cx.notify();
@@ -343,6 +345,9 @@ impl ManagementCenter {
             ManagementCommand::SetPromptDirty { dirty } => {
                 self.navigation
                     .mark_dirty(ManagementSection::PromptsHooks, dirty);
+                if !dirty {
+                    self.nsh.pending_discard_section = None;
+                }
                 cx.notify();
             }
             // Agents & CopyToClipboard commands are dispatched by `handle_nsh_agent_command` above.

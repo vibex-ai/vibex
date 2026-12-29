@@ -1547,6 +1547,9 @@ impl ManagementCenter {
         self.selected_mcp_id = None;
         self.selected_skill_id = None;
         self.selected_prompt_id = None;
+        self.navigation
+            .mark_dirty(ManagementSection::PromptsHooks, false);
+        self.nsh.pending_discard_section = None;
         self.catalog_status = None;
         self.revealed_provider_keys.clear();
         self.revealing_provider_key = None;
@@ -4007,17 +4010,24 @@ impl ManagementCenter {
         let previous = self.navigation.active;
         let section = management_primary_section(section);
         if !self.navigation.switch(section, discard_dirty) {
-            self.notice = Some(
-                management_locale_text(
-                    "Unsaved changes are still present; confirm discard first",
-                    "仍有未保存的修改，请先确认是否放弃",
-                    "仍有未儲存的修改，請先確認是否放棄",
-                )
-                .into(),
-            );
+            if previous == ManagementSection::PromptsHooks {
+                self.nsh.pending_discard_section = Some(section);
+                self.nsh.bump_pending_discard();
+                self.notice = None;
+            } else {
+                self.notice = Some(
+                    management_locale_text(
+                        "Unsaved changes are still present; confirm discard first",
+                        "仍有未保存的修改，请先确认是否放弃",
+                        "仍有未儲存的修改，請先確認是否放棄",
+                    )
+                    .into(),
+                );
+            }
             cx.notify();
             return false;
         }
+        self.nsh.pending_discard_section = None;
         self.error = None;
         // A create view belongs to the Providers page. Leaving the section
         // hides it, but the page keeps its draft so New can restore it.
@@ -5985,6 +5995,7 @@ impl ManagementCenter {
                             this.selected_prompt_id = Some(prompt.id.as_str().to_string());
                             this.navigation
                                 .mark_dirty(ManagementSection::PromptsHooks, false);
+                            this.nsh.pending_discard_section = None;
                             this.nsh.bump_prompt_editor();
                         }
                         this.notice = Some(success.message);
@@ -13229,6 +13240,10 @@ fn normalized_prompt_draft(
     (display_name.to_string(), body.to_string())
 }
 
+fn prompt_bodies_match(saved: &str, draft: &str) -> bool {
+    saved == draft || saved.replace("\r\n", "\n") == draft.replace("\r\n", "\n")
+}
+
 /// Whether the Prompt editor's two fields hold anything the given record does
 /// not.
 ///
@@ -13244,8 +13259,13 @@ fn prompt_draft_differs_from(
     let Some(saved) = saved else {
         return !display_name.trim().is_empty() || !body.trim().is_empty();
     };
+    if saved.display_name == display_name && prompt_bodies_match(&saved.body, body) {
+        return false;
+    }
+    let (saved_name, saved_body) =
+        normalized_prompt_draft(locale, &saved.display_name, &saved.body);
     let (display_name, body) = normalized_prompt_draft(locale, display_name, body);
-    saved.display_name != display_name || saved.body != body
+    saved_name != display_name || !prompt_bodies_match(&saved_body, &body)
 }
 
 fn management_model_count(count: usize) -> String {
@@ -13604,6 +13624,107 @@ mod tests {
         assert!(!center.read_with(cx, |center, _| {
             center.navigation.is_dirty(ManagementSection::PromptsHooks)
         }));
+    }
+
+    #[gpui::test]
+    fn opening_prompt_with_trailing_newline_does_not_block_tab_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (center, cx) = cx.add_window_view(ManagementCenter::new);
+
+        let markdown_prompt = vibex_core::Prompt {
+            id: vibex_core::PromptId::parse("prompt_trailing_nl").expect("fixture id"),
+            display_name: "Notion · summarize-notion-page".into(),
+            kind: vibex_core::PromptKind::ReusablePrompt,
+            status: vibex_core::PromptStatus::Enabled,
+            scope_kind: vibex_core::PromptScopeKind::User,
+            project_id: None,
+            workspace_id: None,
+            body: "# Summarize Notion Page\n\nFind and read the page.\n".into(),
+            description: None,
+            tags: Vec::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            deleted_at_ms: None,
+        };
+        let empty_body_prompt = vibex_core::Prompt {
+            id: vibex_core::PromptId::parse("prompt_empty_body").expect("fixture id"),
+            display_name: "Blank template".into(),
+            body: String::new(),
+            ..markdown_prompt.clone()
+        };
+
+        center.update_in(cx, |center, window, cx| {
+            center.snapshot.prompts = vec![markdown_prompt.clone(), empty_body_prompt.clone()];
+            assert!(center.select_section(ManagementSection::PromptsHooks, false, cx));
+
+            center.begin_prompt_edit(&markdown_prompt, window, cx);
+            assert!(
+                !center.navigation.is_dirty(ManagementSection::PromptsHooks),
+                "opening a prompt with a trailing newline must not mark Prompts dirty"
+            );
+
+            center.begin_prompt_edit(&empty_body_prompt, window, cx);
+            assert!(
+                !center.navigation.is_dirty(ManagementSection::PromptsHooks),
+                "opening a prompt with an empty body must not mark Prompts dirty"
+            );
+        });
+        cx.run_until_parked();
+
+        center.update(cx, |center, cx| {
+            assert!(
+                !center.navigation.is_dirty(ManagementSection::PromptsHooks),
+                "async InputEvent::Change from set_value must keep Prompts clean"
+            );
+            assert!(center.select_section(ManagementSection::Mcp, false, cx));
+            assert_eq!(center.active_section(), ManagementSection::Mcp);
+            assert!(center.notice.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn blocked_prompt_tab_switch_requests_discard_confirmation_instead_of_toast(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (center, cx) = cx.add_window_view(ManagementCenter::new);
+
+        center.update(cx, |center, cx| {
+            assert!(center.select_section(ManagementSection::PromptsHooks, false, cx));
+            center
+                .navigation
+                .mark_dirty(ManagementSection::PromptsHooks, true);
+
+            assert!(!center.select_section(ManagementSection::Skills, false, cx));
+            assert_eq!(center.active_section(), ManagementSection::PromptsHooks);
+            assert!(
+                center.notice.is_none(),
+                "Prompts discard guard should open the interactive dialog instead of an actionless toast"
+            );
+            assert_eq!(
+                center.nsh.pending_discard_section,
+                Some(ManagementSection::Skills)
+            );
+            assert!(center.nsh.pending_discard_nonce > 0);
+
+            let snap = center.build_management_nsh_snapshot(1, false, cx);
+            assert!(snap.prompts.dirty);
+            assert_eq!(
+                snap.prompts.pending_discard_section,
+                Some(ManagementSection::Skills)
+            );
+            assert_eq!(
+                snap.prompts.pending_discard_nonce,
+                center.nsh.pending_discard_nonce
+            );
+
+            assert!(center.select_section(ManagementSection::Skills, true, cx));
+            assert_eq!(center.active_section(), ManagementSection::Skills);
+            assert!(!center.navigation.is_dirty(ManagementSection::PromptsHooks));
+            assert_eq!(center.nsh.pending_discard_section, None);
+        });
     }
 
     #[gpui::test]
@@ -14712,6 +14833,33 @@ fn save(cx: &mut Context<Self>) {
         // has any text, and none while its fields are still blank.
         assert!(!prompt_draft_differs_from(None, "  ", "", locale));
         assert!(prompt_draft_differs_from(None, "", "Check this.", locale));
+
+        // Saved prompts with trailing newlines, CRLF endings, or empty bodies
+        // must not look dirty when loaded verbatim into the editor.
+        let mut with_newline = saved.clone();
+        with_newline.body = "# Summarize\n\nReview this workspace.\n".into();
+        assert!(!prompt_draft_differs_from(
+            Some(&with_newline),
+            &with_newline.display_name,
+            &with_newline.body,
+            locale
+        ));
+        let mut with_crlf = saved.clone();
+        with_crlf.body = "First\r\nSecond\r\n".into();
+        assert!(!prompt_draft_differs_from(
+            Some(&with_crlf),
+            &with_crlf.display_name,
+            "First\nSecond\n",
+            locale
+        ));
+        let mut empty_body = saved;
+        empty_body.body.clear();
+        assert!(!prompt_draft_differs_from(
+            Some(&empty_body),
+            &empty_body.display_name,
+            "",
+            locale
+        ));
     }
 
     /// Quick phrases are owned by the NSH Prompts section while the removed

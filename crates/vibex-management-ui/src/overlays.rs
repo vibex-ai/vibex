@@ -16,6 +16,7 @@ use crate::{
     bridge::{
         ManagementBridge, ManagementCommand, ManagementSnapshot, ProviderNativeImportModalView,
     },
+    prompts::PromptsLocalState,
     providers::{health_tone_color, ws_bare_provider_mark},
 };
 
@@ -48,8 +49,13 @@ pub enum ConfirmModalState {
     },
     DiscardPromptChanges {
         target_section: ManagementSection,
+        prompt_id: Option<String>,
+        prompt_name: Option<String>,
+        editor_was_open: bool,
     },
-    DiscardPromptBackToList,
+    DiscardPromptBackToList {
+        prompt_name: Option<String>,
+    },
     // Phase 3: Providers, Route Groups & Gateway
     DeleteSharedProvider {
         profile_id: String,
@@ -85,8 +91,8 @@ pub enum ConfirmModalState {
 /// Render the active confirmation dialog in the NSH root overlay portal.
 pub fn render_confirm_modal(
     modal_state: Signal<Option<ConfirmModalState>>,
-    prompts_editor_open: Signal<bool>,
-    prompts_dirty: Signal<bool>,
+    prompts_local: PromptsLocalState,
+    providers_detail_open: Signal<bool>,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
@@ -198,42 +204,97 @@ pub fn render_confirm_modal(
             locale.tr("Delete", "删除", "刪除"),
             locale.tr("Cancel", "取消", "取消"),
         ),
-        ConfirmModalState::DiscardPromptChanges { .. } => (
-            locale
-                .tr(
-                    "Discard unsaved Prompt changes?",
-                    "放弃未保存的提示词修改？",
-                    "放棄未儲存的提示詞修改？",
+        ConfirmModalState::DiscardPromptChanges {
+            prompt_name,
+            editor_was_open,
+            ..
+        } => {
+            let (title, description) = if let Some(name) = prompt_name.as_deref() {
+                (
+                    locale.tr_fmt(
+                        "Discard changes to \"{name}\"?",
+                        "放弃对「{name}」的修改？",
+                        "放棄對「{name}」的修改？",
+                        &[("name", name.to_string())],
+                    ),
+                    locale.tr_fmt(
+                        "\"{name}\" has unsaved edits. Switching sections will discard them.",
+                        "提示词「{name}」仍有未保存的修改，切换分区将会丢弃这些改动。",
+                        "提示詞「{name}」仍有未儲存的修改，切換分區將會丟棄這些改動。",
+                        &[("name", name.to_string())],
+                    ),
                 )
-                .to_string(),
-            locale
-                .tr(
-                    "You have unsaved edits in the current Prompt. Switching sections will discard them.",
-                    "当前提示词还有尚未保存的修改，切换分区将会丢弃这些改动。",
-                    "目前提示詞還有尚未儲存的修改，切換分區將會丟棄這些改動。",
+            } else {
+                (
+                    locale
+                        .tr(
+                            "Discard unsaved prompt changes?",
+                            "放弃未保存的提示词修改？",
+                            "放棄未儲存的提示詞修改？",
+                        )
+                        .to_string(),
+                    locale
+                        .tr(
+                            "The current prompt draft has unsaved edits. Switching sections will discard them.",
+                            "当前提示词草稿仍有未保存的修改，切换分区将会丢弃这些改动。",
+                            "目前提示詞草稿仍有未儲存的修改，切換分區將會丟棄這些改動。",
+                        )
+                        .to_string(),
                 )
-                .to_string(),
-            locale.tr("Discard and switch", "放弃并切换", "放棄並切換"),
-            locale.tr("Keep editing", "继续编辑", "繼續編輯"),
-        ),
-        ConfirmModalState::DiscardPromptBackToList => (
-            locale
-                .tr(
-                    "Discard unsaved Prompt changes?",
-                    "放弃未保存的提示词修改？",
-                    "放棄未儲存的提示詞修改？",
+            };
+            let cancel_label = if *editor_was_open {
+                locale.tr("Keep editing", "继续编辑", "繼續編輯")
+            } else {
+                locale.tr("Open prompt", "前往编辑", "前往編輯")
+            };
+            (
+                title,
+                description,
+                locale.tr("Discard and switch", "放弃并切换", "放棄並切換"),
+                cancel_label,
+            )
+        }
+        ConfirmModalState::DiscardPromptBackToList { prompt_name } => {
+            let (title, description) = if let Some(name) = prompt_name.as_deref() {
+                (
+                    locale.tr_fmt(
+                        "Discard changes to \"{name}\"?",
+                        "放弃对「{name}」的修改？",
+                        "放棄對「{name}」的修改？",
+                        &[("name", name.to_string())],
+                    ),
+                    locale.tr_fmt(
+                        "\"{name}\" has unsaved edits. Returning to the Prompts list will discard them.",
+                        "提示词「{name}」仍有未保存的修改，返回列表将会丢弃这些改动。",
+                        "提示詞「{name}」仍有未儲存的修改，返回列表將會丟棄這些改動。",
+                        &[("name", name.to_string())],
+                    ),
                 )
-                .to_string(),
-            locale
-                .tr(
-                    "You have unsaved edits in this Prompt. Returning to the Prompts list will discard them.",
-                    "当前提示词还有尚未保存的修改，返回列表将会丢弃这些改动。",
-                    "目前提示詞還有尚未儲存的修改，返回列表將會丟棄這些改動。",
+            } else {
+                (
+                    locale
+                        .tr(
+                            "Discard unsaved prompt changes?",
+                            "放弃未保存的提示词修改？",
+                            "放棄未儲存的提示詞修改？",
+                        )
+                        .to_string(),
+                    locale
+                        .tr(
+                            "The current prompt draft has unsaved edits. Returning to the Prompts list will discard them.",
+                            "当前提示词草稿仍有未保存的修改，返回列表将会丢弃这些改动。",
+                            "目前提示詞草稿仍有未儲存的修改，返回列表將會丟棄這些改動。",
+                        )
+                        .to_string(),
                 )
-                .to_string(),
-            locale.tr("Discard and return", "放弃并返回", "放棄並返回"),
-            locale.tr("Keep editing", "继续编辑", "繼續編輯"),
-        ),
+            };
+            (
+                title,
+                description,
+                locale.tr("Discard and return", "放弃并返回", "放棄並返回"),
+                locale.tr("Keep editing", "继续编辑", "繼續編輯"),
+            )
+        }
         ConfirmModalState::DeleteSharedProvider { name, .. } => (
             locale.tr_fmt(
                 "Delete {name}?",
@@ -383,11 +444,27 @@ pub fn render_confirm_modal(
         ),
     };
 
+    let b_cancel = bridge.clone();
     let b_confirm = bridge;
+    let state_cancel = state.clone();
     let state_confirm = state;
     let footer = vec![
         secondary_btn(cancel_label, None, false, true, 30.0, theme, move || {
             modal_state.set(None);
+            if let ConfirmModalState::DiscardPromptChanges {
+                prompt_id,
+                editor_was_open: false,
+                ..
+            } = &state_cancel
+            {
+                if let Some(id) = prompt_id
+                    && prompts_local.draft_selected_id.get_untracked().as_deref()
+                        != Some(id.as_str())
+                {
+                    b_cancel.send(ManagementCommand::SelectPrompt { id: id.clone() });
+                }
+                prompts_local.editor_open.set(true);
+            }
         }),
         danger_btn(confirm_label, None, true, false, 30.0, theme, move || {
             modal_state.set(None);
@@ -415,23 +492,29 @@ pub fn render_confirm_modal(
                     b_confirm.send(ManagementCommand::DeleteSkill { id: id.clone() });
                 }
                 ConfirmModalState::DeletePrompt { id, .. } => {
-                    prompts_dirty.set(false);
-                    prompts_editor_open.set(false);
+                    prompts_local.discard_draft();
                     b_confirm.send(ManagementCommand::SetPromptDirty { dirty: false });
                     b_confirm.send(ManagementCommand::DeletePrompt { id: id.clone() });
                 }
-                ConfirmModalState::DiscardPromptChanges { target_section } => {
-                    prompts_dirty.set(false);
-                    prompts_editor_open.set(false);
+                ConfirmModalState::DiscardPromptChanges { target_section, .. } => {
+                    prompts_local.discard_draft();
                     b_confirm.send(ManagementCommand::SetPromptDirty { dirty: false });
-                    b_confirm.send(ManagementCommand::SelectSection {
-                        section: *target_section,
-                        discard_dirty: true,
-                    });
+                    if *target_section == ManagementSection::Gateway {
+                        b_confirm.send(ManagementCommand::SelectSection {
+                            section: ManagementSection::Providers,
+                            discard_dirty: true,
+                        });
+                        providers_detail_open.set(true);
+                        b_confirm.send(ManagementCommand::SelectWorkspaceGateway);
+                    } else {
+                        b_confirm.send(ManagementCommand::SelectSection {
+                            section: *target_section,
+                            discard_dirty: true,
+                        });
+                    }
                 }
-                ConfirmModalState::DiscardPromptBackToList => {
-                    prompts_dirty.set(false);
-                    prompts_editor_open.set(false);
+                ConfirmModalState::DiscardPromptBackToList { .. } => {
+                    prompts_local.discard_draft();
                     b_confirm.send(ManagementCommand::SetPromptDirty { dirty: false });
                 }
                 ConfirmModalState::DeleteSharedProvider { profile_id, .. } => {

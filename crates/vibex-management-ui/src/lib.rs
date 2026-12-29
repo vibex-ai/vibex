@@ -181,6 +181,22 @@ impl Component for ManagementRoot {
             mcp_local.sync_from_snapshot(&snap);
             skills_local.sync_from_snapshot(&snap);
             prompts_local.sync_from_snapshot(&snap);
+            if prompts_local.pending_discard_nonce.get_untracked()
+                != snap.prompts.pending_discard_nonce
+            {
+                prompts_local
+                    .pending_discard_nonce
+                    .set(snap.prompts.pending_discard_nonce);
+                if let Some(target_section) = snap.prompts.pending_discard_section {
+                    let (prompt_id, prompt_name) = prompts_local.active_prompt_identity(&snap);
+                    confirm_modal.set(Some(ConfirmModalState::DiscardPromptChanges {
+                        target_section,
+                        prompt_id,
+                        prompt_name,
+                        editor_was_open: prompts_local.editor_open.get_untracked(),
+                    }));
+                }
+            }
             plugins_local.sync_from_snapshot(&snap);
             native_import_local.sync_from_snapshot(&snap);
             agent_provider_modal_local.sync_from_snapshot(&snap);
@@ -223,7 +239,7 @@ impl Component for ManagementRoot {
                 render_top_nav_bar(
                     &snap,
                     compact_stacked,
-                    prompts_local.dirty,
+                    prompts_local,
                     confirm_modal,
                     providers_local.detail_open,
                     theme,
@@ -251,7 +267,8 @@ impl Component for ManagementRoot {
                             b_reset.send(ManagementCommand::CancelSkillMarketInstall);
                         }
                         ManagementSection::PromptsHooks => {
-                            prompts_local.editor_open.set(false);
+                            prompts_local.discard_draft();
+                            b_reset.send(ManagementCommand::SetPromptDirty { dirty: false });
                         }
                         ManagementSection::Plugins => {
                             b_reset.send(ManagementCommand::ClosePluginDetail);
@@ -308,19 +325,15 @@ impl Component for ManagementRoot {
                     theme,
                     b_ws,
                 ),
-                ManagementSection::PromptsHooks => dynamic(move || {
-                    let snap = snap_sig.get();
-                    let workbench_width = compute_workbench_width(root_width.get());
-                    prompts::render_prompts_workbench(
-                        snap,
-                        prompts_local,
-                        confirm_modal,
-                        workbench_width,
-                        theme,
-                        b_ws.clone(),
-                    )
-                })
-                .into_element(),
+                ManagementSection::PromptsHooks => prompts::render_prompts_workbench_live(
+                    snap_sig,
+                    prompts_local,
+                    confirm_modal,
+                    root_width,
+                    locale,
+                    theme,
+                    b_ws,
+                ),
                 ManagementSection::Plugins => plugins::render_plugins_workbench_live(
                     snap_sig,
                     plugins_local,
@@ -381,8 +394,8 @@ impl Component for ManagementRoot {
                     .text_color(theme.fg)
                     .child(render_confirm_modal(
                         confirm_modal,
-                        prompts_local.editor_open,
-                        prompts_local.dirty,
+                        prompts_local,
+                        providers_local.detail_open,
                         locale,
                         theme,
                         b_confirm.clone(),
@@ -836,6 +849,33 @@ mod tests {
         let (name, body) = normalized_prompt_draft("  ", " ", NshLocale::ZhCn);
         assert_eq!(name, "可复用提示词");
         assert_eq!(body, "请检查当前工作区。");
+
+        // Opening an existing prompt verbatim — including trailing newlines,
+        // CRLF line endings, or an empty body — must never report dirty.
+        let mut with_newline = saved.clone();
+        with_newline.body = "# Summarize\n\nCheck diff.\n".into();
+        assert!(!prompt_draft_differs_from(
+            Some(&with_newline),
+            &with_newline.display_name,
+            &with_newline.body,
+            NshLocale::ZhCn
+        ));
+        let mut with_crlf = saved.clone();
+        with_crlf.body = "Line 1\r\nLine 2\r\n".into();
+        assert!(!prompt_draft_differs_from(
+            Some(&with_crlf),
+            &with_crlf.display_name,
+            "Line 1\nLine 2\n",
+            NshLocale::En
+        ));
+        let mut empty_body = saved;
+        empty_body.body.clear();
+        assert!(!prompt_draft_differs_from(
+            Some(&empty_body),
+            &empty_body.display_name,
+            "",
+            NshLocale::ZhCn
+        ));
     }
 
     #[test]
