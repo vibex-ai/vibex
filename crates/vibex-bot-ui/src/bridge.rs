@@ -321,6 +321,14 @@ pub struct BotSpaceThemePalette {
     pub warning: ThemeRgba,
     pub danger: ThemeRgba,
     pub danger_fg: ThemeRgba,
+    pub info: ThemeRgba,
+    pub inline_code_fg: ThemeRgba,
+    pub inline_code_bg: ThemeRgba,
+    pub chart_1: ThemeRgba,
+    pub chart_2: ThemeRgba,
+    pub chart_3: ThemeRgba,
+    pub chart_4: ThemeRgba,
+    pub chart_5: ThemeRgba,
     pub bot_bubble_bg: ThemeRgba,
     pub bot_bubble_border: ThemeRgba,
     pub user_bubble_bg: ThemeRgba,
@@ -472,6 +480,10 @@ pub struct BotSpaceAppearance {
     pub command_enter_to_send: bool,
     /// Whether Bot message reaction badges are displayed.
     pub message_reactions_enabled: bool,
+    /// Intelligent UI rendering mode mirrored from Session settings.
+    pub intelligent_ui_mode: vibex_core::IntelligentUiMode,
+    /// Whether inline Markdown code spans render with theme-adaptive tinting.
+    pub inline_code_highlight_enabled: bool,
 }
 
 impl Default for BotSpaceAppearance {
@@ -489,6 +501,8 @@ impl Default for BotSpaceAppearance {
             content_max_width_px: Some(760.0),
             command_enter_to_send: false,
             message_reactions_enabled: true,
+            intelligent_ui_mode: vibex_core::IntelligentUiMode::Full,
+            inline_code_highlight_enabled: true,
         }
     }
 }

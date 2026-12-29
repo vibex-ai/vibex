@@ -1475,7 +1475,7 @@ fn render_github_identity_card(
                 22.0,
                 12.0,
                 theme.fg_muted,
-                Some(theme.danger),
+                None,
                 busy,
                 theme,
                 move || {
@@ -1496,7 +1496,40 @@ fn render_github_identity_card(
         ..
     }) = active_identity
     {
+        let is_pending_unbound = binding.is_none() && snap.pending_steward_auth_identity.is_some();
+        let banner_tone = if is_pending_unbound {
+            theme.warning
+        } else {
+            theme.info
+        };
+        let banner_icon = if is_pending_unbound {
+            icons::clock()
+        } else {
+            icons::shield_check()
+        };
         let owner_hint = human_login.unwrap_or("owner");
+        let banner_text = if is_pending_unbound {
+            locale.tr_fmt(
+                "Pending: {bot} (installation #{inst}) is selected for this draft — click \"Assign Steward\" below to save.",
+                "待保存：已暂选 {bot}（安装 #{inst}），请点击下方「指派仓库管家」以保存生效。",
+                "待儲存：已暫選 {bot}（安裝 #{inst}），請點擊下方「指派倉庫管家」以儲存生效。",
+                &[
+                    ("bot", bot_login.clone()),
+                    ("inst", installation_id.to_string()),
+                ],
+            )
+        } else {
+            locale.tr_fmt(
+                "Bot API actions and delegated worker git commit/push run as {bot} (installation #{inst}); @{owner} retains Owner review authority.",
+                "Bot 的 GitHub 操作及委派 Worker 的 git commit/push 均以 {bot} 身份执行（安装 #{inst}）；@{owner} 仍保留 Owner 评审权限。",
+                "Bot 的 GitHub 操作及委派 Worker 的 git commit/push 均以 {bot} 身份執行（安裝 #{inst}）；@{owner} 仍保留 Owner 評審權限。",
+                &[
+                    ("bot", bot_login.clone()),
+                    ("inst", installation_id.to_string()),
+                    ("owner", owner_hint.to_string()),
+                ],
+            )
+        };
         card = card.child(
             view()
                 .w_full()
@@ -1504,33 +1537,24 @@ fn render_github_identity_card(
                 .py(px(8.0))
                 .rounded(px(8.0))
                 .bg(with_alpha(
-                    theme.info,
+                    banner_tone,
                     if theme.dark { 0.14 } else { 0.08 },
                 ))
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
                 .child(
-                    svg(icons::shield_check())
+                    svg(banner_icon)
                         .size(px(14.0))
                         .flex_shrink_0()
-                        .text_color(theme.info),
+                        .text_color(banner_tone),
                 )
                 .child(
-                    text(locale.tr_fmt(
-                        "Bot API actions and delegated worker git commit/push run as {bot} (installation #{inst}); @{owner} retains Owner review authority.",
-                        "Bot 的 GitHub 操作及委派 Worker 的 git commit/push 均以 {bot} 身份执行（安装 #{inst}）；@{owner} 仍保留 Owner 评审权限。",
-                        "Bot 的 GitHub 操作及委派 Worker 的 git commit/push 均以 {bot} 身份執行（安裝 #{inst}）；@{owner} 仍保留 Owner 評審權限。",
-                        &[
-                            ("bot", bot_login.clone()),
-                            ("inst", installation_id.to_string()),
-                            ("owner", owner_hint.to_string()),
-                        ],
-                    ))
-                    .text_size(px(11.5))
-                    .line_height(px(16.5))
-                    .text_color(theme.fg_secondary)
-                    .flex_1(),
+                    text(banner_text)
+                        .text_size(px(11.5))
+                        .line_height(px(16.5))
+                        .text_color(theme.fg_secondary)
+                        .flex_1(),
                 ),
         );
     }

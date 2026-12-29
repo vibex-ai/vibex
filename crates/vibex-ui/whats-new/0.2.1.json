@@ -1,0 +1,179 @@
+{
+  "schema": 1,
+  "version": "0.2.1",
+  "presentation": "modal",
+  "items": [
+    {
+      "id": "plugins-and-themes",
+      "kind": "highlight",
+      "surfaces": ["desktop"],
+      "title": {
+        "en": "Plugin marketplace and live theme try-on",
+        "zh-CN": "插件市场与主题零重启试穿",
+        "zh-TW": "外掛市場與主題零重啟試穿"
+      },
+      "summary": {
+        "en": "Install panels, themes, and Agent tools in Config Center, preview themes live, or build plugins with AI.",
+        "zh-CN": "在配置中心一站式安装面板、主题与 Agent 工具，支持不重启实时试穿主题或用 AI 创建插件。",
+        "zh-TW": "在設定中心一站式安裝面板、主題與 Agent 工具，支援不重啟即時試穿主題或用 AI 建立外掛。"
+      },
+      "detail": {
+        "blocks": [
+          {
+            "type": "image",
+            "src": "media/0.2.1/theme-tryon.gif",
+            "animated": true,
+            "aspectRatio": "16:9",
+            "alt": {
+              "en": "Live theme try-on switching across Daylight, Midnight, and Evergreen palettes",
+              "zh-CN": "实时主题试穿动图：在多套主题配色之间即时切换预览",
+              "zh-TW": "即時主題試穿動圖：在多套主題配色之間即時切換預覽"
+            },
+            "caption": {
+              "en": "Try theme packs in real time without restarting the workbench",
+              "zh-CN": "在插件市场实时试穿主题包，满意再一键应用，全程无需重启",
+              "zh-TW": "在外掛市場即時試穿主題包，滿意再一鍵套用，全程無需重啟"
+            }
+          },
+          {
+            "type": "text",
+            "content": {
+              "en": "- Browse signed **Panels**, **Themes**, and **Agent Tools** directly inside **Config Center -> Plugins**.\n- Hover or click **Try theme** to preview colors and sidebar surfaces live before installing.\n- Use **Create plugin with AI** to scaffold, preview, and publish your own extension in minutes.",
+              "zh-CN": "- 在 **配置中心 → 插件** 中一站式浏览并安装经过签名校验的 **面板、主题与 Agent 工具**。\n- 支持 **零重启实时试穿主题**，满意后再保留，随时一键恢复原主题。\n- 内置 **用 AI 创建插件** 脚手架，几分钟即可本地调试并发布自己的扩展。",
+              "zh-TW": "- 在 **設定中心 → 外掛** 中一站式瀏覽並安裝經過簽章驗證的 **面板、主題與 Agent 工具**。\n- 支援 **零重啟即時試穿主題**，滿意後再保留，隨時一鍵恢復原主題。\n- 內建 **用 AI 建立外掛** 鷹架，幾分鐘即可本機除錯並發佈自己的擴充功能。"
+            }
+          }
+        ]
+      },
+      "action": {
+        "kind": "open_plugins",
+        "label": {
+          "en": "Explore plugins",
+          "zh-CN": "探索插件",
+          "zh-TW": "探索外掛"
+        }
+      }
+    },
+    {
+      "id": "bot-link",
+      "kind": "highlight",
+      "surfaces": ["desktop", "mobile"],
+      "title": {
+        "en": "Bot Link across devices",
+        "zh-CN": "Bot Link 跨设备互联",
+        "zh-TW": "Bot Link 跨裝置互聯"
+      },
+      "summary": {
+        "en": "Pair Bots over LAN, Tailnet, or Relay for direct Q&A, task handoffs, and rooms with 4 permission presets.",
+        "zh-CN": "通过局域网、Tailnet 或 Relay 连接不同设备的 Bot，支持私聊、任务交接与群聊，内置 4 档权限预设。",
+        "zh-TW": "透過區域網路、Tailnet 或 Relay 連接不同裝置的 Bot，支援私聊、任務交接與群聊，內建 4 檔權限預設。"
+      },
+      "detail": {
+        "blocks": [
+          {
+            "type": "image",
+            "src": "media/0.2.1/bot-link-overview.png",
+            "darkSrc": "media/0.2.1/bot-link-overview-dark.png",
+            "animated": false,
+            "aspectRatio": "16:9",
+            "alt": {
+              "en": "Bot Link E2EE topology across LAN, Tailnet, and Relay with 4 permission presets",
+              "zh-CN": "Bot Link 跨设备端到端加密拓扑与 4 档权限预设示意图",
+              "zh-TW": "Bot Link 跨裝置端對端加密拓撲與 4 檔權限預設示意圖"
+            },
+            "caption": {
+              "en": "End-to-end encrypted Bot peering over LAN, Tailnet, or Relay",
+              "zh-CN": "自动优选局域网直连、Tailnet 或加密 Relay，配合 4 档权限守护本机安全",
+              "zh-TW": "自動優選區域網路直連、Tailnet 或加密 Relay，搭配 4 檔權限守護本機安全"
+            }
+          },
+          {
+            "type": "text",
+            "content": {
+              "en": "- Pair Bots with a one-time invite code for **direct messages**, **delegated task handoffs**, or **multi-Bot group rooms**.\n- Choose from 4 plain-language presets (`Ask First`, `Read Only`, `Workspace`, `Trusted Peer`) to keep local files safe.",
+              "zh-CN": "- 通过一次性邀请码完成配对，即可让不同机器上的 Bot 展开 **私聊协作、任务交接与多 Bot 群聊**。\n- 内置 4 档直白权限预设（`先询问`、`仅只读`、`工作区协作`、`信任对端`），随时可调整或断开。",
+              "zh-TW": "- 透過一次性邀請碼完成配對，即可讓不同機器上的 Bot 展開 **私聊協作、任務交接與多 Bot 群聊**。\n- 內建 4 檔直白權限預設（`先詢問`、`僅唯讀`、`工作區協作`、`信任對端`），隨時可調整或中斷連線。"
+            }
+          }
+        ]
+      },
+      "action": {
+        "kind": "open_bot_link",
+        "label": {
+          "en": "Try Bot Link",
+          "zh-CN": "去体验",
+          "zh-TW": "去體驗"
+        }
+      },
+      "requiresHostMinVersion": "0.2.1"
+    },
+    {
+      "id": "mobile-tablet-and-voice",
+      "kind": "highlight",
+      "surfaces": ["mobile"],
+      "title": {
+        "en": "Tablet multi-pane mode and voice input",
+        "zh-CN": "平板多栏布局与语音输入",
+        "zh-TW": "平板多欄佈局與語音輸入"
+      },
+      "summary": {
+        "en": "Adaptive multi-pane layouts with keyboard shortcuts on tablets, plus voice dictation with Desktop STT fallback.",
+        "zh-CN": "完整适配 iPad 与安卓平板多栏停靠及外接键盘快捷键，新增原生语音听写并支持桌面端转写兜底。",
+        "zh-TW": "完整適配 iPad 與安卓平板多欄停靠及外接鍵盤快捷鍵，新增原生語音聽寫並支援桌面端轉寫兜底。"
+      },
+      "requiresHostMinVersion": "0.2.1"
+    },
+    {
+      "id": "remote-full-parity",
+      "kind": "highlight",
+      "surfaces": ["desktop", "mobile"],
+      "title": {
+        "en": "Full remote workbench parity",
+        "zh-CN": "远程主机体验全面拉齐本地",
+        "zh-TW": "遠端主機體驗全面對齊本機"
+      },
+      "summary": {
+        "en": "Remote hosts now support Embedded Browser, Phone Control, Computer Use, Bot Live Stage, Plugins, and faster reconnects.",
+        "zh-CN": "连接远程主机即可使用内嵌浏览器、手机控制、电脑操控、Bot 舞台与插件，切实例与断网重连更流畅。",
+        "zh-TW": "連接遠端主機即可使用內嵌瀏覽器、手機控制、電腦操控、Bot 舞台與外掛，切換實例與斷網重連更流暢。"
+      },
+      "requiresHostMinVersion": "0.2.1"
+    },
+    {
+      "id": "sidebar-frosted-glass",
+      "kind": "tip",
+      "surfaces": ["desktop"],
+      "title": {
+        "en": "Sidebar frosted glass is on by default",
+        "zh-CN": "侧边栏磨砂玻璃已默认开启",
+        "zh-TW": "側邊欄毛玻璃已預設開啟"
+      },
+      "summary": {
+        "en": "Tune opacity and wallpaper blur, or switch back to a solid sidebar anytime in Appearance.",
+        "zh-CN": "可随时在「设置 → 外观」微调透明度与壁纸模糊度，或一键切回纯色侧边栏。",
+        "zh-TW": "可隨時在「設定 → 外觀」微調透明度與桌布模糊度，或一鍵切回純色側邊欄。"
+      },
+      "detail": {
+        "blocks": [
+          {
+            "type": "text",
+            "content": {
+              "en": "Open **Settings -> Appearance** to customize:\n- **Sidebar opacity** and **wallpaper blur radius** independently for Light and Dark modes.\n- Upload a custom static image or **animated GIF / WebP** wallpaper, or disable glass styling with one click.",
+              "zh-CN": "前往 **设置 → 外观** 即可按需微调：\n- 分别调节浅色与深色模式下的 **侧边栏透明度** 与 **壁纸模糊强度**。\n- 支持自定义静态壁纸或 **GIF / WebP 动态壁纸**，也可一键切回纯色清爽侧边栏。",
+              "zh-TW": "前往 **設定 → 外觀** 即可按需微調：\n- 分別調節淺色與深色模式下的 **側邊欄透明度** 與 **桌布模糊強度**。\n- 支援自訂靜態桌布或 **GIF / WebP 動態桌布**，也可一鍵切回純色清爽側邊欄。"
+            }
+          }
+        ]
+      },
+      "action": {
+        "kind": "open_settings_section",
+        "section": "appearance",
+        "label": {
+          "en": "Appearance",
+          "zh-CN": "去调整",
+          "zh-TW": "去調整"
+        }
+      }
+    }
+  ]
+}

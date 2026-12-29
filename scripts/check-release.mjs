@@ -12,6 +12,8 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { checkWhatsNew } from "./release-notes.mjs";
+
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const WRITE = process.argv.includes("--write");
 const SELF_TEST = process.argv.includes("--self-test");
@@ -520,6 +522,32 @@ function validatePackaging() {
     !releaseWorkflow.includes("--generate-notes"),
     "publish workflow still lets GitHub generate the whole body, which drops the notes and the Downloads table"
   );
+  assert(
+    releaseWorkflow.includes('node scripts/release-notes.mjs --version "${version}" --check'),
+    "publish workflow does not validate release notes and bundled What's New summaries"
+  );
+  assert(existsSync(path("scripts/release-notes.mjs")), "release notes script is missing");
+  assert(existsSync(path("scripts/release-notes.test.mjs")), "release notes self-test is missing");
+  assert(
+    source("scripts/release-notes.mjs").includes("checkWhatsNew"),
+    "release notes script does not validate bundled What's New summaries"
+  );
+  const whatsNewDir = path("crates/vibex-ui/whats-new");
+  assert(existsSync(whatsNewDir), "bundled What's New directory crates/vibex-ui/whats-new is missing");
+  const whatsNewFiles = readdirSync(whatsNewDir)
+    .filter((entry) => entry.endsWith(".json"))
+    .sort();
+  assert(whatsNewFiles.length > 0, "crates/vibex-ui/whats-new must contain at least one release summary");
+  for (const fileName of whatsNewFiles) {
+    const version = fileName.slice(0, -".json".length);
+    const problems = checkWhatsNew(source(`crates/vibex-ui/whats-new/${fileName}`), version, {
+      whatsNewDir
+    });
+    assert(
+      problems.length === 0,
+      `bundled What's New summary crates/vibex-ui/whats-new/${fileName} is invalid: ${problems.join("; ")}`
+    );
+  }
   assert(existsSync(path("scripts/release-body.mjs")), "release body composer is missing");
   assert(
     existsSync(path("scripts/release-contributors.mjs")),
@@ -956,8 +984,10 @@ function validateCurrentReleaseDocs() {
   assert(matrix.includes("package:stable"), "packaging matrix omits the stable desktop package");
   assert(
     runbook.includes("release-notes-v<version>.md") &&
-      runbook.includes("vibex-release-notes.md"),
-    "runbook does not document the localized release-notes asset"
+      runbook.includes("vibex-release-notes.md") &&
+      runbook.includes("crates/vibex-ui/whats-new/<version>.json") &&
+      runbook.includes("scripts/release-notes.mjs"),
+    "runbook does not document the localized release-notes asset and bundled What's New summary"
   );
   // The runbook is where a release owner learns what the Release page will
   // carry, so the composed parts and the deliberate omission have to stay

@@ -25,18 +25,22 @@ When no version is supplied, use the `version` in the workspace `Cargo.toml`.
    never invent a name from a commit subject. Fix-only changes may be
    summarised from their subject.
 
-4. Scaffold the document when it does not exist yet:
+4. Scaffold the document and bundled in-app summary when they do not exist yet:
 
    ```bash
    node scripts/release-notes.mjs --version <version> --scaffold
    ```
 
-   It writes the header and the two language headings and refuses to overwrite
-   an existing file.
+   It writes `docs/operations/release-notes-v<version>.md` (header and two
+   language headings) and, for non-nightly releases,
+   `crates/vibex-ui/whats-new/<version>.json` (schema v1 template with `TODO`
+   placeholders) without overwriting any existing file.
 
 ## Write
 
-Produce one document at `docs/operations/release-notes-v<version>.md`:
+Produce two files for non-nightly releases:
+
+1. Full bilingual release notes at `docs/operations/release-notes-v<version>.md`:
 
 ```markdown
 # Vibex v<version> Release Notes
@@ -88,6 +92,20 @@ Rules:
   commits.
 - Both language sections are required. `--check` rejects a document that lost
   one, or that still carries only the scaffold comments.
+
+2. Concise bundled post-update summary at `crates/vibex-ui/whats-new/<version>.json`
+   (non-nightly releases only; Nightly builds stay silent and omit this file):
+
+   - Set `schema: 1`, `version: "<version>"`, and `presentation` to `"modal"`
+     (major/minor highlight releases), `"subtle"` (lightweight patch notices),
+     or `"silent"` with `items: []` (bugfix-only patches that need no prompt).
+   - Keep `items` focused (at most 5), with unique lowercase kebab-case `id`s,
+     explicit `surfaces` (`desktop`, `mobile`, `tui`), and both `en` and `zh-CN`
+     copy within length limits (`title` ≤ 70 / 32 chars, `summary` ≤ 160 / 85
+     chars, `action.label` ≤ 24 / 10 chars with no trailing `…` or `...`).
+   - Only use allowed typed `action.kind` values (`open_settings_section`,
+     `open_plugins`, `open_bot_link`, `open_pairing`, `open_release_notes`), and
+     set `requiresHostMinVersion` when a mobile item depends on a newer host.
 
 ## Verify
 

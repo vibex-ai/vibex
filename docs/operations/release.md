@@ -151,6 +151,17 @@ release may ship fewer sections than the interface offers. The notes asset is
 informational and is not covered by the manifest signature: never move install
 instructions, artifact hashes, or anything the updater must trust into it.
 
+Non-nightly releases (Stable, RC, and Preview) must also commit a concise
+structured post-update summary at `crates/vibex-ui/whats-new/<version>.json`
+(embedded into Desktop and Mobile clients at build time for offline first-launch
+highlights). Run `node scripts/release-notes.mjs --version <version> --scaffold`
+to scaffold both files without overwriting existing drafts, and
+`node scripts/release-notes.mjs --version <version> --check` to verify both the
+bilingual markdown notes and the What's New JSON schema, copy length limits, and
+typed actions before tagging. Patch releases that need no post-update prompt may
+set `"presentation": "silent"` with `"items": []`. Nightly builds suppress
+post-update notices automatically and do not require a JSON file.
+
 ### Release page
 
 The GitHub Release page is composed by the publish job in three parts, in this

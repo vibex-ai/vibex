@@ -178,7 +178,7 @@ impl ManagementCenter {
             self.plugins.selected_detail_id = None;
             self.plugins.installed_detail = None;
             self.plugins.market_detail = None;
-            self.plugins.market_category = Some(PluginCategory::Connector);
+            self.plugins.market_category = Some(PluginCategory::BotExtension);
             self.search_plugin_market(false, cx);
         }
         cx.notify();

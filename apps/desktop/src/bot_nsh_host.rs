@@ -778,6 +778,7 @@ impl VibexWorkbench {
             || self.conversation_find_open
             || self.onboarding.open
             || self.attachment_image_preview.is_some()
+            || self.pasted_text_preview.is_some()
             || self.bot_shell.nsh_idle_review_open
             || window.has_active_dialog(cx)
             || window.has_active_sheet(cx)
@@ -883,6 +884,8 @@ impl VibexWorkbench {
             content_max_width_px,
             command_enter_to_send,
             message_reactions_enabled: self.ui_state.message_reactions.enabled,
+            intelligent_ui_mode: self.ui_state.session.intelligent_ui_mode,
+            inline_code_highlight_enabled: self.ui_state.session.inline_code_highlight_enabled,
         }
     }
 
@@ -3463,6 +3466,28 @@ impl VibexWorkbench {
         }
     }
 
+    fn stage_bot_composer_pasted_text(&mut self, scope_key: &str, text: &str) -> bool {
+        let Ok(path) = self.persist_composer_pasted_text(text) else {
+            return false;
+        };
+        self.pasted_text_preview_cache.insert_for_path(&path, text);
+        let label =
+            crate::pasted_text_preview::pasted_text_attachment_label(text, self.resolved_locale());
+        let uri = Some(format!("file://{}", path.display()));
+        let entry = self
+            .bot_shell
+            .composer_attachments
+            .entry(scope_key.to_string())
+            .or_default();
+        entry.push(MessageAttachment {
+            label,
+            mime_type: Some(vibex_core::PASTED_TEXT_ATTACHMENT_MIME_TYPE.to_string()),
+            uri,
+            inline_text_offset: None,
+        });
+        true
+    }
+
     fn paste_bot_composer_clipboard(&mut self, scope_key: &str, cx: &mut Context<Self>) -> bool {
         let Some(clipboard) = cx.read_from_clipboard() else {
             return false;
@@ -3479,15 +3504,23 @@ impl VibexWorkbench {
                     }
                 }
                 ClipboardEntry::String(string) => {
+                    let mut captured_image = false;
                     if let Some((format, bytes)) = super::decode_html_data_image(&string.text) {
-                        captured |= self
+                        captured_image |= self
                             .stage_bot_composer_image(scope_key, &Image::from_bytes(format, bytes));
                     }
                     if let Some(meta) = string.metadata.as_deref()
                         && let Some((format, bytes)) = super::decode_html_data_image(meta)
                     {
-                        captured |= self
+                        captured_image |= self
                             .stage_bot_composer_image(scope_key, &Image::from_bytes(format, bytes));
+                    }
+                    if captured_image {
+                        captured = true;
+                        continue;
+                    }
+                    if crate::pasted_text_preview::should_collapse_pasted_text(&string.text) {
+                        captured |= self.stage_bot_composer_pasted_text(scope_key, &string.text);
                     }
                 }
             }
@@ -3521,6 +3554,10 @@ impl VibexWorkbench {
     }
 
     fn preview_bot_attachment(&mut self, att: MessageAttachment, cx: &mut Context<Self>) {
+        if vibex_core::is_pasted_text_attachment(&att) {
+            self.open_message_pasted_text_preview(att, None, cx);
+            return;
+        }
         if vibex_ui::inline_token::attachment_is_image(&att) {
             self.open_message_attachment_preview_without_window(att, cx);
             return;
@@ -3561,6 +3598,10 @@ impl VibexWorkbench {
         else {
             return;
         };
+        if vibex_core::is_pasted_text_attachment(&att) {
+            self.open_bot_composer_pasted_text_preview(scope_key.to_string(), index, att, cx);
+            return;
+        }
         self.preview_bot_attachment(att, cx);
     }
 
@@ -3600,6 +3641,18 @@ impl VibexWorkbench {
         if let (Some(backend), Some(sid)) = (self.backend.clone(), target_sid) {
             if self.view_session_id.as_ref() == Some(&sid) {
                 self.agent_turn_pending = false;
+            }
+            if let Some(account_id) = self
+                .bot_shell
+                .bots
+                .iter()
+                .find(|b| {
+                    b.id == bot_id && b.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+                })
+                .and_then(|b| b.cloud_assistant_account_id.clone())
+            {
+                self.cancel_cloud_assistant_turn_from_nsh(account_id, Some(sid), cx);
+                return;
             }
             let bid = bot_id.clone();
             let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -5055,7 +5108,12 @@ impl VibexWorkbench {
             tile_color,
             revision,
         };
-        let execution_policy = if delegate_code_work {
+        let is_cloud_assistant = current_bot
+            .as_ref()
+            .is_some_and(|b| b.backing_kind == vibex_core::BotBackingKind::CloudAssistant);
+        let execution_policy = if is_cloud_assistant {
+            None
+        } else if delegate_code_work {
             Some(BotExecutionPolicy::DelegateCodeWork)
         } else {
             current_bot
@@ -5071,10 +5129,10 @@ impl VibexWorkbench {
             name: Some(trimmed_name),
             description: Some(description.trim().to_string()),
             avatar: Some(avatar),
-            reply_style: Some(reply_style),
+            reply_style: (!is_cloud_assistant).then_some(reply_style),
             soul: None,
             default_runtime: None,
-            autonomy_preset: Some(autonomy_preset),
+            autonomy_preset: (!is_cloud_assistant).then_some(autonomy_preset),
             execution_policy,
             allowed_project_ids: None,
             skill_project_ids: None,
@@ -8745,6 +8803,7 @@ fn build_bot_theme_palette<T>(
         t.border
     };
     let composer_focus_border = crate::motion::mix(composer_border, t.ring, 0.6);
+    let (inline_code_fg, inline_code_bg) = crate::markdown::inline_code_tint_colors(t);
     BotSpaceThemePalette {
         dark: is_dark,
         sidebar_bg,
@@ -8776,6 +8835,14 @@ fn build_bot_theme_palette<T>(
         warning: hsla_to_theme_rgba(t.warning),
         danger: hsla_to_theme_rgba(t.danger),
         danger_fg: hsla_to_theme_rgba(t.danger_foreground),
+        info: hsla_to_theme_rgba(t.info),
+        inline_code_fg: hsla_to_theme_rgba(inline_code_fg),
+        inline_code_bg: hsla_to_theme_rgba(inline_code_bg),
+        chart_1: hsla_to_theme_rgba(t.chart_1),
+        chart_2: hsla_to_theme_rgba(t.chart_2),
+        chart_3: hsla_to_theme_rgba(t.chart_3),
+        chart_4: hsla_to_theme_rgba(t.chart_4),
+        chart_5: hsla_to_theme_rgba(t.chart_5),
         bot_bubble_bg: hsla_to_theme_rgba(bot_bubble_bg),
         bot_bubble_border: hsla_to_theme_rgba(t.border.opacity(0.75)),
         user_bubble_bg: hsla_to_theme_rgba(user_bubble_bg),
@@ -9065,6 +9132,9 @@ impl VibexWorkbench {
         let Some(bot) = self.bot_shell.bots.iter().find(|b| b.id == bot_id).cloned() else {
             return;
         };
+        if bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant {
+            return;
+        }
 
         // Already active on this Bot: reveal or reopen the floating Companion Pill.
         if let Some(active) = self.bot_shell.active_live_copilot.clone() {

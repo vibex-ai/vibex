@@ -742,6 +742,14 @@ pub(crate) fn render_context_menu_overlay(
                     },
                 ));
             } else if let Some(status) = snap.statuses.iter().find(|s| &s.bot.id == bot_id) {
+                let is_cloud_bot =
+                    status.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
+                let cloud_account_id = if is_cloud_bot {
+                    crate::cloud_assistant::account_for_bot(snap, bot_id)
+                        .map(|acc| acc.account_id.clone())
+                } else {
+                    None
+                };
                 let pin_key = format!("bot:{}", bot_id.as_str());
                 let is_pinned = snap.pinned_keys.iter().any(|k| k == &pin_key);
                 let is_paused = status.bot.paused;
@@ -804,23 +812,25 @@ pub(crate) fn render_context_menu_overlay(
                     },
                 ));
 
-                let b_topic = bridge.clone();
-                let bid_topic = bot_id.clone();
-                card = card.child(render_menu_row(
-                    locale.tr("New topic", "新建话题", "新建話題"),
-                    Some(icons::message_plus()),
-                    false,
-                    false,
-                    theme,
-                    move || {
-                        signals.expand_bot_topics(&bid_topic);
-                        b_topic.send(BotSpaceCommand::CreateDirectTopic {
-                            bot_id: bid_topic.clone(),
-                            title: None,
-                        });
-                        signals.context_menu.set(None);
-                    },
-                ));
+                if !is_cloud_bot {
+                    let b_topic = bridge.clone();
+                    let bid_topic = bot_id.clone();
+                    card = card.child(render_menu_row(
+                        locale.tr("New topic", "新建话题", "新建話題"),
+                        Some(icons::message_plus()),
+                        false,
+                        false,
+                        theme,
+                        move || {
+                            signals.expand_bot_topics(&bid_topic);
+                            b_topic.send(BotSpaceCommand::CreateDirectTopic {
+                                bot_id: bid_topic.clone(),
+                                title: None,
+                            });
+                            signals.context_menu.set(None);
+                        },
+                    ));
+                }
 
                 let b_pause = bridge.clone();
                 let bid_pause = bot_id.clone();
@@ -865,7 +875,7 @@ pub(crate) fn render_context_menu_overlay(
                     },
                 ));
 
-                if !snap.custom_groups.is_empty() || current_group.is_some() {
+                if !is_cloud_bot && (!snap.custom_groups.is_empty() || current_group.is_some()) {
                     card = card.child(render_menu_divider(theme));
                     for g in &snap.custom_groups {
                         let is_in_group = current_group.as_deref() == Some(g.id.as_str());
@@ -917,19 +927,32 @@ pub(crate) fn render_context_menu_overlay(
                 let menu_clone = menu_state.clone();
                 let bid_del = bot_id.clone();
                 let b_del = bridge;
-                card = card.child(render_menu_row(
+                let del_label = if is_cloud_bot {
                     if delete_armed {
-                        locale.tr("Confirm delete?", "确认删除 Bot？", "確認刪除 Bot？")
+                        locale.tr("Confirm disconnect?", "确认断开账号？", "確認中斷帳號？")
                     } else {
-                        locale.tr("Delete Bot", "删除 Bot", "刪除 Bot")
-                    },
+                        locale.tr("Disconnect account", "断开账号", "中斷帳號")
+                    }
+                } else if delete_armed {
+                    locale.tr("Confirm delete?", "确认删除 Bot？", "確認刪除 Bot？")
+                } else {
+                    locale.tr("Delete Bot", "删除 Bot", "刪除 Bot")
+                };
+                card = card.child(render_menu_row(
+                    del_label,
                     Some(icons::trash()),
                     false,
                     true,
                     theme,
                     move || {
                         if delete_armed {
-                            b_del.send(BotSpaceCommand::DeleteBot(bid_del.clone()));
+                            if let Some(ref acc_id) = cloud_account_id {
+                                b_del.send(BotSpaceCommand::DisconnectCloudAssistant {
+                                    account_id: acc_id.clone(),
+                                });
+                            } else {
+                                b_del.send(BotSpaceCommand::DeleteBot(bid_del.clone()));
+                            }
                             signals.context_menu.set(None);
                         } else {
                             let mut next = menu_clone.clone();
@@ -941,6 +964,14 @@ pub(crate) fn render_context_menu_overlay(
             }
         }
         SidebarContextTarget::Topic { bot_id, session_id } => {
+            let is_cloud_bot = snap
+                .statuses
+                .iter()
+                .find(|s| &s.bot.id == bot_id)
+                .is_some_and(|s| s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant);
+            if is_cloud_bot {
+                return view();
+            }
             if let Some(topic) = snap
                 .topics_for_bot(bot_id)
                 .iter()

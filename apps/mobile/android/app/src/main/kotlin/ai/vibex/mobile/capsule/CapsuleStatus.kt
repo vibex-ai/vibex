@@ -1,7 +1,7 @@
 package ai.vibex.mobile.capsule
 
 /**
- * Live Agent status mirrored onto the floating status capsule.
+ * Live Agent / Bot status mirrored onto the floating status capsule.
  */
 object CapsuleStatus {
     enum class State(val wire: String) {
@@ -27,12 +27,24 @@ object CapsuleStatus {
         }
     }
 
+    /** Volumetric 3D Bot identity bound to the capsule's active session, if any. */
+    data class BotIdentity(
+        val botId: String,
+        val botName: String,
+        val expression: String,
+        val avatarRevision: Long,
+    )
+
     data class Snapshot(
         val state: State = State.IDLE,
         val summary: String = "",
         val sessionId: String = "",
+        val bot: BotIdentity? = null,
         val updatedAtMs: Long = 0L,
     )
+
+    @Volatile
+    private var currentBot: BotIdentity? = null
 
     @Volatile
     private var current: Snapshot = Snapshot()
@@ -40,13 +52,56 @@ object CapsuleStatus {
     fun snapshot(): Snapshot = current
 
     fun update(stateWire: String?, summary: String?, sessionId: String? = null): Snapshot {
+        val normalizedSessionId = sessionId?.trim().orEmpty()
+        if (normalizedSessionId.isEmpty()) {
+            currentBot = null
+        }
         val next = Snapshot(
             state = State.parse(stateWire),
             summary = summary?.trim().orEmpty().take(48),
-            sessionId = sessionId?.trim().orEmpty(),
+            sessionId = normalizedSessionId,
+            bot = currentBot,
             updatedAtMs = System.currentTimeMillis(),
         )
         current = next
         return next
+    }
+
+    fun updateBot(
+        botId: String?,
+        botName: String?,
+        expression: String?,
+        avatarRevision: Long,
+    ): Snapshot {
+        val trimmedId = botId?.trim().orEmpty()
+        val nextBot = if (trimmedId.isEmpty()) {
+            null
+        } else {
+            BotIdentity(
+                botId = trimmedId,
+                botName = botName?.trim().orEmpty().take(32),
+                expression = expression?.trim().orEmpty().lowercase(),
+                avatarRevision = avatarRevision.coerceAtLeast(0L),
+            )
+        }
+        currentBot = nextBot
+        val prev = current
+        val next = prev.copy(
+            bot = nextBot,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        current = next
+        return next
+    }
+
+    /**
+     * Resolves the expressive 3D Bot motion state from the capsule's live
+     * execution state and the Bot's reported expression.
+     */
+    fun effectiveBotExpression(state: State, bot: BotIdentity?): String = when (state) {
+        State.RUNNING -> "working"
+        State.APPROVAL_NEEDED, State.QUESTION_NEEDED, State.FAILED -> "needs_you"
+        State.COMPLETED -> "celebration"
+        State.IDLE -> bot?.expression?.takeIf { it.isNotBlank() } ?: "idle"
     }
 }

@@ -19,7 +19,7 @@ use std::borrow::Cow;
 use nsh_base::{
     TextViewPart, TextViewParts,
     text_view::{
-        MarkdownOptions, TextViewCodeAction, TextViewElement, TextViewLinkPressEvent,
+        MarkdownOptions, Parser, TextViewCodeAction, TextViewElement, TextViewLinkPressEvent,
         TextViewLinks, TextViewSelectionEvent, text_view,
     },
 };
@@ -65,10 +65,14 @@ pub fn mobile_text_view_parts() -> TextViewParts {
         .part(TextViewPart::List, |s| s.gap(px(3.0)))
         .part(TextViewPart::ListItemContent, |s| s.gap(px(4.0)))
         .part(TextViewPart::Code, |s| {
+            let (fg, bg) = theme::inline_code_tint_adaptive();
             s.font_family(theme::TERMINAL_FONT_FAMILY)
                 .text_size(px(theme::font_micro()))
-                .bg(theme::inline_code_bg_adaptive())
+                .text_color(fg)
+                .bg(bg)
                 .rounded(px(4.0))
+                .px(px(4.0))
+                .py(px(0.5))
         })
         .part(TextViewPart::Keyboard, |s| {
             s.font_family(theme::TERMINAL_FONT_FAMILY)
@@ -103,11 +107,13 @@ pub fn mobile_text_view_parts() -> TextViewParts {
         })
 }
 
-/// Installs [`mobile_text_view_parts`] in the current `nsh` component tree so
-/// every descendant `TextView` inherits unified mobile Markdown typography and
-/// code block styling.
+/// Installs [`mobile_text_view_parts`] and the shared inline reply card store
+/// in the current `nsh` component tree so every descendant `TextView` inherits
+/// unified mobile Markdown typography, code block styling, and inline `ui`
+/// reply card state.
 pub fn install_text_view_parts() {
     provide_context(mobile_text_view_parts());
+    provide_context(crate::ui::reply_cards::MobileReplyCardStore::new());
 }
 
 /// Classifies a Markdown link destination, optionally resolving relative paths
@@ -379,28 +385,60 @@ pub fn preview_excerpt(markdown: &str, max_lines: usize, max_chars: usize) -> Ma
 }
 
 /// Renders a reactive read-only Markdown block with consistent mobile sizing,
-/// safe external link opening, built-in code block copy buttons, CJK emphasis
-/// support, and pager-safe text selection.
+/// safe external link opening, built-in code block copy buttons, inline `ui`
+/// reply card rendering, CJK emphasis support, and pager-safe text selection.
 pub fn reactive_block(
     content: impl Fn() -> String + 'static,
     font_size: f32,
     color: impl Fn() -> Hsla + Copy + 'static,
 ) -> TextViewElement {
+    reactive_block_with_streaming(content, false, font_size, color)
+}
+
+/// Renders a live-streaming reactive Markdown block (for example an in-progress
+/// Bot group room reply) so partial fenced ```` ```ui <kind> ```` cards stay
+/// in streaming state until finalized.
+pub fn reactive_streaming_block(
+    content: impl Fn() -> String + 'static,
+    font_size: f32,
+    color: impl Fn() -> Hsla + Copy + 'static,
+) -> TextViewElement {
+    reactive_block_with_streaming(content, true, font_size, color)
+}
+
+fn reactive_block_with_streaming(
+    content: impl Fn() -> String + 'static,
+    streaming: bool,
+    font_size: f32,
+    color: impl Fn() -> Hsla + Copy + 'static,
+) -> TextViewElement {
     let selection = session::track_text_selection();
+    let options = MarkdownOptions {
+        streaming,
+        ..MarkdownOptions::default()
+    };
     text_view()
         .w_full()
         .min_w(px(0.0))
-        .markdown(move || {
+        .document(move || {
             let raw = content();
             if raw.trim().is_empty() {
                 None
             } else {
-                Some(SharedString::from(prepare_markdown(&raw)))
+                let prepared = prepare_markdown_streaming(&raw, streaming);
+                let parsed = Parser::new().options(options).markdown(&prepared);
+                Some(crate::ui::reply_cards::transform_document_reply_cards(
+                    parsed, streaming,
+                ))
             }
         })
-        .options(MarkdownOptions::default)
+        .options(move || MarkdownOptions {
+            streaming,
+            ..MarkdownOptions::default()
+        })
         .links(TextViewLinks::Report)
         .code_block_actions(default_code_block_actions)
+        .render_custom(crate::ui::reply_cards::render_mobile_reply_card_node)
         .selectable(true)
         .text_size(px(font_size))
         .line_height(theme::line_height_for(font_size))
@@ -414,8 +452,8 @@ pub fn reactive_block(
 }
 
 /// Renders a static read-only Markdown block with consistent mobile sizing,
-/// safe external link opening, built-in code block copy buttons, CJK emphasis
-/// support, and pager-safe text selection.
+/// safe external link opening, built-in code block copy buttons, inline `ui`
+/// reply card rendering, CJK emphasis support, and pager-safe text selection.
 pub fn static_block(
     content: String,
     font_size: f32,
@@ -435,18 +473,25 @@ pub fn static_block_with_link_handler(
     on_link: impl Fn(&str) + 'static,
 ) -> TextViewElement {
     let selection = session::track_text_selection();
-    let prepared = if content.trim().is_empty() {
+    let document = if content.trim().is_empty() {
         None
     } else {
-        Some(SharedString::from(prepare_markdown(&content)))
+        let prepared = prepare_markdown(&content);
+        let parsed = Parser::new()
+            .options(MarkdownOptions::default())
+            .markdown(&prepared);
+        Some(crate::ui::reply_cards::transform_document_reply_cards(
+            parsed, false,
+        ))
     };
     text_view()
         .w_full()
         .min_w(px(0.0))
-        .markdown(prepared)
+        .document(document)
         .options(MarkdownOptions::default)
         .links(TextViewLinks::Report)
         .code_block_actions(default_code_block_actions)
+        .render_custom(crate::ui::reply_cards::render_mobile_reply_card_node)
         .selectable(true)
         .text_size(px(font_size))
         .line_height(theme::line_height_for(font_size))

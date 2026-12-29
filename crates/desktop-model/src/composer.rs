@@ -13,6 +13,12 @@ pub struct ComposerAttachment {
 }
 
 impl ComposerAttachment {
+    pub fn is_pasted_text(&self) -> bool {
+        self.mime_type
+            .as_deref()
+            .is_some_and(vibex_core::is_pasted_text_mime)
+    }
+
     pub fn is_image(&self) -> bool {
         self.mime_type
             .as_deref()

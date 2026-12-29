@@ -1048,6 +1048,63 @@ pub fn render_about_section(
         ));
     }
 
+    // What's new after updates
+    {
+        let title = loc.tr(
+            "What's new after updates",
+            "更新后显示新功能提示",
+            "更新後顯示新功能提示",
+        );
+        let cur = about.show_whats_new_after_update;
+        let b = bridge.clone();
+        update_rows.push(setting_row(
+            title,
+            Some(
+                loc.tr(
+                    "Show a concise highlight summary on first launch after stable updates.",
+                    "在稳定版更新后首次打开时展示精简新功能亮点与使用提示。",
+                    "在穩定版更新後首次開啟時顯示精簡新功能亮點與使用提示。",
+                )
+                .to_string(),
+            ),
+            toggle_switch(cur, false, theme, move || {
+                b.send(SettingsCommand::SetShowWhatsNewAfterUpdate(!cur));
+            }),
+            false,
+            is_highlighted(title, signals),
+            theme,
+        ));
+    }
+
+    // What's new highlights (in-app dialog)
+    if about.has_whats_new_entries {
+        let title = loc.tr("What's new", "更新亮点", "更新亮點");
+        let b = bridge.clone();
+        update_rows.push(setting_row(
+            title,
+            Some(
+                loc.tr(
+                    "Review bundled feature highlights and tips for recent releases.",
+                    "随时回顾近期版本的内置新功能亮点与提示。",
+                    "隨時回顧近期版本的內建新功能亮點與提示。",
+                )
+                .to_string(),
+            ),
+            secondary_btn(
+                loc.tr("View", "查看", "檢視"),
+                Some(icons::sparkles()),
+                false,
+                true,
+                28.0,
+                theme,
+                move || b.send(SettingsCommand::OpenWhatsNew),
+            ),
+            false,
+            is_highlighted(title, signals),
+            theme,
+        ));
+    }
+
     // Release notes
     {
         let title = loc.tr("Release notes", "发行说明", "發行說明");

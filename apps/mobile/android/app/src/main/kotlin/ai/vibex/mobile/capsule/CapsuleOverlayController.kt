@@ -9,9 +9,11 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
+import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -24,6 +26,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
@@ -79,6 +82,7 @@ object CapsuleOverlayController {
     private var pillParams: WindowManager.LayoutParams? = null
     private var expandedPillView: LinearLayout? = null
     private var pillDot: View? = null
+    private var pillBotAvatar: CapsuleBotAvatarView? = null
     private var pillLabel: TextView? = null
     private var dockedHandleView: FrameLayout? = null
     private var dockedBar: View? = null
@@ -94,6 +98,7 @@ object CapsuleOverlayController {
 
     private var arcMenuView: View? = null
     private var arcHubView: View? = null
+    private var arcHubBotAvatar: CapsuleBotAvatarView? = null
     private var arcItemAnims: List<ArcItemAnim> = emptyList()
     private var arcClosing = false
     private var quickAskView: View? = null
@@ -103,6 +108,8 @@ object CapsuleOverlayController {
     private var hiddenForCapture = false
     private var pillHiddenApplied = false
     private var pillAttachedConfirmed = false
+    private var screenInteractive = true
+    private var screenReceiver: BroadcastReceiver? = null
 
     private var lastScreenW = 0
     private var lastScreenH = 0
@@ -289,6 +296,19 @@ object CapsuleOverlayController {
                 scheduleAutoDock()
             }
             appContext?.let { CapsuleTileService.requestTileUpdate(it) }
+        }
+    }
+
+    @JvmStatic
+    fun updateBotIdentity(
+        botId: String?,
+        botName: String?,
+        expression: String?,
+        avatarRevision: Long,
+    ) {
+        CapsuleStatus.updateBot(botId, botName, expression, avatarRevision)
+        mainHandler.post {
+            refreshPillVisuals()
         }
     }
 
@@ -483,6 +503,9 @@ object CapsuleOverlayController {
                 setColor(0xFFA1A1AA.toInt())
             }
         }
+        val botAvatar = CapsuleBotAvatarView(app).apply {
+            visibility = View.GONE
+        }
         val label = TextView(app).apply {
             text = "Vibex"
             setTextColor(0xFFF4F4F5.toInt())
@@ -491,6 +514,9 @@ object CapsuleOverlayController {
             ellipsize = TextUtils.TruncateAt.END
             maxWidth = dp(app, 136)
         }
+        expanded.addView(botAvatar, LinearLayout.LayoutParams(dp(app, 24), dp(app, 24)).apply {
+            marginEnd = dp(app, 6)
+        })
         expanded.addView(dot, LinearLayout.LayoutParams(dp(app, 7), dp(app, 7)).apply {
             marginEnd = dp(app, 6)
         })
@@ -592,6 +618,7 @@ object CapsuleOverlayController {
             pillParams = layoutParams
             expandedPillView = expanded
             pillDot = dot
+            pillBotAvatar = botAvatar
             pillLabel = label
             dockedHandleView = handleHitBox
             dockedBar = bar
@@ -600,8 +627,10 @@ object CapsuleOverlayController {
             hiddenForCapture = false
             pillHiddenApplied = false
             pillAttachedConfirmed = false
+            screenInteractive = app.getSystemService(PowerManager::class.java)?.isInteractive ?: true
             fullscreenTracker.reset()
             registerDisplayObservers(app)
+            registerScreenReceiver(app)
             refreshPillVisuals()
             root.alpha = 0f
             root.scaleX = 0.85f
@@ -656,6 +685,8 @@ object CapsuleOverlayController {
 
         var downRawX = 0f
         var downRawY = 0f
+        var prevRawX = 0f
+        var prevRawY = 0f
         var startX = 0
         var startY = 0
         var dragging = false
@@ -679,6 +710,8 @@ object CapsuleOverlayController {
                     mainHandler.removeCallbacks(autoDockRunnable)
                     downRawX = event.rawX
                     downRawY = event.rawY
+                    prevRawX = event.rawX
+                    prevRawY = event.rawY
                     startX = params.x
                     startY = params.y
                     dragging = false
@@ -702,12 +735,22 @@ object CapsuleOverlayController {
                         params.x = (startX + dx).coerceIn(0, (screenW - pill.width).coerceAtLeast(0))
                         params.y = (startY + dy).coerceIn(dp(app, 48), (screenH - dp(app, 88)).coerceAtLeast(dp(app, 48)))
                         updateViewLayoutSafe(pill, params)
+                        val stepDx = event.rawX - prevRawX
+                        val stepDy = event.rawY - prevRawY
+                        prevRawX = event.rawX
+                        prevRawY = event.rawY
+                        val normPx = dp(app, 18).coerceAtLeast(1).toFloat()
+                        pillBotAvatar?.setGaze(
+                            (stepDx / normPx).coerceIn(-1f, 1f),
+                            (stepDy / normPx).coerceIn(-1f, 1f),
+                        )
                     }
                     true
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     mainHandler.removeCallbacks(longPressRunnable)
+                    pillBotAvatar?.clearGaze()
                     pill.animate().scaleX(1f).scaleY(1f).setDuration(100L).start()
                     if (dragging) {
                         val (screenW, screenH) = screenSize(app)
@@ -731,6 +774,7 @@ object CapsuleOverlayController {
     private fun handlePillTap(app: Context) {
         if (dockedHalfPill) {
             setDockedHalfPill(false, animated = true)
+            pillBotAvatar?.triggerHappyBoost()
             scheduleAutoDock()
             return
         }
@@ -805,6 +849,7 @@ object CapsuleOverlayController {
         val dockedRight = CapsulePrefs.isDockedRight(app)
 
         dockedHalfPill = docked
+        syncBotAvatarAnimationState()
         root.animate().cancel()
 
         if (isPillHidden()) {
@@ -910,11 +955,14 @@ object CapsuleOverlayController {
         val app = appContext ?: return
         val expanded = expandedPillView ?: return
         val dot = pillDot ?: return
+        val botAvatar = pillBotAvatar
         val label = pillLabel ?: return
         val bar = dockedBar
         val snap = CapsuleStatus.snapshot()
+        val bot = snap.bot
 
         val title = snap.summary.trim()
+        val idleLabel = title.ifEmpty { bot?.botName?.takeIf { it.isNotBlank() } ?: "Vibex" }
         val (dotColor, bgColor, strokeColor, text, shouldPulse) = when (snap.state) {
             CapsuleStatus.State.RUNNING -> PillStyle(
                 dot = 0xFF38BDF8.toInt(),
@@ -960,7 +1008,7 @@ object CapsuleOverlayController {
                 dot = 0xFFA1A1AA.toInt(),
                 bg = 0xEB16161A.toInt(),
                 stroke = 0x2EFFFFFF,
-                label = title.ifEmpty { "Vibex" },
+                label = idleLabel,
                 pulse = false,
             )
         }
@@ -970,12 +1018,41 @@ object CapsuleOverlayController {
             if (snap.state == CapsuleStatus.State.IDLE) 0xCCA1A1AA.toInt() else dotColor,
         )
         (expanded.background as? GradientDrawable)?.apply {
+            cornerRadius = dp(app, if (bot != null) 20 else 18).toFloat()
             setColor(bgColor)
             setStroke(1, strokeColor)
         }
         label.text = text
 
-        updateDotPulse(dot, shouldPulse)
+        if (bot != null && botAvatar != null) {
+            val expr = CapsuleStatus.effectiveBotExpression(snap.state, bot)
+            dot.visibility = View.GONE
+            updateDotPulse(dot, false)
+            botAvatar.visibility = View.VISIBLE
+            botAvatar.setBot(bot.botId, expr, bot.avatarRevision, darkMode = true)
+            expanded.setPadding(dp(app, 7), dp(app, 5), dp(app, 12), dp(app, 5))
+            val targetH = dp(app, 36)
+            if (expanded.layoutParams?.height != targetH) {
+                expanded.layoutParams = (expanded.layoutParams as? FrameLayout.LayoutParams
+                    ?: FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, targetH))
+                    .apply { height = targetH }
+            }
+            arcHubBotAvatar?.setBot(bot.botId, expr, bot.avatarRevision, darkMode = true)
+        } else {
+            botAvatar?.clearBot()
+            botAvatar?.visibility = View.GONE
+            dot.visibility = View.VISIBLE
+            updateDotPulse(dot, shouldPulse)
+            expanded.setPadding(dp(app, 10), dp(app, 7), dp(app, 12), dp(app, 7))
+            val targetH = dp(app, 32)
+            if (expanded.layoutParams?.height != targetH) {
+                expanded.layoutParams = (expanded.layoutParams as? FrameLayout.LayoutParams
+                    ?: FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, targetH))
+                    .apply { height = targetH }
+            }
+        }
+
+        syncBotAvatarAnimationState()
         applyPillVisibility()
         pillRoot?.post {
             if (!isPillHidden()) {
@@ -1016,8 +1093,12 @@ object CapsuleOverlayController {
         if (pill.visibility != View.VISIBLE) {
             pill.visibility = View.VISIBLE
         }
-        if (!force && shouldHide == pillHiddenApplied) return
+        if (!force && shouldHide == pillHiddenApplied) {
+            syncBotAvatarAnimationState()
+            return
+        }
         pillHiddenApplied = shouldHide
+        syncBotAvatarAnimationState()
 
         if (shouldHide) {
             pill.animate().cancel()
@@ -1172,6 +1253,65 @@ object CapsuleOverlayController {
         componentCallbacksRegistered = false
     }
 
+    private fun registerScreenReceiver(app: Context) {
+        if (screenReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                screenInteractive = intent.action != Intent.ACTION_SCREEN_OFF
+                mainHandler.post {
+                    syncBotAvatarAnimationState()
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                app.registerReceiver(receiver, filter)
+            }
+            screenReceiver = receiver
+        } catch (_: Throwable) {
+            screenReceiver = null
+        }
+    }
+
+    private fun unregisterScreenReceiver() {
+        val ctx = appContext
+        val receiver = screenReceiver
+        screenReceiver = null
+        if (ctx != null && receiver != null) {
+            try {
+                ctx.unregisterReceiver(receiver)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /**
+     * Enforces strict 0fps battery pause whenever the 3D Bot avatar is not
+     * actually visible on an interactive screen, and guarantees at most one
+     * live 3D avatar (pill OR arc-menu hub) animates at a time.
+     */
+    private fun syncBotAvatarAnimationState() {
+        val hasBot = CapsuleStatus.snapshot().bot != null
+        val pillVisible = hasBot &&
+            screenInteractive &&
+            !dockedHalfPill &&
+            !isPillHidden() &&
+            arcMenuView == null
+        val hubVisible = hasBot &&
+            screenInteractive &&
+            !isPillHidden() &&
+            arcMenuView != null &&
+            !arcClosing
+        pillBotAvatar?.setAnimationActive(pillVisible)
+        arcHubBotAvatar?.setAnimationActive(hubVisible)
+    }
+
     private fun onDefaultDisplayChanged(app: Context) {
         handleDisplayMetricsChanged(app)
         pillRoot?.requestApplyInsets()
@@ -1322,19 +1462,48 @@ object CapsuleOverlayController {
             }
         }
 
-        // Hub close button anchored where the capsule was
-        val hubSize = dp(app, 42)
+        // Center hub anchored where the capsule was: features the live 3D Bot
+        // when bound to a Bot session, or the crisp close glyph otherwise.
+        val snapForHub = CapsuleStatus.snapshot()
+        val hubBot = snapForHub.bot
+        val hubSize = dp(app, if (hubBot != null) 50 else 42)
+        val hubStrokeColor = when {
+            hubBot == null -> 0x3DFFFFFF
+            snapForHub.state == CapsuleStatus.State.RUNNING -> 0x7738BDF8
+            snapForHub.state.isUrgent -> 0xCCF59E0B.toInt()
+            snapForHub.state == CapsuleStatus.State.COMPLETED -> 0x8822C55E.toInt()
+            snapForHub.state == CapsuleStatus.State.FAILED -> 0xCCF43F5E.toInt()
+            else -> 0x4DFFFFFF
+        }
+        var createdHubBotAvatar: CapsuleBotAvatarView? = null
         val hubBtn = FrameLayout(app).apply {
             elevation = dp(app, 10).toFloat()
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(0xF518181B.toInt())
-                setStroke(1, 0x3DFFFFFF)
+                setStroke(1.coerceAtLeast(dp(app, 1)), hubStrokeColor)
             }
-            addView(
-                CapsuleIconView(app, CapsuleIconKind.CLOSE, tintColor = 0xFFE4E4E7.toInt(), strokeDp = 1.9f),
-                FrameLayout.LayoutParams(dp(app, 18), dp(app, 18), Gravity.CENTER),
-            )
+            if (hubBot != null) {
+                val hubAvatar = CapsuleBotAvatarView(app).apply {
+                    setBot(
+                        hubBot.botId,
+                        CapsuleStatus.effectiveBotExpression(snapForHub.state, hubBot),
+                        hubBot.avatarRevision,
+                        darkMode = true,
+                    )
+                    triggerHappyBoost()
+                }
+                createdHubBotAvatar = hubAvatar
+                addView(
+                    hubAvatar,
+                    FrameLayout.LayoutParams(dp(app, 38), dp(app, 38), Gravity.CENTER),
+                )
+            } else {
+                addView(
+                    CapsuleIconView(app, CapsuleIconKind.CLOSE, tintColor = 0xFFE4E4E7.toInt(), strokeDp = 1.9f),
+                    FrameLayout.LayoutParams(dp(app, 18), dp(app, 18), Gravity.CENTER),
+                )
+            }
             setOnClickListener {
                 dismissArcMenu(animated = true) {
                     scheduleAutoDock()
@@ -1342,7 +1511,7 @@ object CapsuleOverlayController {
             }
             scaleX = 0.65f
             scaleY = 0.65f
-            rotation = -45f
+            rotation = if (hubBot != null) 0f else -45f
             alpha = 0f
         }
         backdrop.addView(
@@ -1456,8 +1625,10 @@ object CapsuleOverlayController {
             wm.addView(backdrop, menuParams)
             arcMenuView = backdrop
             arcHubView = hubBtn
+            arcHubBotAvatar = createdHubBotAvatar
             arcItemAnims = animItems
             arcClosing = false
+            syncBotAvatarAnimationState()
 
             // Smoothly hide the wide pill while the circular hub is active
             pill.animate().alpha(0f).setDuration(120L).start()
@@ -1506,6 +1677,8 @@ object CapsuleOverlayController {
         if (arcClosing) {
             if (!animated) {
                 arcClosing = false
+                arcHubBotAvatar?.setAnimationActive(false)
+                arcHubBotAvatar = null
                 arcMenuView = null
                 arcHubView = null
                 arcItemAnims = emptyList()
@@ -1518,6 +1691,8 @@ object CapsuleOverlayController {
 
         if (!animated) {
             arcClosing = false
+            arcHubBotAvatar?.setAnimationActive(false)
+            arcHubBotAvatar = null
             arcMenuView = null
             arcHubView = null
             arcItemAnims = emptyList()
@@ -1528,6 +1703,8 @@ object CapsuleOverlayController {
         }
 
         arcClosing = true
+        val hadBotHub = arcHubBotAvatar != null
+        syncBotAvatarAnimationState()
         val hub = arcHubView
         val items = arcItemAnims
 
@@ -1535,7 +1712,7 @@ object CapsuleOverlayController {
             ?.alpha(0f)
             ?.scaleX(0.65f)
             ?.scaleY(0.65f)
-            ?.rotation(45f)
+            ?.rotation(if (hadBotHub) 0f else 45f)
             ?.setDuration(130L)
             ?.setInterpolator(AccelerateInterpolator())
             ?.start()
@@ -1560,6 +1737,8 @@ object CapsuleOverlayController {
             .setListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
                     if (arcMenuView === view) {
+                        arcHubBotAvatar?.setAnimationActive(false)
+                        arcHubBotAvatar = null
                         arcMenuView = null
                         arcHubView = null
                         arcItemAnims = emptyList()
@@ -1574,6 +1753,7 @@ object CapsuleOverlayController {
     }
 
     private fun restorePillAlphaAfterMenu() {
+        syncBotAvatarAnimationState()
         val pill = pillRoot ?: return
         if (!hiddenForCapture && !hiddenForFullscreen) {
             val targetAlpha = if (dockedHalfPill) 0.9f else 1f
@@ -1936,18 +2116,23 @@ object CapsuleOverlayController {
         mainHandler.removeCallbacks(fullscreenRecheckShortRunnable)
         mainHandler.removeCallbacks(fullscreenRecheckLongRunnable)
         unregisterDisplayObservers()
+        unregisterScreenReceiver()
         dotPulseAnimator?.cancel()
         dotPulseAnimator = null
         snapAnimator?.cancel()
         snapAnimator = null
         dismissArcMenu(animated = false)
         dismissQuickAskOverlay()
+        pillBotAvatar?.clearBot()
+        arcHubBotAvatar?.clearBot()
         val pill = pillRoot
         pillRoot = null
         pillContent = null
         pillParams = null
         expandedPillView = null
         pillDot = null
+        pillBotAvatar = null
+        arcHubBotAvatar = null
         pillLabel = null
         dockedHandleView = null
         dockedBar = null

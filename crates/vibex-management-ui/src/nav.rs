@@ -15,7 +15,10 @@ use vibex_nsh_ui::{NshLocale, NshTheme, icons, status_pill};
 use crate::{
     bridge::{ManagementBridge, ManagementCommand, ManagementSnapshot},
     i18n,
+    mcp::McpLocalState,
     overlays::ConfirmModalState,
+    prompts::PromptsLocalState,
+    skills::SkillsLocalState,
 };
 
 /// Responsive breakpoint below which compact header rules apply.
@@ -30,7 +33,24 @@ struct NavEntry {
     attention_dot: bool,
 }
 
-fn nav_entries(snap: &ManagementSnapshot) -> Vec<NavEntry> {
+#[derive(Clone, Copy, Default)]
+struct NavAttentionFlags {
+    mcp: bool,
+    skills: bool,
+    prompts: bool,
+}
+
+#[derive(Clone)]
+struct NavUnsavedContext {
+    mcp_dirty: bool,
+    mcp_name: Option<String>,
+    skills_dirty: bool,
+    skill_name: Option<String>,
+    prompts_dirty: bool,
+    prompt_identity: (Option<String>, Option<String>),
+}
+
+fn nav_entries(snap: &ManagementSnapshot, attention: NavAttentionFlags) -> Vec<NavEntry> {
     let locale = snap.locale;
     vec![
         NavEntry {
@@ -63,7 +83,7 @@ fn nav_entries(snap: &ManagementSnapshot) -> Vec<NavEntry> {
             icon: icons::plug(),
             count: snap.nav.mcp_count,
             gateway_running: false,
-            attention_dot: false,
+            attention_dot: attention.mcp,
         },
         NavEntry {
             section: ManagementSection::Skills,
@@ -71,7 +91,7 @@ fn nav_entries(snap: &ManagementSnapshot) -> Vec<NavEntry> {
             icon: icons::sparkles(),
             count: snap.nav.skills_count,
             gateway_running: false,
-            attention_dot: false,
+            attention_dot: attention.skills,
         },
         NavEntry {
             section: ManagementSection::PromptsHooks,
@@ -79,7 +99,7 @@ fn nav_entries(snap: &ManagementSnapshot) -> Vec<NavEntry> {
             icon: icons::file_text(),
             count: snap.nav.prompts_count,
             gateway_running: false,
-            attention_dot: false,
+            attention_dot: attention.prompts,
         },
     ]
 }
@@ -89,25 +109,73 @@ fn section_matches(entry: ManagementSection, active: ManagementSection) -> bool 
         || (entry == ManagementSection::Providers && active == ManagementSection::Gateway)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn request_section(
     target: ManagementSection,
     active: ManagementSection,
-    prompt_dirty: Signal<bool>,
+    mcp_local: McpLocalState,
+    skills_local: SkillsLocalState,
+    prompts_local: PromptsLocalState,
+    unsaved: NavUnsavedContext,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     bridge: &Arc<ManagementBridge>,
     on_reset_active: &Arc<dyn Fn(ManagementSection)>,
 ) {
+    let has_unsaved_mcp =
+        active == ManagementSection::Mcp && (mcp_local.is_dirty_untracked() || unsaved.mcp_dirty);
+    let has_unsaved_skill = active == ManagementSection::Skills
+        && (skills_local.is_dirty_untracked() || unsaved.skills_dirty);
+    let has_unsaved_prompt = active == ManagementSection::PromptsHooks
+        && (prompts_local.is_dirty_untracked() || unsaved.prompts_dirty);
+    let prompt_editor_open = prompts_local.editor_open.get_untracked();
+
     if section_matches(target, active) {
-        if active == ManagementSection::PromptsHooks && prompt_dirty.get_untracked() {
-            confirm_modal.set(Some(ConfirmModalState::DiscardPromptBackToList));
+        if has_unsaved_mcp {
+            confirm_modal.set(Some(ConfirmModalState::DiscardMcpEditor {
+                name: unsaved.mcp_name,
+            }));
+            return;
+        }
+        if has_unsaved_skill {
+            confirm_modal.set(Some(ConfirmModalState::DiscardSkillEditor {
+                name: unsaved.skill_name,
+            }));
+            return;
+        }
+        if has_unsaved_prompt {
+            if prompt_editor_open {
+                confirm_modal.set(Some(ConfirmModalState::DiscardPromptBackToList {
+                    prompt_name: unsaved.prompt_identity.1,
+                }));
+            } else {
+                prompts_local.editor_open.set(true);
+            }
             return;
         }
         on_reset_active(target);
         return;
     }
-    if active == ManagementSection::PromptsHooks && prompt_dirty.get_untracked() {
+
+    if has_unsaved_mcp {
+        confirm_modal.set(Some(ConfirmModalState::DiscardMcpChanges {
+            target_section: target,
+            name: unsaved.mcp_name,
+        }));
+        return;
+    }
+    if has_unsaved_skill {
+        confirm_modal.set(Some(ConfirmModalState::DiscardSkillChanges {
+            target_section: target,
+            name: unsaved.skill_name,
+        }));
+        return;
+    }
+    if has_unsaved_prompt {
         confirm_modal.set(Some(ConfirmModalState::DiscardPromptChanges {
             target_section: target,
+            prompt_id: unsaved.prompt_identity.0,
+            prompt_name: unsaved.prompt_identity.1,
+            editor_was_open: prompt_editor_open,
         }));
         return;
     }
@@ -123,7 +191,9 @@ fn request_section(
 pub fn render_top_nav_bar(
     snap: &ManagementSnapshot,
     compact: bool,
-    prompt_dirty: Signal<bool>,
+    mcp_local: McpLocalState,
+    skills_local: SkillsLocalState,
+    prompts_local: PromptsLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     providers_detail_open: Signal<bool>,
     theme: NshTheme,
@@ -132,6 +202,19 @@ pub fn render_top_nav_bar(
 ) -> AnyElement {
     let locale = snap.locale;
     let active = snap.active_section;
+    let attention = NavAttentionFlags {
+        mcp: mcp_local.is_dirty() || snap.mcp.dirty,
+        skills: skills_local.is_dirty() || snap.skills.dirty,
+        prompts: prompts_local.is_dirty() || snap.prompts.dirty,
+    };
+    let unsaved = NavUnsavedContext {
+        mcp_dirty: snap.mcp.dirty,
+        mcp_name: mcp_local.active_editor_name(snap),
+        skills_dirty: snap.skills.dirty,
+        skill_name: skills_local.active_editor_name(snap),
+        prompts_dirty: snap.prompts.dirty,
+        prompt_identity: prompts_local.active_prompt_identity(snap),
+    };
     let on_reset_active: Arc<dyn Fn(ManagementSection)> = Arc::new(on_reset_active);
 
     // Center: Segmented Pill Track (Repo Hub chrome)
@@ -144,11 +227,12 @@ pub fn render_top_nav_bar(
         .rounded(px(10.0))
         .bg(theme.pill_track);
 
-    for entry in nav_entries(snap) {
+    for entry in nav_entries(snap, attention) {
         let is_active = section_matches(entry.section, active);
         let b = bridge.clone();
         let reset_cb = on_reset_active.clone();
         let target = entry.section;
+        let entry_unsaved = unsaved.clone();
 
         let bg: Hsla = if is_active {
             theme.surface_card
@@ -164,7 +248,17 @@ pub fn render_top_nav_bar(
 
         let mut item = button()
             .on_press(move || {
-                request_section(target, active, prompt_dirty, confirm_modal, &b, &reset_cb)
+                request_section(
+                    target,
+                    active,
+                    mcp_local,
+                    skills_local,
+                    prompts_local,
+                    entry_unsaved.clone(),
+                    confirm_modal,
+                    &b,
+                    &reset_cb,
+                )
             })
             .flex_row()
             .items_center()
@@ -297,13 +391,37 @@ pub fn render_top_nav_bar(
             .unwrap_or_else(|| "Gateway".to_string());
         let b_gw = bridge;
         let reset_gw = on_reset_active;
+        let gw_unsaved = unsaved;
         let hover_bg = theme.surface_hover;
         right = right.child(
             button()
                 .on_press(move || {
-                    if active == ManagementSection::PromptsHooks && prompt_dirty.get_untracked() {
+                    if active == ManagementSection::Mcp
+                        && (mcp_local.is_dirty_untracked() || gw_unsaved.mcp_dirty)
+                    {
+                        confirm_modal.set(Some(ConfirmModalState::DiscardMcpChanges {
+                            target_section: ManagementSection::Gateway,
+                            name: gw_unsaved.mcp_name.clone(),
+                        }));
+                        return;
+                    }
+                    if active == ManagementSection::Skills
+                        && (skills_local.is_dirty_untracked() || gw_unsaved.skills_dirty)
+                    {
+                        confirm_modal.set(Some(ConfirmModalState::DiscardSkillChanges {
+                            target_section: ManagementSection::Gateway,
+                            name: gw_unsaved.skill_name.clone(),
+                        }));
+                        return;
+                    }
+                    if active == ManagementSection::PromptsHooks
+                        && (prompts_local.is_dirty_untracked() || gw_unsaved.prompts_dirty)
+                    {
                         confirm_modal.set(Some(ConfirmModalState::DiscardPromptChanges {
                             target_section: ManagementSection::Gateway,
+                            prompt_id: gw_unsaved.prompt_identity.0.clone(),
+                            prompt_name: gw_unsaved.prompt_identity.1.clone(),
+                            editor_was_open: prompts_local.editor_open.get_untracked(),
                         }));
                         return;
                     }
@@ -311,7 +429,10 @@ pub fn render_top_nav_bar(
                         request_section(
                             ManagementSection::Providers,
                             active,
-                            prompt_dirty,
+                            mcp_local,
+                            skills_local,
+                            prompts_local,
+                            gw_unsaved.clone(),
                             confirm_modal,
                             &b_gw,
                             &reset_gw,
@@ -413,8 +534,10 @@ mod tests {
     #[test]
     fn nav_tab_order_places_plugins_before_mcp() {
         let snap = ManagementSnapshot::default();
-        let order: Vec<ManagementSection> =
-            nav_entries(&snap).into_iter().map(|e| e.section).collect();
+        let order: Vec<ManagementSection> = nav_entries(&snap, NavAttentionFlags::default())
+            .into_iter()
+            .map(|e| e.section)
+            .collect();
         assert_eq!(
             order,
             vec![

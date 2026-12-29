@@ -553,6 +553,25 @@ pub fn bot_room_page(
     let chips_touch_lock = pager::track_horizontal_scroll();
     let chips_scroll_lock = pager::track_horizontal_scroll();
 
+    provide_context(crate::ui::reply_cards::MobileReplyCardActions {
+        on_send: Some({
+            let on_send_room = on_send_msg.clone();
+            Rc::new(move |text: &str| {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                if let Some(rid) =
+                    active_room.with_untracked(|r| r.as_ref().map(|v| v.room_id.clone()))
+                {
+                    at_bottom.set(true);
+                    on_send_room(&rid, trimmed);
+                }
+            })
+        }),
+        on_open_file: None,
+    });
+
     view()
         .test_id("mobile-bot-room-page")
         .flex_1()
@@ -1514,7 +1533,7 @@ fn room_streaming_row(
                 .bg(theme::block_surface)
                 .px(px(14.0))
                 .py(px(10.0))
-                .child(markdown::reactive_block(
+                .child(markdown::reactive_streaming_block(
                     move || reply.with(|r| r.text.clone()),
                     theme::font_body(),
                     theme::foreground,

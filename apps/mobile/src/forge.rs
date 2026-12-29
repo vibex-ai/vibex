@@ -44,11 +44,11 @@ use vibex_ui::{
     StewardPolicyPreset, StewardPolicyRuleKey, StewardRuleGroup, automation_event_kind_label,
     automation_policy_decision_label, automation_rule_mode_label, automation_run_status_label,
     automation_run_status_tone, compute_repo_hub_corner_status,
-    extract_repo_steward_pending_offers, format_micro_usd, next_automation_rule_mode,
-    parse_automation_entity_target, project_branch_forge_card, project_steward_health,
-    project_steward_status, steward_offer_kind_label, steward_offer_kind_tone,
-    steward_workflow_sort_rank, steward_workflow_stage_label, steward_workflow_stage_step,
-    steward_workflow_stage_tone, visible_repo_hub_tabs,
+    extract_repo_steward_pending_offers, find_repo_steward_binding, format_micro_usd,
+    next_automation_rule_mode, parse_automation_entity_target, project_branch_forge_card,
+    project_steward_health, project_steward_status, steward_offer_kind_label,
+    steward_offer_kind_tone, steward_workflow_sort_rank, steward_workflow_stage_label,
+    steward_workflow_stage_step, steward_workflow_stage_tone, visible_repo_hub_tabs,
 };
 
 use crate::session::detach;
@@ -816,14 +816,14 @@ impl ForgeController {
                     let binding = bindings_res
                         .as_ref()
                         .ok()
-                        .and_then(|items| items.iter().find(|b| b.repo_key == repo_key).cloned());
+                        .and_then(|items| find_repo_steward_binding(items, &repo_key).cloned());
                     let (pending_offers, active_worker_count, quota_resume_at_ms) =
                         if let Some(ref bound) = binding {
                             match bot_backend.get_bot_status(bound.bot_id.clone()).await {
                                 Ok(status) => (
                                     extract_repo_steward_pending_offers(
                                         &bound.bot_id,
-                                        &repo_key,
+                                        &bound.repo_key,
                                         &status.pending_offers,
                                     ),
                                     status.active_workers.len(),
@@ -863,6 +863,7 @@ impl ForgeController {
                     active_worker_count,
                     quota_resume_at_ms,
                 )) => {
+                    let bindings_ok = bindings_res.is_ok();
                     if let Err(err) = &bindings_res {
                         ctrl.error.set(Some(err.message.clone().into()));
                     } else if let Err(err) = &runs_res {
@@ -877,12 +878,14 @@ impl ForgeController {
                     let bots = bots_res.unwrap_or_default();
                     {
                         let mut cache = ctrl.cache.borrow_mut();
-                        cache.steward_binding = binding;
+                        if bindings_ok {
+                            cache.steward_binding = binding;
+                            cache.steward_pending_offers = pending_offers;
+                            cache.steward_active_worker_count = active_worker_count;
+                            cache.steward_quota_resume_at_ms = quota_resume_at_ms;
+                        }
                         cache.steward_runs = runs;
                         cache.steward_workflows = workflows;
-                        cache.steward_pending_offers = pending_offers;
-                        cache.steward_active_worker_count = active_worker_count;
-                        cache.steward_quota_resume_at_ms = quota_resume_at_ms;
                         cache.steward_bots = bots;
                     }
                     ctrl.project_steward_state();

@@ -395,29 +395,29 @@ pub fn render_plain(source: &str, theme: &TuiTheme, width: usize) -> RenderedMar
     RenderedMarkdown { lines, plain }
 }
 
-struct Builder<'a> {
-    theme: &'a TuiTheme,
-    strings: Strings,
-    highlight: HighlightPalette,
-    width: usize,
+pub(super) struct Builder<'a> {
+    pub(super) theme: &'a TuiTheme,
+    pub(super) strings: Strings,
+    pub(super) highlight: HighlightPalette,
+    pub(super) width: usize,
     /// The style ordinary prose is drawn in.
-    prose: Style,
+    pub(super) prose: Style,
     known: &'a [vibex_ui::inline_token::KnownInlineEntity],
     streaming: bool,
     lines: Vec<(Line<'static>, String)>,
 }
 
 /// One logical line before wrapping: an indent, an optional marker, and spans.
-struct Logical {
-    indent: usize,
-    marker: Vec<Span<'static>>,
-    spans: Vec<Span<'static>>,
+pub(super) struct Logical {
+    pub(super) indent: usize,
+    pub(super) marker: Vec<Span<'static>>,
+    pub(super) spans: Vec<Span<'static>>,
     /// Background applied across the whole line (code blocks, quotes).
-    background: Option<Style>,
+    pub(super) background: Option<Style>,
 }
 
 impl Logical {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             indent: 0,
             marker: Vec::new(),
@@ -450,7 +450,7 @@ impl<'a> Builder<'a> {
         self.lines.push((Line::default(), String::new()));
     }
 
-    fn push_logical(&mut self, logical: Logical) {
+    pub(super) fn push_logical(&mut self, logical: Logical) {
         let prefix_width = logical.indent
             + logical
                 .marker
@@ -500,7 +500,7 @@ impl<'a> Builder<'a> {
     /// A line whose spacing is content: code, tables and rules are never
     /// re-flowed, because collapsing their runs of spaces destroys the layout
     /// they were written with.
-    fn push_preformatted(
+    pub(super) fn push_preformatted(
         &mut self,
         indent: usize,
         spans: Vec<Span<'static>>,
@@ -631,6 +631,15 @@ impl<'a> Builder<'a> {
                         vec![Span::styled(line.to_string(), self.theme.code())],
                     );
                 }
+                self.blank();
+            }
+            Block::ReplyCard {
+                meta,
+                source,
+                closed,
+            } => {
+                let done = !self.streaming || *closed;
+                super::reply_cards::render_reply_card(self, meta.as_deref(), source, done, indent);
                 self.blank();
             }
             Block::List { start, items } => {
@@ -1174,7 +1183,7 @@ impl<'a> Builder<'a> {
     }
 
     /// A logical line that carries a background, so wrapping pads the tail.
-    fn logical_with(
+    pub(super) fn logical_with(
         &mut self,
         indent: usize,
         marker: Vec<Span<'static>>,
@@ -1350,7 +1359,7 @@ pub fn plain_inlines(inlines: &[InlineNode]) -> String {
 /// language family. That covers the readability win without pulling a
 /// tree-sitter grammar set into a terminal client.
 #[derive(Debug, Clone, Default)]
-pub struct HighlightPalette {
+pub(super) struct HighlightPalette {
     keyword: Option<ratatui::style::Color>,
     string: Option<ratatui::style::Color>,
     comment: Option<ratatui::style::Color>,
@@ -1377,7 +1386,7 @@ impl HighlightPalette {
         }
     }
 
-    fn highlight(
+    pub(super) fn highlight(
         &self,
         language: Option<&str>,
         line: &str,

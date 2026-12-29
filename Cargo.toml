@@ -178,6 +178,13 @@ hkdf = "0.12"
 hmac = "0.12"
 ignore = "0.4"
 libc = "0.2"
+# Dedicated global allocator for the long-lived desktop and server runtimes so
+# cross-thread bursts (SQLite/JSON decoding, Tokio workers, GPUI/NSH caches)
+# return freed pages promptly instead of pinning glibc per-thread arenas.
+# `no_thp` sets `MI_DEFAULT_ALLOW_THP=0` on Linux/Android (no-op elsewhere) so
+# 2 MiB transparent huge pages do not pin sparse allocations in RSS and minimal
+# purge granularity stays at 4 KiB (still overridable via `MIMALLOC_ALLOW_THP`).
+mimalloc = { version = "3.7.3", features = ["no_thp"] }
 rand_core = "0.6"
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }

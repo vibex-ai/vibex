@@ -372,12 +372,19 @@ impl VibexWorkbench {
 
     /// Resolves the sidebar status of the side chat attached to
     /// `parent_session_id`, returning `(side_chat_id, state, unread)`.
+    ///
+    /// A freshly opened side chat pre-warms its deferred ACP runtime in
+    /// `AgentSessionState::Initializing` before the user sends any message.
+    /// Until a turn is actually running (or locally pending submission),
+    /// `Initializing` is reported as `Idle` so merely opening Side Chat does
+    /// not mark it as running in the sidebar.
     pub(super) fn side_chat_sidebar_status(
         &self,
         parent_session_id: &str,
     ) -> Option<(String, AgentSessionState, bool)> {
         let side_chat_id = self.side_chat_session_id_for(parent_session_id)?;
-        let state = if let Some(side_session) = self.side_chat_sessions_by_id.get(&side_chat_id) {
+        let raw_state = if let Some(side_session) = self.side_chat_sessions_by_id.get(&side_chat_id)
+        {
             self.sidebar_session_row_state(side_session)
         } else if VibexSessionId::parse(&side_chat_id)
             .is_ok_and(|parsed| self.session_turn_pending(&parsed))
@@ -392,7 +399,12 @@ impl VibexWorkbench {
         } else {
             AgentSessionState::Idle
         };
-        let unread = state == AgentSessionState::Idle
+        let state = if raw_state == AgentSessionState::Initializing {
+            AgentSessionState::Idle
+        } else {
+            raw_state
+        };
+        let unread = raw_state == AgentSessionState::Idle
             && self
                 .unread_agent_completion_session_ids
                 .contains(&side_chat_id)
@@ -411,7 +423,7 @@ impl VibexWorkbench {
             self.side_chat_sidebar_status(parent_session_id.as_str())?;
         let element_id = format!("sidebar-session-side-chat-{}", parent_session_id.as_str());
         match state {
-            AgentSessionState::Running | AgentSessionState::Initializing => {
+            AgentSessionState::Running => {
                 let tooltip_text = locale::text("Side Chat running", "侧聊运行中", "側聊執行中");
                 let accent = cx.theme().primary;
                 Some(

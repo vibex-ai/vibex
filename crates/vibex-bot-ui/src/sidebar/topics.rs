@@ -735,11 +735,17 @@ fn render_topic_row(
     signals: BotSidebarSignals,
 ) -> impl IntoElement {
     let is_archived = topic.archived_at_ms.is_some();
-    let is_renaming = signals
-        .renaming_topic
-        .get()
-        .as_ref()
-        .is_some_and(|(bid, sid)| bid == bot_id && sid == &topic.session_id);
+    let is_cloud_bot = snap
+        .statuses
+        .iter()
+        .find(|s| &s.bot.id == bot_id)
+        .is_some_and(|s| s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant);
+    let is_renaming = !is_cloud_bot
+        && signals
+            .renaming_topic
+            .get()
+            .as_ref()
+            .is_some_and(|(bid, sid)| bid == bot_id && sid == &topic.session_id);
 
     if is_renaming {
         let bid_submit = bot_id.clone();
@@ -946,8 +952,9 @@ fn render_topic_row(
         .gap(px(4.0))
         .on_mouse_enter(move |_ev: &MouseEvent| signals.set_hovered_row(hover_key_enter.clone()))
         .on_mouse_move(move |_ev: &MouseEvent| signals.set_hovered_row(hover_key_move.clone()))
-        .on_mouse_leave(move |_ev: &MouseEvent| signals.clear_hovered_row_if(&hover_key_leave))
-        .on_context_menu(move |ev: &ContextMenuEvent| {
+        .on_mouse_leave(move |_ev: &MouseEvent| signals.clear_hovered_row_if(&hover_key_leave));
+    if !is_cloud_bot {
+        row = row.on_context_menu(move |ev: &ContextMenuEvent| {
             signals.cancel_drag();
             b_ctx.dismiss_overlays(OverlayDismissScope::Main);
             signals.filter_menu_open.set(false);
@@ -962,6 +969,7 @@ fn render_topic_row(
                 delete_armed: false,
             }));
         });
+    }
 
     if !is_selected {
         row = row.hover(move |st| st.bg(theme.sidebar_hover_surface()));
@@ -1050,16 +1058,17 @@ fn render_topic_row(
 
     let more_trigger = when(
         move || {
-            row_hovered.get()
-                || signals.context_menu.with(|m| {
-                    matches!(
-                        m,
-                        Some(SidebarContextMenuState {
-                            target: SidebarContextTarget::Topic { bot_id, session_id },
-                            ..
-                        }) if bot_id == &bid_ctx_vis && session_id == &sid_ctx_vis
-                    )
-                })
+            !is_cloud_bot
+                && (row_hovered.get()
+                    || signals.context_menu.with(|m| {
+                        matches!(
+                            m,
+                            Some(SidebarContextMenuState {
+                                target: SidebarContextTarget::Topic { bot_id, session_id },
+                                ..
+                            }) if bot_id == &bid_ctx_vis && session_id == &sid_ctx_vis
+                        )
+                    }))
         },
         move || {
             let bid_m = bid_more.clone();

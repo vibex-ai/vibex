@@ -2318,7 +2318,11 @@ impl VibexWorkbench {
                             .cached(StyleRefinement::default().size_full()),
                     ),
                 )
-                .children(crate::plugin_theme_visuals::render_sidebar_footer_decorations(is_dark));
+                .children(crate::plugin_theme_visuals::render_sidebar_footer_decorations(is_dark))
+                .when_some(
+                    crate::whats_new_dialog::render_whats_new_floating_sidebar_card(self, cx),
+                    |this, card| this.child(card),
+                );
             if visible {
                 panel = panel.child(self.render_sidebar_resize_handle(
                     visibility,
@@ -2441,6 +2445,10 @@ impl VibexWorkbench {
             .child(
                 self.ensure_sidebar_view(cx)
                     .cached(StyleRefinement::default().size_full()),
+            )
+            .when_some(
+                crate::whats_new_dialog::render_whats_new_floating_sidebar_card(self, cx),
+                |this, card| this.child(card),
             );
         let panel = if !animate
             || (animation_state.animation.from_value == animation_state.animation.target_value
@@ -3544,6 +3552,7 @@ impl VibexWorkbench {
         let management_open = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_open = !bot_mode && self.ui_state.workbench.active_tab == "usage";
         let forge_open = !bot_mode && self.ui_state.workbench.active_tab == "forge";
+        let workflows_open = !bot_mode && self.ui_state.workbench.active_tab == "workflows";
         let next_stage_vis = (management_open, usage_open, forge_open);
         if next_stage_vis != self.last_nsh_stage_visibility {
             let (prev_mgmt, prev_usage, prev_forge) = self.last_nsh_stage_visibility;
@@ -3679,7 +3688,7 @@ impl VibexWorkbench {
         // the panel is over it.
         let page_in_panel_slot = preview_fullscreen && preview_docked;
         let mut swept_page: Option<AnyElement> = None;
-        if management_open || usage_open || forge_open || !new_session_open {
+        if management_open || usage_open || forge_open || workflows_open || !new_session_open {
             self.new_session_agent_tabs_revealed = None;
         }
         let center_content: AnyElement = if bot_mode {
@@ -3806,6 +3815,36 @@ impl VibexWorkbench {
                         .w_full()
                         .child(
                             self.forge_hub_view
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        )
+                        .into_any_element()
+                })
+                .into_any_element()
+        } else if workflows_open {
+            let picker = self.build_instance_scope_picker_snapshot();
+            let target_offline =
+                picker.visible && !picker.target_is_local && !picker.target_is_online;
+            v_flex()
+                .id("workflows-shell")
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .child(if target_offline {
+                    self.render_instance_offline_card(
+                        "workflows-instance-offline",
+                        &picker.target_runtime_id,
+                        &picker.target_label,
+                        cx,
+                    )
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            self.workflow_flowchart_view
                                 .clone()
                                 .cached(StyleRefinement::default().size_full()),
                         )
@@ -4084,6 +4123,16 @@ impl VibexWorkbench {
                     })
                     .child(workbench)
                     .when_some(terminal_panel, |this, panel| this.child(panel)),
+            )
+            .when_some(
+                (!sidebar_docked && self.floating_sidebar_presentation(visibility).is_none())
+                    .then(|| {
+                        crate::whats_new_dialog::render_whats_new_collapsed_floating_trigger(
+                            self, cx,
+                        )
+                    })
+                    .flatten(),
+                |this, trigger| this.child(trigger),
             )
             .into_any_element()
     }

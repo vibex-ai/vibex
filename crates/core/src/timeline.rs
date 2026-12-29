@@ -260,6 +260,9 @@ impl MessageAttachment {
         if !label.is_empty() {
             return label;
         }
+        if is_pasted_text_attachment(self) {
+            return "Pasted text";
+        }
         if self
             .mime_type
             .as_deref()
@@ -2046,7 +2049,9 @@ impl TimelineItem {
                 if is_inline_data {
                     attachment.uri = Some(format!("{INLINE_ATTACHMENT_URI_PREFIX}{index}"));
                     stripped = true;
-                } else if let Some(inferred_mime) = host_local_image_attachment_mime(attachment) {
+                } else if let Some(inferred_mime) = host_local_image_attachment_mime(attachment)
+                    .or_else(|| host_local_pasted_text_attachment_mime(attachment))
+                {
                     attachment.uri = Some(format!("{INLINE_ATTACHMENT_URI_PREFIX}{index}"));
                     if attachment
                         .mime_type
@@ -2080,6 +2085,225 @@ fn has_ascii_prefix_ignore_case(value: &str, prefix: &[u8]) -> bool {
         .as_bytes()
         .get(..prefix.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// Vendor MIME type identifying a collapsed pasted-text attachment.
+pub const PASTED_TEXT_ATTACHMENT_MIME_TYPE: &str = "application/vnd.vibex.pasted-text";
+
+/// Maximum raw UTF-8 byte length accepted for a collapsed pasted-text attachment (8 MiB).
+pub const MAX_PASTED_TEXT_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Whether `mime` names a Vibex collapsed pasted-text attachment.
+pub fn is_pasted_text_mime(mime: &str) -> bool {
+    mime.trim()
+        .eq_ignore_ascii_case(PASTED_TEXT_ATTACHMENT_MIME_TYPE)
+}
+
+/// Whether `uri` is an inline `data:` URI carrying a collapsed pasted-text attachment.
+pub fn is_data_pasted_text_uri(uri: &str) -> bool {
+    has_ascii_prefix_ignore_case(uri.trim(), b"data:application/vnd.vibex.pasted-text")
+}
+
+/// Whether `attachment` is a collapsed pasted-text placeholder block.
+pub fn is_pasted_text_attachment(attachment: &MessageAttachment) -> bool {
+    attachment
+        .mime_type
+        .as_deref()
+        .is_some_and(is_pasted_text_mime)
+        || attachment
+            .uri
+            .as_deref()
+            .is_some_and(is_data_pasted_text_uri)
+}
+
+/// Decodes a `data:application/vnd.vibex.pasted-text;base64,...` URI into UTF-8 text.
+pub fn decode_data_pasted_text_uri(uri: &str) -> Option<String> {
+    use base64::Engine as _;
+
+    let trimmed = uri.trim();
+    if !is_data_pasted_text_uri(trimmed) {
+        return None;
+    }
+    let (header, encoded) = trimmed.split_once(',')?;
+    if !header
+        .split(';')
+        .skip(1)
+        .any(|param| param.trim().eq_ignore_ascii_case("base64"))
+    {
+        return None;
+    }
+    // Reject obviously oversized base64 payloads before decoding.
+    let estimated_max_encoded = (MAX_PASTED_TEXT_ATTACHMENT_BYTES / 3 + 2) * 4;
+    if encoded.len() > estimated_max_encoded {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_PASTED_TEXT_ATTACHMENT_BYTES {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Returns the pasted-text MIME type when `attachment` references a host-local
+/// pasted-text file (`file://...` or absolute path) that a remote client cannot
+/// read directly from its own disk.
+pub fn host_local_pasted_text_attachment_mime(attachment: &MessageAttachment) -> Option<String> {
+    if !is_pasted_text_attachment(attachment) {
+        return None;
+    }
+    let uri = attachment.uri.as_deref()?.trim();
+    if uri.is_empty()
+        || has_ascii_prefix_ignore_case(uri, b"data:")
+        || has_ascii_prefix_ignore_case(uri, b"http://")
+        || has_ascii_prefix_ignore_case(uri, b"https://")
+        || uri.starts_with(crate::UI_SURFACE_QUOTE_URI_PREFIX)
+        || uri.starts_with(INLINE_ATTACHMENT_URI_PREFIX)
+    {
+        return None;
+    }
+    let is_local = crate::local_path_string_from_file_uri(uri).is_some()
+        || uri.starts_with('/')
+        || uri.starts_with("\\\\")
+        || {
+            let bytes = uri.as_bytes();
+            bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+        };
+    is_local.then(|| PASTED_TEXT_ATTACHMENT_MIME_TYPE.to_string())
+}
+
+fn read_bounded_local_pasted_text(path: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+
+    let max_bytes = MAX_PASTED_TEXT_ATTACHMENT_BYTES as u64;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(0x0004);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return None;
+    }
+    let initial_cap = usize::try_from(meta.len().min(max_bytes).min(256 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_PASTED_TEXT_ATTACHMENT_BYTES {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Reads the full UTF-8 content carried by a collapsed pasted-text attachment
+/// from either an inline `data:` URI or its local file path.
+pub fn read_pasted_text_attachment_content(attachment: &MessageAttachment) -> Option<String> {
+    if !is_pasted_text_attachment(attachment) {
+        return None;
+    }
+    let uri = attachment.uri.as_deref()?.trim();
+    if uri.is_empty() || uri.starts_with(INLINE_ATTACHMENT_URI_PREFIX) {
+        return None;
+    }
+    if is_data_uri(uri) {
+        return decode_data_pasted_text_uri(uri);
+    }
+    let path = crate::local_path_from_file_uri(uri).or_else(|| {
+        let candidate = std::path::Path::new(uri);
+        candidate.is_absolute().then(|| candidate.to_path_buf())
+    })?;
+    read_bounded_local_pasted_text(&path)
+}
+
+/// Expands collapsed pasted-text attachments back into prompt text at their
+/// original inline offsets, returning `(expanded_text, remaining_attachments)`.
+///
+/// The timeline continues to store the compact prompt text and pasted-text
+/// `MessageAttachment` records so UI surfaces render clean placeholder blocks,
+/// while agent providers, steering turns, cloud assistants, and context bridges
+/// receive the verbatim pasted text inline.
+pub fn expand_pasted_text_attachments(
+    text: &str,
+    attachments: &[MessageAttachment],
+) -> (String, Vec<MessageAttachment>) {
+    if !attachments.iter().any(is_pasted_text_attachment) {
+        return (text.to_string(), attachments.to_vec());
+    }
+
+    let mut positioned = Vec::new();
+    let mut unpositioned = Vec::new();
+    let mut remaining = Vec::with_capacity(attachments.len());
+
+    for (index, attachment) in attachments.iter().enumerate() {
+        if !is_pasted_text_attachment(attachment) {
+            remaining.push(attachment.clone());
+            continue;
+        }
+        let content = read_pasted_text_attachment_content(attachment)
+            .unwrap_or_else(|| attachment.display_label().to_string());
+        if let Some(offset) = attachment.inline_text_offset {
+            positioned.push((offset as usize, index, content));
+        } else {
+            unpositioned.push(content);
+        }
+    }
+
+    positioned.sort_by_key(|(offset, index, _)| (*offset, *index));
+    let extra_bytes: usize = positioned
+        .iter()
+        .map(|(_, _, content)| content.len())
+        .chain(unpositioned.iter().map(String::len))
+        .fold(0usize, usize::saturating_add);
+    let mut expanded = String::with_capacity(text.len().saturating_add(extra_bytes));
+    let mut cursor = 0usize;
+
+    for (offset, _, content) in positioned {
+        let byte = utf16_offset_to_byte(text, offset).clamp(cursor, text.len());
+        expanded.push_str(&text[cursor..byte]);
+        cursor = byte;
+        if !expanded.is_empty()
+            && !expanded.ends_with(char::is_whitespace)
+            && !content.starts_with(char::is_whitespace)
+        {
+            expanded.push(' ');
+        }
+        expanded.push_str(&content);
+        if text[cursor..]
+            .chars()
+            .next()
+            .is_some_and(|character| !character.is_whitespace())
+            && !content.ends_with(char::is_whitespace)
+        {
+            expanded.push(' ');
+        }
+    }
+    expanded.push_str(&text[cursor..]);
+
+    for content in unpositioned {
+        if !expanded.is_empty() {
+            if expanded.ends_with('\n') {
+                expanded.push('\n');
+            } else {
+                expanded.push_str("\n\n");
+            }
+        }
+        expanded.push_str(&content);
+    }
+
+    (expanded, remaining)
 }
 
 /// Whether `uri` is a `data:` URI, checked in O(1) without allocating or
@@ -4754,6 +4978,96 @@ mod tests {
         assert_eq!(
             strip_image_read_target_prefix("Viewed image /tmp/diagram.jpg"),
             "/tmp/diagram.jpg"
+        );
+    }
+
+    #[test]
+    fn pasted_text_attachments_decode_expand_and_summarize_for_remote() {
+        use base64::Engine as _;
+
+        let long_block = "line 1\nline 2\nline 3";
+        let data_uri = format!(
+            "data:{PASTED_TEXT_ATTACHMENT_MIME_TYPE};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(long_block.as_bytes())
+        );
+        let paste = MessageAttachment {
+            label: "Pasted · 3 lines".to_string(),
+            mime_type: Some(PASTED_TEXT_ATTACHMENT_MIME_TYPE.to_string()),
+            uri: Some(data_uri.clone()),
+            inline_text_offset: Some("请分析 ".encode_utf16().count() as u32),
+        };
+        let image = MessageAttachment {
+            label: "shot.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file:///home/user/shot.png".to_string()),
+            inline_text_offset: None,
+        };
+
+        assert!(is_pasted_text_attachment(&paste));
+        assert!(!is_pasted_text_attachment(&image));
+        assert_eq!(
+            read_pasted_text_attachment_content(&paste).as_deref(),
+            Some(long_block)
+        );
+        assert_eq!(
+            decode_data_pasted_text_uri(&data_uri).as_deref(),
+            Some(long_block)
+        );
+
+        let (expanded, remaining) =
+            expand_pasted_text_attachments("请分析 原因", &[paste.clone(), image.clone()]);
+        assert_eq!(expanded, "请分析 line 1\nline 2\nline 3 原因");
+        assert_eq!(remaining, vec![image]);
+
+        // Standalone paste-only message expands verbatim with no extra whitespace.
+        let standalone = MessageAttachment {
+            inline_text_offset: Some(0),
+            ..paste
+        };
+        let (expanded_only, remaining_only) = expand_pasted_text_attachments("", &[standalone]);
+        assert_eq!(expanded_only, long_block);
+        assert!(remaining_only.is_empty());
+
+        // Host-local pasted text file is rewritten to an inline marker for remote summaries.
+        let local_paste = MessageAttachment {
+            label: "Pasted · 20 lines".to_string(),
+            mime_type: Some(PASTED_TEXT_ATTACHMENT_MIME_TYPE.to_string()),
+            uri: Some(
+                "file:///home/remote/.vibex/clipboard-attachments/clipboard-paste-abc.txt"
+                    .to_string(),
+            ),
+            inline_text_offset: Some(0),
+        };
+        assert_eq!(
+            host_local_pasted_text_attachment_mime(&local_paste).as_deref(),
+            Some(PASTED_TEXT_ATTACHMENT_MIME_TYPE)
+        );
+        let item = TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: VibexSessionId::new(),
+            sequence: 1,
+            timestamp_ms: 0,
+            source: TimelineSource::User,
+            kind: TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::UserMessage(UserMessagePayload {
+                text: String::new(),
+                attachments: vec![local_paste],
+                ..Default::default()
+            }),
+        };
+        let remote_summary = item.into_remote_summary();
+        assert_eq!(remote_summary.payload_depth, TimelinePayloadDepth::Summary);
+        let TimelinePayload::UserMessage(summary_msg) = remote_summary.payload else {
+            panic!("expected UserMessage");
+        };
+        assert_eq!(
+            summary_msg.attachments[0].uri.as_deref(),
+            Some("vibex-inline-attachment://0")
         );
     }
 }

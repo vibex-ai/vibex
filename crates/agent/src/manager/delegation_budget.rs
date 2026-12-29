@@ -15,11 +15,10 @@ impl AgentManager {
     /// fenced before an interrupt can wait on a provider or lifecycle lock.
     /// Failed or timed-out interruptions remain cancelling for the next pass.
     pub async fn enforce_delegation_deadlines(self: &Arc<Self>, now_ms: i64) -> VibexResult<usize> {
-        let tasks = {
-            let mut conn = self.open_migrated()?;
+        let tasks = self.with_maintenance_connection(|conn| {
             let mut tasks = Vec::new();
             let mut seen = HashSet::new();
-            for expired in vibex_db::VibexUseBudgetRepository::expired_tasks(&conn, now_ms)? {
+            for expired in vibex_db::VibexUseBudgetRepository::expired_tasks(conn, now_ms)? {
                 if expired.cancellation_requested_at_ms.is_none() {
                     self.observability.increment(
                         RuntimeMetricName::DelegationDeadline,
@@ -27,8 +26,7 @@ impl AgentManager {
                         RuntimeMetricResult::TimedOut,
                     );
                 }
-                for task in
-                    vibex_db::request_delegation_tree_cancellation(&mut conn, &expired.id, true)?
+                for task in vibex_db::request_delegation_tree_cancellation(conn, &expired.id, true)?
                 {
                     if seen.insert(task.id.clone()) {
                         tasks.push(task);
@@ -36,7 +34,7 @@ impl AgentManager {
                 }
             }
             for task in vibex_db::VibexUseCancellationRepository::pending_tasks_due(
-                &conn,
+                conn,
                 now_ms,
                 AMBIGUOUS_CANCELLATION_RETRY_INTERVAL_MS,
             )? {
@@ -44,8 +42,8 @@ impl AgentManager {
                     tasks.push(task);
                 }
             }
-            tasks
-        };
+            Ok(tasks)
+        })?;
         if tasks.is_empty() {
             return Ok(0);
         }

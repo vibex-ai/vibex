@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
     App, Div, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, Overflow,
-    ParentElement as _, StyleRefinement, Styled as _, Window, div, hsla,
+    ParentElement as _, Rgba, StyleRefinement, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_base::text::{CodeBlock, MarkdownExtensions, TableData, TextViewStyle};
@@ -166,20 +166,136 @@ pub fn inline_code_highlight_enabled() -> bool {
     INLINE_CODE_HIGHLIGHT_ENABLED.load(Ordering::Relaxed)
 }
 
-/// Warm, high-contrast foreground and translucent pill background colors for
-/// tinted inline code spans across light and dark themes.
-pub fn inline_code_tint_colors(theme: &gpui_component::Theme) -> (Hsla, Hsla) {
-    if theme.is_dark() {
-        (
-            hsla(20.0 / 360.0, 0.78, 0.73, 1.0),
-            hsla(19.0 / 360.0, 0.90, 0.56, 0.14),
-        )
-    } else {
-        (
-            hsla(18.0 / 360.0, 0.72, 0.37, 1.0),
-            hsla(18.0 / 360.0, 0.88, 0.52, 0.10),
-        )
+const INLINE_CODE_MIN_TINT_CHROMA: f32 = 0.08;
+const INLINE_CODE_MIN_CONTRAST: f32 = 5.2;
+
+fn rgb_chroma(color: Hsla) -> f32 {
+    let rgba = Rgba::from(color.alpha(1.0));
+    rgba.r.max(rgba.g).max(rgba.b) - rgba.r.min(rgba.g).min(rgba.b)
+}
+
+fn srgb_relative_luminance(color: Hsla) -> f32 {
+    let rgba = Rgba::from(color.alpha(1.0));
+    let linearize = |channel: f32| {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linearize(rgba.r) + 0.7152 * linearize(rgba.g) + 0.0722 * linearize(rgba.b)
+}
+
+fn wcag_contrast_ratio(first: Hsla, second: Hsla) -> f32 {
+    let (a, b) = (
+        srgb_relative_luminance(first),
+        srgb_relative_luminance(second),
+    );
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn syntax_highlight_color(style: Option<gpui_component::highlighter::ThemeStyle>) -> Option<Hsla> {
+    style.and_then(|entry| HighlightStyle::from(entry).color)
+}
+
+const VIBEX_DARK_THEME_NAME: &str = "Vibex Dark";
+const VIBEX_DARK_INLINE_CODE_SEED: Hsla = Hsla {
+    h: 20.0 / 360.0,
+    s: 0.84,
+    l: 0.71,
+    a: 1.0,
+};
+
+fn is_vibex_dark_theme(theme: &gpui_component::Theme) -> bool {
+    theme.is_dark() && theme.highlight_theme.name == VIBEX_DARK_THEME_NAME
+}
+
+/// Picks the active theme's signature chromatic hue for tinted inline code.
+///
+/// Custom/plugin themes that assign a chromatic `primary` take priority.
+/// Built-in `vibex-dark` uses a warm orange seed matching `vibex-light` so
+/// inline code stays visually distinct from blue file links (`#7FAEF9`)
+/// instead of inheriting its indigo-blue `sidebar-primary`. Other themes use
+/// `sidebar_primary` (the signature accent carried by built-in themes and
+/// theme packs), falling back to their own syntax palette (`type`, `constant`,
+/// `keyword`, `text.code.span`) and finally semantic `warning` / `info`.
+fn inline_code_tint_seed(theme: &gpui_component::Theme) -> Hsla {
+    if rgb_chroma(theme.primary) >= INLINE_CODE_MIN_TINT_CHROMA {
+        return theme.primary;
     }
+    if is_vibex_dark_theme(theme) {
+        return VIBEX_DARK_INLINE_CODE_SEED;
+    }
+    let syntax = &theme.highlight_theme.style.syntax;
+    let candidates = [
+        Some(theme.sidebar_primary),
+        syntax_highlight_color(syntax.type_),
+        syntax_highlight_color(syntax.constant),
+        syntax_highlight_color(syntax.keyword),
+        syntax_highlight_color(syntax.text_code_span),
+        Some(theme.warning),
+        Some(theme.info),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|color| rgb_chroma(*color) >= INLINE_CODE_MIN_TINT_CHROMA)
+        .unwrap_or(theme.warning)
+}
+
+/// Theme-adaptive, WCAG AA+ foreground and translucent pill background colors
+/// for tinted inline code spans across built-in, custom, and plugin themes.
+pub fn inline_code_tint_colors(theme: &gpui_component::Theme) -> (Hsla, Hsla) {
+    let seed = inline_code_tint_seed(theme);
+    let is_dark = theme.is_dark();
+    let tint = |s: f32, l: f32, a: f32| Hsla { h: seed.h, s, l, a };
+    let bg = tint(
+        seed.s.clamp(0.28, 0.88),
+        if is_dark { 0.56 } else { 0.50 },
+        if is_dark { 0.15 } else { 0.10 },
+    );
+    let pill_surface = theme.background.alpha(1.0).blend(bg).alpha(1.0);
+    let fg_s = seed.s.clamp(0.25, 0.82);
+
+    let fg_l = if is_dark {
+        let mut lo = seed.l.clamp(0.58, 0.84);
+        if wcag_contrast_ratio(tint(fg_s, lo, 1.0), pill_surface) >= INLINE_CODE_MIN_CONTRAST {
+            lo
+        } else {
+            let mut hi = 0.94_f32;
+            for _ in 0..14 {
+                let mid = (lo + hi) * 0.5;
+                if wcag_contrast_ratio(tint(fg_s, mid, 1.0), pill_surface)
+                    >= INLINE_CODE_MIN_CONTRAST
+                {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            hi
+        }
+    } else {
+        let mut hi = seed.l.clamp(0.20, 0.48);
+        if wcag_contrast_ratio(tint(fg_s, hi, 1.0), pill_surface) >= INLINE_CODE_MIN_CONTRAST {
+            hi
+        } else {
+            let mut lo = 0.08_f32;
+            for _ in 0..14 {
+                let mid = (lo + hi) * 0.5;
+                if wcag_contrast_ratio(tint(fg_s, mid, 1.0), pill_surface)
+                    >= INLINE_CODE_MIN_CONTRAST
+                {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        }
+    };
+
+    (tint(fg_s, fg_l, 1.0), bg)
 }
 
 /// The style a presentation renders with.
@@ -574,6 +690,97 @@ mod tests {
         assert_eq!(plain.inline_code().background_color, Some(theme.accent));
 
         set_inline_code_highlight_enabled(previous);
+    }
+
+    #[test]
+    fn inline_code_tint_adapts_to_selected_theme_and_keeps_aa_contrast() {
+        let mut catppuccin = themed_component_theme();
+        catppuccin.sidebar_primary = gpui::rgb(0x8839ef).into();
+        let (cat_fg, cat_bg) = inline_code_tint_colors(&catppuccin);
+
+        let mut gruvbox = themed_component_theme();
+        gruvbox.sidebar_primary = gpui::rgb(0x066678).into();
+        let (gruv_fg, gruv_bg) = inline_code_tint_colors(&gruvbox);
+
+        let mut custom_emerald = themed_component_theme();
+        custom_emerald.primary = gpui::rgb(0x10b981).into();
+        custom_emerald.sidebar_primary = gpui::rgb(0x8839ef).into();
+        let (em_fg, _) = inline_code_tint_colors(&custom_emerald);
+
+        // Distinct themes produce distinct hues instead of hardcoded orange.
+        assert!((cat_fg.h - gruv_fg.h).abs() > 0.10);
+        assert!((cat_bg.h - gruv_bg.h).abs() > 0.10);
+        // A chromatic custom `primary` takes precedence over `sidebar_primary`.
+        assert!((em_fg.h - cat_fg.h).abs() > 0.10);
+
+        // Every bundled light and dark theme maintains WCAG AA+ readability on
+        // its composited pill surface, and `vibex-dark` uses warm orange to
+        // stay visually distinct from blue file links.
+        assert_eq!(
+            vibex_ui::default_theme(vibex_ui::GpuiThemeMode::Dark)
+                .name
+                .as_ref(),
+            VIBEX_DARK_THEME_NAME
+        );
+        let mut vibex_dark_hue = None;
+        let mut catppuccin_mocha_hue = None;
+        for mode in vibex_ui::GpuiThemeMode::ALL {
+            for definition in vibex_ui::themes_for(mode) {
+                let mut theme = gpui_component::Theme::default();
+                theme.mode = if mode.is_dark() {
+                    gpui_component::ThemeMode::Dark
+                } else {
+                    gpui_component::ThemeMode::Light
+                };
+                theme.background = crate::theme::semantic_color_for(&definition, "background");
+                theme.foreground = crate::theme::semantic_color_for(&definition, "foreground");
+                theme.primary = crate::theme::semantic_color_for(&definition, "primary");
+                theme.sidebar_primary =
+                    crate::theme::semantic_color_for(&definition, "sidebar-primary");
+                theme.warning = crate::theme::semantic_color_for(&definition, "warning");
+                theme.info = crate::theme::semantic_color_for(&definition, "chart-category-1");
+                if let Ok(style) = serde_json::from_str::<
+                    gpui_component::highlighter::HighlightThemeStyle,
+                >(&definition.highlight_json)
+                {
+                    let mut highlight = if mode.is_dark() {
+                        gpui_component::highlighter::HighlightTheme::default_dark()
+                    } else {
+                        gpui_component::highlighter::HighlightTheme::default_light()
+                    };
+                    let highlight_mut = std::sync::Arc::make_mut(&mut highlight);
+                    highlight_mut.name = definition.name.to_string();
+                    highlight_mut.style = style;
+                    theme.highlight_theme = highlight;
+                }
+
+                let (fg, bg) = inline_code_tint_colors(&theme);
+                let pill_surface = theme.background.alpha(1.0).blend(bg).alpha(1.0);
+                let contrast = wcag_contrast_ratio(fg, pill_surface);
+                assert!(
+                    contrast >= 4.5,
+                    "{} ({:?}): inline code contrast too low ({contrast:.2}:1), fg={fg:?}, bg={bg:?}",
+                    definition.id,
+                    mode
+                );
+                if definition.id.as_ref() == "vibex-dark" {
+                    assert!(
+                        (10.0 / 360.0..=35.0 / 360.0).contains(&fg.h)
+                            && (10.0 / 360.0..=35.0 / 360.0).contains(&bg.h),
+                        "vibex-dark inline code should use warm orange, got fg={fg:?}, bg={bg:?}"
+                    );
+                    vibex_dark_hue = Some(fg.h);
+                } else if definition.id.as_ref() == "catppuccin-mocha" {
+                    catppuccin_mocha_hue = Some(fg.h);
+                }
+            }
+        }
+        let vibex_dark_h = vibex_dark_hue.expect("vibex-dark theme should be audited");
+        let catppuccin_h = catppuccin_mocha_hue.expect("catppuccin-mocha theme should be audited");
+        assert!(
+            (vibex_dark_h - catppuccin_h).abs() > 0.20,
+            "non-Vibex dark themes should keep their own accent hue"
+        );
     }
 
     #[test]

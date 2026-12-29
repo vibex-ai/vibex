@@ -840,6 +840,8 @@ pub enum HostRequest {
     VoiceStartSystemOnly,
     /// Open Android Live Updates / Fluid Cloud promotion settings.
     LiveUpdatesSettings,
+    /// Open Android battery-optimization / background keepalive settings.
+    BackgroundKeepaliveSettings,
 }
 
 impl HostRequest {
@@ -856,6 +858,7 @@ impl HostRequest {
             HostRequest::VoiceCancel => 8,
             HostRequest::VoiceStartSystemOnly => 9,
             HostRequest::LiveUpdatesSettings => 10,
+            HostRequest::BackgroundKeepaliveSettings => 11,
         }
     }
 }
@@ -1188,6 +1191,19 @@ pub fn request_app_settings() {
 )]
 pub fn request_live_updates_settings() {
     push_request(HostRequest::LiveUpdatesSettings);
+}
+
+/// Asks the Android host to request unrestricted background execution or open
+/// OEM power-management settings so Live Updates are not frozen in background.
+#[cfg_attr(
+    not(target_os = "android"),
+    allow(
+        dead_code,
+        reason = "only Android exposes battery optimization keepalive settings"
+    )
+)]
+pub fn request_background_keepalive_settings() {
+    push_request(HostRequest::BackgroundKeepaliveSettings);
 }
 
 /// Asks the shell to start or stop local-network discovery.

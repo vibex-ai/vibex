@@ -497,10 +497,13 @@ Designed to operate at **zero dedicated server and object-storage cost** while d
      │   ├── verify-pr.yml              # Runs identical plugin_check validation on every PR
      │   └── publish-catalog.yml        # Runs every 30 min & on main merge → pushes `dist` branch
      └── (branch: dist)
-         ├── catalog.v1.json            # Compact signed catalog index (metadata, digests, stars, downloads, optional inline blocklist)
+         ├── catalog.v1.signed.json     # Atomic single-file signed envelope (payload + Ed25519 signature; eliminates CDN cache skew)
+         ├── catalog.v1.json            # Compact signed catalog index (legacy dual-file fallback)
          ├── catalog.v1.json.sig        # Ed25519 signature generated using GitHub Actions Secrets
+         ├── advisories.v1.signed.json  # Atomic single-file signed advisory envelope
          ├── advisories.v1.json         # Published advisory feed
          ├── advisories.v1.json.sig     # Ed25519 signature over advisories.v1.json
+         ├── blocklist.v1.signed.json   # Atomic single-file signed blocklist envelope
          ├── blocklist.v1.json          # Published official marketplace blocklist feed
          └── blocklist.v1.json.sig      # Ed25519 signature over blocklist.v1.json
      ```
@@ -511,10 +514,10 @@ Designed to operate at **zero dedicated server and object-storage cost** while d
    - For each candidate release tag (`v<semver>` or `<slug>@<semver>`), CI validates `vibex-plugin.json`, verifies that the GitHub Release attaches `<slug>-<version>.vbxpkg` and `CHECKSUMS.sha256` within hard ceilings (§3.2), records SHA-256 digests, excludes advisory-flagged releases and anything matching `blocklist.v1.json` (by plugin ID, publisher/GitHub owner, or repository), and harvests **GitHub Stars** and **aggregate GitHub Release Asset download counts** for sorting without requiring any Vibex analytics server.
    - CI signs `catalog.v1.json`, `advisories.v1.json`, and `blocklist.v1.json` using the Ed25519 private key stored in `vibex-ai/vibex-plugins` GitHub Actions Secrets; Vibex binaries embed the corresponding Ed25519 public key and refuse unsigned or tampered feeds.
 3. **Resilient Multi-Endpoint Static Fetch**:
-   - `DesktopRuntime` queries static endpoints in priority order (never calling GitHub Search API from end-user desktops):
-     1. Cloudflare Pages / official CDN (`https://plugins.vibex.ai/v1/catalog.v1.json`, optional custom domain backed by `dist`);
-     2. jsDelivr mirror (`https://cdn.jsdelivr.net/gh/vibex-ai/vibex-plugins@dist/catalog.v1.json`);
-     3. GitHub Raw fallback (`https://raw.githubusercontent.com/vibex-ai/vibex-plugins/dist/catalog.v1.json`).
+   - `DesktopRuntime` queries static endpoints in priority order (never calling GitHub Search API from end-user desktops), preferring the atomic single-file signed envelope (`*.signed.json`, falling back to legacy `.json` + `.sig` only on HTTP `404`):
+     1. GitHub Raw primary (`https://raw.githubusercontent.com/vibex-ai/vibex-plugins/dist/catalog.v1.signed.json`, 5-minute TTL);
+     2. jsDelivr CDN fallback (`https://cdn.jsdelivr.net/gh/vibex-ai/vibex-plugins@dist/catalog.v1.signed.json`);
+     3. Optional future custom CDN domain (`https://plugins.vibex-ai.dev/v1/catalog.v1.signed.json`, once deployed).
    - **Staleness guard**: A catalog whose `generatedAt` timestamp is older than `48 hours` is flagged stale so clients surface a clear freshness diagnostic rather than serving silently frozen data; on transient network outage, `DesktopRuntime` retains the last verified ETag cache without fabricating entries.
    - **Local search & filtering**: Because `catalog.v1.json` is compact (hundreds of KiB gzipped even at 1,000+ plugins), keyword search, category filtering, and sorting execute locally in `DesktopRuntime` at zero server compute cost.
 4. **Publisher-Hosted Package & Asset Distribution**:

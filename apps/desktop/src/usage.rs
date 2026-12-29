@@ -163,6 +163,14 @@ impl UsageView {
         self.set_backends(vec![backend], cx);
     }
 
+    pub(crate) fn cached_statistics(&self) -> Option<Arc<AgentUsageStatistics>> {
+        self.statistics.clone()
+    }
+
+    pub(crate) fn cached_subscription_quotas(&self) -> Arc<[AgentSubscriptionQuota]> {
+        self.subscription_quotas.clone()
+    }
+
     pub fn set_backends(&mut self, backends: Vec<BackendFacade>, cx: &mut Context<Self>) {
         self.backend_keys.clear();
         self.set_backends_inner(backends, cx);

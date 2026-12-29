@@ -45,19 +45,42 @@ pub enum DriverSource {
     ScriptFile(PathBuf),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhatsNewDriverAction {
+    Open,
+    Subtle,
+    Multi,
+    Close,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverCommand {
     Ping,
     State,
     Appearance(ModelThemeMode),
     Theme(String),
-    Mode { bot_mode: bool },
-    Onboarding { open: bool },
-    Settings { open: bool },
-    Resize { width: u32, height: u32 },
+    Mode {
+        bot_mode: bool,
+    },
+    Onboarding {
+        open: bool,
+        renderer: Option<crate::onboarding_nsh::OnboardingRenderer>,
+    },
+    Settings {
+        open: bool,
+    },
+    WhatsNew(WhatsNewDriverAction),
+    Resize {
+        width: u32,
+        height: u32,
+    },
     Inspector,
-    Wait { ms: u64 },
-    Screenshot { path: PathBuf },
+    Wait {
+        ms: u64,
+    },
+    Screenshot {
+        path: PathBuf,
+    },
     Quit,
 }
 
@@ -149,16 +172,41 @@ pub fn parse_driver_command(line: &str) -> Result<Option<DriverCommand>, String>
             other => Err(format!("mode expects `project` or `bot`, got `{other}`")),
         },
         "onboarding" => match rest.to_ascii_lowercase().as_str() {
-            "open" | "on" => Ok(Some(DriverCommand::Onboarding { open: true })),
-            "close" | "off" | "skip" => Ok(Some(DriverCommand::Onboarding { open: false })),
+            "open" | "on" => Ok(Some(DriverCommand::Onboarding {
+                open: true,
+                renderer: None,
+            })),
+            "nsh" | "open-nsh" => Ok(Some(DriverCommand::Onboarding {
+                open: true,
+                renderer: Some(crate::onboarding_nsh::OnboardingRenderer::Nsh),
+            })),
+            "gpui" | "open-gpui" => Ok(Some(DriverCommand::Onboarding {
+                open: true,
+                renderer: Some(crate::onboarding_nsh::OnboardingRenderer::Gpui),
+            })),
+            "close" | "off" | "skip" => Ok(Some(DriverCommand::Onboarding {
+                open: false,
+                renderer: None,
+            })),
             other => Err(format!(
-                "onboarding expects `open` or `close`, got `{other}`"
+                "onboarding expects `open`, `nsh`, `gpui`, or `close`, got `{other}`"
             )),
         },
         "settings" => match rest.to_ascii_lowercase().as_str() {
             "open" | "on" => Ok(Some(DriverCommand::Settings { open: true })),
             "close" | "off" => Ok(Some(DriverCommand::Settings { open: false })),
             other => Err(format!("settings expects `open` or `close`, got `{other}`")),
+        },
+        "whats-new" | "whats_new" => match rest.to_ascii_lowercase().as_str() {
+            "open" | "modal" | "on" => {
+                Ok(Some(DriverCommand::WhatsNew(WhatsNewDriverAction::Open)))
+            }
+            "subtle" | "card" => Ok(Some(DriverCommand::WhatsNew(WhatsNewDriverAction::Subtle))),
+            "multi" => Ok(Some(DriverCommand::WhatsNew(WhatsNewDriverAction::Multi))),
+            "close" | "off" => Ok(Some(DriverCommand::WhatsNew(WhatsNewDriverAction::Close))),
+            other => Err(format!(
+                "whats-new expects `open`, `subtle`, `multi`, or `close`, got `{other}`"
+            )),
         },
         "resize" => {
             let (width, height) = parse_window_dimensions(rest)?;
@@ -272,6 +320,8 @@ fn execute_sync_command(
                     "botMode": snapshot.bot_shell.bot_mode,
                     "onboardingOpen": snapshot.onboarding.open,
                     "settingsOpen": snapshot.settings_open,
+                    "whatsNewModalOpen": snapshot.whats_new.is_modal_open(),
+                    "whatsNewSubtleVisible": snapshot.whats_new.is_subtle_visible(),
                     "selectedSessionId": snapshot.selected_session_id.as_ref().map(|id| id.as_str()),
                     "windowWidth": f32::from(bounds.size.width),
                     "windowHeight": f32::from(bounds.size.height),
@@ -326,11 +376,17 @@ fn execute_sync_command(
                     "botMode": bot_mode,
                 }))
             }
-            DriverCommand::Onboarding { open } => {
+            DriverCommand::Onboarding { open, renderer } => {
                 let open = *open;
+                let renderer = *renderer;
                 entity.update(cx, |this, cx| {
+                    if let Some(target_renderer) = renderer {
+                        this.onboarding.stop_nsh_host(cx);
+                        this.onboarding.renderer = target_renderer;
+                    }
                     this.onboarding.open = open;
                     if !open {
+                        this.onboarding.stop_nsh_host(cx);
                         this.ui_state.onboarding.mark_auto_skipped(None);
                     }
                     cx.notify();
@@ -353,6 +409,31 @@ fn execute_sync_command(
                     "ok": true,
                     "command": "settings",
                     "open": open,
+                }))
+            }
+            DriverCommand::WhatsNew(action) => {
+                let action = *action;
+                entity.update(cx, |this, cx| match action {
+                    WhatsNewDriverAction::Open => {
+                        this.apply_whats_new_preview(vibex_ui::WhatsNewPreviewMode::Modal, cx);
+                    }
+                    WhatsNewDriverAction::Subtle => {
+                        this.apply_whats_new_preview(vibex_ui::WhatsNewPreviewMode::Subtle, cx);
+                    }
+                    WhatsNewDriverAction::Multi => {
+                        this.apply_whats_new_preview(vibex_ui::WhatsNewPreviewMode::Multi, cx);
+                    }
+                    WhatsNewDriverAction::Close => {
+                        this.close_whats_new_for_driver(window, cx);
+                    }
+                });
+                window.refresh();
+                let snapshot = entity.read(cx);
+                Ok(json!({
+                    "ok": true,
+                    "command": "whats-new",
+                    "modalOpen": snapshot.whats_new.is_modal_open(),
+                    "subtleVisible": snapshot.whats_new.is_subtle_visible(),
                 }))
             }
             DriverCommand::Resize { width, height } => {
@@ -539,6 +620,22 @@ mod tests {
             parse_driver_command("quit").unwrap(),
             Some(DriverCommand::Quit)
         );
+        assert_eq!(
+            parse_driver_command("whats-new open").unwrap(),
+            Some(DriverCommand::WhatsNew(WhatsNewDriverAction::Open))
+        );
+        assert_eq!(
+            parse_driver_command("whats-new subtle").unwrap(),
+            Some(DriverCommand::WhatsNew(WhatsNewDriverAction::Subtle))
+        );
+        assert_eq!(
+            parse_driver_command("whats-new multi").unwrap(),
+            Some(DriverCommand::WhatsNew(WhatsNewDriverAction::Multi))
+        );
+        assert_eq!(
+            parse_driver_command("whats-new close").unwrap(),
+            Some(DriverCommand::WhatsNew(WhatsNewDriverAction::Close))
+        );
     }
 
     #[test]
@@ -546,6 +643,7 @@ mod tests {
         assert!(parse_window_dimensions("200x200").is_err());
         assert!(parse_window_dimensions("1200").is_err());
         assert!(parse_driver_command("appearance neon").is_err());
+        assert!(parse_driver_command("whats-new invalid").is_err());
         assert!(parse_driver_command("telepathy on").is_err());
     }
 }

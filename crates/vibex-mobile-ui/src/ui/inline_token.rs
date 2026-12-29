@@ -809,6 +809,9 @@ pub fn render_custom_inline_token(
     known: &[KnownInlineEntity],
     on_activate: Option<InlineTokenAction>,
 ) -> AnyElement {
+    if node.name == crate::ui::reply_cards::REPLY_CARD_CUSTOM_NODE {
+        return crate::ui::reply_cards::render_mobile_reply_card_node(node);
+    }
     let Some(token) = token_from_custom_node(node) else {
         return text(node.text.clone()).into_element();
     };
@@ -1012,6 +1015,20 @@ fn transform_block(block: Block, known: &[KnownInlineEntity], streaming: bool) -
                 .map(|child| transform_block(child, known, streaming))
                 .collect(),
         },
+        Block::CodeBlock(code_block) => {
+            if let Some(meta) = crate::ui::reply_cards::extract_reply_card_fence_meta(
+                code_block.language.as_deref(),
+                code_block.meta.as_deref(),
+            ) {
+                Block::Custom(crate::ui::reply_cards::custom_node_for_reply_card(
+                    meta,
+                    &code_block.code,
+                    streaming,
+                ))
+            } else {
+                Block::CodeBlock(code_block)
+            }
+        }
         other => other,
     }
 }

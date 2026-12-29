@@ -4,11 +4,13 @@ import ai.vibex.mobile.NativeHost
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.NotificationManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import org.json.JSONObject
 import java.util.Locale
@@ -171,6 +173,13 @@ object LiveActivityPlatform {
     }
 
     @JvmStatic
+    fun isBatteryUnrestricted(context: Context): Boolean {
+        val app = context.applicationContext
+        val pm = app.getSystemService(PowerManager::class.java) ?: return true
+        return runCatching { pm.isIgnoringBatteryOptimizations(app.packageName) }.getOrDefault(false)
+    }
+
+    @JvmStatic
     fun buildSystemStatusJson(context: Context): String {
         val env = detect()
         return JSONObject()
@@ -178,6 +187,7 @@ object LiveActivityPlatform {
             .put("supportsPromoted", env.supportsPromotedLiveUpdates)
             .put("notificationsGranted", canPostNotifications(context))
             .put("promotedGranted", canPostPromotedNotifications(context))
+            .put("batteryUnrestricted", isBatteryUnrestricted(context))
             .put("oemBrand", env.brand.wireValue)
             .put("romBadge", env.romBadgeLabel())
             .toString()
@@ -225,6 +235,92 @@ object LiveActivityPlatform {
 
         for (intent in candidates) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (runCatching { context.startActivity(intent) }.isSuccess) {
+                return
+            }
+        }
+    }
+
+    /** Descriptor for an ordered background-keepalive settings launch attempt. */
+    internal data class KeepaliveIntentSpec(
+        val action: String? = null,
+        val dataUri: String? = null,
+        val componentPackage: String? = null,
+        val componentClass: String? = null,
+    )
+
+    internal fun buildBackgroundKeepalivePlan(
+        batteryUnrestricted: Boolean,
+        brand: OemLiveBrand,
+        packageName: String,
+    ): List<KeepaliveIntentSpec> {
+        val specs = ArrayList<KeepaliveIntentSpec>(5)
+        if (!batteryUnrestricted) {
+            // 1-tap system dialog granting Doze / battery optimization exemption.
+            specs += KeepaliveIntentSpec(
+                action = Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                dataUri = "package:$packageName",
+            )
+        }
+        if (brand != OemLiveBrand.STANDARD) {
+            // ColorOS / OxygenOS / realme UI power management page (guarded on newer
+            // firmware, so failure cleanly falls through to App Info).
+            specs += KeepaliveIntentSpec(
+                componentPackage = "com.oplus.battery",
+                componentClass = "com.oplus.powermanager.fuelgaue.PowerUsageModelActivity",
+            )
+            specs += KeepaliveIntentSpec(
+                componentPackage = "com.coloros.oppoguardelf",
+                componentClass = "com.coloros.powermanager.fuelgaue.PowerUsageModelActivity",
+            )
+        }
+        specs += KeepaliveIntentSpec(
+            action = Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            dataUri = "package:$packageName",
+        )
+        specs += KeepaliveIntentSpec(
+            action = Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS,
+        )
+        return specs
+    }
+
+    /**
+     * Requests unrestricted background execution (ignoring battery optimization)
+     * or opens the OEM/system App Details power-management page so background
+     * Live Updates are not frozen by OEM tombstoning (e.g. ColorOS Hans).
+     */
+    @SuppressLint("BatteryLife")
+    @JvmStatic
+    fun openBackgroundKeepaliveSettings(context: Context) {
+        val env = detect()
+        val unrestricted = isBatteryUnrestricted(context)
+        val appInfo = context.applicationInfo
+        val appLabel = runCatching {
+            context.packageManager.getApplicationLabel(appInfo).toString().ifBlank { "Vibex" }
+        }.getOrDefault("Vibex")
+        val specs = buildBackgroundKeepalivePlan(
+            batteryUnrestricted = unrestricted,
+            brand = env.brand,
+            packageName = context.packageName,
+        )
+        for (spec in specs) {
+            val intent = Intent().apply {
+                if (spec.action != null) {
+                    action = spec.action
+                }
+                if (spec.dataUri != null) {
+                    data = Uri.parse(spec.dataUri)
+                }
+                if (spec.componentPackage != null && spec.componentClass != null) {
+                    component = ComponentName(spec.componentPackage, spec.componentClass)
+                    putExtra("pkg_name", context.packageName)
+                    putExtra("package_name", context.packageName)
+                    putExtra("app_name", appLabel)
+                    putExtra("label", appLabel)
+                    putExtra("uid", appInfo.uid)
+                }
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
             if (runCatching { context.startActivity(intent) }.isSuccess) {
                 return
             }

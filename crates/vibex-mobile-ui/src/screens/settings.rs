@@ -205,7 +205,7 @@ const TILE: f32 = 30.0;
 const TILE_ICON: f32 = 20.0;
 
 /// System capability and permission snapshot for Android Live Updates.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveUpdatesSystemStatus {
     /// Android API level (`0` on platforms without Android Live Updates).
     pub sdk_int: u32,
@@ -215,10 +215,27 @@ pub struct LiveUpdatesSystemStatus {
     pub notifications_granted: bool,
     /// True when `NotificationManager.canPostPromotedNotifications()` returns true.
     pub promoted_granted: bool,
+    /// True when Android battery optimization is unrestricted for Vibex so OEM
+    /// tombstoning (e.g. ColorOS Hans) does not freeze background Live Updates sync.
+    pub battery_unrestricted: bool,
     /// OEM family tag (`"color_os"`, `"oxygen_os"`, `"realme_ui"`, or `"standard"`).
     pub oem_brand: String,
     /// Human-readable ROM badge when detected (e.g. `"ColorOS 16"`), empty otherwise.
     pub rom_badge: String,
+}
+
+impl Default for LiveUpdatesSystemStatus {
+    fn default() -> Self {
+        Self {
+            sdk_int: 0,
+            supports_promoted: false,
+            notifications_granted: false,
+            promoted_granted: false,
+            battery_unrestricted: true,
+            oem_brand: String::new(),
+            rom_badge: String::new(),
+        }
+    }
 }
 
 /// Callbacks and reactive state for the Live Updates / Fluid Cloud settings section.
@@ -230,6 +247,7 @@ pub struct LiveUpdatesSettingsHost {
     pub on_set_enabled: Rc<dyn Fn(bool)>,
     pub on_set_lock_screen_details: Rc<dyn Fn(bool)>,
     pub on_open_promotion_settings: Rc<dyn Fn()>,
+    pub on_open_battery_settings: Rc<dyn Fn()>,
 }
 
 /// What the settings centre may do, and the state it shows.
@@ -263,6 +281,8 @@ pub struct SettingsHost {
     pub auto_continue: Signal<bool>,
     /// The release channel the phone checks for updates (`Stable` or `Nightly`).
     pub update_channel: Signal<update::UpdateChannel>,
+    /// Whether What's New opens automatically after stable updates.
+    pub show_whats_new_after_update: Signal<bool>,
     /// The connected runtime's label, when there is one.
     pub runtime: Signal<Option<SharedString>>,
     /// The runtimes this phone saved.
@@ -288,6 +308,8 @@ pub struct SettingsHost {
     pub on_show_reasoning: Rc<dyn Fn(bool)>,
     pub on_auto_continue: Rc<dyn Fn(bool)>,
     pub on_update_channel: Rc<dyn Fn(update::UpdateChannel)>,
+    pub on_show_whats_new_after_update: Rc<dyn Fn(bool)>,
+    pub on_open_whats_new: Rc<dyn Fn()>,
     pub on_install_update: Rc<dyn Fn(&str)>,
     pub on_disconnect: Rc<dyn Fn()>,
     pub on_reconnect: Rc<dyn Fn()>,
@@ -1742,6 +1764,108 @@ fn notifications_page(host: SettingsHost) -> impl IntoElement {
                             if !s.notifications_granted
                                 || (s.supports_promoted && !s.promoted_granted)
                             {
+                                theme::primary()
+                            } else {
+                                subtle_text()
+                            }
+                        })
+                    }),
+                )
+                .child(
+                    svg(icon(include_str!("../../assets/icons/chevron-right.svg")))
+                        .w(px(theme::ICON_SM))
+                        .h(px(theme::ICON_SM))
+                        .flex_shrink_0()
+                        .text_color(subtle_icon),
+                )
+                .into_element(),
+        );
+
+        let on_open_battery = live.on_open_battery_settings.clone();
+        live_rows.push(divider().into_element());
+        live_rows.push(
+            button()
+                .w_full()
+                .min_h(px(ROW_MIN))
+                .px(px(16.0))
+                .py(px(9.0))
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .active(|style| style.opacity(0.8))
+                .on_press(move || on_open_battery())
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            text(copy::text(
+                                "Background real-time sync",
+                                "后台实时同步",
+                                "背景即時同步",
+                            ))
+                            .text_size(px(theme::font_body()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::foreground),
+                        )
+                        .child(
+                            text(move || {
+                                sys.with(|s| {
+                                    let is_oplus = matches!(
+                                        s.oem_brand.as_str(),
+                                        "color_os" | "oxygen_os" | "realme_ui"
+                                    );
+                                    if !s.battery_unrestricted {
+                                        if is_oplus {
+                                            copy::text(
+                                                "Allow unrestricted battery so the system does not freeze Fluid Cloud sync",
+                                                "防止系统后台冻结导致灵动岛与流体云数据滞后，建议设为无限制",
+                                                "防止系統背景凍結導致即時膠囊資料延遲，建議設為無限制",
+                                            )
+                                        } else {
+                                            copy::text(
+                                                "Allow unrestricted battery usage so live updates stay synced in background",
+                                                "关闭电池优化限制，避免后台断连导致实时卡片数据不同步",
+                                                "關閉電池最佳化限制，避免背景斷線導致即時卡片資料不同步",
+                                            )
+                                        }
+                                    } else if is_oplus {
+                                        copy::text(
+                                            "Battery unrestricted · tap to check full background activity",
+                                            "已忽略电池优化 · 可点此检查「允许完全后台行为」",
+                                            "已忽略電池最佳化 · 可點此檢查「允許完全背景行為」",
+                                        )
+                                    } else {
+                                        copy::text(
+                                            "Unrestricted background sync enabled",
+                                            "已允许后台无限制实时同步",
+                                            "已允許背景無限制即時同步",
+                                        )
+                                    }
+                                })
+                            })
+                            .text_size(px(theme::font_micro()))
+                            .text_color(subtitle_text),
+                        ),
+                )
+                .child(
+                    text(move || {
+                        sys.with(|s| {
+                            if !s.battery_unrestricted {
+                                copy::text("Enable", "去开启", "去開啟").to_owned()
+                            } else {
+                                copy::text("Enabled", "已开启", "已開啟").to_owned()
+                            }
+                        })
+                    })
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_caption()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        sys.with(|s| {
+                            if !s.battery_unrestricted {
                                 theme::primary()
                             } else {
                                 subtle_text()
@@ -3958,6 +4082,9 @@ fn about_page(host: SettingsHost) -> impl IntoElement {
     let on_install = host.on_install_update.clone();
     let update_channel = host.update_channel;
     let on_update_channel = host.on_update_channel.clone();
+    let show_whats_new_after_update = host.show_whats_new_after_update;
+    let on_show_whats_new_after_update = host.on_show_whats_new_after_update.clone();
+    let on_open_whats_new = host.on_open_whats_new.clone();
     let nightly_enabled = signal(update_channel.get_untracked() == update::UpdateChannel::Nightly);
     let confirm_nightly = signal(false);
     effect(move || {
@@ -4173,10 +4300,27 @@ fn about_page(host: SettingsHost) -> impl IntoElement {
             })
             .into_element(),
             divider().into_element(),
+            toggle_row(
+                copy::text(
+                    "What's new after updates",
+                    "更新后显示新功能提示",
+                    "更新後顯示新功能提示",
+                ),
+                copy::text(
+                    "Show a concise highlight summary on first launch after stable updates.",
+                    "在稳定版更新后首次打开时展示精简新功能亮点与提示。",
+                    "在穩定版更新後首次開啟時顯示精簡新功能亮點與提示。",
+                ),
+                show_whats_new_after_update,
+                on_show_whats_new_after_update,
+                None,
+            )
+            .into_element(),
+            divider().into_element(),
             nav_row(
-                copy::text("Release notes", "发布说明", "發佈說明"),
+                copy::text("Release notes", "更新亮点与发布说明", "更新亮點與發佈說明"),
                 icon(include_str!("../../assets/icons/history.svg")),
-                || open_url(update::releases_page()),
+                move || on_open_whats_new(),
             )
             .into_element(),
         ]))
@@ -5014,6 +5158,7 @@ mod tablet_tests {
             show_reasoning: signal(true),
             auto_continue: signal(false),
             update_channel: signal(update::UpdateChannel::Stable),
+            show_whats_new_after_update: signal(true),
             runtime: signal(None),
             saved: signal(Vec::new()),
             #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
@@ -5035,6 +5180,8 @@ mod tablet_tests {
             on_show_reasoning: Rc::new(|_| {}),
             on_auto_continue: Rc::new(|_| {}),
             on_update_channel: Rc::new(|_| {}),
+            on_show_whats_new_after_update: Rc::new(|_| {}),
+            on_open_whats_new: noop.clone(),
             on_install_update: Rc::new(|_| {}),
             on_disconnect: noop.clone(),
             on_reconnect: noop.clone(),

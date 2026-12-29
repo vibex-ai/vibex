@@ -23,9 +23,10 @@ use vibex_nsh_ui::{
 
 use crate::{
     bridge::{
-        ManagementBridge, ManagementCommand, ManagementSnapshot, extract_url_host,
-        format_epoch_ms_date, format_mcp_server_params_summary, mcp_market_entry_id,
-        mcp_server_endpoint_summary, resource_market_icon_url, user_facing_tags,
+        ManagementBridge, ManagementCommand, ManagementSnapshot, McpEditorDraftInit,
+        extract_url_host, format_epoch_ms_date, format_mcp_server_params_summary,
+        mcp_draft_differs_from, mcp_market_entry_id, mcp_server_endpoint_summary,
+        resource_market_icon_url, user_facing_tags,
     },
     i18n,
     overlays::ConfirmModalState,
@@ -60,6 +61,7 @@ pub struct McpLocalState {
     pub detail_id: Signal<Option<String>>,
     // Editor draft
     pub editor_nonce: Signal<u64>,
+    pub draft_baseline: Signal<McpEditorDraftInit>,
     pub draft_editing_id: Signal<Option<String>>,
     pub draft_transport: Signal<McpServerTransportKind>,
     pub draft_scope: Signal<McpServerScopeKind>,
@@ -71,6 +73,11 @@ pub struct McpLocalState {
     pub draft_headers: Signal<String>,
     pub draft_description: Signal<String>,
     pub draft_error: Signal<Option<String>>,
+    pub dirty: Signal<bool>,
+    /// Authoritative host dirty flag mirrored from `McpSlice::dirty`.
+    pub host_dirty: Signal<bool>,
+    /// Last processed `McpSlice::pending_discard_nonce`.
+    pub pending_discard_nonce: Signal<u64>,
     // Catalog search & install review
     pub market_query_nonce: Signal<u64>,
     pub market_query: Signal<String>,
@@ -88,6 +95,7 @@ impl McpLocalState {
             installed_transport: signal(None),
             detail_id: signal(None),
             editor_nonce: signal(0),
+            draft_baseline: signal(McpEditorDraftInit::default()),
             draft_editing_id: signal(None),
             draft_transport: signal(McpServerTransportKind::Stdio),
             draft_scope: signal(McpServerScopeKind::User),
@@ -99,6 +107,9 @@ impl McpLocalState {
             draft_headers: signal(String::new()),
             draft_description: signal(String::new()),
             draft_error: signal(None),
+            dirty: signal(false),
+            host_dirty: signal(false),
+            pending_discard_nonce: signal(0),
             market_query_nonce: signal(0),
             market_query: signal(String::new()),
             install_nonce: signal(0),
@@ -106,6 +117,64 @@ impl McpLocalState {
             install_agents: signal(BTreeSet::new()),
             install_error: signal(None),
         }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.route_mode.get() == McpRouteMode::Editor && (self.dirty.get() || self.host_dirty.get())
+    }
+
+    pub fn is_dirty_untracked(&self) -> bool {
+        self.route_mode.get_untracked() == McpRouteMode::Editor
+            && (self.dirty.get_untracked() || self.host_dirty.get_untracked())
+    }
+
+    pub fn current_draft(&self) -> McpEditorDraftInit {
+        McpEditorDraftInit {
+            editing_id: self.draft_editing_id.get_untracked(),
+            transport: self.draft_transport.get_untracked(),
+            scope: self.draft_scope.get_untracked(),
+            name: self.draft_name.get_untracked(),
+            command: self.draft_command.get_untracked(),
+            args_text: self.draft_args.get_untracked(),
+            url: self.draft_url.get_untracked(),
+            env_text: self.draft_env.get_untracked(),
+            headers_text: self.draft_headers.get_untracked(),
+            description: self.draft_description.get_untracked(),
+        }
+    }
+
+    pub fn sync_dirty(&self, bridge: &Arc<ManagementBridge>) {
+        let baseline = self.draft_baseline.get_untracked();
+        let current = self.current_draft();
+        let next = mcp_draft_differs_from(&baseline, &current);
+        if self.dirty.get_untracked() != next || self.host_dirty.get_untracked() != next {
+            self.dirty.set(next);
+            self.host_dirty.set(next);
+            bridge.send(ManagementCommand::SetMcpDirty { dirty: next });
+        }
+    }
+
+    pub fn discard_draft(&self) {
+        self.dirty.set(false);
+        self.host_dirty.set(false);
+    }
+
+    pub fn active_editor_name(&self, snap: &ManagementSnapshot) -> Option<String> {
+        let editing_id = self.draft_editing_id.get_untracked();
+        let saved_name = editing_id.as_deref().and_then(|id| {
+            snap.mcp
+                .servers
+                .iter()
+                .find(|s| s.id.as_str() == id)
+                .map(|s| s.display_name.trim().to_string())
+                .filter(|name| !name.is_empty())
+        });
+        let draft_name = {
+            let current = self.draft_name.get_untracked();
+            let trimmed = current.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        saved_name.or(draft_name)
     }
 
     /// Re-seed local Signals only when the host advances a session nonce.
@@ -125,8 +194,19 @@ impl McpLocalState {
         if self.route_mode.get_untracked() != next_mode {
             self.route_mode.set(next_mode);
         }
+        if !mcp.editor_open {
+            if self.dirty.get_untracked() {
+                self.dirty.set(false);
+            }
+            if self.host_dirty.get_untracked() {
+                self.host_dirty.set(false);
+            }
+        } else if self.host_dirty.get_untracked() != mcp.dirty {
+            self.host_dirty.set(mcp.dirty);
+        }
         if self.editor_nonce.get_untracked() != mcp.editor_nonce {
             self.editor_nonce.set(mcp.editor_nonce);
+            self.draft_baseline.set(mcp.editor_init.clone());
             self.draft_editing_id
                 .set(mcp.editor_init.editing_id.clone());
             self.draft_transport.set(mcp.editor_init.transport);
@@ -140,6 +220,7 @@ impl McpLocalState {
             self.draft_description
                 .set(mcp.editor_init.description.clone());
             self.draft_error.set(None);
+            self.dirty.set(false);
         }
 
         if self.market_query_nonce.get_untracked() != mcp.market_query_nonce {
@@ -231,7 +312,21 @@ pub fn render_mcp_workbench_live(
         let detail_id = local.detail_id.get();
 
         match mode {
-            McpRouteMode::Editor | McpRouteMode::Import | McpRouteMode::InstallReview => {
+            McpRouteMode::Editor => {
+                return bind_card_grid_reveal_slot(
+                    view().size_full().child(editor::render_mcp_editor_live(
+                        snap_sig,
+                        local,
+                        confirm_modal,
+                        locale,
+                        theme,
+                        bridge.clone(),
+                    )),
+                    0,
+                )
+                .into_element();
+            }
+            McpRouteMode::Import | McpRouteMode::InstallReview => {
                 let b = bridge.clone();
                 return bind_card_grid_reveal_slot(
                     view().size_full().child(dynamic(move || {
@@ -478,7 +573,7 @@ pub fn render_mcp_workbench(
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     if snap.mcp.editor_open {
-        return editor::render_mcp_editor(&snap, local, theme, bridge);
+        return editor::render_mcp_editor(&snap, local, confirm_modal, theme, bridge);
     }
     if snap.mcp.import_open {
         return render_mcp_import(&snap, theme, bridge);

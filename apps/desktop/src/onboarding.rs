@@ -236,6 +236,8 @@ impl OnboardingStep {
 pub enum OnboardingPostAction {
     OpenPairing,
     OpenAgentAuth(AgentId),
+    OpenBotSpace,
+    OpenConfigCenter,
 }
 
 /// Background local CLI history scan state for Step 4.
@@ -264,9 +266,14 @@ pub struct OnboardingState {
     pub open: bool,
     pub reentry: bool,
     pub suspended_for_config: bool,
+    pub renderer: crate::onboarding_nsh::OnboardingRenderer,
     pub step: OnboardingStep,
+    pub nsh_step: crate::onboarding_nsh::OnboardingNshStep,
     pub welcome_showcase_surface: WelcomeShowcaseSurface,
     pub welcome_showcase_hovered: Option<WelcomeShowcaseSurface>,
+    pub nsh_welcome_tab: crate::onboarding_nsh::WelcomeShowcaseTab,
+    pub nsh_welcome_hovered: Option<crate::onboarding_nsh::WelcomeShowcaseTab>,
+    pub nsh_launch_target: crate::onboarding_nsh::OnboardingLaunchTarget,
     pub welcome_carousel_task: Option<Task<()>>,
     pub show_all_agents: bool,
     pub show_all_palettes: bool,
@@ -281,17 +288,29 @@ pub struct OnboardingState {
     pub scroll_handle: ScrollHandle,
     pub history_scan_task: Option<Task<()>>,
     pub agent_install_tasks: BTreeMap<String, Task<()>>,
+    pub nsh_host: Option<
+        crate::nsh_host::NshSurfaceHost<
+            crate::onboarding_nsh::OnboardingNshSnapshot,
+            crate::onboarding_nsh::OnboardingNshCommand,
+        >,
+    >,
 }
 
 impl OnboardingState {
     pub fn new(open: bool, initial_step: u8, focus_handle: FocusHandle) -> Self {
+        let step = OnboardingStep::from_index(initial_step);
         Self {
             open,
             reentry: false,
             suspended_for_config: false,
-            step: OnboardingStep::from_index(initial_step),
+            renderer: crate::onboarding_nsh::OnboardingRenderer::Nsh,
+            step,
+            nsh_step: crate::onboarding_nsh::OnboardingNshStep::from_legacy_step(step),
             welcome_showcase_surface: WelcomeShowcaseSurface::Desktop,
             welcome_showcase_hovered: None,
+            nsh_welcome_tab: crate::onboarding_nsh::WelcomeShowcaseTab::Workbench,
+            nsh_welcome_hovered: None,
+            nsh_launch_target: crate::onboarding_nsh::OnboardingLaunchTarget::Workbench,
             welcome_carousel_task: None,
             show_all_agents: false,
             show_all_palettes: false,
@@ -306,11 +325,18 @@ impl OnboardingState {
             scroll_handle: ScrollHandle::new(),
             history_scan_task: None,
             agent_install_tasks: BTreeMap::new(),
+            nsh_host: None,
         }
     }
 
     pub fn is_first_run_open(&self) -> bool {
         self.open && !self.reentry
+    }
+
+    pub fn stop_nsh_host<T>(&mut self, cx: &Context<T>) {
+        if let Some(host) = self.nsh_host.take() {
+            host.stop(cx);
+        }
     }
 }
 
@@ -549,7 +575,7 @@ pub(crate) fn render_onboarding_overlay(
         .into_any_element()
 }
 
-fn render_window_chrome_strip(window: &Window, cx: &App) -> AnyElement {
+pub(crate) fn render_window_chrome_strip(window: &Window, cx: &App) -> AnyElement {
     let window_controls = window_control_layout_for_onboarding(window);
     let is_linux = cfg!(target_os = "linux");
     let is_client_decorated = matches!(window.window_decorations(), Decorations::Client { .. });

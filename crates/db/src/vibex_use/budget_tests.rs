@@ -1566,3 +1566,59 @@ fn pending_tasks_due_backs_off_ambiguous_only_tasks_without_delaying_live_work()
     assert!(after_window.contains(&ambiguous_task.id));
     assert!(after_window.contains(&live_task.id));
 }
+
+#[test]
+fn pending_tasks_due_uses_indexed_candidate_union_instead_of_table_scan() {
+    let fixture = Fixture::new();
+    fixture.policy(64, 64);
+    let root = fixture.session("Plan root", "codex");
+    let child = fixture.session("Plan child", "codex");
+    fixture.own(&root, &child);
+    let task = fixture.task(&root, &child, "plan-task");
+    fixture.reserve(&task).unwrap();
+    let mut conn = fixture.open();
+    request_delegation_tree_cancellation(&mut conn, &task.id, true).unwrap();
+
+    // Verify the query plan uses the phase and open-execution indexes rather
+    // than scanning `agent_delegations`.
+    let mut stmt = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             WITH candidates(delegation_id) AS (
+                 SELECT delegation_id FROM agent_delegations WHERE task_phase = 'cancelling'
+                 UNION
+                 SELECT c.task_id
+                 FROM vibex_use_executions e
+                 JOIN vibex_use_cancellation_executions c ON c.execution_id = e.execution_id
+                 WHERE e.outcome IN ('queued', 'running')
+             )
+             SELECT d.delegation_id
+             FROM candidates cand
+             JOIN agent_delegations d ON d.delegation_id = cand.delegation_id
+             LIMIT 64",
+        )
+        .unwrap();
+    let details: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.contains("idx_agent_delegations_phase")),
+        "expected cancelling branch to use idx_agent_delegations_phase: {details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.contains("idx_vibex_use_executions_open")),
+        "expected active execution branch to use idx_vibex_use_executions_open: {details:?}"
+    );
+    assert!(
+        !details
+            .iter()
+            .any(|detail| detail.contains("SCAN agent_delegations") || detail.contains("SCAN d")),
+        "query must not full-scan agent_delegations: {details:?}"
+    );
+}

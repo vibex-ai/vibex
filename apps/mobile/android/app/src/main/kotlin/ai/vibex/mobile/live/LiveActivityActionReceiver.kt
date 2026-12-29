@@ -30,6 +30,7 @@ class LiveActivityActionReceiver : BroadcastReceiver() {
                 val providerOptionId = intent.getStringExtra(EXTRA_PROVIDER_OPTION_ID).orEmpty()
                 val approve = intent.action == ACTION_ALLOW_ONCE
                 if (sessionId.isNotBlank() && requestId.isNotBlank()) {
+                    AgentNotificationController.cancelForSession(sessionId)
                     runCatching {
                         NativeHost.nativeLiveActivityPermissionAction(
                             sessionId,

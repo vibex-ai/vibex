@@ -1984,8 +1984,33 @@ pub fn extract_repo_steward_pending_offers(
     out
 }
 
+/// Finds the `RepoStewardBinding` matching `repo_key` using ASCII
+/// case-insensitive comparison. SQLite persists `repo_key` lowercased via
+/// `normalize_repo_key`, whereas `ForgeRepoRef::repo_key()` preserves the
+/// original git remote casing for `owner` and `name`.
+pub fn find_repo_steward_binding<'a>(
+    bindings: &'a [RepoStewardBinding],
+    repo_key: &str,
+) -> Option<&'a RepoStewardBinding> {
+    let target = repo_key.trim();
+    if target.is_empty() {
+        return None;
+    }
+    bindings
+        .iter()
+        .find(|binding| binding.repo_key.trim().eq_ignore_ascii_case(target))
+}
+
 fn offer_matches_repo_key(card: &BotOfferCard, repo_key: &str) -> bool {
-    if card.offer_id.contains(repo_key) {
+    let target = repo_key.trim();
+    if target.is_empty() {
+        return false;
+    }
+    if card
+        .offer_id
+        .to_ascii_lowercase()
+        .contains(&target.to_ascii_lowercase())
+    {
         return true;
     }
     if card
@@ -1993,13 +2018,13 @@ fn offer_matches_repo_key(card: &BotOfferCard, repo_key: &str) -> bool {
         .get("repoKey")
         .or_else(|| card.payload.get("repo_key"))
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|rk| rk.eq_ignore_ascii_case(repo_key))
+        .is_some_and(|rk| rk.trim().eq_ignore_ascii_case(target))
     {
         return true;
     }
     if let Some(repo_val) = card.payload.get("repo")
         && let Ok(repo) = serde_json::from_value::<ForgeRepoRef>(repo_val.clone())
-        && repo.repo_key().eq_ignore_ascii_case(repo_key)
+        && repo.repo_key().trim().eq_ignore_ascii_case(target)
     {
         return true;
     }
@@ -3236,5 +3261,75 @@ mod tests {
                 "workspace_zeta"
             ]
         );
+    }
+
+    #[test]
+    fn find_repo_steward_binding_matches_mixed_case_repo_key_and_preserves_github_app_identity() {
+        let remote_repo = ForgeRepoRef {
+            kind: vibex_core::ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "PeatBoy".to_string(),
+            name: "Vibex-Demo".to_string(),
+            remote_name: "origin".to_string(),
+        };
+        let app_identity = vibex_core::StewardAuthIdentity::GitHubApp {
+            app_profile_id: "ghapp_1".to_string(),
+            installation_id: 6389293,
+            bot_login: "vibex-ai[bot]".to_string(),
+            bot_user_id: Some(987654),
+        };
+        // SQLite persists `repo_key` lowercased via `normalize_repo_key`.
+        let persisted = RepoStewardBinding {
+            repo_key: remote_repo.repo_key().to_ascii_lowercase(),
+            repo: remote_repo.clone(),
+            primary_project_id: None,
+            primary_workspace_id: None,
+            account_login: Some("PeatBoy".to_string()),
+            auth_identity: app_identity.clone(),
+            bot_id: BotId::new(),
+            enabled: true,
+            policy: RepoAutomationPolicy::default(),
+            poll_interval_secs: 120,
+            daily_budget_micro_usd: None,
+            max_concurrent_workers: 2,
+            webhook_secret_ref: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 2_000,
+        };
+        let bindings = vec![persisted];
+
+        let matched = find_repo_steward_binding(&bindings, &remote_repo.repo_key())
+            .expect("mixed-case ForgeRepoRef::repo_key() should match lowercased DB repo_key");
+        assert_eq!(matched.auth_identity, app_identity);
+        assert_eq!(matched.auth_identity.bot_login(), Some("vibex-ai[bot]"));
+
+        assert!(
+            find_repo_steward_binding(&bindings, "  github.com/PeatBoy/Vibex-Demo  ").is_some()
+        );
+        assert!(find_repo_steward_binding(&bindings, "").is_none());
+        assert!(find_repo_steward_binding(&bindings, "   ").is_none());
+        assert!(find_repo_steward_binding(&bindings, "github.com/PeatBoy/OtherRepo").is_none());
+    }
+
+    #[test]
+    fn extract_repo_steward_pending_offers_matches_mixed_case_offer_id() {
+        let bot_id = BotId::new();
+        let card = BotOfferCard {
+            offer_id: "forge_merge:github.com/peatboy/vibex-demo#42".to_string(),
+            kind: "forge_merge_pr".to_string(),
+            title: "Merge PR #42".to_string(),
+            description: "All checks green".to_string(),
+            action_label: "Merge".to_string(),
+            payload: serde_json::json!({ "prNumber": 42 }),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
+        };
+
+        let extracted =
+            extract_repo_steward_pending_offers(&bot_id, "github.com/PeatBoy/Vibex-Demo", &[card]);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].linked_pr, Some(42));
     }
 }

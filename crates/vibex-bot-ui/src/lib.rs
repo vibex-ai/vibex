@@ -18,6 +18,7 @@ pub mod icons;
 pub mod inline_token;
 pub mod inspector;
 pub mod live_pill;
+pub mod reply_cards;
 pub mod runtime_picker;
 pub mod sidebar;
 pub mod studio;
@@ -300,11 +301,15 @@ pub fn BotMainRoot() -> impl IntoElement {
         code_block_px: f32,
         code_font_weight: u16,
         code_font_family: Option<SharedString>,
+        inline_code_highlight_enabled: bool,
+        inline_code_fg: Hsla,
+        inline_code_bg: Hsla,
     }
 
     let code_typography_memo = computed(move || {
         snapshot.with(|snap| {
             let app = &snap.appearance;
+            let theme = SpaceTheme::from_snapshot(snap);
             CodeTypographyMemo {
                 inline_code_px: app.markdown_inline_code_px(),
                 code_block_px: app.code_font_base_px(),
@@ -315,9 +320,14 @@ pub fn BotMainRoot() -> impl IntoElement {
                     .map(str::trim)
                     .filter(|f| !f.is_empty())
                     .map(|f| SharedString::from(f.to_string())),
+                inline_code_highlight_enabled: app.inline_code_highlight_enabled,
+                inline_code_fg: theme.inline_code_fg,
+                inline_code_bg: theme.inline_code_bg,
             }
         })
     });
+
+    provide_context(reply_cards::BotReplyCardStore::new());
 
     // Tune Markdown bubble rhythm (matching user-bubble 20.5px line height and
     // comfortable paragraph/list spacing) and propagate user code typography
@@ -345,6 +355,14 @@ pub fn BotMainRoot() -> impl IntoElement {
                     .font_weight(FontWeight(typo.code_font_weight));
                 if let Some(family) = typo.code_font_family {
                     s = s.font_family(family);
+                }
+                if typo.inline_code_highlight_enabled {
+                    s = s
+                        .text_color(typo.inline_code_fg)
+                        .bg(typo.inline_code_bg)
+                        .rounded(px(4.0))
+                        .px(px(4.0))
+                        .py(px(0.5));
                 }
                 s
             })

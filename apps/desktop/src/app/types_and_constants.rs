@@ -3475,6 +3475,9 @@ pub(in crate::app) enum UserMessageAttachmentAction {
     /// avoids cloning multi-megabyte `data:` URIs; standalone callers keep an
     /// owned attachment directly.
     PreviewImage(UserMessageImagePreviewTarget),
+    /// A collapsed pasted-text block a message carries, opened in the full
+    /// pasted-text viewer modal.
+    PreviewPastedText(UserMessageImagePreviewTarget),
     OpenFile(String),
     RevealUiSurface(String),
 }

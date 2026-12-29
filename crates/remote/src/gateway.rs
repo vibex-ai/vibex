@@ -65,7 +65,7 @@ use vibex_core::{
     remote_device_rpc_capability_requirement, remote_device_rpc_target_role,
     remote_permissions_for_handshake, split_rpc_response_chunks, unix_timestamp_ms,
 };
-use vibex_db::RemotePairingOfferRepository;
+use vibex_db::{DbConnection, RemotePairingOfferRepository};
 use vibex_terminal::TerminalManager;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -674,6 +674,45 @@ pub struct RemoteGateway {
     inner: Arc<RemoteGatewayInner>,
 }
 
+struct CachedGatewayDbConnection {
+    #[cfg(unix)]
+    file_id: Option<(u64, u64)>,
+    conn: DbConnection,
+}
+
+impl CachedGatewayDbConnection {
+    fn open(path: &std::path::Path) -> VibexResult<Self> {
+        let conn = open_migrated_database(path)?;
+        conn.set_prepared_statement_cache_capacity(16);
+        Ok(Self {
+            #[cfg(unix)]
+            file_id: gateway_db_file_id(path),
+            conn,
+        })
+    }
+
+    fn matches_path(&self, path: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        {
+            self.file_id.is_some() && self.file_id == gateway_db_file_id(path)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            true
+        }
+    }
+}
+
+#[cfg(unix)]
+fn gateway_db_file_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    std::fs::metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
 struct RemoteGatewayInner {
     config: RemoteGatewayConfig,
     config_state: RwLock<RemoteGatewayConfig>,
@@ -692,6 +731,12 @@ struct RemoteGatewayInner {
     config_guard: Mutex<()>,
     dispatcher: RemoteDispatcher,
     db_path: PathBuf,
+    /// Shared SQLite connection reused by the 500 ms Relay authorization
+    /// revalidation loop (`relay_active_state`) so active remote sessions do
+    /// not open a cold SQLite connection and re-parse `sqlite_master` twice a
+    /// second. Reopened automatically if the backing file inode changes or a
+    /// read fails.
+    device_reader: Mutex<Option<CachedGatewayDbConnection>>,
     identity_store: RemoteIdentityStore,
     lifecycle: Mutex<GatewayLifecycle>,
     lifecycle_guard: tokio::sync::Mutex<()>,
@@ -900,6 +945,7 @@ impl RemoteGateway {
                 config_guard: Mutex::new(()),
                 dispatcher,
                 db_path: db_path.into(),
+                device_reader: Mutex::new(None),
                 identity_store: RemoteIdentityStore::new(identity_path),
                 lifecycle: Mutex::new(GatewayLifecycle::default()),
                 lifecycle_guard: tokio::sync::Mutex::new(()),
@@ -2605,6 +2651,34 @@ impl RemoteGateway {
         Ok((sender, receiver, shared_tasks))
     }
 
+    fn with_device_reader<R>(
+        &self,
+        f: impl FnOnce(&DbConnection) -> VibexResult<R>,
+    ) -> VibexResult<R> {
+        let mut guard = self
+            .inner
+            .device_reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let needs_reopen = guard
+            .as_ref()
+            .is_none_or(|cached| !cached.matches_path(&self.inner.db_path));
+        if needs_reopen {
+            *guard = Some(CachedGatewayDbConnection::open(&self.inner.db_path)?);
+        }
+        let conn = &guard
+            .as_ref()
+            .expect("the gateway device reader was opened just above")
+            .conn;
+        match f(conn) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                *guard = None;
+                Err(error)
+            }
+        }
+    }
+
     fn relay_active_state(
         &self,
         context: &RelayRemoteHandshakeContext,
@@ -2615,8 +2689,10 @@ impl RemoteGateway {
                 "relay Remote v2 session belongs to an old desktop epoch",
             ));
         }
-        let connection = open_migrated_database(&self.inner.db_path)?;
-        let device = vibex_db::RemoteDeviceRepository::get(&connection, &context.device_id)?
+        let device = self
+            .with_device_reader(|connection| {
+                vibex_db::RemoteDeviceRepository::get(connection, &context.device_id)
+            })?
             .ok_or_else(|| {
                 VibexError::new(
                     ErrorCategory::Remote,

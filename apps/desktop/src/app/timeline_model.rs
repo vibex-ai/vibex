@@ -1038,7 +1038,7 @@ impl VibexWorkbench {
             }
             let notification = hint_notification(NotificationType::Info, message)
                 .id::<ArchiveUndoNotification>()
-                .autohide(true)
+                .timeout(crate::undo_toast::UNDO_TOAST_DURATION)
                 .action(locale::text("Undo", "撤销", "復原"), move |_, _, cx| {
                     let target = target.clone();
                     let _ = workbench.update(cx, |this, cx| this.undo_archive_target(target, cx));

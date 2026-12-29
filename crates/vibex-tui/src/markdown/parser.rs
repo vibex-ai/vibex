@@ -63,6 +63,7 @@ enum FrameKind {
     },
     Code {
         language: Option<String>,
+        meta: Option<String>,
         fenced: bool,
         source: String,
     },
@@ -291,21 +292,18 @@ impl ParserState {
                 },
             ),
             Tag::CodeBlock(kind) => {
-                let (language, fenced) = match kind {
-                    CodeBlockKind::Indented => (None, false),
+                let (language, meta, fenced) = match kind {
+                    CodeBlockKind::Indented => (None, None, false),
                     CodeBlockKind::Fenced(info) => {
-                        let language = info
-                            .split_whitespace()
-                            .next()
-                            .filter(|value| !value.is_empty())
-                            .map(normalize_language);
-                        (language, true)
+                        let (language, meta) = split_fence_info(&info);
+                        (language, meta, true)
                     }
                 };
                 (
                     TagEnd::CodeBlock,
                     FrameKind::Code {
                         language,
+                        meta,
                         fenced,
                         source: String::new(),
                     },
@@ -491,26 +489,38 @@ impl ParserState {
             }
             FrameKind::Code {
                 language,
+                meta,
                 fenced,
                 source,
             } => {
                 let source = self.bounded_code(&source, range);
-                let kind = match language.as_deref() {
-                    Some("mermaid") => Block::Diagram {
-                        kind: DiagramKind::Mermaid,
+                let kind = if fenced
+                    && language.as_deref().is_some_and(|l| {
+                        l.eq_ignore_ascii_case(vibex_ui::reply_cards::REPLY_CARD_LANGUAGE)
+                    }) {
+                    Block::ReplyCard {
+                        meta,
                         source,
-                    },
-                    Some("plantuml" | "puml") => Block::Diagram {
-                        kind: DiagramKind::PlantUml,
-                        source,
-                    },
-                    Some("diff" | "patch") => Block::Diff { source },
-                    Some("math" | "latex" | "tex") => Block::Math { source },
-                    _ => Block::Code {
-                        language,
-                        source,
-                        fenced,
-                    },
+                        closed: has_closing_fence(&source_text),
+                    }
+                } else {
+                    match language.as_deref() {
+                        Some("mermaid") => Block::Diagram {
+                            kind: DiagramKind::Mermaid,
+                            source,
+                        },
+                        Some("plantuml" | "puml") => Block::Diagram {
+                            kind: DiagramKind::PlantUml,
+                            source,
+                        },
+                        Some("diff" | "patch") => Block::Diff { source },
+                        Some("math" | "latex" | "tex") => Block::Math { source },
+                        _ => Block::Code {
+                            language,
+                            source,
+                            fenced,
+                        },
+                    }
                 };
                 let block = self.block(kind, range);
                 self.push_block(block);
@@ -1138,6 +1148,65 @@ pub fn normalize_language(language: &str) -> String {
         "puml" => "puml".into(),
         value => value.to_string(),
     }
+}
+
+/// Splits a Markdown fence info string into `(normalized_language, meta)`,
+/// supporting both ```` ```ui steps ```` and ```` ```ui:steps ````.
+fn split_fence_info(info: &str) -> (Option<String>, Option<String>) {
+    let trimmed = info.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let ui_prefix = vibex_ui::reply_cards::REPLY_CARD_LANGUAGE;
+    if first.len() > ui_prefix.len() + 1
+        && first
+            .get(..ui_prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(ui_prefix))
+        && first.as_bytes()[ui_prefix.len()] == b':'
+    {
+        let inline_kind = first[ui_prefix.len() + 1..].trim();
+        let meta = if !inline_kind.is_empty() {
+            Some(inline_kind.to_string())
+        } else {
+            rest.map(str::to_string)
+        };
+        return (Some(ui_prefix.to_string()), meta);
+    }
+    (Some(normalize_language(first)), rest.map(str::to_string))
+}
+
+/// Checks whether a sliced fenced code block already contains its closing
+/// fence line, so a closed inline `ui` card settles immediately even while
+/// trailing prose below it is still streaming.
+fn has_closing_fence(slice: &str) -> bool {
+    fn strip_quote_prefix(line: &str) -> &str {
+        let mut s = line.trim_start();
+        while let Some(rest) = s.strip_prefix('>') {
+            s = rest.trim_start();
+        }
+        s
+    }
+    let mut lines = slice.lines();
+    let Some(first_raw) = lines.next() else {
+        return false;
+    };
+    let first = strip_quote_prefix(first_raw);
+    let Some(fence_ch) = first.chars().next().filter(|c| *c == '`' || *c == '~') else {
+        return false;
+    };
+    let fence_len = first.chars().take_while(|c| *c == fence_ch).count();
+    if fence_len < 3 {
+        return false;
+    }
+    let Some(last_raw) = lines.rev().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let last = strip_quote_prefix(last_raw);
+    let closing_len = last.chars().take_while(|c| *c == fence_ch).count();
+    closing_len >= fence_len && last[closing_len..].trim().is_empty()
 }
 
 fn valid_heading_id(id: &str) -> bool {
