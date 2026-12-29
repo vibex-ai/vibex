@@ -1016,6 +1016,12 @@ pub struct VibexWorkbench {
     ui_surface_forms: BTreeMap<String, vibex_ui::UiSurfaceFormState>,
     ui_surface_selection_handles: BTreeMap<String, ui_surface_card::UiSurfaceSelectionHandles>,
     ui_surface_snapshots: BTreeMap<String, ui_surface_card::UiSurfaceSnapshotEntry>,
+    artifact_pin_store: crate::artifact_pins::ArtifactPinStore,
+    artifact_selected_revision: BTreeMap<String, u32>,
+    artifact_pin_mode: BTreeSet<String>,
+    artifact_active_pin_id: Option<(String, String)>,
+    artifact_pin_input: Entity<InputState>,
+    artifact_show_delta: BTreeSet<String>,
     file_hover_preview: crate::file_hover_preview::FileHoverPreviewStore,
     reply_cards: crate::reply_cards::ReplyCardStore,
     ui_surface_html_cache: BTreeMap<String, String>,
@@ -1289,6 +1295,9 @@ pub struct VibexWorkbench {
     usage_refresh_in_flight: bool,
     forge_hub_view: Entity<crate::forge_hub::ForgeHubView>,
     forge_refresh_in_flight: bool,
+    workflow_flowchart_view: Entity<crate::workflow_flowchart::WorkflowFlowchartView>,
+    workflow_refresh_in_flight: bool,
+    workflow_running_count: usize,
     /// Tracks which retained sidebar NSH pages (`management`, `usage`, `forge`)
     /// were visible on the previous shell render so leaving a page parks its
     /// off-screen reveal handles cleanly before the next visit.

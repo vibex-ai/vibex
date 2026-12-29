@@ -134,6 +134,7 @@ pub struct Hint {
     /// What the copy button copies when that is more than the card says.
     copy_text: Option<SharedString>,
     autohide: bool,
+    custom_timeout: Option<Duration>,
     on_click: Option<Rc<HintClickHandler>>,
     action: Option<HintAction>,
 }
@@ -148,6 +149,7 @@ impl Hint {
             message: message.into(),
             copy_text: None,
             autohide: true,
+            custom_timeout: None,
             on_click: None,
             action: None,
         }
@@ -193,6 +195,13 @@ impl Hint {
     /// fork, whose message is the only account of what went wrong — turns it off.
     pub fn autohide(mut self, autohide: bool) -> Self {
         self.autohide = autohide;
+        self
+    }
+
+    /// Overrides the autohide duration (e.g. a 6-second undo window).
+    pub fn timeout(mut self, duration: Duration) -> Self {
+        self.autohide = true;
+        self.custom_timeout = Some(duration);
         self
     }
 
@@ -402,7 +411,9 @@ impl HintList {
         {
             hint.copy_text = Some(merged_copy_text(previous, next).into());
         }
-        let timeout = hint.autohide.then_some(HINT_AUTOHIDE);
+        let timeout = hint
+            .autohide
+            .then_some(hint.custom_timeout.unwrap_or(HINT_AUTOHIDE));
         self.hints.push(
             hint.id.clone(),
             hint,
@@ -679,6 +690,7 @@ fn hint_card(
                     .child(hint.message.clone()),
             ),
         );
+    let has_action = action.is_some();
     if let Some(action) = action {
         let on_action = action.on_click.clone();
         card = card.child(
@@ -692,6 +704,17 @@ fn hint_card(
                     dismiss_action(window, cx);
                     on_action(event, window, cx);
                 }),
+        );
+    }
+    if has_action {
+        card = card.overflow_hidden().child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(px(2.0))
+                .bg(cx.theme().primary.opacity(0.55)),
         );
     }
     card.child(

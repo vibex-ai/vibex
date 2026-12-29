@@ -11,7 +11,8 @@ use gpui::{
 };
 use gpui_base::{SelectableText, TextSelection, TextSelectionHandle};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName, Sizable as _,
+    StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
@@ -29,7 +30,8 @@ use vibex_core::{
 };
 use vibex_desktop_model::{ComposerAttachment, TimelineRow};
 use vibex_ui::{
-    ResolvedUiSurface, UiSurfaceFormState, build_ui_surface_quote_reference,
+    ResolvedUiSurface, UiSurfaceFormState, UiSurfaceRevisionEntry,
+    build_ui_surface_quote_reference, resolve_session_ui_surface_revisions,
     resolve_session_ui_surfaces,
 };
 
@@ -37,8 +39,12 @@ use super::{
     InlineComposerAttachment, SelectionMenuContext, VibexWorkbench, format_timeline_hover_time,
     inline_composer_attachment_insertion, inline_composer_attachment_marker,
 };
+use crate::artifact_pins;
 use crate::code_workbench::UiSurfacePreviewMeta;
 use crate::locale;
+use crate::undo_toast;
+
+struct ArtifactPinUndoNotification;
 
 const MAX_UI_SURFACE_SELECTION_SURFACES: usize = 32;
 static UI_SURFACE_FILE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1935,6 +1941,267 @@ impl VibexWorkbench {
         .detach();
     }
 
+    fn export_ui_surface_html(&mut self, surface: UiSurfacePayload, cx: &mut Context<Self>) {
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        let is_dark = cx.theme().is_dark();
+        let cache_key = format!(
+            "{}:{}:{}",
+            surface.surface_id,
+            surface.revision,
+            if is_dark { "dark" } else { "light" }
+        );
+        if let Some(html) = self.ui_surface_html_cache.get(&cache_key).cloned() {
+            match self.write_ui_surface_preview_html(surface.surface_id.as_str(), &html) {
+                Ok(path) => {
+                    let _ = crate::platform::reveal_path_in_file_manager(&path);
+                }
+                Err(error) => {
+                    self.record_ui_surface_error(false, error);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let surface_id_str = surface.surface_id.to_string();
+        let request = ReadUiSurfaceHtmlRequest {
+            session_id,
+            surface_id: surface.surface_id.clone(),
+            revision: Some(surface.revision),
+            dark_mode: Some(is_dark),
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.agent().read_ui_surface_html(request).await
+        });
+        cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| match outcome {
+                    Ok(Ok(response)) => {
+                        this.ui_surface_html_cache
+                            .insert(cache_key, response.html.clone());
+                        match this.write_ui_surface_preview_html(&surface_id_str, &response.html) {
+                            Ok(path) => {
+                                let _ = crate::platform::reveal_path_in_file_manager(&path);
+                            }
+                            Err(error) => {
+                                this.record_ui_surface_error(false, error);
+                                cx.notify();
+                            }
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        this.record_ui_surface_error(
+                            false,
+                            format!("{}: {}", error.code, error.message),
+                        );
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.record_ui_surface_error(false, error.to_string());
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .detach();
+    }
+
+    fn artifact_revisions_for_surface(
+        &self,
+        surface_id: &vibex_core::UiSurfaceId,
+    ) -> Vec<UiSurfaceRevisionEntry> {
+        resolve_session_ui_surface_revisions(&self.timeline.items)
+            .remove(surface_id)
+            .unwrap_or_default()
+    }
+
+    fn toggle_artifact_pin_mode(&mut self, surface_id: String, cx: &mut Context<Self>) {
+        if !self.artifact_pin_mode.remove(&surface_id) {
+            self.artifact_pin_mode.insert(surface_id.clone());
+        }
+        self.invalidate_ui_surface_turn_measurement(&surface_id);
+        cx.notify();
+    }
+
+    fn select_artifact_revision(
+        &mut self,
+        surface_id: String,
+        revision: u32,
+        latest_revision: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if revision >= latest_revision {
+            self.artifact_selected_revision.remove(&surface_id);
+        } else {
+            self.artifact_selected_revision
+                .insert(surface_id.clone(), revision);
+            self.artifact_pin_mode.remove(&surface_id);
+        }
+        self.invalidate_ui_surface_turn_measurement(&surface_id);
+        cx.notify();
+    }
+
+    fn toggle_artifact_revision_delta(&mut self, surface_id: String, cx: &mut Context<Self>) {
+        if !self.artifact_show_delta.remove(&surface_id) {
+            self.artifact_show_delta.insert(surface_id.clone());
+        }
+        self.invalidate_ui_surface_turn_measurement(&surface_id);
+        cx.notify();
+    }
+
+    fn drop_artifact_pin_at(
+        &mut self,
+        surface_id: String,
+        revision: u32,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = self.artifact_pin_store.bounds(&surface_id);
+        let (x_pct, y_pct) = artifact_pins::normalized_pin_position(position, bounds);
+        let pin = self.artifact_pin_store.drop_pin(
+            &surface_id,
+            revision,
+            x_pct,
+            y_pct,
+            None,
+            artifact_pins::now_pin_timestamp_ms(),
+        );
+        self.artifact_active_pin_id = Some((surface_id.clone(), pin.id));
+        self.artifact_pin_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        self.invalidate_ui_surface_turn_measurement(&surface_id);
+        cx.notify();
+    }
+
+    fn select_artifact_pin(
+        &mut self,
+        surface_id: String,
+        pin_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self
+            .artifact_pin_store
+            .pin(&surface_id, &pin_id)
+            .map(|pin| pin.comment.clone())
+            .unwrap_or_default();
+        self.artifact_active_pin_id = Some((surface_id.clone(), pin_id));
+        self.artifact_pin_input.update(cx, |input, cx| {
+            input.set_value(existing, window, cx);
+            input.focus(window, cx);
+        });
+        self.invalidate_ui_surface_turn_measurement(&surface_id);
+        cx.notify();
+    }
+
+    fn save_artifact_pin_comment(
+        &mut self,
+        surface_id: String,
+        pin_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let comment = self.artifact_pin_input.read(cx).value().to_string();
+        if self.artifact_pin_store.update_comment(
+            &surface_id,
+            &pin_id,
+            comment,
+            artifact_pins::now_pin_timestamp_ms(),
+        ) {
+            self.artifact_active_pin_id = None;
+            self.artifact_pin_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.invalidate_ui_surface_turn_measurement(&surface_id);
+            cx.notify();
+        }
+    }
+
+    fn toggle_artifact_pin_resolved(
+        &mut self,
+        surface_id: String,
+        pin_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .artifact_pin_store
+            .toggle_resolved(&surface_id, &pin_id, artifact_pins::now_pin_timestamp_ms())
+            .is_some()
+        {
+            self.invalidate_ui_surface_turn_measurement(&surface_id);
+            cx.notify();
+        }
+    }
+
+    fn delete_artifact_pin_with_undo(
+        &mut self,
+        surface_id: String,
+        pin_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((idx, removed)) = self.artifact_pin_store.remove_pin(&surface_id, &pin_id) else {
+            return;
+        };
+        if self.artifact_active_pin_id.as_ref() == Some(&(surface_id.clone(), pin_id)) {
+            self.artifact_active_pin_id = None;
+        }
+        let number = removed.number;
+        let restore_surface = surface_id.clone();
+        let entity = cx.weak_entity();
+        undo_toast::push_undo_toast::<ArtifactPinUndoNotification>(
+            window,
+            format!(
+                "{} #{number}",
+                locale::text("Removed annotation pin", "已移除批注图钉", "已移除批註圖釘")
+            ),
+            move |_, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.artifact_pin_store.restore_pin(idx, removed.clone());
+                    this.invalidate_ui_surface_turn_measurement(&restore_surface);
+                    cx.notify();
+                });
+            },
+            cx,
+        );
+        self.invalidate_ui_surface_turn_measurement(&surface_id);
+        cx.notify();
+    }
+
+    fn dispatch_artifact_pins_to_agent(
+        &mut self,
+        surface: UiSurfacePayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let surface_id = surface.surface_id.to_string();
+        let agent_label = self
+            .selected_session()
+            .map(|session| session.agent_id.as_str().to_string());
+        let Some((_count, prompt)) = self.artifact_pin_store.dispatch_pending_pins(
+            &surface_id,
+            &surface.title,
+            surface.revision,
+            agent_label,
+            artifact_pins::now_pin_timestamp_ms(),
+        ) else {
+            return;
+        };
+        self.artifact_pin_mode.remove(&surface_id);
+        self.artifact_active_pin_id = None;
+        let workspace_id = self.selected_session().map(|s| s.workspace_id.clone());
+        self.send_diff_review_to_agent(workspace_id, prompt, true, window, cx);
+        self.invalidate_ui_surface_turn_measurement(&surface_id);
+        cx.notify();
+    }
+
     fn open_ui_surface_external(&mut self, surface: UiSurfacePayload, cx: &mut Context<Self>) {
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
@@ -2173,9 +2440,37 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let surface = resolved.payload.clone();
-        let surface_id = surface.surface_id.to_string();
+        let latest_surface = resolved.payload.clone();
+        let surface_id = latest_surface.surface_id.to_string();
+        let latest_revision = latest_surface.revision;
+        self.artifact_pin_store.reconcile_revision(
+            &surface_id,
+            latest_revision,
+            artifact_pins::now_pin_timestamp_ms(),
+        );
+        let revisions = self.artifact_revisions_for_surface(&latest_surface.surface_id);
+        let viewed_revision = self
+            .artifact_selected_revision
+            .get(&surface_id)
+            .copied()
+            .filter(|rev| revisions.iter().any(|entry| entry.revision == *rev))
+            .unwrap_or(latest_revision);
+        let viewing_history = viewed_revision < latest_revision;
+        let surface = revisions
+            .iter()
+            .find(|entry| entry.revision == viewed_revision)
+            .map(|entry| entry.payload.clone())
+            .unwrap_or(latest_surface);
         let revision = surface.revision;
+        let pin_mode = !viewing_history && self.artifact_pin_mode.contains(&surface_id);
+        let open_pin_count = self.artifact_pin_store.open_count(&surface_id);
+        let surface_pins = self.artifact_pin_store.pins(&surface_id).to_vec();
+        let active_pin_id = self
+            .artifact_active_pin_id
+            .as_ref()
+            .filter(|(sid, _)| sid == &surface_id)
+            .map(|(_, pid)| pid.clone());
+        let show_delta = self.artifact_show_delta.contains(&surface_id);
         self.prepare_ui_surface_selection_handles(&surface_id, revision);
         let inline_browser_capable = self
             .code_workbench
@@ -2247,8 +2542,11 @@ impl VibexWorkbench {
         let pin_surface = surface.clone();
         let quote_surface = surface.clone();
         let copy_html_surface = surface.clone();
+        let export_html_surface = surface.clone();
         let export_png_surface = surface.clone();
         let external_surface = surface.clone();
+        let dispatch_pins_surface = surface.clone();
+        let pin_toggle_surface_id = surface_id.clone();
         let is_pinned = surface.pinned;
         let show_activate_button = !expect_inline_canvas && inline_browser_capable;
 
@@ -2401,6 +2699,38 @@ impl VibexWorkbench {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_ui_surface_pin(pin_surface.clone(), !is_pinned, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("ui-html-annotate:{surface_id}"))
+                            .xsmall()
+                            .when(pin_mode, Button::primary)
+                            .when(!pin_mode, Button::ghost)
+                            .disabled(viewing_history)
+                            .icon(
+                                Icon::default()
+                                    .path(if pin_mode || open_pin_count > 0 {
+                                        "icons/vibex/pin-filled.svg"
+                                    } else {
+                                        "icons/vibex/pin.svg"
+                                    })
+                                    .size(px(13.0)),
+                            )
+                            .label(if open_pin_count > 0 {
+                                format!(
+                                    "{} ({open_pin_count})",
+                                    locale::text("Pin", "批注", "批註")
+                                )
+                            } else {
+                                locale::text("Pin", "批注", "批註").to_string()
+                            })
+                            .tooltip(locale::text(
+                                "Drop spatial comment pins on this canvas",
+                                "在画面上插图钉批注改稿",
+                                "在畫面上插圖釘批註改稿",
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_artifact_pin_mode(pin_toggle_surface_id.clone(), cx);
                             })),
                     )
                     .child(
@@ -2573,6 +2903,20 @@ impl VibexWorkbench {
                                 this.copy_ui_surface_html_source(copy_html_surface.clone(), cx);
                             })),
                     )
+                    .child(
+                        Button::new(format!("ui-html-export-html:{surface_id}"))
+                            .xsmall()
+                            .ghost()
+                            .icon(
+                                Icon::default()
+                                    .path("icons/vibex/download.svg")
+                                    .size(px(13.0)),
+                            )
+                            .label(locale::text("Export HTML", "导出 HTML", "匯出 HTML"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.export_ui_surface_html(export_html_surface.clone(), cx);
+                            })),
+                    )
                     .when(can_export_png, |this| {
                         this.child(
                             Button::new(format!("ui-html-export-png:{surface_id}"))
@@ -2597,6 +2941,86 @@ impl VibexWorkbench {
                     ),
             );
 
+        let version_bar = {
+            let sid_rev = surface_id.clone();
+            let sid_delta = surface_id.clone();
+            artifact_pins::render_version_switcher_bar(
+                &surface_id,
+                &revisions,
+                viewed_revision,
+                show_delta,
+                move |rev, this, cx| {
+                    this.select_artifact_revision(sid_rev.clone(), rev, latest_revision, cx);
+                },
+                move |this, cx| {
+                    this.toggle_artifact_revision_delta(sid_delta.clone(), cx);
+                },
+                cx,
+            )
+        };
+
+        let pin_overlay = {
+            let sid_drop = surface_id.clone();
+            let sid_select = surface_id.clone();
+            artifact_pins::render_pin_overlay(
+                &surface_id,
+                &surface_pins,
+                pin_mode,
+                active_pin_id.as_deref(),
+                move |pos, this, window, cx| {
+                    this.drop_artifact_pin_at(sid_drop.clone(), revision, pos, window, cx);
+                },
+                move |pid, this, window, cx| {
+                    this.select_artifact_pin(sid_select.clone(), pid, window, cx);
+                },
+                cx,
+            )
+        };
+
+        let pin_tray = {
+            let sid_select = surface_id.clone();
+            let sid_save = surface_id.clone();
+            let sid_resolve = surface_id.clone();
+            let sid_delete = surface_id.clone();
+            let pin_input = self.artifact_pin_input.clone();
+            artifact_pins::render_pin_comments_tray(
+                &surface,
+                &surface_pins,
+                active_pin_id.as_deref(),
+                &pin_input,
+                move |pid, this, window, cx| {
+                    this.select_artifact_pin(sid_select.clone(), pid, window, cx);
+                },
+                move |pid, this, window, cx| {
+                    this.save_artifact_pin_comment(sid_save.clone(), pid, window, cx);
+                },
+                move |pid, this, cx| {
+                    this.toggle_artifact_pin_resolved(sid_resolve.clone(), pid, cx);
+                },
+                move |pid, this, window, cx| {
+                    this.delete_artifact_pin_with_undo(sid_delete.clone(), pid, window, cx);
+                },
+                move |this, window, cx| {
+                    this.dispatch_artifact_pins_to_agent(dispatch_pins_surface.clone(), window, cx);
+                },
+                cx,
+            )
+        };
+
+        let bounds_cell = self.artifact_pin_store.bounds_cell();
+        let bounds_sid = surface_id.clone();
+        let wrapped_canvas = canvas_block.map(|block| {
+            div()
+                .relative()
+                .w_full()
+                .on_prepaint(move |bounds, _, _| {
+                    bounds_cell.borrow_mut().insert(bounds_sid.clone(), bounds);
+                })
+                .child(block)
+                .when_some(pin_overlay, |this, overlay| this.child(overlay))
+                .into_any_element()
+        });
+
         v_flex()
             .id(row.id.clone())
             .w_full()
@@ -2610,7 +3034,8 @@ impl VibexWorkbench {
             .py_2p5()
             .gap_2p5()
             .child(header)
-            .when_some(canvas_block, |this, block| this.child(block))
+            .when_some(version_bar, |this, bar| this.child(bar))
+            .when_some(wrapped_canvas, |this, block| this.child(block))
             .when_some(summary_excerpt_el, |this, summary| {
                 this.child(
                     div()
@@ -2625,6 +3050,7 @@ impl VibexWorkbench {
                         .child(summary),
                 )
             })
+            .when_some(pin_tray, |this, tray| this.child(tray))
             .child(footer)
             .context_menu(move |menu, window, cx| {
                 let Some(entity) = menu_entity.upgrade() else {
@@ -2653,8 +3079,11 @@ impl VibexWorkbench {
         let Some(resolved) = self.ui_surface_for_row(row) else {
             return self.render_fallback_process_row(row, cx);
         };
-        let surface = resolved.payload.clone();
-        if matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp) {
+        let latest_surface = resolved.payload.clone();
+        if matches!(
+            latest_surface.mode,
+            UiSurfaceMode::Html | UiSurfaceMode::McpApp
+        ) {
             let latest_timestamp_ms = self.ui_surface_latest_timestamp_ms(&resolved);
             return self.render_html_ui_surface_card(
                 row,
@@ -2664,8 +3093,36 @@ impl VibexWorkbench {
                 cx,
             );
         }
-        let surface_id = surface.surface_id.to_string();
+        let surface_id = latest_surface.surface_id.to_string();
+        let latest_revision = latest_surface.revision;
+        self.artifact_pin_store.reconcile_revision(
+            &surface_id,
+            latest_revision,
+            artifact_pins::now_pin_timestamp_ms(),
+        );
+        let revisions = self.artifact_revisions_for_surface(&latest_surface.surface_id);
+        let viewed_revision = self
+            .artifact_selected_revision
+            .get(&surface_id)
+            .copied()
+            .filter(|rev| revisions.iter().any(|entry| entry.revision == *rev))
+            .unwrap_or(latest_revision);
+        let viewing_history = viewed_revision < latest_revision;
+        let surface = revisions
+            .iter()
+            .find(|entry| entry.revision == viewed_revision)
+            .map(|entry| entry.payload.clone())
+            .unwrap_or(latest_surface);
         let revision = surface.revision;
+        let pin_mode = !viewing_history && self.artifact_pin_mode.contains(&surface_id);
+        let open_pin_count = self.artifact_pin_store.open_count(&surface_id);
+        let surface_pins = self.artifact_pin_store.pins(&surface_id).to_vec();
+        let active_pin_id = self
+            .artifact_active_pin_id
+            .as_ref()
+            .filter(|(sid, _)| sid == &surface_id)
+            .map(|(_, pid)| pid.clone());
+        let show_delta = self.artifact_show_delta.contains(&surface_id);
         self.prepare_ui_surface_selection_handles(&surface_id, revision);
         let is_waiting = resolved.is_waiting();
         let is_settled = resolved.collapsed_by_default();
@@ -2709,6 +3166,9 @@ impl VibexWorkbench {
             && !is_settled
             && !surface.pinned
             && !show_raw_json
+            && !pin_mode
+            && surface_pins.is_empty()
+            && !viewing_history
             && resolved.effective_status != UiSurfaceStatus::Streaming
             && resolved.effective_status != UiSurfaceStatus::Error;
         let show_origin_pill = !is_passive_card
@@ -2733,6 +3193,8 @@ impl VibexWorkbench {
         let collapse_id = surface_id.clone();
         let pin_surface = surface.clone();
         let quote_surface = surface.clone();
+        let dispatch_pins_surface = surface.clone();
+        let pin_toggle_surface_id = surface_id.clone();
         let is_pinned = surface.pinned;
         let title_el = self.ui_surface_selectable_text(
             &surface_id,
@@ -2845,6 +3307,38 @@ impl VibexWorkbench {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_ui_surface_pin(pin_surface.clone(), !is_pinned, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("ui-surface-annotate:{surface_id}"))
+                            .xsmall()
+                            .when(pin_mode, Button::primary)
+                            .when(!pin_mode, Button::ghost)
+                            .disabled(viewing_history)
+                            .icon(
+                                Icon::default()
+                                    .path(if pin_mode || open_pin_count > 0 {
+                                        "icons/vibex/pin-filled.svg"
+                                    } else {
+                                        "icons/vibex/pin.svg"
+                                    })
+                                    .size(px(13.0)),
+                            )
+                            .label(if open_pin_count > 0 {
+                                format!(
+                                    "{} ({open_pin_count})",
+                                    locale::text("Pin", "批注", "批註")
+                                )
+                            } else {
+                                locale::text("Pin", "批注", "批註").to_string()
+                            })
+                            .tooltip(locale::text(
+                                "Drop spatial comment pins on this card",
+                                "在卡片上插图钉批注改稿",
+                                "在卡片上插圖釘批註改稿",
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_artifact_pin_mode(pin_toggle_surface_id.clone(), cx);
                             })),
                     )
                     .child(
@@ -3060,6 +3554,84 @@ impl VibexWorkbench {
                 )
         });
 
+        let version_bar = {
+            let sid_rev = surface_id.clone();
+            let sid_delta = surface_id.clone();
+            artifact_pins::render_version_switcher_bar(
+                &surface_id,
+                &revisions,
+                viewed_revision,
+                show_delta,
+                move |rev, this, cx| {
+                    this.select_artifact_revision(sid_rev.clone(), rev, latest_revision, cx);
+                },
+                move |this, cx| {
+                    this.toggle_artifact_revision_delta(sid_delta.clone(), cx);
+                },
+                cx,
+            )
+        };
+
+        let pin_overlay = {
+            let sid_drop = surface_id.clone();
+            let sid_select = surface_id.clone();
+            artifact_pins::render_pin_overlay(
+                &surface_id,
+                &surface_pins,
+                pin_mode,
+                active_pin_id.as_deref(),
+                move |pos, this, window, cx| {
+                    this.drop_artifact_pin_at(sid_drop.clone(), revision, pos, window, cx);
+                },
+                move |pid, this, window, cx| {
+                    this.select_artifact_pin(sid_select.clone(), pid, window, cx);
+                },
+                cx,
+            )
+        };
+
+        let pin_tray = {
+            let sid_select = surface_id.clone();
+            let sid_save = surface_id.clone();
+            let sid_resolve = surface_id.clone();
+            let sid_delete = surface_id.clone();
+            let pin_input = self.artifact_pin_input.clone();
+            artifact_pins::render_pin_comments_tray(
+                &surface,
+                &surface_pins,
+                active_pin_id.as_deref(),
+                &pin_input,
+                move |pid, this, window, cx| {
+                    this.select_artifact_pin(sid_select.clone(), pid, window, cx);
+                },
+                move |pid, this, window, cx| {
+                    this.save_artifact_pin_comment(sid_save.clone(), pid, window, cx);
+                },
+                move |pid, this, cx| {
+                    this.toggle_artifact_pin_resolved(sid_resolve.clone(), pid, cx);
+                },
+                move |pid, this, window, cx| {
+                    this.delete_artifact_pin_with_undo(sid_delete.clone(), pid, window, cx);
+                },
+                move |this, window, cx| {
+                    this.dispatch_artifact_pins_to_agent(dispatch_pins_surface.clone(), window, cx);
+                },
+                cx,
+            )
+        };
+
+        let bounds_cell = self.artifact_pin_store.bounds_cell();
+        let bounds_sid = surface_id.clone();
+        let wrapped_body = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .on_prepaint(move |bounds, _, _| {
+                bounds_cell.borrow_mut().insert(bounds_sid.clone(), bounds);
+            })
+            .child(body)
+            .when_some(pin_overlay, |this, overlay| this.child(overlay));
+
         v_flex()
             .id(row.id.clone())
             .group(card_hover_group)
@@ -3074,6 +3646,7 @@ impl VibexWorkbench {
             .px_4()
             .py_3p5()
             .child(header)
+            .when_some(version_bar, |this, bar| this.child(bar))
             .when_some(subtitle_el, |this, subtitle| {
                 this.child(
                     div()
@@ -3088,7 +3661,8 @@ impl VibexWorkbench {
                         .child(subtitle),
                 )
             })
-            .child(body)
+            .child(wrapped_body)
+            .when_some(pin_tray, |this, tray| this.child(tray))
             .when_some(submit_error_el, |this, err| {
                 this.child(
                     div()

@@ -1,5 +1,7 @@
 use super::*;
 
+struct ComposerQueueUndoNotification;
+
 impl VibexWorkbench {
     /// Parks a turn height prepaint observed, under the session that painted it.
     ///
@@ -5186,7 +5188,7 @@ impl VibexWorkbench {
             return;
         };
         let session_id = self.composer_queue[index].session_id.clone();
-        self.composer_queue.remove(index);
+        let removed = self.composer_queue.remove(index);
         self.composer_queue_synced_remote_message_ids
             .remove(&message_id);
         self.publish_sidebar_invalidation();
@@ -5226,6 +5228,58 @@ impl VibexWorkbench {
                 cx,
             );
         }
+        let undo_workbench = cx.weak_entity();
+        let undo_session_id = session_id.clone();
+        let undo_label = locale::text("Removed queued message", "已移除排队消息", "已移除佇列訊息");
+        crate::undo_toast::push_undo_toast::<ComposerQueueUndoNotification>(
+            window,
+            undo_label,
+            move |window, cx| {
+                let _ = undo_workbench.update(cx, |this, cx| {
+                    this.restore_composer_queue_messages(
+                        undo_session_id.clone(),
+                        vec![(index, removed.clone())],
+                        window,
+                        cx,
+                    );
+                });
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(in crate::app) fn restore_composer_queue_messages(
+        &mut self,
+        session_id: VibexSessionId,
+        mut restored: Vec<(usize, ComposerQueueMessage)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if restored.is_empty() {
+            return;
+        }
+        restored.sort_by_key(|(idx, _)| *idx);
+        for (idx, message) in restored {
+            if self
+                .composer_queue
+                .iter()
+                .any(|existing| existing.id == message.id)
+            {
+                continue;
+            }
+            let target_idx = idx.min(self.composer_queue.len());
+            self.composer_queue.insert(target_idx, message);
+        }
+        self.publish_sidebar_invalidation();
+        self.composer_queue_changed();
+        self.sync_remote_composer_queue_edit_holds(cx);
+        self.maybe_dispatch_next_composer_queue_message(
+            Some(&session_id),
+            ComposerQueueDispatchBehavior::Automatic,
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -5469,6 +5523,48 @@ impl VibexWorkbench {
             cx,
         );
         cx.notify();
+    }
+
+    pub(in crate::app) fn clear_composer_queue_with_undo(
+        &mut self,
+        session_id: VibexSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let removed: Vec<(usize, ComposerQueueMessage)> = self
+            .composer_queue
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message.session_id == session_id)
+            .map(|(idx, message)| (idx, message.clone()))
+            .collect();
+        self.clear_composer_queue(session_id.clone(), cx);
+        if removed.is_empty() {
+            return;
+        }
+        let count = removed.len();
+        let message = match self.resolved_locale() {
+            locale::ResolvedLocale::ZhCn => format!("已清空 {count} 条排队消息"),
+            locale::ResolvedLocale::ZhTw => format!("已清空 {count} 條佇列訊息"),
+            _ if count == 1 => "Cleared 1 queued message".to_string(),
+            _ => format!("Cleared {count} queued messages"),
+        };
+        let undo_workbench = cx.weak_entity();
+        crate::undo_toast::push_undo_toast::<ComposerQueueUndoNotification>(
+            window,
+            message,
+            move |window, cx| {
+                let _ = undo_workbench.update(cx, |this, cx| {
+                    this.restore_composer_queue_messages(
+                        session_id.clone(),
+                        removed.clone(),
+                        window,
+                        cx,
+                    );
+                });
+            },
+            cx,
+        );
     }
 
     pub(in crate::app) fn clear_composer_queue(

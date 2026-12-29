@@ -394,6 +394,7 @@ impl VibexWorkbench {
         let usage_selected = !bot_mode && self.ui_state.workbench.active_tab == "usage";
         let forge_selected =
             !bot_mode && show_repo_hub && self.ui_state.workbench.active_tab == "forge";
+        let workflows_selected = !bot_mode && self.ui_state.workbench.active_tab == "workflows";
         let top_action_label = if bot_mode {
             locale::text("New Bot", "新建 Bot", "新建 Bot")
         } else {
@@ -609,6 +610,56 @@ impl VibexWorkbench {
                         "sidebar-top-nav-item-repo-hub",
                         "sidebar-repo-hub",
                         forge_selected,
+                        label,
+                        drag,
+                        btn,
+                    )
+                }
+                SidebarTopNavItem::Workflows => {
+                    let label_text = locale::text("Workflows", "工作流", "工作流");
+                    let label = SharedString::from(label_text);
+                    let drag = SidebarTopNavDrag {
+                        item,
+                        label: label.clone(),
+                        icon_name: None,
+                        icon_path: Some("icons/vibex/workflow.svg"),
+                    };
+                    let running_count = self.workflow_running_count;
+                    let btn = Button::new("sidebar-workflows")
+                        .small()
+                        .custom(nav_variant)
+                        .w_full()
+                        .h(px(32.0))
+                        .justify_start()
+                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                        .selected(workflows_selected)
+                        .icon(
+                            Icon::default()
+                                .path("icons/vibex/workflow.svg")
+                                .size(px(16.0))
+                                .mr_2(),
+                        )
+                        .label(label_text)
+                        .child(div().flex_1())
+                        .when(running_count > 0, |btn| {
+                            btn.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(cx.theme().primary.opacity(0.16))
+                                    .text_color(cx.theme().primary)
+                                    .text_size(px(10.5))
+                                    .font_semibold()
+                                    .child(running_count.to_string()),
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.open_workflows(cx)))
+                        .into_any_element();
+                    (
+                        "sidebar-top-nav-item-workflows",
+                        "sidebar-workflows",
+                        workflows_selected,
                         label,
                         drag,
                         btn,

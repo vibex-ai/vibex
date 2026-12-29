@@ -19,7 +19,8 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName, Sizable as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant},
     h_flex,
@@ -34,6 +35,9 @@ use vibex_desktop_model::{LocaleMode, PROJECT_DIRECTORY_FAVORITE_LIMIT};
 use crate::gpui_ext::{PinnedScrollbar as _, ScrollGutter as _};
 use crate::locale::{self, ResolvedLocale};
 use crate::spinner::Spinner;
+
+const DIRECTORY_PICKER_RAIL_HOVER_TRACK: &str = "directory-picker-rail-hover";
+const DIRECTORY_PICKER_LIST_HOVER_TRACK: &str = "directory-picker-list-hover";
 
 /// One browsable entry of the current directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1062,7 +1066,6 @@ impl DirectoryPickerDialog {
         let is_dark = cx.theme().is_dark();
         let foreground = crate::theme::semantic_color("popover-foreground", is_dark);
         let muted = crate::theme::semantic_color("muted-foreground", is_dark);
-        let muted_bg = crate::theme::semantic_color("muted", is_dark);
         let primary = cx.theme().primary;
         let icon = match location {
             QuickLocation::Home => IconName::CircleUser,
@@ -1085,6 +1088,8 @@ impl DirectoryPickerDialog {
             _ => None,
         };
         let target = location;
+        let owner = cx.entity_id();
+        let glide_key = SharedString::from(format!("rail-row-{row_key}"));
         let mut row = h_flex()
             .id(("directory-picker-location", row_key))
             .min_h(px(30.0))
@@ -1093,13 +1098,22 @@ impl DirectoryPickerDialog {
             .gap_2()
             .text_xs()
             .cursor_pointer()
+            .on_hover(crate::glide_fill::glide_row_listener(
+                owner,
+                DIRECTORY_PICKER_RAIL_HOVER_TRACK,
+                glide_key.clone(),
+                is_active,
+            ))
+            .on_prepaint(crate::glide_fill::glide_row_prepaint(
+                DIRECTORY_PICKER_RAIL_HOVER_TRACK,
+                glide_key,
+                crate::glide_fill::GLIDE_ROW_RADIUS_SM,
+                is_active,
+            ))
             .when(is_active, |row| {
                 row.bg(primary.opacity(0.14)).text_color(foreground)
             })
-            .when(!is_active, |row| {
-                row.text_color(muted)
-                    .hover(|style| style.bg(muted_bg.opacity(0.6)))
-            })
+            .when(!is_active, |row| row.text_color(muted))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.goto_quick_location(target.clone(), cx);
             }))
@@ -1415,8 +1429,11 @@ impl gpui::Render for DirectoryPickerDialog {
                 .into_any_element()
         } else {
             let entries = rows;
+            let list_owner = cx.entity_id();
+            let list_glide_color = crate::glide_fill::glide_popover_color(cx);
             v_flex()
                 .id("directory-picker-list")
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .track_scroll(&self.list_scroll)
@@ -1428,6 +1445,15 @@ impl gpui::Render for DirectoryPickerDialog {
                 .gap(px(2.0))
                 .pt(px(2.0))
                 .pb(px(4.0))
+                .on_hover(crate::glide_fill::glide_container_listener(
+                    list_owner,
+                    DIRECTORY_PICKER_LIST_HOVER_TRACK,
+                ))
+                .child(crate::glide_fill::glide_backdrop(
+                    DIRECTORY_PICKER_LIST_HOVER_TRACK,
+                    list_glide_color,
+                    false,
+                ))
                 .children(entries.into_iter().enumerate().map(|(ix, entry)| {
                     let is_active = ix == self.active;
                     let is_dir = entry.is_dir;
@@ -1435,6 +1461,7 @@ impl gpui::Render for DirectoryPickerDialog {
                     let path = entry.path.clone();
                     let star_path = path.clone();
                     let starred = self.is_favorite(&entry.path);
+                    let row_glide_key = SharedString::from(format!("dir-entry-{ix}"));
                     h_flex()
                         .id(("directory-picker-row", ix))
                         .min_h(px(32.0))
@@ -1443,13 +1470,22 @@ impl gpui::Render for DirectoryPickerDialog {
                         .gap_2()
                         .text_sm()
                         .cursor_pointer()
+                        .on_hover(crate::glide_fill::glide_row_listener(
+                            list_owner,
+                            DIRECTORY_PICKER_LIST_HOVER_TRACK,
+                            row_glide_key.clone(),
+                            is_active,
+                        ))
+                        .on_prepaint(crate::glide_fill::glide_row_prepaint(
+                            DIRECTORY_PICKER_LIST_HOVER_TRACK,
+                            row_glide_key,
+                            crate::glide_fill::GLIDE_ROW_RADIUS_SM,
+                            is_active,
+                        ))
                         .when(is_active, |row| {
                             row.bg(primary.opacity(0.14)).text_color(foreground)
                         })
-                        .when(!is_active, |row| {
-                            row.text_color(foreground.opacity(0.9))
-                                .hover(|style| style.bg(muted_bg.opacity(0.6)))
-                        })
+                        .when(!is_active, |row| row.text_color(foreground.opacity(0.9)))
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             this.active = ix;
                             if is_dir {
@@ -1527,6 +1563,8 @@ impl gpui::Render for DirectoryPickerDialog {
             }));
         }
 
+        let rail_owner = cx.entity_id();
+        let rail_glide_color = crate::glide_fill::glide_popover_color(cx);
         let rail = v_flex()
             .w(px(172.0))
             .flex_none()
@@ -1538,6 +1576,7 @@ impl gpui::Render for DirectoryPickerDialog {
             .child(
                 v_flex()
                     .id("directory-picker-rail")
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .gap(px(2.0))
@@ -1547,6 +1586,15 @@ impl gpui::Render for DirectoryPickerDialog {
                     // A starred location's unstar control sits at the row's
                     // trailing edge, so the rail keeps the bar's lane clear.
                     .scroll_gutter()
+                    .on_hover(crate::glide_fill::glide_container_listener(
+                        rail_owner,
+                        DIRECTORY_PICKER_RAIL_HOVER_TRACK,
+                    ))
+                    .child(crate::glide_fill::glide_backdrop(
+                        DIRECTORY_PICKER_RAIL_HOVER_TRACK,
+                        rail_glide_color,
+                        false,
+                    ))
                     .children(rail_rows),
             );
 

@@ -1192,6 +1192,7 @@ pub enum SidebarTopNavItem {
     ConfigCenter,
     UsageStatistics,
     RepoHub,
+    Workflows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1204,11 +1205,12 @@ pub enum SidebarTopNavMoveAction {
 }
 
 impl SidebarTopNavItem {
-    pub const DEFAULT_ORDER: [Self; 4] = [
+    pub const DEFAULT_ORDER: [Self; 5] = [
         Self::NewSession,
         Self::ConfigCenter,
         Self::UsageStatistics,
         Self::RepoHub,
+        Self::Workflows,
     ];
 
     pub fn normalize_order(order: &[Self]) -> Vec<Self> {
@@ -2729,6 +2731,161 @@ pub enum UpdateChannelPreference {
     Nightly,
 }
 
+/// Built-in Bento widget kinds rendered inside the customizable system tray
+/// control panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayWidgetKind {
+    ActiveSessions,
+    PendingApprovals,
+    TodayUsage,
+    SubscriptionQuota,
+    WorkflowsStatus,
+    QuickActions,
+}
+
+impl TrayWidgetKind {
+    pub const ALL: [Self; 6] = [
+        Self::ActiveSessions,
+        Self::PendingApprovals,
+        Self::TodayUsage,
+        Self::SubscriptionQuota,
+        Self::WorkflowsStatus,
+        Self::QuickActions,
+    ];
+
+    pub const fn default_size(self) -> TrayWidgetSize {
+        match self {
+            Self::ActiveSessions => TrayWidgetSize::Large4x2,
+            Self::PendingApprovals => TrayWidgetSize::Small2x1,
+            Self::TodayUsage => TrayWidgetSize::Small2x1,
+            Self::SubscriptionQuota => TrayWidgetSize::Wide4x1,
+            Self::WorkflowsStatus => TrayWidgetSize::Wide4x1,
+            Self::QuickActions => TrayWidgetSize::Wide4x1,
+        }
+    }
+}
+
+/// Grid span in the 4-column Bento system tray panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayWidgetSize {
+    Small2x1,
+    Medium2x2,
+    Wide4x1,
+    Large4x2,
+}
+
+impl TrayWidgetSize {
+    pub const fn col_span(self) -> usize {
+        match self {
+            Self::Small2x1 | Self::Medium2x2 => 2,
+            Self::Wide4x1 | Self::Large4x2 => 4,
+        }
+    }
+
+    pub const fn is_tall(self) -> bool {
+        matches!(self, Self::Medium2x2 | Self::Large4x2)
+    }
+
+    pub const fn next_size(self) -> Self {
+        match self {
+            Self::Small2x1 => Self::Wide4x1,
+            Self::Wide4x1 => Self::Medium2x2,
+            Self::Medium2x2 => Self::Large4x2,
+            Self::Large4x2 => Self::Small2x1,
+        }
+    }
+}
+
+/// One persisted Bento widget tile inside the system tray panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrayWidgetItem {
+    pub kind: TrayWidgetKind,
+    pub size: TrayWidgetSize,
+}
+
+/// Named one-click Bento layout presets for the system tray panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayPresetId {
+    Balanced,
+    Compact,
+    Monitor,
+}
+
+impl TrayPresetId {
+    pub const ALL: [Self; 3] = [Self::Balanced, Self::Compact, Self::Monitor];
+
+    pub fn widgets(self) -> Vec<TrayWidgetItem> {
+        match self {
+            Self::Balanced => vec![
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::PendingApprovals,
+                    size: TrayWidgetSize::Small2x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::TodayUsage,
+                    size: TrayWidgetSize::Small2x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::ActiveSessions,
+                    size: TrayWidgetSize::Large4x2,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::SubscriptionQuota,
+                    size: TrayWidgetSize::Wide4x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::QuickActions,
+                    size: TrayWidgetSize::Wide4x1,
+                },
+            ],
+            Self::Compact => vec![
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::PendingApprovals,
+                    size: TrayWidgetSize::Small2x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::TodayUsage,
+                    size: TrayWidgetSize::Small2x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::QuickActions,
+                    size: TrayWidgetSize::Wide4x1,
+                },
+            ],
+            Self::Monitor => vec![
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::ActiveSessions,
+                    size: TrayWidgetSize::Large4x2,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::WorkflowsStatus,
+                    size: TrayWidgetSize::Wide4x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::SubscriptionQuota,
+                    size: TrayWidgetSize::Wide4x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::TodayUsage,
+                    size: TrayWidgetSize::Small2x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::PendingApprovals,
+                    size: TrayWidgetSize::Small2x1,
+                },
+            ],
+        }
+    }
+}
+
+/// Default Bento tray layout when the user has not customized widgets yet.
+pub fn default_tray_widgets() -> Vec<TrayWidgetItem> {
+    TrayPresetId::Balanced.widgets()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopBehaviorUiState {
@@ -2756,6 +2913,10 @@ pub struct DesktopBehaviorUiState {
     pub update_channel: Option<UpdateChannelPreference>,
     #[serde(default)]
     pub agent_updates: vibex_core::AgentUpdateSettings,
+    /// Custom Bento widget layout for the desktop system tray panel. Empty
+    /// means [`default_tray_widgets`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tray_widgets: Vec<TrayWidgetItem>,
 }
 
 impl Default for DesktopBehaviorUiState {
@@ -2772,6 +2933,7 @@ impl Default for DesktopBehaviorUiState {
             auto_update: default_auto_update_enabled(),
             update_channel: None,
             agent_updates: vibex_core::AgentUpdateSettings::default(),
+            tray_widgets: Vec::new(),
         }
     }
 }
@@ -7674,6 +7836,7 @@ mod tests {
                 SidebarTopNavItem::NewSession,
                 SidebarTopNavItem::ConfigCenter,
                 SidebarTopNavItem::RepoHub,
+                SidebarTopNavItem::Workflows,
             ]
         );
         assert!(SidebarTopNavItem::is_default_order(&[]));
@@ -7687,11 +7850,13 @@ mod tests {
             SidebarTopNavItem::RepoHub,
             SidebarTopNavItem::ConfigCenter,
             SidebarTopNavItem::UsageStatistics,
+            SidebarTopNavItem::Workflows,
         ];
         let visible = vec![
             SidebarTopNavItem::NewSession,
             SidebarTopNavItem::ConfigCenter,
             SidebarTopNavItem::UsageStatistics,
+            SidebarTopNavItem::Workflows,
         ];
         let moved_up = SidebarTopNavItem::move_visible_item(
             &order,
@@ -7706,6 +7871,7 @@ mod tests {
                 SidebarTopNavItem::NewSession,
                 SidebarTopNavItem::RepoHub,
                 SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::Workflows,
             ]
         );
         let moved_bottom = SidebarTopNavItem::move_visible_item(
@@ -7714,6 +7880,7 @@ mod tests {
                 SidebarTopNavItem::ConfigCenter,
                 SidebarTopNavItem::NewSession,
                 SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::Workflows,
             ],
             SidebarTopNavItem::ConfigCenter,
             SidebarTopNavMoveAction::MoveToBottom,
@@ -7724,6 +7891,7 @@ mod tests {
                 SidebarTopNavItem::NewSession,
                 SidebarTopNavItem::RepoHub,
                 SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::Workflows,
                 SidebarTopNavItem::ConfigCenter,
             ]
         );
@@ -7753,6 +7921,7 @@ mod tests {
                 SidebarTopNavItem::ConfigCenter,
                 SidebarTopNavItem::NewSession,
                 SidebarTopNavItem::RepoHub,
+                SidebarTopNavItem::Workflows,
             ]
         );
         assert!(reloaded.sidebar.repo_hub_sidebar_disabled);

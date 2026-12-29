@@ -1921,6 +1921,7 @@ impl VibexWorkbench {
             "management" => "management".to_string(),
             "usage" => "usage".to_string(),
             "forge" => "forge".to_string(),
+            "workflows" => "workflows".to_string(),
             _ => "agent".to_string(),
         };
         self.sync_agent_streaming_surface_visibility();
@@ -2024,6 +2025,10 @@ impl VibexWorkbench {
                     hub.trigger_page_enter(cx);
                 }
             });
+        } else if self.ui_state.workbench.active_tab == "workflows" {
+            self.sync_workflow_flowchart_workspace_context(cx);
+            self.workflow_flowchart_view
+                .update(cx, |wf, cx| wf.activate(cx));
         }
         self.queue_ui_state();
         cx.notify();
@@ -2129,6 +2134,7 @@ impl VibexWorkbench {
         let management_open = self.ui_state.workbench.active_tab == "management";
         let usage_open = self.ui_state.workbench.active_tab == "usage";
         let forge_open = self.ui_state.workbench.active_tab == "forge";
+        let workflows_open = self.ui_state.workbench.active_tab == "workflows";
         let preview_side_open = agent_workbench_active
             && visibility.preview_docked
             && self.preview_visible_flag()
@@ -2138,7 +2144,11 @@ impl VibexWorkbench {
         let right_rail_open = agent_workbench_active
             && visibility.right_rail_docked
             && self.right_rail_visible_flag();
-        let sidebar_open = (agent_workbench_active || management_open || usage_open || forge_open)
+        let sidebar_open = (agent_workbench_active
+            || management_open
+            || usage_open
+            || forge_open
+            || workflows_open)
             && visibility.sidebar_docked
             && self.ui_state.workbench.sidebar_visible;
 
@@ -4494,6 +4504,72 @@ impl VibexWorkbench {
             hub.activate(resolved_ws, focus_pr_number, open_create_pr, cx);
             hub.trigger_page_enter(cx);
         });
+        self.push_current_navigation_entry();
+        cx.notify();
+    }
+
+    pub(in crate::app) fn sync_workflow_flowchart_workspace_context(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = self.selected_session().cloned() {
+            self.workflow_flowchart_view.update(cx, |wf, cx| {
+                wf.set_workspace_context(
+                    session.workspace_root,
+                    session.workspace_mode,
+                    Some(session.project_id),
+                    Some(session.workspace_id),
+                    None,
+                    cx,
+                );
+            });
+        } else if let Some((_, ws)) = self.workspaces.first().cloned() {
+            self.workflow_flowchart_view.update(cx, |wf, cx| {
+                wf.set_workspace_context(
+                    ws.root_path,
+                    ws.mode,
+                    Some(ws.project_id),
+                    Some(ws.id),
+                    None,
+                    cx,
+                );
+            });
+        }
+    }
+
+    pub(in crate::app) fn open_workflows(&mut self, cx: &mut Context<Self>) {
+        self.bot_shell.mode_manually_chosen = true;
+        let exited_bot_mode = self.bot_shell.bot_mode;
+        if exited_bot_mode {
+            self.bot_shell.bot_mode = false;
+            self.bot_shell.nsh_subview = None;
+            self.bot_shell.nsh_file_preview = None;
+            self.bot_shell.nsh_idle_review_open = false;
+            self.pause_bot_nsh_host();
+        }
+        let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
+        self.dismiss_sidebar_for_navigation();
+        self.home_arena.update(cx, |arena, cx| arena.close(cx));
+        self.new_session_open = false;
+        self.new_session_error = None;
+        self.clear_suggestions();
+        self.sync_workflow_flowchart_workspace_context(cx);
+        if self.ui_state.workbench.active_tab == "workflows" {
+            self.sync_config_target_views(cx);
+            self.workflow_flowchart_view
+                .update(cx, |wf, cx| wf.activate(cx));
+            if sidebar_was_open || exited_bot_mode {
+                cx.notify();
+            }
+            return;
+        }
+        self.sync_current_navigation_entry();
+        self.ui_state.workbench.active_tab = "workflows".to_string();
+        self.sync_agent_streaming_surface_visibility();
+        self.queue_ui_state();
+        self.sync_config_target_views(cx);
+        self.workflow_flowchart_view
+            .update(cx, |wf, cx| wf.activate(cx));
         self.push_current_navigation_entry();
         cx.notify();
     }
@@ -10936,8 +11012,11 @@ impl VibexWorkbench {
         let usage_loading = usage_open && self.usage_refresh_in_flight;
         let forge_open = !bot_mode && self.ui_state.workbench.active_tab == "forge";
         let forge_loading = forge_open && self.forge_refresh_in_flight;
-        let show_surface_refresh = management_open || usage_open || forge_open;
-        let surface_refresh_loading = management_loading || usage_loading || forge_loading;
+        let workflows_open = !bot_mode && self.ui_state.workbench.active_tab == "workflows";
+        let workflows_loading = workflows_open && self.workflow_refresh_in_flight;
+        let show_surface_refresh = management_open || usage_open || forge_open || workflows_open;
+        let surface_refresh_loading =
+            management_loading || usage_loading || forge_loading || workflows_loading;
         let active_session_id = selected_session
             .as_ref()
             .filter(|_| show_session_context)
@@ -11707,6 +11786,9 @@ impl VibexWorkbench {
                                             } else if forge_open {
                                                 this.forge_hub_view
                                                     .update(cx, |hub, cx| hub.refresh(cx));
+                                            } else if workflows_open {
+                                                this.workflow_flowchart_view
+                                                    .update(cx, |wf, cx| wf.refresh(cx));
                                             }
                                         })),
                                 )

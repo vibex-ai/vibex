@@ -438,6 +438,41 @@ pub fn resolve_session_ui_surfaces(
     resolved
 }
 
+/// One historical revision snapshot of a `UiSurface` captured in timeline order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiSurfaceRevisionEntry {
+    pub revision: u32,
+    pub sequence: i64,
+    pub timestamp_ms: i64,
+    pub payload: UiSurfacePayload,
+}
+
+/// Collects every distinct revision (`v1`, `v2`, ...) of each `UiSurfaceId` in
+/// ascending revision order so clients can inspect artifact history and diffs.
+pub fn resolve_session_ui_surface_revisions(
+    items: &[TimelineItem],
+) -> BTreeMap<UiSurfaceId, Vec<UiSurfaceRevisionEntry>> {
+    let mut history: BTreeMap<UiSurfaceId, BTreeMap<u32, UiSurfaceRevisionEntry>> = BTreeMap::new();
+    for item in items {
+        if let TimelinePayload::UiSurface(surface) = &item.payload {
+            let by_rev = history.entry(surface.surface_id.clone()).or_default();
+            by_rev.insert(
+                surface.revision,
+                UiSurfaceRevisionEntry {
+                    revision: surface.revision,
+                    sequence: item.sequence,
+                    timestamp_ms: item.timestamp_ms,
+                    payload: surface.clone(),
+                },
+            );
+        }
+    }
+    history
+        .into_iter()
+        .map(|(id, revs)| (id, revs.into_values().collect()))
+        .collect()
+}
+
 /// Returns all UI surfaces currently awaiting user action in timeline order.
 pub fn waiting_ui_surfaces(items: &[TimelineItem]) -> Vec<ResolvedUiSurface> {
     let mut waiting: Vec<_> = resolve_session_ui_surfaces(items)

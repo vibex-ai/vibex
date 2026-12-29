@@ -9650,8 +9650,13 @@ impl VibexWorkbench {
         } else {
             locale::text("Manual send", "手动发送", "手動傳送")
         };
+        let queue_owner = cx.entity_id();
+        let queue_hover_track =
+            SharedString::from(format!("composer-queue-hover:{}", session_id.as_str()));
+        let queue_glide_color = crate::glide_fill::glide_popover_color(cx);
         let mut queue = v_flex()
             .id("composer-message-queue")
+            .relative()
             .w_full()
             .min_w_0()
             .overflow_hidden()
@@ -9661,6 +9666,15 @@ impl VibexWorkbench {
             .border_b_0()
             .border_color(cx.theme().border)
             .bg(composer_queue_surface_background(cx.theme().is_dark()))
+            .on_hover(crate::glide_fill::glide_container_listener(
+                queue_owner,
+                queue_hover_track.clone(),
+            ))
+            .child(crate::glide_fill::glide_backdrop(
+                queue_hover_track.clone(),
+                queue_glide_color,
+                editing_id.is_some(),
+            ))
             .child(
                 h_flex()
                     .id("composer-queue-header")
@@ -9768,8 +9782,12 @@ impl VibexWorkbench {
                                 "清空排队消息",
                                 "清空佇列訊息",
                             ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.clear_composer_queue(clear_session_id.clone(), cx)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.clear_composer_queue_with_undo(
+                                    clear_session_id.clone(),
+                                    window,
+                                    cx,
+                                )
                             })),
                         locale::text("Clear queued messages", "清空排队消息", "清空佇列訊息"),
                     )),
@@ -10037,6 +10055,7 @@ impl VibexWorkbench {
                     ))
                     .into_any_element()
             };
+            let queue_row_key = SharedString::from(format!("queue-row-{message_id}"));
             queue = queue.child(
                 h_flex()
                     .id(format!("composer-queue-row-{message_id}"))
@@ -10045,6 +10064,18 @@ impl VibexWorkbench {
                     .w_full()
                     .min_w_0()
                     .min_h(px(COMPOSER_QUEUE_ROW_HEIGHT))
+                    .on_hover(crate::glide_fill::glide_row_listener(
+                        queue_owner,
+                        queue_hover_track.clone(),
+                        queue_row_key.clone(),
+                        editing,
+                    ))
+                    .on_prepaint(crate::glide_fill::glide_row_prepaint(
+                        queue_hover_track.clone(),
+                        queue_row_key,
+                        crate::glide_fill::GLIDE_ROW_RADIUS_SM,
+                        editing,
+                    ))
                     .when(editing, |this| {
                         this.min_h(px(COMPOSER_QUEUE_EDIT_ROW_HEIGHT))
                     })
