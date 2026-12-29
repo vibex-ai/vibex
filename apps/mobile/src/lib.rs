@@ -181,7 +181,7 @@ pub fn App() -> impl IntoElement {
     let attempt = signal(0u64);
     let whats_new = WhatsNewController::new();
     whats_new.evaluate_on_boot(&settings, !pairing.saved().get_untracked().is_empty());
-    whats_new.install_presentation_effect(services, settings_open);
+    whats_new.install_presentation_effect(services, pairing.clone(), settings_open);
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     let phone_control_state = signal(phone_control::snapshot());
     let live_updates_system_status = signal(live_activity::system_status());

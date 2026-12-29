@@ -15,7 +15,7 @@ use std::{
 
 use nsh_core::prelude::*;
 use vibex_mobile_ui::{
-    screens::settings::SettingsPage,
+    screens::{connecting::ConnectionState, settings::SettingsPage},
     ui::whats_new_sheet::{WhatsNewSheetHost, WhatsNewSubtleBannerHost},
 };
 use vibex_ui::{
@@ -102,7 +102,7 @@ pub struct WhatsNewController {
     pending: Rc<RefCell<Option<PendingLaunchPresentation>>>,
     preview_or_manual: Rc<Cell<bool>>,
     subtle_preview: Rc<Cell<bool>>,
-    settle_scheduled: Rc<Cell<bool>>,
+    settle_generation: Rc<Cell<u64>>,
 }
 
 impl WhatsNewController {
@@ -119,7 +119,7 @@ impl WhatsNewController {
             pending: Rc::new(RefCell::new(None)),
             preview_or_manual: Rc::new(Cell::new(false)),
             subtle_preview: Rc::new(Cell::new(false)),
-            settle_scheduled: Rc::new(Cell::new(false)),
+            settle_generation: Rc::new(Cell::new(0)),
         }
     }
 
@@ -178,39 +178,58 @@ impl WhatsNewController {
         }
     }
 
-    /// Watches connection and Settings state so pending launch notices appear
-    /// only after the paired workspace settles (never over Pairing, Connecting,
-    /// or Settings).
+    /// Watches connection, switcher, and Settings state so pending launch
+    /// notices appear only after the paired workspace is online and settled
+    /// (never over Pairing, Connecting, Offline, Switcher, or Settings).
     pub fn install_presentation_effect(
         &self,
         services: Signal<Option<Rc<SessionService>>>,
+        pairing: PairingService,
         settings_open: Signal<bool>,
     ) {
         let controller = self.clone();
+        let switcher = pairing.switcher();
         effect(move || {
             let active_service = services.get();
+            let connection_state = active_service
+                .as_ref()
+                .map(|service| service.connection().get());
             let in_settings = settings_open.get();
+            let in_switcher = switcher.get();
             controller.sync_host_version(active_service.as_deref());
 
-            if active_service.is_none() || in_settings {
+            let generation = controller.settle_generation.get().wrapping_add(1);
+            controller.settle_generation.set(generation);
+
+            if !can_present_launch_notice(
+                connection_state,
+                in_settings,
+                in_switcher,
+                pairing.overlay_open(),
+            ) {
                 return;
             }
             if controller.pending.borrow().is_none() {
                 return;
             }
-            if controller.settle_scheduled.replace(true) {
-                return;
-            }
             let controller_for_timer = controller.clone();
+            let pairing_for_timer = pairing.clone();
             spawn(async move {
                 nsh_core::element::timer(SETTLE_DELAY).await;
-                controller_for_timer.settle_scheduled.set(false);
-                if settings_open.get_untracked() {
+                if controller_for_timer.settle_generation.get() != generation {
                     return;
                 }
                 let Some(service) = services.get_untracked() else {
                     return;
                 };
+                if !can_present_launch_notice(
+                    Some(service.connection().get_untracked()),
+                    settings_open.get_untracked(),
+                    switcher.get_untracked(),
+                    pairing_for_timer.overlay_open(),
+                ) {
+                    return;
+                }
                 controller_for_timer.sync_host_version(Some(&service));
                 controller_for_timer.present_pending();
             });
@@ -385,6 +404,18 @@ impl WhatsNewController {
     }
 }
 
+fn can_present_launch_notice(
+    connection_state: Option<ConnectionState>,
+    settings_open: bool,
+    switcher_open: bool,
+    pairing_overlay_open: bool,
+) -> bool {
+    connection_state == Some(ConnectionState::Online)
+        && !settings_open
+        && !switcher_open
+        && !pairing_overlay_open
+}
+
 fn launch_external_url(url: String) {
     Owner::detached().run(move || {
         drop(spawn(async move {
@@ -470,5 +501,46 @@ mod tests {
             map_mobile_settings_target(WhatsNewSettingsTarget::About),
             SettingsPage::About
         );
+    }
+
+    #[test]
+    fn launch_presentation_waits_for_online_workspace_without_overlays() {
+        assert!(!can_present_launch_notice(None, false, false, false));
+        assert!(!can_present_launch_notice(
+            Some(ConnectionState::Connecting),
+            false,
+            false,
+            false
+        ));
+        assert!(!can_present_launch_notice(
+            Some(ConnectionState::Offline),
+            false,
+            false,
+            false
+        ));
+        assert!(!can_present_launch_notice(
+            Some(ConnectionState::Online),
+            true,
+            false,
+            false
+        ));
+        assert!(!can_present_launch_notice(
+            Some(ConnectionState::Online),
+            false,
+            true,
+            false
+        ));
+        assert!(!can_present_launch_notice(
+            Some(ConnectionState::Online),
+            false,
+            false,
+            true
+        ));
+        assert!(can_present_launch_notice(
+            Some(ConnectionState::Online),
+            false,
+            false,
+            false
+        ));
     }
 }

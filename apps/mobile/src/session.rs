@@ -1895,6 +1895,11 @@ impl SessionService {
         (*self.bundle_host_id).clone()
     }
 
+    /// Live connection state of this session service (`Connecting`, `Online`, `Offline`).
+    pub fn connection(&self) -> Signal<ConnectionState> {
+        self.connection
+    }
+
     /// SemVer string reported by the connected Desktop or Server runtime
     /// during the Remote v2 handshake, when available.
     pub fn host_server_version(&self) -> Option<String> {
