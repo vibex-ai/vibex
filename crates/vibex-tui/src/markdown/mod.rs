@@ -10,6 +10,7 @@ mod limits;
 mod model;
 mod parser;
 mod render;
+mod reply_cards;
 mod resource;
 
 // `model` stays public because `render::plain_inlines` exposes `InlineNode` in
