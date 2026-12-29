@@ -762,3 +762,51 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeRenderBotAvatarPng(
     .resolve::<jni::errors::LogErrorAndDefault>();
     out
 }
+
+/// Projects one live 3D Bot frame into a compact binary vector command buffer
+/// for direct Android Canvas rendering in the floating status capsule.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeProjectBotAvatarFrame(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    bot_id: JString<'_>,
+    expression: JString<'_>,
+    time_secs: jni::sys::jfloat,
+    happy_boost: jni::sys::jboolean,
+    gaze_x: jni::sys::jfloat,
+    gaze_y: jni::sys::jfloat,
+    has_gaze: jni::sys::jboolean,
+    dark_mode: jni::sys::jboolean,
+    reduced_motion: jni::sys::jboolean,
+) -> jni::sys::jbyteArray {
+    let mut out = std::ptr::null_mut();
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let id = if bot_id.is_null() {
+            String::new()
+        } else {
+            bot_id.to_string()
+        };
+        let expr = if expression.is_null() {
+            String::new()
+        } else {
+            expression.to_string()
+        };
+        if let Some(bytes) = crate::live_activity::project_bot_avatar_frame_bytes(
+            &id,
+            &expr,
+            time_secs,
+            happy_boost,
+            gaze_x,
+            gaze_y,
+            has_gaze,
+            dark_mode,
+            reduced_motion,
+        ) {
+            out = env.byte_array_from_slice(&bytes)?.into_raw();
+        }
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+    out
+}

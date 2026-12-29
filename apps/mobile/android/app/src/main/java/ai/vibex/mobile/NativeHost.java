@@ -171,6 +171,13 @@ public final class NativeHost {
         ai.vibex.mobile.capsule.CapsuleOverlayController.updateStatus(state, summary, sessionId);
     }
 
+    /** Invoked by Rust via JNI whenever the floating capsule's active Bot identity changes. */
+    public static void updateCapsuleBotIdentity(
+            String botId, String botName, String expression, long avatarRevision) {
+        ai.vibex.mobile.capsule.CapsuleOverlayController.updateBotIdentity(
+                botId, botName, expression, avatarRevision);
+    }
+
     // -------------------------------------------------------------------------
     // Sandboxed Tier-2 HTML canvas WebView sheet
     // -------------------------------------------------------------------------
@@ -206,7 +213,7 @@ public final class NativeHost {
     public static native byte[] nativeRenderAgentIconPng(
             String agentId, String agentName, int sizePx, boolean monoWhite, boolean darkMode);
 
-    /** Rasterizes a Bot's dynamic 3D volumetric avatar keyframe to PNG bytes, or null. */
+    /** Rasterizes a Bot's volumetric 3D avatar pose to PNG bytes for notification icons, or null. */
     public static native byte[] nativeRenderBotAvatarPng(
             String botId,
             String expression,
@@ -214,6 +221,21 @@ public final class NativeHost {
             int sizePx,
             boolean monoWhite,
             boolean darkMode);
+
+    /**
+     * Projects one live 3D Bot frame into a compact binary vector buffer for
+     * direct hardware-accelerated Canvas drawing inside the floating capsule.
+     */
+    public static native byte[] nativeProjectBotAvatarFrame(
+            String botId,
+            String expression,
+            float timeSecs,
+            boolean happyBoost,
+            float gazeX,
+            float gazeY,
+            boolean hasGaze,
+            boolean darkMode,
+            boolean reducedMotion);
 
     /** Invoked by Rust via JNI whenever the Live Updates snapshot changes. */
     public static void updateLiveActivity(String payloadJson) {

@@ -99,6 +99,16 @@ pub fn perform_action(action: &str, arg: &str) -> PhoneControlUiState {
 /// Pushes the latest Agent/session status into the Android floating capsule
 /// and Quick Settings tile. No-op on non-Android platforms.
 pub fn update_capsule_status(state: &str, summary: &str, session_id: &str) {
+    let bot = crate::live_activity::set_capsule_session_binding(session_id);
+    match bot {
+        Some(bot) => update_capsule_bot_identity(
+            &bot.bot_id,
+            &bot.bot_name,
+            &bot.expression,
+            bot.avatar_revision,
+        ),
+        None => update_capsule_bot_identity("", "", "", 0),
+    }
     #[cfg(target_os = "android")]
     {
         android_jni::update_capsule_status(state, summary, session_id);
@@ -106,6 +116,25 @@ pub fn update_capsule_status(state: &str, summary: &str, session_id: &str) {
     #[cfg(not(target_os = "android"))]
     {
         let _ = (state, summary, session_id);
+    }
+}
+
+/// Pushes the Bot 3D avatar identity associated with the current floating
+/// capsule session (empty `bot_id` clears the Bot avatar and restores the
+/// minimal status dot). No-op on non-Android platforms.
+pub fn update_capsule_bot_identity(
+    bot_id: &str,
+    bot_name: &str,
+    expression: &str,
+    avatar_revision: u64,
+) {
+    #[cfg(target_os = "android")]
+    {
+        android_jni::update_capsule_bot_identity(bot_id, bot_name, expression, avatar_revision);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (bot_id, bot_name, expression, avatar_revision);
     }
 }
 
@@ -1283,6 +1312,38 @@ pub(crate) mod android_jni {
         });
         if let Err(err) = result {
             log::debug!("JNI updateCapsuleStatus skipped: {err}");
+        }
+    }
+
+    pub fn update_capsule_bot_identity(
+        bot_id: &str,
+        bot_name: &str,
+        expression: &str,
+        avatar_revision: u64,
+    ) {
+        let guard = slot().lock().unwrap_or_else(|error| error.into_inner());
+        let Some(handle) = guard.as_ref() else {
+            return;
+        };
+        let result: jni::errors::Result<()> = handle.vm.attach_current_thread(|env| {
+            let j_bot_id = env.new_string(bot_id)?;
+            let j_bot_name = env.new_string(bot_name)?;
+            let j_expression = env.new_string(expression)?;
+            env.call_static_method(
+                &handle.native_host_class,
+                jni_str!("updateCapsuleBotIdentity"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)V"),
+                &[
+                    JValue::Object(&j_bot_id),
+                    JValue::Object(&j_bot_name),
+                    JValue::Object(&j_expression),
+                    JValue::Long(avatar_revision as i64),
+                ],
+            )?;
+            Ok(())
+        });
+        if let Err(err) = result {
+            log::debug!("JNI updateCapsuleBotIdentity skipped: {err}");
         }
     }
 }

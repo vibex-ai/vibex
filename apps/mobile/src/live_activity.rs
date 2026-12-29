@@ -30,8 +30,11 @@ use vibex_mobile_ui::screens::{
     settings::LiveUpdatesSystemStatus,
 };
 use vibex_ui::bot_avatar::{
-    AvatarMood, ProjectedEye, SliceFillRule, hash_seed, loops_to_svg_path,
-    project_bot_avatar_frame, render_bot_avatar_svg, render_frame_svg,
+    AvatarFrame, AvatarMood, AvatarMotionState, AvatarRenderPalette, AvatarRgba,
+    BotIdlePersonality, DEFAULT_AVATAR_DEPTH, GazeTarget, ProjectedEye, ProjectedRibbon,
+    SliceFillRule, blend_poses, compute_pose_with_personality, gallery_presets,
+    get_or_build_volume, hash_seed, loops_to_svg_path, project_bot_avatar_frame, project_frame,
+    render_bot_avatar_svg, render_frame_svg, resolve_bot_silhouette,
 };
 
 /// How long a completed turn card remains visible before auto-dismissing (2 minutes).
@@ -392,6 +395,11 @@ impl LiveActivityTracker {
 
     /// Evaluates the current session catalog into the next [`LiveActivitySnapshot`].
     pub fn evaluate(&mut self, input: &LiveActivityInput) -> LiveActivitySnapshot {
+        // Always keep the floating capsule's Bot identity registry synchronized
+        // with the latest session catalog, even when Live Updates notifications
+        // themselves are disabled.
+        sync_capsule_bot_bindings(input);
+
         if !input.enabled {
             self.terminal = None;
             return LiveActivitySnapshot::idle(
@@ -1309,6 +1317,405 @@ pub fn render_bot_avatar_png(
     }
 }
 
+// -----------------------------------------------------------------------------
+// Compact binary 3D Bot frame projection & floating capsule Bot binding sync
+// -----------------------------------------------------------------------------
+
+/// Wire format version for compact Android Canvas Bot 3D vector frames.
+const CAPSULE_BOT_FRAME_VERSION: u8 = 1;
+const CAPSULE_BOT_KIND_VOLUMETRIC: u8 = 0;
+const CAPSULE_BOT_KIND_EMOJI: u8 = 1;
+const CAPSULE_TRANSITION_BLEND_SECS: f32 = 0.34;
+const MAX_CAPSULE_TRANSITIONS: usize = 32;
+
+/// Bot visual identity bound to a session for the Android floating capsule.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(all(feature = "phone-control", not(target_os = "ios"))),
+    allow(dead_code, reason = "consumed by Android floating capsule bridge")
+)]
+pub struct CapsuleBotBinding {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub expression: String,
+    pub avatar_revision: u64,
+}
+
+#[derive(Default)]
+struct CapsuleBotRegistry {
+    by_session: BTreeMap<String, CapsuleBotBinding>,
+    active_session_id: Option<String>,
+    last_pushed: Option<CapsuleBotBinding>,
+}
+
+impl CapsuleBotRegistry {
+    fn sync_from_input(&mut self, input: &LiveActivityInput) -> Option<Option<CapsuleBotBinding>> {
+        let mut next_map: BTreeMap<String, CapsuleBotBinding> = BTreeMap::new();
+        for session in &input.sessions {
+            let Some(bot_id) = session
+                .bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let expression = session
+                .bot_expression
+                .map(bot_expression_wire)
+                .unwrap_or("idle")
+                .to_owned();
+            next_map.insert(
+                session.id.clone(),
+                CapsuleBotBinding {
+                    bot_id: bot_id.to_owned(),
+                    bot_name: session.display_actor_name(),
+                    expression,
+                    avatar_revision: session.bot_avatar_revision,
+                },
+            );
+        }
+        self.by_session = next_map;
+        let current = self
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| self.by_session.get(sid))
+            .cloned();
+        if self.last_pushed != current {
+            self.last_pushed = current.clone();
+            Some(current)
+        } else {
+            None
+        }
+    }
+
+    fn set_active_session(&mut self, session_id: &str) -> Option<CapsuleBotBinding> {
+        let trimmed = session_id.trim();
+        self.active_session_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        let binding = self
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| self.by_session.get(sid))
+            .cloned();
+        self.last_pushed = binding.clone();
+        binding
+    }
+}
+
+static CAPSULE_BOT_REGISTRY: OnceLock<Mutex<CapsuleBotRegistry>> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug)]
+struct CapsuleAvatarTransition {
+    prev: AvatarMotionState,
+    curr: AvatarMotionState,
+    changed_at: f32,
+}
+
+static CAPSULE_AVATAR_TRANSITIONS: OnceLock<Mutex<BTreeMap<String, CapsuleAvatarTransition>>> =
+    OnceLock::new();
+
+fn sync_capsule_bot_bindings(input: &LiveActivityInput) {
+    let pending_push = {
+        let store = CAPSULE_BOT_REGISTRY.get_or_init(|| Mutex::new(CapsuleBotRegistry::default()));
+        let mut guard = store.lock().unwrap_or_else(|error| error.into_inner());
+        guard.sync_from_input(input)
+    };
+
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    if let Some(binding) = pending_push {
+        push_capsule_bot_binding(binding.as_ref());
+    }
+    #[cfg(not(all(feature = "phone-control", not(target_os = "ios"))))]
+    let _ = pending_push;
+}
+
+/// Records the active floating-capsule `session_id` and resolves its Bot
+/// binding (if any) from the latest session catalog.
+#[cfg_attr(
+    not(all(feature = "phone-control", not(target_os = "ios"))),
+    allow(dead_code, reason = "called by Android floating capsule updates")
+)]
+pub fn set_capsule_session_binding(session_id: &str) -> Option<CapsuleBotBinding> {
+    let store = CAPSULE_BOT_REGISTRY.get_or_init(|| Mutex::new(CapsuleBotRegistry::default()));
+    let mut guard = store.lock().unwrap_or_else(|error| error.into_inner());
+    guard.set_active_session(session_id)
+}
+
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+fn push_capsule_bot_binding(binding: Option<&CapsuleBotBinding>) {
+    match binding {
+        Some(bot) => crate::phone_control::update_capsule_bot_identity(
+            &bot.bot_id,
+            &bot.bot_name,
+            &bot.expression,
+            bot.avatar_revision,
+        ),
+        None => crate::phone_control::update_capsule_bot_identity("", "", "", 0),
+    }
+}
+
+fn resolve_capsule_idle_personality(silhouette_id: &str) -> BotIdlePersonality {
+    gallery_presets()
+        .into_iter()
+        .find(|preset| preset.spec.id == silhouette_id)
+        .map(|preset| preset.personality)
+        .unwrap_or_default()
+}
+
+fn evaluate_capsule_transition(
+    key: &str,
+    target: AvatarMotionState,
+    now_secs: f32,
+) -> (Option<AvatarMotionState>, f32) {
+    let store = CAPSULE_AVATAR_TRANSITIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut map = store.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(entry) = map.get_mut(key) {
+        if entry.curr != target {
+            entry.prev = entry.curr;
+            entry.curr = target;
+            entry.changed_at = now_secs;
+        } else if now_secs < entry.changed_at {
+            entry.prev = target;
+            entry.changed_at = now_secs - CAPSULE_TRANSITION_BLEND_SECS;
+        }
+        let dt = (now_secs - entry.changed_at).max(0.0);
+        return if entry.prev != entry.curr && dt < CAPSULE_TRANSITION_BLEND_SECS {
+            (
+                Some(entry.prev),
+                (dt / CAPSULE_TRANSITION_BLEND_SECS).clamp(0.0, 1.0),
+            )
+        } else {
+            (None, 1.0)
+        };
+    }
+    if map.len() >= MAX_CAPSULE_TRANSITIONS {
+        map.clear();
+    }
+    map.insert(
+        key.to_owned(),
+        CapsuleAvatarTransition {
+            prev: target,
+            curr: target,
+            changed_at: now_secs - CAPSULE_TRANSITION_BLEND_SECS,
+        },
+    );
+    (None, 1.0)
+}
+
+#[inline]
+fn pack_argb(c: AvatarRgba) -> i32 {
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (((a & 0xFF) << 24)
+        | ((u32::from(c.r) & 0xFF) << 16)
+        | ((u32::from(c.g) & 0xFF) << 8)
+        | (u32::from(c.b) & 0xFF)) as i32
+}
+
+fn write_u16_le(out: &mut Vec<u8>, value: usize) {
+    let clamped = value.min(u16::MAX as usize) as u16;
+    out.extend_from_slice(&clamped.to_le_bytes());
+}
+
+fn write_i32_le(out: &mut Vec<u8>, value: i32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_f32_le(out: &mut Vec<u8>, value: f32) {
+    let safe = if value.is_finite() { value } else { 0.0 };
+    out.extend_from_slice(&safe.to_le_bytes());
+}
+
+fn write_ribbons_v1(out: &mut Vec<u8>, ribbons: &[ProjectedRibbon]) {
+    let usable: Vec<&ProjectedRibbon> = ribbons.iter().filter(|r| r.points.len() >= 2).collect();
+    write_u16_le(out, usable.len());
+    for ribbon in usable {
+        write_f32_le(out, ribbon.stroke_width);
+        write_i32_le(
+            out,
+            pack_argb(ribbon.start_color.with_alpha(ribbon.opacity)),
+        );
+        write_i32_le(out, pack_argb(ribbon.end_color.with_alpha(ribbon.opacity)));
+        write_u16_le(out, ribbon.points.len());
+        for pt in ribbon.points.iter().take(u16::MAX as usize) {
+            write_f32_le(out, pt[0]);
+            write_f32_le(out, pt[1]);
+        }
+    }
+}
+
+fn encode_avatar_frame_v1(frame: &AvatarFrame) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3072);
+    out.push(CAPSULE_BOT_FRAME_VERSION);
+    out.push(CAPSULE_BOT_KIND_VOLUMETRIC);
+
+    write_ribbons_v1(&mut out, &frame.back_ribbons);
+
+    write_u16_le(&mut out, frame.slices.len());
+    for slice in frame.slices.iter().take(u16::MAX as usize) {
+        let mut flags = 0u8;
+        if matches!(slice.fill_rule, SliceFillRule::EvenOdd) {
+            flags |= 1;
+        }
+        if slice.gradient.is_some() {
+            flags |= 2;
+        }
+        out.push(flags);
+        write_i32_le(&mut out, pack_argb(slice.fill));
+        if let Some(grad) = slice.gradient {
+            write_f32_le(&mut out, grad.center[0]);
+            write_f32_le(&mut out, grad.center[1]);
+            write_f32_le(&mut out, grad.radius.max(1.0));
+            write_i32_le(&mut out, pack_argb(grad.inner_color));
+            write_i32_le(&mut out, pack_argb(grad.mid_color));
+            write_i32_le(&mut out, pack_argb(grad.outer_color));
+        }
+        write_u16_le(&mut out, slice.loops.len());
+        for poly in slice.loops.iter().take(u16::MAX as usize) {
+            write_u16_le(&mut out, poly.len());
+            for pt in poly.iter().take(u16::MAX as usize) {
+                write_f32_le(&mut out, pt[0]);
+                write_f32_le(&mut out, pt[1]);
+            }
+        }
+    }
+
+    write_u16_le(&mut out, frame.eyes.len());
+    for eye in frame.eyes.iter().take(u16::MAX as usize) {
+        match eye {
+            ProjectedEye::Filled {
+                polygon,
+                fill,
+                catchlight,
+            } => {
+                out.push(0);
+                write_i32_le(&mut out, pack_argb(*fill));
+                if let Some((cp, cr, col)) = catchlight {
+                    out.push(1);
+                    write_f32_le(&mut out, cp[0]);
+                    write_f32_le(&mut out, cp[1]);
+                    write_f32_le(&mut out, *cr);
+                    write_i32_le(&mut out, pack_argb(*col));
+                } else {
+                    out.push(0);
+                }
+                write_u16_le(&mut out, polygon.len());
+                for pt in polygon.iter().take(u16::MAX as usize) {
+                    write_f32_le(&mut out, pt[0]);
+                    write_f32_le(&mut out, pt[1]);
+                }
+            }
+            ProjectedEye::Stroked {
+                points,
+                stroke_width,
+                stroke,
+            } => {
+                out.push(1);
+                write_f32_le(&mut out, *stroke_width);
+                write_i32_le(&mut out, pack_argb(*stroke));
+                write_u16_le(&mut out, points.len());
+                for pt in points.iter().take(u16::MAX as usize) {
+                    write_f32_le(&mut out, pt[0]);
+                    write_f32_le(&mut out, pt[1]);
+                }
+            }
+        }
+    }
+
+    write_ribbons_v1(&mut out, &frame.front_ribbons);
+    out
+}
+
+/// Projects one live 3D Bot frame into a compact little-endian binary vector
+/// stream for direct hardware-accelerated Android `Canvas` rendering (zero
+/// SVG/PNG rasterization overhead at 30fps).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub fn project_bot_avatar_frame_bytes(
+    bot_id: &str,
+    expression: &str,
+    time_secs: f32,
+    happy_boost: bool,
+    gaze_x: f32,
+    gaze_y: f32,
+    has_gaze: bool,
+    dark_mode: bool,
+    reduced_motion: bool,
+) -> Option<Vec<u8>> {
+    let trimmed_id = bot_id.trim();
+    if trimmed_id.is_empty() {
+        return None;
+    }
+    let avatar = lookup_bot_avatar(trimmed_id);
+    let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark_mode);
+
+    if let BotAvatarKind::Emoji { emoji } = &avatar.kind {
+        let emoji_bytes = emoji.as_bytes();
+        let mut out = Vec::with_capacity(12 + emoji_bytes.len());
+        out.push(CAPSULE_BOT_FRAME_VERSION);
+        out.push(CAPSULE_BOT_KIND_EMOJI);
+        write_i32_le(&mut out, pack_argb(palette.badge_bg));
+        write_i32_le(&mut out, pack_argb(palette.badge_border));
+        write_u16_le(&mut out, emoji_bytes.len());
+        out.extend_from_slice(&emoji_bytes[..emoji_bytes.len().min(u16::MAX as usize)]);
+        return Some(out);
+    }
+
+    let expr = parse_bot_expression(expression);
+    let target_state = AvatarMotionState::from(expr);
+    let spec = resolve_bot_silhouette(&avatar);
+    let personality = resolve_capsule_idle_personality(&spec.id);
+    let volume = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+    let seed = hash_seed(trimmed_id);
+    let t = if time_secs.is_finite() {
+        time_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let mood = if happy_boost && !reduced_motion {
+        AvatarMood::Happy
+    } else {
+        match expr {
+            BotExpressionState::Working => AvatarMood::Eager,
+            BotExpressionState::Celebration => AvatarMood::Cheering,
+            _ => AvatarMood::Neutral,
+        }
+    };
+    let gaze = if has_gaze && gaze_x.is_finite() && gaze_y.is_finite() {
+        Some(GazeTarget {
+            x: gaze_x.clamp(-1.0, 1.0),
+            y: gaze_y.clamp(-1.0, 1.0),
+        })
+    } else {
+        None
+    };
+
+    let (prev_state, progress) = if reduced_motion {
+        (None, 1.0)
+    } else {
+        let key = format!("{trimmed_id}:{}", spec.id);
+        evaluate_capsule_transition(&key, target_state, t)
+    };
+    let curr_pose = compute_pose_with_personality(
+        target_state,
+        t,
+        seed,
+        mood,
+        gaze,
+        personality,
+        reduced_motion,
+    );
+    let pose = if let Some(prev) = prev_state {
+        let prev_pose =
+            compute_pose_with_personality(prev, t, seed, mood, gaze, personality, reduced_motion);
+        blend_poses(&prev_pose, &curr_pose, progress)
+    } else {
+        curr_pose
+    };
+
+    let frame = project_frame(&volume, &pose, palette);
+    Some(encode_avatar_frame_v1(&frame))
+}
+
 fn render_bot_mono_cutout_svg(frame: &vibex_ui::bot_avatar::AvatarFrame, size_px: u32) -> String {
     let mut svg = String::with_capacity(2048);
     let _ = write!(
@@ -2155,5 +2562,125 @@ mod tests {
         assert!(!status.battery_unrestricted);
         assert_eq!(status.oem_brand, "color_os");
         assert_eq!(status.rom_badge, "ColorOS 16");
+    }
+
+    #[test]
+    fn projects_compact_binary_3d_bot_frames_for_capsule_canvas() {
+        register_bot_avatar(
+            "bot_capsule_3d",
+            BotAvatar {
+                tile_color: BotAvatarColor::Coral,
+                ..BotAvatar::default()
+            },
+        );
+
+        let f0 = project_bot_avatar_frame_bytes(
+            "bot_capsule_3d",
+            "working",
+            0.0,
+            false,
+            0.0,
+            0.0,
+            false,
+            true,
+            false,
+        )
+        .expect("working frame 0");
+        assert_eq!(f0[0], CAPSULE_BOT_FRAME_VERSION);
+        assert_eq!(f0[1], CAPSULE_BOT_KIND_VOLUMETRIC);
+        assert!(f0.len() > 64);
+
+        let f1 = project_bot_avatar_frame_bytes(
+            "bot_capsule_3d",
+            "working",
+            0.45,
+            false,
+            0.5,
+            -0.25,
+            true,
+            true,
+            false,
+        )
+        .expect("working frame 1");
+        assert_ne!(f0, f1, "advancing time and gaze should project a new frame");
+
+        // NeedsYou animates the bouncing exclamation state mark via radial-gradient slices.
+        let blocked = project_bot_avatar_frame_bytes(
+            "bot_capsule_3d",
+            "needs_you",
+            0.85,
+            false,
+            0.0,
+            0.0,
+            false,
+            true,
+            false,
+        )
+        .expect("needs_you frame");
+        assert_eq!(blocked[0], CAPSULE_BOT_FRAME_VERSION);
+        assert_eq!(blocked[1], CAPSULE_BOT_KIND_VOLUMETRIC);
+        assert!(blocked.len() > 32);
+
+        // Emoji bots serialize as compact kind=1 payloads carrying UTF-8 emoji text.
+        register_bot_avatar(
+            "bot_capsule_emoji",
+            BotAvatar {
+                kind: BotAvatarKind::Emoji {
+                    emoji: "🤖".to_owned(),
+                },
+                tile_color: BotAvatarColor::Teal,
+                ..BotAvatar::default()
+            },
+        );
+        let emoji_frame = project_bot_avatar_frame_bytes(
+            "bot_capsule_emoji",
+            "idle",
+            0.2,
+            false,
+            0.0,
+            0.0,
+            false,
+            true,
+            false,
+        )
+        .expect("emoji frame");
+        assert_eq!(emoji_frame[0], CAPSULE_BOT_FRAME_VERSION);
+        assert_eq!(emoji_frame[1], CAPSULE_BOT_KIND_EMOJI);
+        let text_len = u16::from_le_bytes([emoji_frame[10], emoji_frame[11]]) as usize;
+        assert_eq!(&emoji_frame[12..12 + text_len], "🤖".as_bytes());
+    }
+
+    #[test]
+    fn tracks_capsule_bot_bindings_even_when_live_updates_disabled() {
+        let mut registry = CapsuleBotRegistry::default();
+        let mut bot_session = sample_session("s_cap_bot", "Nova", "claude", SessionState::Idle);
+        bot_session.bot_id = Some("bot_nova_cap".to_owned());
+        bot_session.bot_name = Some("Nova".to_owned());
+        bot_session.bot_avatar_revision = 9;
+        bot_session.bot_expression = Some(BotExpressionState::Idle);
+
+        let mut input = base_input(500_000);
+        input.enabled = false;
+        input.sessions = vec![
+            bot_session.clone(),
+            sample_session("s_cap_agent", "Fix bug", "codex", SessionState::Running),
+        ];
+
+        // Selecting active session before catalog populates, then syncing catalog emits binding.
+        assert!(registry.set_active_session("s_cap_bot").is_none());
+        let pushed = registry
+            .sync_from_input(&input)
+            .expect("binding should emit once catalog loads")
+            .expect("bot binding present");
+        assert_eq!(pushed.bot_id, "bot_nova_cap");
+        assert_eq!(pushed.bot_name, "Nova");
+        assert_eq!(pushed.avatar_revision, 9);
+
+        // Repeat sync with identical state is deduplicated.
+        assert!(registry.sync_from_input(&input).is_none());
+
+        // Switching to a non-Bot session or disconnecting clears the binding.
+        assert!(registry.set_active_session("s_cap_agent").is_none());
+        assert!(registry.set_active_session("").is_none());
     }
 }
