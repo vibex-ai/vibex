@@ -11423,7 +11423,7 @@ impl PermissionRepository {
     ) -> VibexResult<Vec<PermissionRequest>> {
         let pending = enum_to_db(&PermissionRequestStatus::Pending)?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT request_id, session_id, project_id, workspace_id, provider_request_id,
                     risk_category, title, details_json, allowed_responses_json, status,

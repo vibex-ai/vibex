@@ -56,9 +56,11 @@ enum LaunchMode {
 /// blocking workers, NSH engines, and JSON/SQLite decoders. Under Linux glibc
 /// `ptmalloc2`, short-lived bursts interleaved with long-lived UI state pin
 /// multiple 64 MiB thread subheaps in RSS even with `M_ARENA_MAX` capped.
-/// `mimalloc` purges and decommits unused pages promptly across threads while
-/// leaving C-library allocations (`libsqlite3`, GTK, Vulkan/Mesa) on the
-/// platform allocator without risky symbol interposition.
+/// `mimalloc` (built with `no_thp` on Linux so 2 MiB transparent huge pages do
+/// not pin sparse allocations in RSS and minimal purge size stays at 4 KiB)
+/// purges and decommits unused pages promptly across threads while leaving
+/// C-library allocations (`libsqlite3`, GTK, Vulkan/Mesa) on the platform
+/// allocator without risky symbol interposition.
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

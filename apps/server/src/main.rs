@@ -46,8 +46,10 @@ const DEFAULT_HOME_YIELD_TIMEOUT_MS: u64 = 15_000;
 ///
 /// `vibex-server` hosts the same multi-threaded `DesktopRuntime` (Tokio async
 /// and blocking pools, SQLite decoders, Remote v2 gateway) as the desktop app;
-/// `mimalloc` returns freed pages to the OS promptly instead of retaining
-/// fragmented glibc per-thread arenas.
+/// `mimalloc` (built with `no_thp` on Linux so 2 MiB transparent huge pages do
+/// not pin sparse allocations in RSS and minimal purge size stays at 4 KiB)
+/// returns freed pages to the OS promptly instead of retaining fragmented glibc
+/// per-thread arenas.
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

@@ -326,12 +326,53 @@ fn cursor(value: &Option<String>) -> VibexResult<&str> {
     }
 }
 
+/// Child-branch page query for [`VibexUseService::human_session_tree`].
+///
+/// Uses `CROSS JOIN` from `session_ownership_edges` so SQLite always drives
+/// from `idx_session_ownership_parent(parent_session_id, ...)` instead of
+/// scanning every row of `agent_sessions` to satisfy `ORDER BY s.session_id`.
+pub(super) const HUMAN_SESSION_TREE_CHILDREN_SQL: &str = "
+    SELECT s.session_id
+    FROM session_ownership_edges edge
+    CROSS JOIN agent_sessions s ON s.session_id = edge.child_session_id
+    WHERE edge.parent_session_id = ?1
+      AND s.deleted_at_ms IS NULL AND (?3 OR s.archived_at_ms IS NULL)
+      AND NOT EXISTS (
+          SELECT 1 FROM bot_sessions bs
+          WHERE bs.session_id = s.session_id
+            AND bs.kind = 'standby_topic'
+      )
+      AND s.session_id > ?2
+    ORDER BY s.session_id LIMIT ?4
+";
+
+const HUMAN_SESSION_TREE_ROOTS_SQL: &str = "
+    SELECT s.session_id
+    FROM agent_sessions s
+    WHERE s.deleted_at_ms IS NULL AND (?2 OR s.archived_at_ms IS NULL)
+      AND NOT EXISTS (
+          SELECT 1 FROM session_ownership_edges edge
+          WHERE edge.child_session_id = s.session_id
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM bot_sessions bs
+          WHERE bs.session_id = s.session_id
+            AND bs.kind = 'standby_topic'
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM session_side_chats sc
+          WHERE sc.side_chat_session_id = s.session_id
+      )
+      AND s.session_id > ?1
+    ORDER BY s.session_id LIMIT ?3
+";
+
 fn bounded_ids(
     conn: &Connection,
     sql: &str,
     parameters: impl rusqlite::Params,
 ) -> VibexResult<Vec<String>> {
-    let mut statement = conn.prepare(sql).map_err(storage_error)?;
+    let mut statement = conn.prepare_cached(sql).map_err(storage_error)?;
     statement
         .query_map(parameters, |row| row.get(0))
         .map_err(storage_error)?
@@ -473,8 +514,7 @@ impl VibexUseService {
         &self,
         request: SessionTreeRequest,
     ) -> VibexResult<SessionTreePage> {
-        let conn = self.open()?;
-        self.human_session_tree_on(&conn, &request)
+        self.with_read_connection(|conn| self.human_session_tree_on(conn, &request))
     }
 
     fn human_session_tree_on(
@@ -486,32 +526,20 @@ impl VibexUseService {
             visible_session(conn, parent)?;
         }
         let limit = page_limit(request.limit);
-        let ids = bounded_ids(
-            conn,
-            "SELECT s.session_id FROM agent_sessions s
-             LEFT JOIN session_ownership_edges edge ON edge.child_session_id = s.session_id
-             WHERE s.deleted_at_ms IS NULL AND (?3 OR s.archived_at_ms IS NULL)
-               AND NOT EXISTS (
-                   SELECT 1 FROM bot_sessions bs
-                   WHERE bs.session_id = s.session_id
-                     AND bs.kind = 'standby_topic'
-               )
-               AND ((?1 IS NULL AND edge.parent_session_id IS NULL
-                     AND NOT EXISTS (
-                         SELECT 1 FROM session_side_chats sc
-                         WHERE sc.side_chat_session_id = s.session_id
-                     )) OR edge.parent_session_id = ?1)
-               AND s.session_id > ?2 ORDER BY s.session_id LIMIT ?4",
-            params![
-                request
-                    .parent_session_id
-                    .as_ref()
-                    .map(VibexSessionId::as_str),
-                cursor(&request.cursor)?,
-                request.include_archived,
-                limit + 1
-            ],
-        )?;
+        let after = cursor(&request.cursor)?;
+        let ids = if let Some(parent) = &request.parent_session_id {
+            bounded_ids(
+                conn,
+                HUMAN_SESSION_TREE_CHILDREN_SQL,
+                params![parent.as_str(), after, request.include_archived, limit + 1],
+            )?
+        } else {
+            bounded_ids(
+                conn,
+                HUMAN_SESSION_TREE_ROOTS_SQL,
+                params![after, request.include_archived, limit + 1],
+            )?
+        };
         let has_more = ids.len() > limit;
         let mut page = SessionTreePage {
             has_more,
@@ -552,107 +580,108 @@ impl VibexUseService {
         &self,
         request: TeamSnapshotRequest,
     ) -> VibexResult<TeamSnapshot> {
-        let conn = self.open()?;
-        let actor = self.human_actor(&conn, &request.session_id)?;
-        let root = self.actor_root(&conn, &actor)?;
-        visible_session(&conn, &root)?;
-        let limit = page_limit(request.limit);
-        let mut task_ids = bounded_ids(
-            &conn,
-            "SELECT delegation_id FROM agent_delegations
-             WHERE COALESCE(root_session_id, parent_session_id) = ?1 AND delegation_id > ?2
-             ORDER BY delegation_id LIMIT ?3",
-            params![root.as_str(), cursor(&request.task_cursor)?, limit + 1],
-        )?;
-        let has_more_tasks = task_ids.len() > limit;
-        task_ids.truncate(limit);
-        let next_task_cursor = has_more_tasks.then(|| task_ids.last().cloned()).flatten();
-        let mut tasks = Vec::with_capacity(task_ids.len());
-        for id in task_ids {
-            if let Some(task) =
-                AgentDelegationRepository::get(&conn, &AgentDelegationId::parse(id)?)?
-            {
-                let mut view = self.task_view(&conn, &task)?;
-                if let Some(session_id) = &task.child_session_id {
-                    view.blocked_on = self
-                        .pending_attention(&conn, session_id)
-                        .or(view.blocked_on);
+        self.with_read_connection(|conn| {
+            let actor = self.human_actor(conn, &request.session_id)?;
+            let root = self.actor_root(conn, &actor)?;
+            visible_session(conn, &root)?;
+            let limit = page_limit(request.limit);
+            let mut task_ids = bounded_ids(
+                conn,
+                "SELECT delegation_id FROM agent_delegations
+                 WHERE COALESCE(root_session_id, parent_session_id) = ?1 AND delegation_id > ?2
+                 ORDER BY delegation_id LIMIT ?3",
+                params![root.as_str(), cursor(&request.task_cursor)?, limit + 1],
+            )?;
+            let has_more_tasks = task_ids.len() > limit;
+            task_ids.truncate(limit);
+            let next_task_cursor = has_more_tasks.then(|| task_ids.last().cloned()).flatten();
+            let mut tasks = Vec::with_capacity(task_ids.len());
+            for id in task_ids {
+                if let Some(task) =
+                    AgentDelegationRepository::get(conn, &AgentDelegationId::parse(id)?)?
+                {
+                    let mut view = self.task_view(conn, &task)?;
+                    if let Some(session_id) = &task.child_session_id {
+                        view.blocked_on = self
+                            .pending_attention(conn, session_id)
+                            .or(view.blocked_on);
+                    }
+                    tasks.push(view);
                 }
-                tasks.push(view);
             }
-        }
-        let mut execution_ids = bounded_ids(&conn,
-            "WITH RECURSIVE owned(session_id) AS (
-                SELECT ?1 UNION SELECT e.child_session_id FROM session_ownership_edges e JOIN owned o ON e.parent_session_id = o.session_id
-             ) SELECT execution_id FROM vibex_use_executions x
-             LEFT JOIN agent_delegations task ON task.delegation_id = x.task_id
-             WHERE (COALESCE(task.root_session_id, task.parent_session_id) = ?1
-                    OR (x.task_id IS NULL AND x.session_id IN (SELECT session_id FROM owned)))
-               AND x.execution_id > ?2 ORDER BY x.execution_id LIMIT ?3",
-            params![root.as_str(), cursor(&request.execution_cursor)?, limit + 1])?;
-        let has_more_executions = execution_ids.len() > limit;
-        execution_ids.truncate(limit);
-        let next_execution_cursor = has_more_executions
-            .then(|| execution_ids.last().cloned())
-            .flatten();
-        let mut executions = Vec::with_capacity(execution_ids.len());
-        for id in execution_ids {
-            if let Some(execution) =
-                VibexUseExecutionRepository::get(&conn, &VibexExecutionId::parse(id)?)?
-            {
-                executions.push(execution);
+            let mut execution_ids = bounded_ids(conn,
+                "WITH RECURSIVE owned(session_id) AS (
+                    SELECT ?1 UNION SELECT e.child_session_id FROM session_ownership_edges e JOIN owned o ON e.parent_session_id = o.session_id
+                 ) SELECT execution_id FROM vibex_use_executions x
+                 LEFT JOIN agent_delegations task ON task.delegation_id = x.task_id
+                 WHERE (COALESCE(task.root_session_id, task.parent_session_id) = ?1
+                        OR (x.task_id IS NULL AND x.session_id IN (SELECT session_id FROM owned)))
+                   AND x.execution_id > ?2 ORDER BY x.execution_id LIMIT ?3",
+                params![root.as_str(), cursor(&request.execution_cursor)?, limit + 1])?;
+            let has_more_executions = execution_ids.len() > limit;
+            execution_ids.truncate(limit);
+            let next_execution_cursor = has_more_executions
+                .then(|| execution_ids.last().cloned())
+                .flatten();
+            let mut executions = Vec::with_capacity(execution_ids.len());
+            for id in execution_ids {
+                if let Some(execution) =
+                    VibexUseExecutionRepository::get(conn, &VibexExecutionId::parse(id)?)?
+                {
+                    executions.push(execution);
+                }
             }
-        }
-        let after = request.after_event_cursor.unwrap_or(0);
-        if after < 0 {
-            return Err(VibexError::validation(
-                "team_cursor_invalid",
-                "event cursor must not be negative",
-            ));
-        }
-        // The compact inbox pages pending events. Acknowledged history remains
-        // in execution records and cannot crowd new results out of the inbox.
-        let mut events = VibexUseEventRepository::unacknowledged_for_root(
-            &conn,
-            HUMAN_INBOX,
-            &root,
-            after,
-            limit + 1,
-            false,
-        )?;
-        let has_more = events.len() > limit;
-        events.truncate(limit);
-        let next_cursor = events.last().map(|event| event.cursor).unwrap_or(after);
-        let capability = self.capability_on(&conn, &actor)?;
-        let tree = self.human_session_tree_on(
-            &conn,
-            &SessionTreeRequest {
-                parent_session_id: Some(root.clone()),
-                limit: Some(limit),
-                ..Default::default()
-            },
-        )?;
-        let groups =
-            GroupPresentationRepository::list_for_actor(&conn, root.as_str(), TEAM_PAGE_LIMIT)?
-                .iter()
-                .map(|record| group_summary(record, &capability.presentation))
-                .collect();
-        Ok(TeamSnapshot {
-            root_session_id: root,
-            tasks,
-            executions,
-            inbox: TeamInbox {
-                events,
-                next_cursor,
-                has_more,
-            },
-            tree,
-            groups,
-            capability,
-            next_task_cursor,
-            has_more_tasks,
-            next_execution_cursor,
-            has_more_executions,
+            let after = request.after_event_cursor.unwrap_or(0);
+            if after < 0 {
+                return Err(VibexError::validation(
+                    "team_cursor_invalid",
+                    "event cursor must not be negative",
+                ));
+            }
+            // The compact inbox pages pending events. Acknowledged history remains
+            // in execution records and cannot crowd new results out of the inbox.
+            let mut events = VibexUseEventRepository::unacknowledged_for_root(
+                conn,
+                HUMAN_INBOX,
+                &root,
+                after,
+                limit + 1,
+                false,
+            )?;
+            let has_more = events.len() > limit;
+            events.truncate(limit);
+            let next_cursor = events.last().map(|event| event.cursor).unwrap_or(after);
+            let capability = self.capability_on(conn, &actor)?;
+            let tree = self.human_session_tree_on(
+                conn,
+                &SessionTreeRequest {
+                    parent_session_id: Some(root.clone()),
+                    limit: Some(limit),
+                    ..Default::default()
+                },
+            )?;
+            let groups =
+                GroupPresentationRepository::list_for_actor(conn, root.as_str(), TEAM_PAGE_LIMIT)?
+                    .iter()
+                    .map(|record| group_summary(record, &capability.presentation))
+                    .collect();
+            Ok(TeamSnapshot {
+                root_session_id: root,
+                tasks,
+                executions,
+                inbox: TeamInbox {
+                    events,
+                    next_cursor,
+                    has_more,
+                },
+                tree,
+                groups,
+                capability,
+                next_task_cursor,
+                has_more_tasks,
+                next_execution_cursor,
+                has_more_executions,
+            })
         })
     }
 

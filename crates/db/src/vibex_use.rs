@@ -2620,16 +2620,18 @@ impl VibexUseEventRepository {
         after_cursor: i64,
         limit: usize,
     ) -> VibexResult<Vec<DelegationTaskEvent>> {
+        const SQL: &str = "
+            SELECT sequence, event_id, root_session_id, task_id, session_id, kind,
+                revision, payload_json, occurred_at_ms, NULL, NULL
+            FROM vibex_use_task_events
+            WHERE sequence > ?1
+            ORDER BY sequence ASC LIMIT ?2
+        ";
         let limit = i64::try_from(limit.min(500)).unwrap_or(500);
-        let mut statement = conn
-            .prepare(&format!(
-                "{} ORDER BY sequence ASC LIMIT ?2",
-                event_select_sql("WHERE sequence > ?1")
-            ))
-            .map_err(storage_err(
-                "vibex_use_event_list_failed",
-                "failed to prepare a global delegation task event list",
-            ))?;
+        let mut statement = conn.prepare_cached(SQL).map_err(storage_err(
+            "vibex_use_event_list_failed",
+            "failed to prepare a global delegation task event list",
+        ))?;
         let rows = statement
             .query_map(params![after_cursor, limit], map_event)
             .map_err(storage_err(

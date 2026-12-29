@@ -7765,44 +7765,45 @@ impl AgentManager {
     /// through the provider is therefore best effort — a browser or computer
     /// card has no native callback at all, and its answer is the row itself.
     pub async fn expire_pending_user_input_requests(&self) -> VibexResult<usize> {
-        let mut conn = self.open_migrated()?;
         let now_ms = unix_timestamp_ms();
-        let expired = PermissionRepository::list_pending_expired(&conn, now_ms, 256)?;
-        let mut count = 0;
-        let mut drained = Vec::new();
-        for request in expired {
-            if !PermissionRepository::expire(&conn, &request.id, &request.session_id, now_ms)? {
-                // Another writer answered or expired it between the list and
-                // this write; that writer owns the outcome.
-                continue;
+        let (count, drained) = self.with_maintenance_connection(|conn| {
+            let expired = PermissionRepository::list_pending_expired(conn, now_ms, 256)?;
+            let mut count = 0;
+            let mut drained = Vec::new();
+            for request in expired {
+                if !PermissionRepository::expire(conn, &request.id, &request.session_id, now_ms)? {
+                    // Another writer answered or expired it between the list and
+                    // this write; that writer owns the outcome.
+                    continue;
+                }
+                count += 1;
+                let resolution = vibex_core::PermissionResolution {
+                    request_id: request.id.clone(),
+                    session_id: request.session_id.clone(),
+                    // `PermissionResponseKind` has no "expired" variant, and the
+                    // row itself is already `Expired`; `Deny` is the honest
+                    // provider answer for a window that closed unanswered.
+                    response: vibex_core::PermissionResponseKind::Deny,
+                    responder_device_id: None,
+                    provider_resolution_id: None,
+                    note: Some("expired".to_string()),
+                    resolved_at_ms: now_ms,
+                    responder: None,
+                };
+                self.append_timeline_item(
+                    conn,
+                    &request.session_id,
+                    TimelineSource::System,
+                    TimelinePayload::PermissionResolution(resolution.clone()),
+                    None,
+                    None,
+                    TimelineRedactionState::None,
+                )?;
+                self.settle_after_user_input_resolution(conn, &request.session_id)?;
+                drained.push((request.session_id, resolution));
             }
-            count += 1;
-            let resolution = vibex_core::PermissionResolution {
-                request_id: request.id.clone(),
-                session_id: request.session_id.clone(),
-                // `PermissionResponseKind` has no "expired" variant, and the
-                // row itself is already `Expired`; `Deny` is the honest
-                // provider answer for a window that closed unanswered.
-                response: vibex_core::PermissionResponseKind::Deny,
-                responder_device_id: None,
-                provider_resolution_id: None,
-                note: Some("expired".to_string()),
-                resolved_at_ms: now_ms,
-                responder: None,
-            };
-            self.append_timeline_item(
-                &mut conn,
-                &request.session_id,
-                TimelineSource::System,
-                TimelinePayload::PermissionResolution(resolution.clone()),
-                None,
-                None,
-                TimelineRedactionState::None,
-            )?;
-            self.settle_after_user_input_resolution(&conn, &request.session_id)?;
-            drained.push((request.session_id, resolution));
-        }
-        drop(conn);
+            Ok((count, drained))
+        })?;
         for (session_id, resolution) in drained {
             self.drain_expired_permission(&session_id, resolution).await;
         }
