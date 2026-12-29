@@ -25,7 +25,7 @@ use crate::{
     },
     controls::{badge_pill, gradient_button, icon_btn, pill_button},
     icons,
-    theme::{BotPalette, SpaceTheme, contrast_fg, with_alpha},
+    theme::{BotPalette, SpaceTheme, with_alpha},
 };
 
 /// Translates raw tool/MCP identifiers into warm, human-readable status text
@@ -1562,12 +1562,13 @@ fn canvas_thumbnail_height_px(
 
 /// Renders a Tier-2 Agent Canvas (`UiSurfaceMode::Html`) or MCP App
 /// (`UiSurfaceMode::McpApp`) card inside the Bot direct chat stream:
+/// - Frames the artifact inside a concentric bezel (`16px` outer / `10px` inner)
+///   with a calm two-line identity header and a recessed optical preview stage;
 /// - Embeds the live interactive GPUI `BrowserSurface` inline via the
 ///   registered native component [`BOT_HTML_CANVAS_COMPONENT`] when active;
-/// - Displays an explicit-height PNG snapshot thumbnail (preventing NSH
-///   zero-height layout collapse) with one-click live activation when parked;
-/// - Opens the dedicated pure Bot Canvas Side Panel (never the Project Code
-///   Editor) when expanded to the side.
+/// - Displays a full-bleed PNG snapshot preview with a bottom depth vignette and
+///   floating launch cue when parked, tucking secondary utilities behind a quiet
+///   `⋯` overflow drawer.
 #[allow(clippy::too_many_arguments)]
 fn render_bot_html_ui_surface_card(
     resolved: &ResolvedUiSurface,
@@ -1597,10 +1598,10 @@ fn render_bot_html_ui_surface_card(
             .tr("Agent Canvas", "Agent 画布", "Agent 畫布")
             .to_string()
     };
-    let (origin_bg, origin_fg) = if is_mcp_app {
-        (with_alpha(theme.primary, 0.14), theme.primary)
+    let origin_fg = if is_mcp_app {
+        theme.primary
     } else {
-        (pal.soft_tint, pal.accent)
+        pal.accent
     };
 
     let summary_excerpt: String = surface
@@ -1608,7 +1609,7 @@ fn render_bot_html_ui_surface_card(
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .take(4)
+        .take(3)
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -1640,24 +1641,6 @@ fn render_bot_html_ui_surface_card(
             .and_then(|meta| meta.snapshot_artifact_id.as_ref())
             .is_some();
 
-    let mut meta_row = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0))
-        .child(badge_pill(origin_label, origin_bg, origin_fg));
-
-    if surface.revision > 1 {
-        meta_row = meta_row.child(
-            text(format!("v{}", surface.revision))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.fg_muted),
-        );
-    }
-
     let is_inline_live =
         !is_canvas_active && matches!(inline_state, Some(BotUiSurfaceInlineState::Live { .. }));
     let is_inline_loading =
@@ -1665,52 +1648,156 @@ fn render_bot_html_ui_surface_card(
     let expect_inline_canvas = is_inline_live || is_inline_loading;
     let show_activate_button = !is_canvas_active && !expect_inline_canvas && inline_canvas_capable;
 
+    let mut title_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            text(surface.title.clone())
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .truncate(),
+        );
+    if surface.pinned {
+        title_row = title_row.child(
+            svg(icons::star(true))
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(theme.warning),
+        );
+    }
+
+    let mut meta_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .child(
+            svg(if is_mcp_app {
+                icons::sparkles()
+            } else {
+                icons::layers()
+            })
+            .size(px(11.5))
+            .flex_shrink_0()
+            .text_color(with_alpha(origin_fg, 0.88)),
+        )
+        .child(
+            text(origin_label)
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_muted),
+        )
+        .child(
+            text("·")
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(with_alpha(theme.fg_muted, 0.55)),
+        )
+        .child(
+            text(format!("v{}", surface.revision))
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+        );
+
     match resolved.effective_status {
         UiSurfaceStatus::Streaming => {
-            meta_row = meta_row.child(badge_pill(
-                locale.tr("Updating", "更新中", "更新中"),
-                pal.soft_tint,
-                pal.accent,
-            ));
+            meta_row = meta_row
+                .child(
+                    text("·")
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(with_alpha(theme.fg_muted, 0.55)),
+                )
+                .child(
+                    text(locale.tr("Updating", "更新中", "更新中"))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.accent),
+                );
         }
         UiSurfaceStatus::Error => {
-            meta_row = meta_row.child(badge_pill(
-                locale.tr("Error", "出错", "出錯"),
-                with_alpha(theme.danger, 0.14),
-                theme.danger,
-            ));
+            meta_row = meta_row
+                .child(
+                    text("·")
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(with_alpha(theme.fg_muted, 0.55)),
+                )
+                .child(
+                    text(locale.tr("Error", "出错", "出錯"))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.danger),
+                );
         }
         _ if is_canvas_active => {
-            meta_row = meta_row.child(badge_pill(
-                locale.tr("Side canvas", "右侧展开中", "右側展開中"),
-                with_alpha(theme.success, 0.14),
-                theme.success,
-            ));
+            meta_row = meta_row
+                .child(
+                    text("·")
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(with_alpha(theme.fg_muted, 0.55)),
+                )
+                .child(
+                    text(locale.tr("Side canvas", "右侧展开中", "右側展開中"))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.success),
+                );
+        }
+        _ if is_inline_live => {
+            meta_row = meta_row
+                .child(
+                    text("·")
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(with_alpha(theme.fg_muted, 0.55)),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(theme.success),
+                )
+                .child(
+                    text(locale.tr("Live", "实时交互", "即時互動"))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.success),
+                );
         }
         _ if is_inline_loading => {
-            meta_row = meta_row.child(badge_pill(
-                locale.tr("Loading", "加载交互中", "載入互動中"),
-                pal.soft_tint,
-                pal.accent,
-            ));
+            meta_row = meta_row
+                .child(
+                    text("·")
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(with_alpha(theme.fg_muted, 0.55)),
+                )
+                .child(
+                    text(locale.tr("Loading", "加载中", "載入中"))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(pal.accent),
+                );
         }
         _ => {}
     }
-
-    let mut header_left = view()
-        .flex_1()
-        .min_w(px(0.0))
-        .gap(px(3.0))
-        .child(meta_row)
-        .child(
-            text(surface.title.clone())
-                .w_full()
-                .min_w(px(0.0))
-                .whitespace_normal()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg),
-        );
 
     if let Some(sub) = surface
         .subtitle
@@ -1718,80 +1805,52 @@ fn render_bot_html_ui_surface_card(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        header_left = header_left.child(
-            text(sub.to_string())
-                .w_full()
-                .min_w(px(0.0))
-                .whitespace_normal()
-                .text_size(px(12.0))
-                .text_color(theme.fg_muted),
-        );
+        meta_row = meta_row
+            .child(
+                text("·")
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .text_color(with_alpha(theme.fg_muted, 0.55)),
+            )
+            .child(
+                text(sub.to_string())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.5))
+                    .text_color(with_alpha(theme.fg_muted, 0.88))
+                    .truncate(),
+            );
     }
+
+    let header_left = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(3.0))
+        .child(title_row)
+        .child(meta_row);
+
+    let more_open = signal(false);
 
     let mut header_actions = view()
         .flex_shrink_0()
         .flex_row()
-        .flex_wrap()
         .items_center()
-        .gap(px(5.0));
+        .gap(px(4.0));
 
     if let Some(sid) = session_id.clone() {
-        let b_pin = bridge.clone();
-        let bid_pin = bot_id.clone();
-        let surf_pin = surface.clone();
-        let next_pinned = !surface.pinned;
-        let star_fg = if surface.pinned {
-            theme.warning
+        let b_open = bridge.clone();
+        let bid_open = bot_id.clone();
+        let surf_open = surface.clone();
+        let open_label = if is_canvas_active {
+            locale.tr("Return to chat", "收回会话", "收回對話")
         } else {
-            theme.fg_muted
+            locale.tr("Side canvas", "右侧展开", "右側展開")
         };
-        header_actions = header_actions.child(icon_btn(
-            icons::star(surface.pinned),
-            26.0,
-            13.0,
-            star_fg,
-            theme.surface_hover,
-            None,
-            move || {
-                b_pin.send(BotSpaceCommand::ToggleUiSurfacePin {
-                    bot_id: bid_pin.clone(),
-                    session_id: sid.clone(),
-                    surface: surf_pin.clone(),
-                    pinned: next_pinned,
-                });
-            },
-        ));
-    }
-
-    {
-        let quote_title = surface.title.clone();
-        let quote_body = quote_excerpt;
-        let rq = reply_quote;
-        header_actions = header_actions.child(compact_canvas_action_btn(
-            locale.tr("Quote", "引用", "引用"),
-            icons::reply(),
-            theme,
-            move || {
-                rq.set(Some((quote_title.clone(), quote_body.clone())));
-            },
-        ));
-    }
-
-    if let Some(sid) = session_id.clone() {
-        if show_activate_button {
-            let b_act = bridge.clone();
-            let bid_act = bot_id.clone();
-            let sid_act = sid.clone();
-            let surf_act = surface.clone();
-            let fg_act = contrast_fg(pal.accent);
+        if is_canvas_active {
             header_actions = header_actions.child(
                 button()
                     .on_press(move || {
-                        b_act.send(BotSpaceCommand::ActivateInlineUiSurface {
-                            bot_id: bid_act.clone(),
-                            session_id: sid_act.clone(),
-                            surface: surf_act.clone(),
-                        });
+                        b_open.send(BotSpaceCommand::CloseUiSurfaceCanvas);
                     })
                     .flex_shrink_0()
                     .flex_row()
@@ -1800,89 +1859,56 @@ fn render_bot_html_ui_surface_card(
                     .h(px(26.0))
                     .px(px(10.0))
                     .rounded_full()
-                    .bg(pal.accent)
+                    .bg(pal.soft_tint)
+                    .border(px(1.0))
+                    .border_color(with_alpha(pal.accent, 0.36))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(with_alpha(pal.accent, 0.88)))
+                    .hover(move |s| s.bg(with_alpha(pal.accent, 0.22)))
                     .active(|s| s.scale(0.97))
-                    .child(svg(icons::play()).size(px(11.0)).text_color(fg_act))
                     .child(
-                        text(locale.tr("Interactive", "加载交互", "載入互動"))
+                        svg(icons::panel_right())
+                            .size(px(12.0))
+                            .text_color(pal.accent),
+                    )
+                    .child(
+                        text(open_label)
                             .selectable(false)
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(fg_act),
+                            .text_color(pal.accent),
                     ),
             );
-        }
-
-        let b_open = bridge.clone();
-        let bid_open = bot_id.clone();
-        let surf_open = surface.clone();
-        let side_secondary = expect_inline_canvas || show_activate_button;
-        let open_label = if is_canvas_active {
-            locale.tr("Return to chat", "收回会话", "收回對話")
-        } else if side_secondary {
-            locale.tr("Side canvas", "右侧展开", "右側展開")
         } else {
-            locale.tr("Open canvas", "打开画布", "開啟畫布")
-        };
-        let (btn_bg, btn_hover, btn_fg, btn_border) = if is_canvas_active {
-            (
-                pal.soft_tint,
-                with_alpha(pal.accent, 0.22),
-                pal.accent,
-                Some(with_alpha(pal.accent, 0.36)),
-            )
-        } else if side_secondary {
-            (
-                theme.surface_subtle,
+            header_actions = header_actions.child(icon_btn(
+                icons::panel_right(),
+                26.0,
+                13.5,
+                theme.fg_muted,
                 theme.surface_hover,
-                theme.fg_secondary,
-                Some(theme.border_subtle),
-            )
-        } else {
-            (
-                pal.accent,
-                with_alpha(pal.accent, 0.88),
-                contrast_fg(pal.accent),
                 None,
-            )
-        };
-        let mut open_btn = button()
-            .on_press(move || {
-                if is_canvas_active {
-                    b_open.send(BotSpaceCommand::CloseUiSurfaceCanvas);
-                } else {
+                move || {
                     b_open.send(BotSpaceCommand::OpenUiSurfaceCanvas {
                         bot_id: bid_open.clone(),
                         session_id: sid.clone(),
                         surface: surf_open.clone(),
                     });
-                }
-            })
-            .flex_shrink_0()
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .h(px(26.0))
-            .px(px(10.0))
-            .rounded_full()
-            .bg(btn_bg)
-            .cursor_pointer()
-            .hover(move |s| s.bg(btn_hover))
-            .active(|s| s.scale(0.97))
-            .child(svg(icons::panel_right()).size(px(12.0)).text_color(btn_fg))
-            .child(
-                text(open_label)
-                    .selectable(false)
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(btn_fg),
-            );
-        if let Some(bc) = btn_border {
-            open_btn = open_btn.border(px(1.0)).border_color(bc);
+                },
+            ));
         }
-        header_actions = header_actions.child(open_btn);
+    }
+
+    {
+        header_actions = header_actions.child(icon_btn(
+            icons::more_horizontal(),
+            26.0,
+            14.0,
+            theme.fg_muted,
+            theme.surface_hover,
+            None,
+            move || {
+                more_open.update(|open| *open = !*open);
+            },
+        ));
     }
 
     let border_col = if is_canvas_active {
@@ -1899,12 +1925,12 @@ fn render_bot_html_ui_surface_card(
         .w_full()
         .min_w(px(0.0))
         .max_w(max_w)
-        .p(px(14.0))
-        .rounded(px(18.0))
+        .p(px(6.0))
+        .rounded(px(16.0))
         .bg(theme.surface_card)
         .border(px(1.0))
         .border_color(border_col)
-        .gap(px(10.0))
+        .gap(px(4.0))
         .selectable(true)
         .on_text_selection_change(move |ev: &TextSelectionEvent| {
             b_card_sel.set_active_bubble_selection(&card_sel_key, &ev.text);
@@ -1913,11 +1939,13 @@ fn render_bot_html_ui_surface_card(
             view()
                 .w_full()
                 .min_w(px(0.0))
+                .px(px(10.0))
+                .pt(px(6.0))
+                .pb(px(4.0))
                 .flex_row()
-                .flex_wrap()
                 .items_start()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(10.0))
                 .child(header_left)
                 .child(header_actions),
         );
@@ -1938,7 +1966,7 @@ fn render_bot_html_ui_surface_card(
             .min_w(px(0.0))
             .h(px(canvas_h))
             .overflow_hidden()
-            .rounded(px(12.0))
+            .rounded(px(10.0))
             .border(px(1.0))
             .border_color(theme.border_subtle)
             .bg(theme.canvas_bg)
@@ -1969,7 +1997,7 @@ fn render_bot_html_ui_surface_card(
                 .min_w(px(0.0))
                 .h(px(thumb_h))
                 .overflow_hidden()
-                .rounded(px(12.0))
+                .rounded(px(10.0))
                 .border(px(1.0))
                 .border_color(theme.border_subtle)
                 .bg(theme.canvas_bg)
@@ -1977,7 +2005,7 @@ fn render_bot_html_ui_surface_card(
                     image(ImageSrc::from(path.clone()))
                         .w_full()
                         .h(px(thumb_h))
-                        .object_fit(ResizeMode::Contain),
+                        .object_fit(ResizeMode::Cover),
                 )
                 .into_element()
         } else {
@@ -1985,7 +2013,7 @@ fn render_bot_html_ui_surface_card(
             view()
                 .w_full()
                 .h(px(load_h))
-                .rounded(px(12.0))
+                .rounded(px(10.0))
                 .border(px(1.0))
                 .border_color(theme.border_subtle)
                 .bg(theme.surface_subtle)
@@ -2014,10 +2042,71 @@ fn render_bot_html_ui_surface_card(
                     (*height).or(snap_meta_h),
                     preferred_h,
                 );
-                let img_el = image(ImageSrc::from(path.clone()))
+                let scrim_end = with_alpha(theme.canvas_bg, if theme.dark { 0.62 } else { 0.42 });
+                let scrim_start = with_alpha(theme.canvas_bg, 0.0);
+                let cue_label = if is_canvas_active {
+                    locale.tr("Return to chat", "收回会话", "收回對話")
+                } else if show_activate_button {
+                    locale.tr("Interact", "交互预览", "互動預覽")
+                } else {
+                    locale.tr("Open canvas", "打开画布", "開啟畫布")
+                };
+                let cue_bg = with_alpha(theme.surface_card, if theme.dark { 0.90 } else { 0.95 });
+                let stage_content = view()
+                    .relative()
                     .w_full()
                     .h(px(thumb_h))
-                    .object_fit(ResizeMode::Contain);
+                    .overflow_hidden()
+                    .child(
+                        image(ImageSrc::from(path.clone()))
+                            .w_full()
+                            .h(px(thumb_h))
+                            .object_fit(ResizeMode::Cover),
+                    )
+                    .child(
+                        view()
+                            .absolute()
+                            .left(px(0.0))
+                            .right(px(0.0))
+                            .bottom(px(0.0))
+                            .h(px(52.0))
+                            .bg_linear_to_b()
+                            .gradient_from(scrim_start)
+                            .gradient_to(scrim_end)
+                            .pointer_events(PointerEvents::None),
+                    )
+                    .child(
+                        view()
+                            .absolute()
+                            .right(px(10.0))
+                            .bottom(px(10.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(cue_bg)
+                            .border(px(1.0))
+                            .border_color(theme.border)
+                            .pointer_events(PointerEvents::None)
+                            .child(
+                                svg(if show_activate_button {
+                                    icons::play()
+                                } else {
+                                    icons::panel_right()
+                                })
+                                .size(px(10.5))
+                                .text_color(pal.accent),
+                            )
+                            .child(
+                                text(cue_label)
+                                    .selectable(false)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg),
+                            ),
+                    );
                 if let Some(sid) = session_id.clone() {
                     let b_thumb = bridge.clone();
                     let bid_thumb = bot_id.clone();
@@ -2045,13 +2134,13 @@ fn render_bot_html_ui_surface_card(
                         .min_w(px(0.0))
                         .h(px(thumb_h))
                         .overflow_hidden()
-                        .rounded(px(12.0))
+                        .rounded(px(10.0))
                         .border(px(1.0))
                         .border_color(theme.border_subtle)
                         .bg(theme.canvas_bg)
                         .cursor_pointer()
                         .hover(move |s| s.border_color(hover_border))
-                        .child(img_el)
+                        .child(stage_content)
                         .into_element()
                 } else {
                     view()
@@ -2059,11 +2148,11 @@ fn render_bot_html_ui_surface_card(
                         .min_w(px(0.0))
                         .h(px(thumb_h))
                         .overflow_hidden()
-                        .rounded(px(12.0))
+                        .rounded(px(10.0))
                         .border(px(1.0))
                         .border_color(theme.border_subtle)
                         .bg(theme.canvas_bg)
-                        .child(img_el)
+                        .child(stage_content)
                         .into_element()
                 }
             }
@@ -2094,8 +2183,8 @@ fn render_bot_html_ui_surface_card(
                             }
                         })
                         .w_full()
-                        .h(px(140.0))
-                        .rounded(px(12.0))
+                        .h(px(160.0))
+                        .rounded(px(10.0))
                         .border(px(1.0))
                         .border_color(theme.border_subtle)
                         .bg(theme.surface_subtle)
@@ -2112,8 +2201,8 @@ fn render_bot_html_ui_surface_card(
                 } else {
                     view()
                         .w_full()
-                        .h(px(140.0))
-                        .rounded(px(12.0))
+                        .h(px(160.0))
+                        .rounded(px(10.0))
                         .border(px(1.0))
                         .border_color(theme.border_subtle)
                         .bg(theme.surface_subtle)
@@ -2147,42 +2236,61 @@ fn render_bot_html_ui_surface_card(
                         "點擊在右側畫布面板開啟即時互動畫布",
                     )
                 };
-                let row_content = view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                svg(icons::play())
-                                    .size(px(12.0))
-                                    .flex_shrink_0()
-                                    .text_color(origin_fg),
-                            )
-                            .child(
-                                text(prompt_label)
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .whitespace_normal()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.fg_secondary),
-                            ),
-                    )
-                    .child(
-                        svg(icons::chevron_right())
-                            .size(px(12.0))
-                            .flex_shrink_0()
-                            .text_color(theme.fg_muted),
+                let mut fallback_body = view().w_full().min_w(px(0.0)).gap(px(8.0));
+                if !summary_excerpt.is_empty() {
+                    let normalized_summary =
+                        vibex_ui::markdown::normalize_emphasized_autolinks(&summary_excerpt, false);
+                    fallback_body = fallback_body.child(
+                        view().w_full().min_w(px(0.0)).child(
+                            text_view()
+                                .markdown(Some(SharedString::from(normalized_summary)))
+                                .options(MarkdownOptions::default())
+                                .selectable(false)
+                                .w_full()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .text_color(theme.fg_muted),
+                        ),
                     );
+                }
+                fallback_body = fallback_body.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    svg(icons::play())
+                                        .size(px(12.0))
+                                        .flex_shrink_0()
+                                        .text_color(origin_fg),
+                                )
+                                .child(
+                                    text(prompt_label)
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .whitespace_normal()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg_secondary),
+                                ),
+                        )
+                        .child(
+                            svg(icons::chevron_right())
+                                .size(px(12.0))
+                                .flex_shrink_0()
+                                .text_color(theme.fg_muted),
+                        ),
+                );
 
                 if let Some(sid) = session_id.clone() {
                     let b_launch = bridge.clone();
@@ -2210,13 +2318,13 @@ fn render_bot_html_ui_surface_card(
                         .min_w(px(0.0))
                         .px(px(12.0))
                         .py(px(10.0))
-                        .rounded(px(12.0))
+                        .rounded(px(10.0))
                         .border(px(1.0))
                         .border_color(theme.border_subtle)
                         .bg(theme.surface_subtle)
                         .cursor_pointer()
                         .hover(move |s| s.bg(theme.surface_hover))
-                        .child(row_content)
+                        .child(fallback_body)
                         .into_element()
                 } else {
                     view()
@@ -2224,11 +2332,11 @@ fn render_bot_html_ui_surface_card(
                         .min_w(px(0.0))
                         .px(px(12.0))
                         .py(px(10.0))
-                        .rounded(px(12.0))
+                        .rounded(px(10.0))
                         .border(px(1.0))
                         .border_color(theme.border_subtle)
                         .bg(theme.surface_subtle)
-                        .child(row_content)
+                        .child(fallback_body)
                         .into_element()
                 }
             }
@@ -2259,23 +2367,6 @@ fn render_bot_html_ui_surface_card(
         );
     }
 
-    if !is_inline_live && !summary_excerpt.is_empty() {
-        let normalized_summary =
-            vibex_ui::markdown::normalize_emphasized_autolinks(&summary_excerpt, false);
-        card = card.child(
-            view().w_full().min_w(px(0.0)).child(
-                text_view()
-                    .markdown(Some(SharedString::from(normalized_summary)))
-                    .options(MarkdownOptions::default())
-                    .selectable(false)
-                    .w_full()
-                    .min_w(px(0.0))
-                    .text_size(px(12.5))
-                    .text_color(theme.fg_secondary),
-            ),
-        );
-    }
-
     let sandbox_caption = if is_mcp_app {
         locale.tr(
             "MCP App · Sandboxed Bridge",
@@ -2290,94 +2381,146 @@ fn render_bot_html_ui_surface_card(
         )
     };
 
-    let mut footer_actions = view()
-        .flex_shrink_0()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0));
-
-    if let Some(sid) = session_id {
-        {
-            let b_copy = bridge.clone();
-            let bid_copy = bot_id.clone();
-            let sid_copy = sid.clone();
-            let surf_copy = surface.clone();
-            footer_actions = footer_actions.child(compact_canvas_action_btn(
-                locale.tr("Copy HTML", "复制源码", "複製原始碼"),
-                icons::copy(),
-                theme,
-                move || {
-                    b_copy.send(BotSpaceCommand::CopyUiSurfaceHtml {
-                        bot_id: bid_copy.clone(),
-                        session_id: sid_copy.clone(),
-                        surface: surf_copy.clone(),
-                    });
-                },
-            ));
+    let drawer_surface = surface.clone();
+    let drawer_title = surface.title.clone();
+    let drawer_quote_body = quote_excerpt;
+    let drawer_pinned = surface.pinned;
+    let drawer_session_id = session_id;
+    let drawer_bot_id = bot_id;
+    let drawer_bridge = bridge;
+    card = card.child(dynamic(move || {
+        if !more_open.get() {
+            return view().h(px(0.0)).into_element();
         }
+        let mut actions = view()
+            .flex_shrink_0()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
 
-        if can_export_png {
-            let b_png = bridge.clone();
-            let bid_png = bot_id.clone();
-            let sid_png = sid.clone();
-            let surf_png = surface.clone();
-            footer_actions = footer_actions.child(compact_canvas_action_btn(
-                locale.tr("Export PNG", "导出 PNG", "匯出 PNG"),
-                icons::download_import(),
+        if let Some(sid) = drawer_session_id.clone() {
+            let b_pin = drawer_bridge.clone();
+            let bid_pin = drawer_bot_id.clone();
+            let surf_pin = drawer_surface.clone();
+            let next_pinned = !drawer_pinned;
+            actions = actions.child(compact_canvas_action_btn(
+                if drawer_pinned {
+                    locale.tr("Unpin", "取消置顶", "取消釘選")
+                } else {
+                    locale.tr("Pin to Top", "置顶", "釘選")
+                },
+                icons::star(drawer_pinned),
                 theme,
                 move || {
-                    b_png.send(BotSpaceCommand::ExportUiSurfacePng {
-                        bot_id: bid_png.clone(),
-                        session_id: sid_png.clone(),
-                        surface: surf_png.clone(),
+                    b_pin.send(BotSpaceCommand::ToggleUiSurfacePin {
+                        bot_id: bid_pin.clone(),
+                        session_id: sid.clone(),
+                        surface: surf_pin.clone(),
+                        pinned: next_pinned,
                     });
                 },
             ));
         }
 
         {
-            let b_ext = bridge.clone();
-            let bid_ext = bot_id;
-            let sid_ext = sid;
-            let surf_ext = surface.clone();
-            footer_actions = footer_actions.child(compact_canvas_action_btn(
-                locale.tr("Open External", "外部打开", "外部開啟"),
-                icons::globe(),
+            let quote_title = drawer_title.clone();
+            let quote_body = drawer_quote_body.clone();
+            let rq = reply_quote;
+            actions = actions.child(compact_canvas_action_btn(
+                locale.tr("Quote", "引用", "引用"),
+                icons::reply(),
                 theme,
                 move || {
-                    b_ext.send(BotSpaceCommand::OpenUiSurfaceExternal {
-                        bot_id: bid_ext.clone(),
-                        session_id: sid_ext.clone(),
-                        surface: surf_ext.clone(),
-                    });
+                    rq.set(Some((quote_title.clone(), quote_body.clone())));
                 },
             ));
         }
-    }
 
-    let footer = view()
-        .w_full()
-        .min_w(px(0.0))
-        .pt(px(8.0))
-        .border_t(px(1.0))
-        .border_color(theme.border_subtle)
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            text(sandbox_caption)
-                .flex_1()
-                .min_w(px(0.0))
-                .text_size(px(11.0))
-                .text_color(theme.fg_muted)
-                .truncate(),
-        )
-        .child(footer_actions);
+        if let Some(sid) = drawer_session_id.clone() {
+            {
+                let b_copy = drawer_bridge.clone();
+                let bid_copy = drawer_bot_id.clone();
+                let sid_copy = sid.clone();
+                let surf_copy = drawer_surface.clone();
+                actions = actions.child(compact_canvas_action_btn(
+                    locale.tr("Copy HTML", "复制源码", "複製原始碼"),
+                    icons::copy(),
+                    theme,
+                    move || {
+                        b_copy.send(BotSpaceCommand::CopyUiSurfaceHtml {
+                            bot_id: bid_copy.clone(),
+                            session_id: sid_copy.clone(),
+                            surface: surf_copy.clone(),
+                        });
+                    },
+                ));
+            }
 
-    card = card.child(footer);
+            if can_export_png {
+                let b_png = drawer_bridge.clone();
+                let bid_png = drawer_bot_id.clone();
+                let sid_png = sid.clone();
+                let surf_png = drawer_surface.clone();
+                actions = actions.child(compact_canvas_action_btn(
+                    locale.tr("Export PNG", "导出 PNG", "匯出 PNG"),
+                    icons::download_import(),
+                    theme,
+                    move || {
+                        b_png.send(BotSpaceCommand::ExportUiSurfacePng {
+                            bot_id: bid_png.clone(),
+                            session_id: sid_png.clone(),
+                            surface: surf_png.clone(),
+                        });
+                    },
+                ));
+            }
+
+            {
+                let b_ext = drawer_bridge.clone();
+                let bid_ext = drawer_bot_id.clone();
+                let sid_ext = sid;
+                let surf_ext = drawer_surface.clone();
+                actions = actions.child(compact_canvas_action_btn(
+                    locale.tr("Open External", "外部打开", "外部開啟"),
+                    icons::globe(),
+                    theme,
+                    move || {
+                        b_ext.send(BotSpaceCommand::OpenUiSurfaceExternal {
+                            bot_id: bid_ext.clone(),
+                            session_id: sid_ext.clone(),
+                            surface: surf_ext.clone(),
+                        });
+                    },
+                ));
+            }
+        }
+
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(10.0))
+            .bg(theme.surface_subtle)
+            .border(px(1.0))
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                text(sandbox_caption)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+            )
+            .child(actions)
+            .into_element()
+    }));
 
     view()
         .w_full()
@@ -4708,13 +4851,11 @@ mod tests {
         assert!(all_text.iter().any(|t| t == "Agent Canvas"));
         assert!(all_text.iter().any(|t| t == "v2"));
         assert!(all_text.iter().any(|t| t == "Bicycle Diagram"));
-        assert!(all_text.iter().any(|t| t == "Interactive"));
-        assert!(all_text.iter().any(|t| t == "Side canvas"));
-        assert!(all_text.iter().any(|t| t == "Quote"));
-        assert!(all_text.iter().any(|t| t == "Copy HTML"));
-        assert!(all_text.iter().any(|t| t == "Export PNG"));
-        assert!(all_text.iter().any(|t| t == "Open External"));
-        assert!(all_text.iter().any(|t| t == "Sandboxed HTML · Offline CSP"));
+        assert!(all_text.iter().any(|t| t == "Interact"));
+        assert!(
+            !all_text.iter().any(|t| t == "Sandboxed HTML · Offline CSP"),
+            "secondary footer utilities should stay tucked behind the overflow toggle at rest"
+        );
         assert!(
             image_ids
                 .iter()
@@ -4726,7 +4867,36 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
+        // Press all initial controls (including the overflow toggle to open the secondary drawer).
+        let mut drawer_text = Vec::new();
+        let mut drawer_pressables: Vec<NodeId> = Vec::new();
         for id in pressable_views {
+            core.component_event(id, EventKind::Press, &EventPayload::None);
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    match item {
+                        MountItem::Text { text, .. } => drawer_text.push(text.text.clone()),
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::View,
+                        } => drawer_pressables.push(id),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        assert!(drawer_text.iter().any(|t| t == "Quote"));
+        assert!(drawer_text.iter().any(|t| t == "Copy HTML"));
+        assert!(drawer_text.iter().any(|t| t == "Export PNG"));
+        assert!(drawer_text.iter().any(|t| t == "Open External"));
+        assert!(
+            drawer_text
+                .iter()
+                .any(|t| t == "Sandboxed HTML · Offline CSP")
+        );
+
+        for id in drawer_pressables {
             core.component_event(id, EventKind::Press, &EventPayload::None);
             let _ = core.commit();
         }
@@ -4946,7 +5116,8 @@ mod tests {
     fn mcp_app_ui_surface_card_reflects_active_preview_state() {
         use crate::bridge::BotSpaceSnapshot;
         use nsh_core::{
-            AttributedText, Core, MountItem, Size, TextEngine, TextLayout,
+            AttributedText, Core, EventKind, EventPayload, MountItem, Size, TextEngine, TextLayout,
+            ViewKind,
             element::{IntoElement, Root, component},
         };
         use std::cell::RefCell;
@@ -5049,10 +5220,16 @@ mod tests {
         core.mount_root(&root);
 
         let mut all_text = Vec::new();
+        let mut pressable_views = Vec::new();
         if let Some(batch) = core.commit() {
             for item in batch.items {
-                if let MountItem::Text { text, .. } = item {
-                    all_text.push(text.text.clone());
+                match item {
+                    MountItem::Text { text, .. } => all_text.push(text.text.clone()),
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    } => pressable_views.push(id),
+                    _ => {}
                 }
             }
         }
@@ -5060,9 +5237,26 @@ mod tests {
         assert!(all_text.iter().any(|t| t == "MCP App"));
         assert!(all_text.iter().any(|t| t == "Side canvas"));
         assert!(all_text.iter().any(|t| t == "Return to chat"));
-        assert!(all_text.iter().any(|t| t == "MCP App · Sandboxed Bridge"));
+
+        let mut drawer_text = Vec::new();
+        for id in pressable_views {
+            core.component_event(id, EventKind::Press, &EventPayload::None);
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    if let MountItem::Text { text, .. } = item {
+                        drawer_text.push(text.text.clone());
+                    }
+                }
+            }
+        }
+
         assert!(
-            !all_text.iter().any(|t| t == "Export PNG"),
+            drawer_text
+                .iter()
+                .any(|t| t == "MCP App · Sandboxed Bridge")
+        );
+        assert!(
+            !drawer_text.iter().any(|t| t == "Export PNG"),
             "Export PNG should be hidden when no snapshot artifact exists"
         );
     }

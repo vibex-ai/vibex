@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use gpui::{
-    AnyElement, ClipboardItem, Context, ElementId, Entity, Image, ImageFormat, ObjectFit,
-    SharedString, Subscription, WeakEntity, Window, div, img, prelude::*, px, relative,
+    Anchor, AnyElement, ClipboardItem, Context, ElementId, Entity, Image, ImageFormat, ObjectFit,
+    SharedString, Subscription, WeakEntity, Window, div, img, linear_color_stop, linear_gradient,
+    prelude::*, px, relative,
 };
 use gpui_base::{SelectableText, TextSelection, TextSelectionHandle};
 use gpui_component::{
@@ -16,7 +17,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
-    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     tab::{Tab, TabBar},
     v_flex,
 };
@@ -49,6 +50,65 @@ struct ArtifactPinUndoNotification;
 const MAX_UI_SURFACE_SELECTION_SURFACES: usize = 32;
 static UI_SURFACE_FILE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_UI_SURFACE_TEMP_ATTEMPTS: usize = 64;
+const HTML_CANVAS_PREVIEW_MIN_HEIGHT_PX: f32 = 160.0;
+const HTML_CANVAS_PREVIEW_MAX_HEIGHT_PX: f32 = 304.0;
+
+fn format_canvas_card_time(
+    timestamp_ms: i64,
+    now_ms: i64,
+    resolved_locale: locale::ResolvedLocale,
+) -> String {
+    let delta_secs = now_ms.saturating_sub(timestamp_ms).max(0) / 1000;
+    if delta_secs < 60 {
+        return locale::text_for(resolved_locale, "Just now", "刚刚", "剛剛").to_string();
+    }
+    let minutes = delta_secs / 60;
+    if minutes < 60 {
+        return match resolved_locale {
+            locale::ResolvedLocale::ZhCn => format!("{minutes} 分钟前"),
+            locale::ResolvedLocale::ZhTw => format!("{minutes} 分鐘前"),
+            _ => format!("{minutes}m ago"),
+        };
+    }
+    let hours = minutes / 60;
+    if hours < 24 {
+        return match resolved_locale {
+            locale::ResolvedLocale::ZhCn => format!("{hours} 小时前"),
+            locale::ResolvedLocale::ZhTw => format!("{hours} 小時前"),
+            _ => format!("{hours}h ago"),
+        };
+    }
+    let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(timestamp_ms)
+        .map(|dt| dt.with_timezone(&chrono::Local))
+    else {
+        return String::new();
+    };
+    match resolved_locale {
+        locale::ResolvedLocale::ZhCn | locale::ResolvedLocale::ZhTw => {
+            dt.format("%-m月%-d日").to_string()
+        }
+        _ => dt.format("%b %-d").to_string(),
+    }
+}
+
+fn html_canvas_preview_aspect_ratio(
+    width: Option<u32>,
+    height: Option<u32>,
+    preferred_height_px: Option<u32>,
+) -> f32 {
+    if let (Some(w), Some(h)) = (width, height)
+        && w > 0
+        && h > 0
+    {
+        return (w as f32 / h as f32).clamp(0.75, 3.6);
+    }
+    if let Some(pref_h) = preferred_height_px
+        && pref_h > 0
+    {
+        return (900.0 / pref_h as f32).clamp(1.0, 2.8);
+    }
+    16.0 / 10.0
+}
 
 #[derive(Debug)]
 enum UiSurfaceWriteStage {
@@ -502,65 +562,18 @@ impl VibexWorkbench {
             .separator();
 
         if matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp) {
-            if !full_markdown.trim().is_empty() {
-                let copy_summary = full_markdown;
-                menu = menu.item(
-                    PopupMenuItem::new(locale::text("Copy Summary", "复制摘要", "複製摘要"))
-                        .icon(IconName::Copy)
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_summary.clone()));
-                        }),
-                );
-            }
             if context.row_is_live_view {
-                let copy_html_entity = entity.clone();
-                let copy_html_surface = surface.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(locale::text(
-                        "Copy HTML",
-                        "复制 HTML 源码",
-                        "複製 HTML 原始碼",
-                    ))
-                    .icon(IconName::Copy)
-                    .on_click(move |_, _, cx| {
-                        let surface = copy_html_surface.clone();
-                        let _ = copy_html_entity.update(cx, |this, cx| {
-                            this.copy_ui_surface_html_source(surface, cx);
-                        });
-                    }),
-                );
-
-                let quote_entity = entity.clone();
-                let quote_surface = surface.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(locale::text(
-                        "Quote in Composer",
-                        "引用到输入框",
-                        "引用到輸入框",
-                    ))
-                    .on_click(move |_, window, cx| {
-                        let surface = quote_surface.clone();
-                        let _ = quote_entity.update(cx, |this, cx| {
-                            this.quote_ui_surface(&surface, window, cx);
-                        });
-                    }),
-                );
-
                 let preview_entity = entity.clone();
                 let preview_surface = surface.clone();
-                menu = menu.separator().item(
-                    PopupMenuItem::new(locale::text(
-                        "Open in Preview",
-                        "在预览中打开",
-                        "在預覽中開啟",
-                    ))
-                    .icon(IconName::ExternalLink)
-                    .on_click(move |_, window, cx| {
-                        let surface = preview_surface.clone();
-                        let _ = preview_entity.update(cx, |this, cx| {
-                            this.open_ui_surface_in_preview(surface, window, cx);
-                        });
-                    }),
+                menu = menu.item(
+                    PopupMenuItem::new(locale::text("Side Preview", "右侧预览", "右側預覽"))
+                        .icon(Icon::default().path("icons/vibex/sidebar-right.svg"))
+                        .on_click(move |_, window, cx| {
+                            let surface = preview_surface.clone();
+                            let _ = preview_entity.update(cx, |this, cx| {
+                                this.open_ui_surface_in_preview(surface, window, cx);
+                            });
+                        }),
                 );
 
                 let ext_entity = entity.clone();
@@ -576,20 +589,22 @@ impl VibexWorkbench {
                         }),
                 );
 
-                if context.can_export_png {
-                    let png_entity = entity.clone();
-                    let png_surface = surface.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(locale::text("Export PNG", "导出 PNG", "匯出 PNG"))
-                            .icon(IconName::File)
-                            .on_click(move |_, _, cx| {
-                                let surface = png_surface.clone();
-                                let _ = png_entity.update(cx, |this, cx| {
-                                    this.export_ui_surface_png(surface, cx);
-                                });
-                            }),
-                    );
-                }
+                let quote_entity = entity.clone();
+                let quote_surface = surface.clone();
+                menu = menu.separator().item(
+                    PopupMenuItem::new(locale::text(
+                        "Quote in Composer",
+                        "引用到输入框",
+                        "引用到輸入框",
+                    ))
+                    .icon(Icon::default().path("icons/vibex/corner-down-right.svg"))
+                    .on_click(move |_, window, cx| {
+                        let surface = quote_surface.clone();
+                        let _ = quote_entity.update(cx, |this, cx| {
+                            this.quote_ui_surface(&surface, window, cx);
+                        });
+                    }),
+                );
 
                 let pin_entity = entity.clone();
                 let pin_surface = surface.clone();
@@ -611,6 +626,57 @@ impl VibexWorkbench {
                             this.toggle_ui_surface_pin(surface, !is_pinned, cx);
                         });
                     }),
+                );
+
+                let copy_html_entity = entity.clone();
+                let copy_html_surface = surface.clone();
+                menu = menu.separator().item(
+                    PopupMenuItem::new(locale::text("Copy HTML", "复制源码", "複製原始碼"))
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            let surface = copy_html_surface.clone();
+                            let _ = copy_html_entity.update(cx, |this, cx| {
+                                this.copy_ui_surface_html_source(surface, cx);
+                            });
+                        }),
+                );
+
+                let export_html_entity = entity.clone();
+                let export_html_surface = surface.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale::text("Export HTML", "导出 HTML", "匯出 HTML"))
+                        .icon(Icon::default().path("icons/vibex/download.svg"))
+                        .on_click(move |_, _, cx| {
+                            let surface = export_html_surface.clone();
+                            let _ = export_html_entity.update(cx, |this, cx| {
+                                this.export_ui_surface_html(surface, cx);
+                            });
+                        }),
+                );
+
+                if context.can_export_png {
+                    let png_entity = entity.clone();
+                    let png_surface = surface.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(locale::text("Export PNG", "导出 PNG", "匯出 PNG"))
+                            .icon(IconName::File)
+                            .on_click(move |_, _, cx| {
+                                let surface = png_surface.clone();
+                                let _ = png_entity.update(cx, |this, cx| {
+                                    this.export_ui_surface_png(surface, cx);
+                                });
+                            }),
+                    );
+                }
+            }
+            if !full_markdown.trim().is_empty() {
+                let copy_summary = full_markdown;
+                menu = menu.item(
+                    PopupMenuItem::new(locale::text("Copy Summary", "复制摘要", "複製摘要"))
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_summary.clone()));
+                        }),
                 );
             }
             return menu;
@@ -869,14 +935,14 @@ impl VibexWorkbench {
                     self.ui_surface_auto_activated.contains(&auto_key),
                 );
             if will_show_inline {
-                return self.inline_html_canvas_height(surface) + 108.0;
+                return self.inline_html_canvas_height(surface) + 72.0;
             }
             let has_snapshot = surface
                 .html_meta
                 .as_ref()
                 .and_then(|meta| meta.snapshot_artifact_id.as_ref())
                 .is_some();
-            return if has_snapshot { 368.0 } else { 160.0 };
+            return if has_snapshot { 364.0 } else { 156.0 };
         }
         let node_count = surface
             .spec
@@ -2520,6 +2586,7 @@ impl VibexWorkbench {
                 .is_some();
         let canvas_height = self.inline_html_canvas_height(&surface);
 
+        let is_dark = cx.theme().is_dark();
         let is_mcp_app = surface.mode == UiSurfaceMode::McpApp;
         let origin_label = if surface.origin_label.trim().is_empty() {
             if is_mcp_app {
@@ -2535,10 +2602,14 @@ impl VibexWorkbench {
         } else {
             cx.theme().info
         };
+        let card_hover_group: SharedString = format!("ui-html-card:{surface_id}").into();
 
         let activate_surface = surface.clone();
         let preview_surface = surface.clone();
+        let menu_preview_surface = surface.clone();
         let thumb_surface = surface.clone();
+        let fallback_surface = surface.clone();
+        let loading_surface = surface.clone();
         let pin_surface = surface.clone();
         let quote_surface = surface.clone();
         let copy_html_surface = surface.clone();
@@ -2547,37 +2618,26 @@ impl VibexWorkbench {
         let external_surface = surface.clone();
         let dispatch_pins_surface = surface.clone();
         let pin_toggle_surface_id = surface_id.clone();
+        let menu_pin_toggle_surface_id = surface_id.clone();
         let is_pinned = surface.pinned;
         let show_activate_button = !expect_inline_canvas && inline_browser_capable;
+        let full_summary_markdown = ui_surface_copy_markdown(&surface);
 
         let summary_excerpt: String = surface
             .fallback_markdown
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
-            .take(4)
+            .take(3)
             .collect::<Vec<_>>()
             .join("\n");
 
-        let preview_button = {
-            let side_preview_mode = expect_inline_canvas || show_activate_button;
-            let button = Button::new(format!("ui-html-open-preview:{surface_id}"))
-                .xsmall()
-                .icon(IconName::ExternalLink)
-                .label(if side_preview_mode {
-                    locale::text("Side Preview", "右侧预览", "右側預覽")
-                } else {
-                    locale::text("Open in Preview", "在预览中打开", "在預覽中開啟")
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_ui_surface_in_preview(preview_surface.clone(), window, cx);
-                }));
-            if side_preview_mode {
-                button.ghost()
-            } else {
-                button.primary()
-            }
-        };
+        let timestamp_ms = latest_timestamp_ms.or_else(|| self.timeline_row_timestamp(row));
+        let relative_time = timestamp_ms
+            .map(|ts| {
+                format_canvas_card_time(ts, vibex_core::unix_timestamp_ms(), self.resolved_locale())
+            })
+            .filter(|label| !label.is_empty());
 
         let title_el = self.ui_surface_selectable_text(
             &surface_id,
@@ -2587,18 +2647,23 @@ impl VibexWorkbench {
             window,
             cx,
         );
-        let subtitle_el = surface.subtitle.clone().map(|subtitle| {
-            self.ui_surface_selectable_text(
-                &surface_id,
-                revision,
-                "html-subtitle",
-                subtitle,
-                window,
-                cx,
-            )
-        });
-        let summary_excerpt_el =
-            (!expect_inline_canvas && !summary_excerpt.is_empty()).then(|| {
+        let subtitle_el = surface
+            .subtitle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|subtitle| {
+                self.ui_surface_selectable_text(
+                    &surface_id,
+                    revision,
+                    "html-subtitle",
+                    subtitle.to_string(),
+                    window,
+                    cx,
+                )
+            });
+        let fallback_summary_el =
+            (!expect_inline_canvas && !has_ready_png && !summary_excerpt.is_empty()).then(|| {
                 self.ui_surface_selectable_text(
                     &surface_id,
                     revision,
@@ -2608,43 +2673,52 @@ impl VibexWorkbench {
                     cx,
                 )
             });
+
         let menu_entity = cx.weak_entity();
+        let more_menu_entity = cx.weak_entity();
         let menu_context = UiSurfaceMenuContext {
-            resolved,
+            resolved: resolved.clone(),
             timestamp_ms: self.timeline_row_timestamp(row),
             row_is_live_view: self.timeline.session_id.as_ref() == self.view_session_id.as_ref(),
             can_export_png,
         };
+        let sandbox_policy_label = if is_mcp_app {
+            locale::text(
+                "MCP App · Sandboxed Bridge",
+                "MCP App · 沙箱桥接",
+                "MCP App · 沙箱橋接",
+            )
+        } else {
+            locale::text(
+                "Sandboxed HTML · Offline CSP",
+                "沙箱 HTML · 离线安全策略",
+                "沙箱 HTML · 離線安全策略",
+            )
+        };
 
+        let show_inline_pin_control = pin_mode || open_pin_count > 0 || has_inline_browser;
+        let show_pin_label = pin_mode || open_pin_count > 0;
         let header = h_flex()
+            .id(format!("ui-html-header:{surface_id}"))
             .w_full()
             .min_w_0()
-            .items_center()
+            .items_start()
             .justify_between()
-            .gap_2()
+            .gap_3()
+            .px_2p5()
+            .pt_1p5()
+            .pb_1p5()
             .child(
                 v_flex()
                     .min_w_0()
                     .flex_1()
-                    .gap(px(2.0))
+                    .gap(px(3.0))
                     .child(
                         h_flex()
                             .w_full()
                             .min_w_0()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(origin_color.opacity(0.14))
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(origin_color)
-                                    .child(origin_label),
-                            )
+                            .gap_1p5()
                             .child(
                                 div()
                                     .min_w_0()
@@ -2655,57 +2729,125 @@ impl VibexWorkbench {
                                     .cursor_text()
                                     .child(title_el),
                             )
-                            .when(surface.revision > 1, |this| {
+                            .when(is_pinned, |this| {
                                 this.child(
-                                    div()
+                                    Icon::new(IconName::StarFill)
+                                        .size(px(12.0))
                                         .flex_none()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!("v{}", surface.revision)),
+                                        .text_color(cx.theme().warning),
                                 )
                             }),
                     )
-                    .when_some(subtitle_el, |this, subtitle| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .cursor_text()
-                                .child(subtitle),
-                        )
-                    }),
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                Icon::default()
+                                    .path(if is_mcp_app {
+                                        "icons/vibex/puzzle.svg"
+                                    } else {
+                                        "icons/vibex/layers.svg"
+                                    })
+                                    .size(px(12.0))
+                                    .flex_none()
+                                    .text_color(origin_color.opacity(0.85)),
+                            )
+                            .child(div().flex_none().child(origin_label))
+                            .child(div().flex_none().opacity(0.55).child("·"))
+                            .child(div().flex_none().child(format!("v{revision}")))
+                            .when(has_inline_browser, |this| {
+                                this.child(div().flex_none().opacity(0.55).child("·"))
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_color(cx.theme().success)
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(cx.theme().success),
+                                            )
+                                            .child(locale::text("Live", "实时交互", "即時互動")),
+                                    )
+                            })
+                            .when(!has_inline_browser && expect_inline_canvas, |this| {
+                                this.child(div().flex_none().opacity(0.55).child("·"))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(origin_color)
+                                            .child(locale::text("Loading", "加载中", "載入中")),
+                                    )
+                            })
+                            .when(
+                                resolved.effective_status == UiSurfaceStatus::Streaming,
+                                |this| {
+                                    this.child(div().flex_none().opacity(0.55).child("·"))
+                                        .child(
+                                            div().flex_none().text_color(cx.theme().info).child(
+                                                locale::text("Updating", "更新中", "更新中"),
+                                            ),
+                                        )
+                                },
+                            )
+                            .when(
+                                resolved.effective_status == UiSurfaceStatus::Error,
+                                |this| {
+                                    this.child(div().flex_none().opacity(0.55).child("·"))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(cx.theme().danger)
+                                                .child(locale::text("Error", "出错", "出錯")),
+                                        )
+                                },
+                            )
+                            .when(viewing_history, |this| {
+                                this.child(div().flex_none().opacity(0.55).child("·"))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(cx.theme().warning)
+                                            .child(locale::text("History", "历史版本", "歷史版本")),
+                                    )
+                            })
+                            .when_some(relative_time, |this, time_label| {
+                                this.child(div().flex_none().opacity(0.55).child("·"))
+                                    .child(div().flex_none().child(time_label))
+                            })
+                            .when_some(subtitle_el, |this, subtitle| {
+                                this.child(div().flex_none().opacity(0.55).child("·"))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_color(cx.theme().muted_foreground.opacity(0.88))
+                                            .cursor_text()
+                                            .child(subtitle),
+                                    )
+                            }),
+                    ),
             )
             .child(
                 h_flex()
                     .flex_none()
                     .items_center()
                     .gap_1()
-                    .child(
-                        Button::new(format!("ui-html-pin:{surface_id}"))
-                            .xsmall()
-                            .ghost()
-                            .icon(if is_pinned {
-                                IconName::StarFill
-                            } else {
-                                IconName::Star
-                            })
-                            .tooltip(if is_pinned {
-                                locale::text("Unpin view", "取消置顶视图", "取消釘選檢視")
-                            } else {
-                                locale::text("Pin to top", "置顶到会话顶部", "釘選到會話頂部")
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_ui_surface_pin(pin_surface.clone(), !is_pinned, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("ui-html-annotate:{surface_id}"))
+                    .when(show_inline_pin_control, |this| {
+                        let pin_btn = Button::new(format!("ui-html-annotate:{surface_id}"))
                             .xsmall()
                             .when(pin_mode, Button::primary)
                             .when(!pin_mode, Button::ghost)
+                            .when(!show_pin_label, Button::compact)
                             .disabled(viewing_history)
                             .icon(
                                 Icon::default()
@@ -2716,14 +2858,6 @@ impl VibexWorkbench {
                                     })
                                     .size(px(13.0)),
                             )
-                            .label(if open_pin_count > 0 {
-                                format!(
-                                    "{} ({open_pin_count})",
-                                    locale::text("Pin", "批注", "批註")
-                                )
-                            } else {
-                                locale::text("Pin", "批注", "批註").to_string()
-                            })
                             .tooltip(locale::text(
                                 "Drop spatial comment pins on this canvas",
                                 "在画面上插图钉批注改稿",
@@ -2731,45 +2865,310 @@ impl VibexWorkbench {
                             ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_artifact_pin_mode(pin_toggle_surface_id.clone(), cx);
+                            }));
+                        let pin_btn = if open_pin_count > 0 {
+                            pin_btn.label(format!(
+                                "{} ({open_pin_count})",
+                                locale::text("Pin", "批注", "批註")
+                            ))
+                        } else if pin_mode {
+                            pin_btn.label(locale::text("Pin", "批注", "批註"))
+                        } else {
+                            pin_btn
+                        };
+                        this.child(pin_btn)
+                    })
+                    .child(
+                        Button::new(format!("ui-html-open-preview:{surface_id}"))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .icon(
+                                Icon::default()
+                                    .path("icons/vibex/sidebar-right.svg")
+                                    .size(px(14.0)),
+                            )
+                            .tooltip(locale::text("Side Preview", "右侧预览", "右側預覽"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_ui_surface_in_preview(
+                                    preview_surface.clone(),
+                                    window,
+                                    cx,
+                                );
                             })),
                     )
                     .child(
-                        Button::new(format!("ui-html-quote:{surface_id}"))
+                        Button::new(format!("ui-html-more:{surface_id}"))
                             .xsmall()
                             .ghost()
-                            .label(locale::text("Quote", "引用", "引用"))
-                            .tooltip(locale::text(
-                                "Quote in follow-up message",
-                                "引用并追问",
-                                "引用並追問",
-                            ))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.quote_ui_surface(&quote_surface, window, cx);
-                            })),
-                    )
-                    .when(show_activate_button, |this| {
-                        this.child(
-                            Button::new(format!("ui-html-activate-inline:{surface_id}"))
-                                .xsmall()
-                                .primary()
-                                .icon(IconName::Play)
-                                .label(locale::text("Interactive", "加载交互", "載入互動"))
-                                .tooltip(locale::text(
-                                    "Load interactive live canvas",
-                                    "加载可交互实时画布",
-                                    "載入可互動即時畫布",
-                                ))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.activate_inline_ui_surface(
-                                        activate_surface.clone(),
-                                        window,
-                                        cx,
+                            .compact()
+                            .icon(IconName::Ellipsis)
+                            .tooltip(locale::text("More actions", "更多操作", "更多操作"))
+                            .dropdown_menu(move |menu, _, _| {
+                                let mut menu = menu
+                                    .min_w(px(216.0))
+                                    .max_w(px(300.0))
+                                    .item(PopupMenuItem::label(sandbox_policy_label))
+                                    .separator();
+
+                                if show_activate_button {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = activate_surface.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Load Interactive",
+                                                "加载交互画布",
+                                                "載入互動畫布",
+                                            ))
+                                            .icon(IconName::Play)
+                                            .on_click(move |_, window, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.activate_inline_ui_surface(
+                                                        surf, window, cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = menu_preview_surface.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(locale::text(
+                                            "Side Preview",
+                                            "右侧预览",
+                                            "右側預覽",
+                                        ))
+                                        .icon(Icon::default().path("icons/vibex/sidebar-right.svg"))
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.open_ui_surface_in_preview(
+                                                        surf, window, cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
                                     );
-                                })),
-                        )
-                    })
-                    .child(preview_button),
+                                }
+
+                                {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = external_surface.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Open External",
+                                                "外部打开",
+                                                "外部開啟",
+                                            ))
+                                            .icon(IconName::Globe)
+                                            .on_click(move |_, _, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.open_ui_surface_external(surf, cx);
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                menu = menu.separator();
+
+                                {
+                                    let entity = more_menu_entity.clone();
+                                    let sid = menu_pin_toggle_surface_id.clone();
+                                    let annotate_label = if open_pin_count > 0 {
+                                        format!(
+                                            "{} ({open_pin_count})",
+                                            locale::text("Annotate", "插针批注", "插針批註")
+                                        )
+                                    } else {
+                                        locale::text("Annotate", "插针批注", "插針批註").to_string()
+                                    };
+                                    menu = menu.item(
+                                        PopupMenuItem::new(annotate_label)
+                                            .icon(Icon::default().path(
+                                                if pin_mode || open_pin_count > 0 {
+                                                    "icons/vibex/pin-filled.svg"
+                                                } else {
+                                                    "icons/vibex/pin.svg"
+                                                },
+                                            ))
+                                            .disabled(viewing_history)
+                                            .on_click(move |_, _, cx| {
+                                                let sid = sid.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.toggle_artifact_pin_mode(sid, cx);
+                                                });
+                                            }),
+                                    );
+                                }
+
+                                {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = quote_surface.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Quote in Composer",
+                                                "引用到输入框",
+                                                "引用到輸入框",
+                                            ))
+                                            .icon(
+                                                Icon::default()
+                                                    .path("icons/vibex/corner-down-right.svg"),
+                                            )
+                                            .on_click(move |_, window, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.quote_ui_surface(&surf, window, cx);
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = pin_surface.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(if is_pinned {
+                                                locale::text("Unpin", "取消置顶", "取消釘選")
+                                            } else {
+                                                locale::text(
+                                                    "Pin to Top",
+                                                    "置顶到会话顶部",
+                                                    "釘選到會話頂部",
+                                                )
+                                            })
+                                            .icon(if is_pinned {
+                                                IconName::StarFill
+                                            } else {
+                                                IconName::Star
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.toggle_ui_surface_pin(
+                                                        surf, !is_pinned, cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                menu = menu.separator();
+
+                                {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = copy_html_surface.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Copy HTML",
+                                                "复制源码",
+                                                "複製原始碼",
+                                            ))
+                                            .icon(IconName::Copy)
+                                            .on_click(move |_, _, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.copy_ui_surface_html_source(surf, cx);
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = export_html_surface.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Export HTML",
+                                                "导出 HTML",
+                                                "匯出 HTML",
+                                            ))
+                                            .icon(Icon::default().path("icons/vibex/download.svg"))
+                                            .on_click(move |_, _, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.export_ui_surface_html(surf, cx);
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                if can_export_png {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = export_png_surface.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Export PNG",
+                                                "导出 PNG",
+                                                "匯出 PNG",
+                                            ))
+                                            .icon(IconName::File)
+                                            .on_click(move |_, _, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.export_ui_surface_png(surf, cx);
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                if !full_summary_markdown.trim().is_empty() {
+                                    let copy_summary = full_summary_markdown.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Copy Summary",
+                                                "复制摘要",
+                                                "複製摘要",
+                                            ))
+                                            .icon(IconName::Copy)
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_summary.clone(),
+                                                ));
+                                            }),
+                                        );
+                                }
+
+                                menu
+                            })
+                            .anchor(Anchor::TopRight),
+                    ),
             );
+
+        let stage_bg = if is_dark {
+            cx.theme().background.opacity(0.72)
+        } else {
+            cx.theme().muted.opacity(0.48)
+        };
+        let stage_border = cx.theme().border.opacity(if is_dark { 0.72 } else { 0.85 });
+        let stage_hover_border = cx.theme().primary.opacity(0.48);
+        let scrim_base = cx.theme().background;
+        let cue_hover_border = cx.theme().primary.opacity(0.65);
+        let cue_hover_bg = cx.theme().popover;
+        let pref_h = surface
+            .html_meta
+            .as_ref()
+            .and_then(|meta| meta.preferred_height_px);
+        let meta_w = surface
+            .html_meta
+            .as_ref()
+            .and_then(|meta| meta.snapshot_width);
+        let meta_h = surface
+            .html_meta
+            .as_ref()
+            .and_then(|meta| meta.snapshot_height);
 
         let canvas_block: Option<AnyElement> = if let Some(browser) = inline_browser {
             Some(
@@ -2778,9 +3177,9 @@ impl VibexWorkbench {
                     .w_full()
                     .h(px(canvas_height))
                     .overflow_hidden()
-                    .rounded_md()
+                    .rounded(px(8.0))
                     .border_1()
-                    .border_color(cx.theme().border)
+                    .border_color(stage_border)
                     .bg(cx.theme().background)
                     .child(browser)
                     .into_any_element(),
@@ -2793,13 +3192,24 @@ impl VibexWorkbench {
                     .h(px(canvas_height))
                     .items_center()
                     .justify_center()
+                    .gap_2()
                     .overflow_hidden()
-                    .rounded_md()
+                    .rounded(px(8.0))
                     .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
+                    .border_color(stage_border)
+                    .bg(stage_bg)
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
+                    .child(
+                        Icon::default()
+                            .path(if is_mcp_app {
+                                "icons/vibex/puzzle.svg"
+                            } else {
+                                "icons/vibex/layers.svg"
+                            })
+                            .size(px(16.0))
+                            .text_color(origin_color.opacity(0.7)),
+                    )
                     .child(locale::text(
                         "Loading live canvas…",
                         "正在加载交互画布…",
@@ -2809,137 +3219,291 @@ impl VibexWorkbench {
             )
         } else {
             match snapshot_state {
-                Some(UiSurfaceSnapshotEntry::Ready { image, .. }) => Some(
-                    div()
-                        .id(format!("ui-html-thumb:{surface_id}"))
+                Some(UiSurfaceSnapshotEntry::Ready {
+                    image,
+                    width,
+                    height,
+                    ..
+                }) => {
+                    let preview_aspect = html_canvas_preview_aspect_ratio(
+                        width.or(meta_w),
+                        height.or(meta_h),
+                        pref_h,
+                    );
+                    let cue_mid_alpha = if is_dark { 0.16 } else { 0.10 };
+                    let cue_end_alpha = if is_dark { 0.62 } else { 0.42 };
+                    let thumb_debug_id = format!("ui-html-thumb:{surface_id}");
+                    let frame_debug_id = format!("ui-html-thumb-frame:{surface_id}");
+                    let cue_debug_id = format!("ui-html-thumb-cue:{surface_id}");
+                    Some(
+                        v_flex()
+                            .id(thumb_debug_id.clone())
+                            .debug_selector(move || thumb_debug_id.clone())
+                            .relative()
+                            .w_full()
+                            .min_h(px(HTML_CANVAS_PREVIEW_MIN_HEIGHT_PX))
+                            .max_h(px(HTML_CANVAS_PREVIEW_MAX_HEIGHT_PX))
+                            .overflow_hidden()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(stage_border)
+                            .group_hover(card_hover_group.clone(), move |style| {
+                                style.border_color(stage_hover_border)
+                            })
+                            .bg(stage_bg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if inline_browser_capable {
+                                    this.activate_inline_ui_surface(
+                                        thumb_surface.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.open_ui_surface_in_preview(
+                                        thumb_surface.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .id(frame_debug_id.clone())
+                                    .debug_selector(move || frame_debug_id.clone())
+                                    .w_full()
+                                    .flex_none()
+                                    .aspect_ratio(preview_aspect)
+                                    .child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                            )
+                            .child(
+                                v_flex()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .overflow_hidden()
+                                    .child(div().w_full().h(px(28.0)).flex_none().bg(
+                                        linear_gradient(
+                                            180.0,
+                                            linear_color_stop(scrim_base.opacity(0.0), 0.0),
+                                            linear_color_stop(
+                                                scrim_base.opacity(cue_mid_alpha),
+                                                1.0,
+                                            ),
+                                        ),
+                                    ))
+                                    .child(div().w_full().h(px(28.0)).flex_none().bg(
+                                        linear_gradient(
+                                            180.0,
+                                            linear_color_stop(
+                                                scrim_base.opacity(cue_mid_alpha),
+                                                0.0,
+                                            ),
+                                            linear_color_stop(
+                                                scrim_base.opacity(cue_end_alpha),
+                                                1.0,
+                                            ),
+                                        ),
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .id(cue_debug_id.clone())
+                                    .debug_selector(move || cue_debug_id.clone())
+                                    .absolute()
+                                    .right_2p5()
+                                    .bottom_2p5()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(cx.theme().border.opacity(0.9))
+                                    .bg(cx.theme().popover.opacity(if is_dark {
+                                        0.90
+                                    } else {
+                                        0.95
+                                    }))
+                                    .shadow_xs()
+                                    .group_hover(card_hover_group.clone(), move |style| {
+                                        style.border_color(cue_hover_border).bg(cue_hover_bg)
+                                    })
+                                    .child(
+                                        Icon::new(if inline_browser_capable {
+                                            IconName::Play
+                                        } else {
+                                            IconName::ExternalLink
+                                        })
+                                        .size(px(11.0))
+                                        .text_color(cx.theme().primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child(if inline_browser_capable {
+                                                locale::text("Interact", "交互预览", "互動預覽")
+                                            } else {
+                                                locale::text("Open Preview", "打开预览", "開啟預覽")
+                                            }),
+                                    ),
+                            )
+                            .into_any_element(),
+                    )
+                }
+                Some(UiSurfaceSnapshotEntry::Loading) => Some(
+                    v_flex()
+                        .id(format!("ui-html-thumb-loading:{surface_id}"))
                         .w_full()
-                        .max_h(px(260.0))
-                        .overflow_hidden()
-                        .rounded_md()
+                        .h(px(184.0))
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .rounded(px(8.0))
                         .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().background)
+                        .border_color(stage_border)
+                        .bg(stage_bg)
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if inline_browser_capable {
-                                this.activate_inline_ui_surface(thumb_surface.clone(), window, cx);
+                                this.activate_inline_ui_surface(
+                                    loading_surface.clone(),
+                                    window,
+                                    cx,
+                                );
                             } else {
-                                this.open_ui_surface_in_preview(thumb_surface.clone(), window, cx);
+                                this.open_ui_surface_in_preview(
+                                    loading_surface.clone(),
+                                    window,
+                                    cx,
+                                );
                             }
                         }))
                         .child(
-                            img(image)
-                                .w_full()
-                                .max_h(px(260.0))
-                                .object_fit(ObjectFit::Contain),
+                            Icon::default()
+                                .path(if is_mcp_app {
+                                    "icons/vibex/puzzle.svg"
+                                } else {
+                                    "icons/vibex/layers.svg"
+                                })
+                                .size(px(16.0))
+                                .text_color(origin_color.opacity(0.65)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(locale::text(
+                                    "Preparing canvas preview…",
+                                    "正在生成画布预览…",
+                                    "正在產生畫布預覽…",
+                                )),
                         )
                         .into_any_element(),
                 ),
-                Some(UiSurfaceSnapshotEntry::Loading) => Some(
-                    div()
+                _ => Some(
+                    v_flex()
+                        .id(format!("ui-html-fallback:{surface_id}"))
                         .w_full()
-                        .rounded_md()
+                        .min_w_0()
+                        .rounded(px(8.0))
                         .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().secondary.opacity(0.45))
+                        .border_color(stage_border)
+                        .group_hover(card_hover_group.clone(), move |style| {
+                            style.border_color(stage_hover_border)
+                        })
+                        .bg(stage_bg)
                         .px_3()
-                        .py_4()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(locale::text(
-                            "Loading preview…",
-                            "正在加载预览…",
-                            "正在載入預覽…",
-                        ))
+                        .py_2p5()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if inline_browser_capable {
+                                this.activate_inline_ui_surface(
+                                    fallback_surface.clone(),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                this.open_ui_surface_in_preview(
+                                    fallback_surface.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
+                        .when_some(fallback_summary_el, |this, summary| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .overflow_hidden()
+                                    .text_xs()
+                                    .line_height(relative(1.45))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .cursor_text()
+                                    .child(summary),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Icon::new(if inline_browser_capable {
+                                                IconName::Play
+                                            } else {
+                                                IconName::ExternalLink
+                                            })
+                                            .size(px(12.0))
+                                            .flex_none()
+                                            .text_color(cx.theme().primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(cx.theme().foreground)
+                                                .child(if inline_browser_capable {
+                                                    locale::text(
+                                                        "Launch interactive canvas",
+                                                        "点击加载实时交互画布",
+                                                        "點擊載入即時互動畫布",
+                                                    )
+                                                } else {
+                                                    locale::text(
+                                                        "Open in side preview",
+                                                        "点击在右侧预览打开",
+                                                        "點擊在右側預覽開啟",
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    Icon::new(IconName::ChevronRight)
+                                        .size(px(12.0))
+                                        .flex_none()
+                                        .text_color(cx.theme().muted_foreground),
+                                ),
+                        )
                         .into_any_element(),
                 ),
-                _ => None,
             }
         };
-
-        let footer = h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(cx.theme().border.opacity(0.6))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if is_mcp_app {
-                        locale::text(
-                            "MCP App · Sandboxed Bridge",
-                            "MCP App · 沙箱桥接",
-                            "MCP App · 沙箱橋接",
-                        )
-                    } else {
-                        locale::text(
-                            "Sandboxed HTML · Offline CSP",
-                            "沙箱 HTML · 离线安全策略",
-                            "沙箱 HTML · 離線安全策略",
-                        )
-                    }),
-            )
-            .child(
-                h_flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new(format!("ui-html-copy-src:{surface_id}"))
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Copy)
-                            .label(locale::text("Copy HTML", "复制源码", "複製原始碼"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.copy_ui_surface_html_source(copy_html_surface.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("ui-html-export-html:{surface_id}"))
-                            .xsmall()
-                            .ghost()
-                            .icon(
-                                Icon::default()
-                                    .path("icons/vibex/download.svg")
-                                    .size(px(13.0)),
-                            )
-                            .label(locale::text("Export HTML", "导出 HTML", "匯出 HTML"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.export_ui_surface_html(export_html_surface.clone(), cx);
-                            })),
-                    )
-                    .when(can_export_png, |this| {
-                        this.child(
-                            Button::new(format!("ui-html-export-png:{surface_id}"))
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::File)
-                                .label(locale::text("Export PNG", "导出 PNG", "匯出 PNG"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.export_ui_surface_png(export_png_surface.clone(), cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new(format!("ui-html-open-ext:{surface_id}"))
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Globe)
-                            .label(locale::text("Open External", "外部打开", "外部開啟"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_ui_surface_external(external_surface.clone(), cx);
-                            })),
-                    ),
-            );
 
         let version_bar = {
             let sid_rev = surface_id.clone();
@@ -3021,37 +3585,36 @@ impl VibexWorkbench {
                 .into_any_element()
         });
 
+        let card_border = if pin_mode {
+            cx.theme().primary.opacity(0.55)
+        } else {
+            cx.theme().border.opacity(if is_dark { 0.85 } else { 0.92 })
+        };
+        let card_hover_border = if pin_mode {
+            cx.theme().primary.opacity(0.75)
+        } else {
+            cx.theme()
+                .foreground
+                .opacity(if is_dark { 0.22 } else { 0.18 })
+        };
+
         v_flex()
             .id(row.id.clone())
+            .group(card_hover_group)
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .rounded_lg()
+            .rounded(px(14.0))
             .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary.opacity(0.32))
-            .px_3()
-            .py_2p5()
-            .gap_2p5()
+            .border_color(card_border)
+            .hover(move |style| style.border_color(card_hover_border))
+            .bg(cx.theme().group_box)
+            .p(px(6.0))
+            .gap(px(4.0))
             .child(header)
             .when_some(version_bar, |this, bar| this.child(bar))
             .when_some(wrapped_canvas, |this, block| this.child(block))
-            .when_some(summary_excerpt_el, |this, summary| {
-                this.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .overflow_hidden()
-                        .text_xs()
-                        .line_height(relative(1.45))
-                        .text_color(cx.theme().muted_foreground)
-                        .cursor_text()
-                        .child(summary),
-                )
-            })
             .when_some(pin_tray, |this, tray| this.child(tray))
-            .child(footer)
             .context_menu(move |menu, window, cx| {
                 let Some(entity) = menu_entity.upgrade() else {
                     return menu;
@@ -7645,6 +8208,197 @@ mod tests {
         assert!(
             ui_surface_tmp_entries(&rename_fail_dir).is_empty(),
             "failed rename must clean up sibling .tmp. files"
+        );
+    }
+
+    #[test]
+    fn html_canvas_preview_aspect_ratio_and_relative_time_are_well_bounded() {
+        assert!((html_canvas_preview_aspect_ratio(Some(900), Some(600), None) - 1.5).abs() < 0.01);
+        assert!(
+            (html_canvas_preview_aspect_ratio(Some(900), Some(100), None) - 3.6).abs() < 0.01,
+            "ultra-wide banners should clamp aspect ratio"
+        );
+        assert!(
+            (html_canvas_preview_aspect_ratio(Some(200), Some(1200), None) - 0.75).abs() < 0.01,
+            "tall portrait images should clamp aspect ratio"
+        );
+        assert!(
+            (html_canvas_preview_aspect_ratio(None, None, Some(450)) - 2.0).abs() < 0.01,
+            "preferred height should derive fallback aspect ratio against 900px capture width"
+        );
+        assert!((html_canvas_preview_aspect_ratio(None, None, None) - 1.6).abs() < 0.01);
+
+        let now = 1_750_000_000_000;
+        assert_eq!(
+            format_canvas_card_time(now - 20_000, now, locale::ResolvedLocale::ZhCn),
+            "刚刚"
+        );
+        assert_eq!(
+            format_canvas_card_time(now - 20_000, now, locale::ResolvedLocale::En),
+            "Just now"
+        );
+        assert_eq!(
+            format_canvas_card_time(now - 12 * 60_000, now, locale::ResolvedLocale::ZhCn),
+            "12 分钟前"
+        );
+        assert_eq!(
+            format_canvas_card_time(now - 3 * 3_600_000, now, locale::ResolvedLocale::En),
+            "3h ago"
+        );
+    }
+
+    #[gpui::test]
+    fn html_canvas_snapshot_preview_fills_full_width_top_aligned_with_visible_launch_cue(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        use gpui_base::Root;
+        use std::io::Cursor;
+        use vibex_core::{
+            TimelineItem, TimelineItemId, TimelineItemKind, TimelinePayloadDepth,
+            TimelineRedactionState, TimelineSource, UiHtmlSurfaceMeta, UiSurfaceId, VibexSessionId,
+        };
+        use vibex_desktop_model::{DesktopUiStateV1, LocaleMode, timeline_rows};
+
+        struct HtmlCanvasCardHost {
+            workbench: Entity<VibexWorkbench>,
+            row: TimelineRow,
+        }
+
+        impl gpui::Render for HtmlCanvasCardHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let card = self.workbench.update(cx, |this, cx| {
+                    this.render_ui_surface_card(&self.row, window, cx)
+                });
+                v_flex().w(px(720.0)).p_4().child(card)
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let session_id = VibexSessionId::parse("session_html_canvas_layout_test").unwrap();
+        let surface_id = UiSurfaceId::parse("uisurf_html_canvas_layout_test").unwrap();
+        let surface_id_str = surface_id.to_string();
+
+        // Encode a valid 3:2 (180x120) PNG representing a 900x600 HTML canvas snapshot.
+        let mut png_bytes = Vec::new();
+        let rgb_img = image::RgbImage::from_pixel(180, 120, image::Rgb([30, 34, 46]));
+        image::DynamicImage::ImageRgb8(rgb_img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode test png");
+
+        let payload = UiSurfacePayload {
+            surface_id: surface_id.clone(),
+            revision: 1,
+            mode: UiSurfaceMode::Html,
+            interaction: UiInteractionMode::Passive,
+            status: UiSurfaceStatus::Active,
+            title: "Architecture Prototype".to_string(),
+            subtitle: Some("Interactive layout and optical surface explorer".to_string()),
+            origin_label: "Agent Canvas".to_string(),
+            fallback_markdown: "Prototype summary.".to_string(),
+            spec: None,
+            html_meta: Some(UiHtmlSurfaceMeta {
+                artifact_id: Some("art_html_layout".to_string()),
+                snapshot_artifact_id: Some("art_png_layout".to_string()),
+                preferred_height_px: Some(600),
+                snapshot_width: Some(900),
+                snapshot_height: Some(600),
+                ..Default::default()
+            }),
+            pinned: false,
+        };
+
+        // Historical timestamp so the card stays in its unopened snapshot silhouette.
+        let historical_ts = 1_700_000_001_000;
+        let items = vec![TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence: 1,
+            timestamp_ms: historical_ts,
+            kind: TimelineItemKind::UiSurface,
+            source: TimelineSource::Agent,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::UiSurface(payload),
+        }];
+        let row = timeline_rows(&items)
+            .into_iter()
+            .find(|r| r.id == format!("ui-surface:{surface_id}"))
+            .expect("html ui surface row");
+
+        let init_items = items;
+        let init_session = session_id;
+        let init_sid = surface_id_str;
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let workbench = cx.new(|cx| {
+                let mut wb = VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+                wb.selected_session_id = Some(init_session.clone());
+                wb.view_session_id = Some(init_session.clone());
+                wb.timeline.session_id = Some(init_session);
+                wb.timeline.items = init_items;
+                wb.timeline.revision = 1;
+                let image = Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes.clone()));
+                wb.ui_surface_snapshots.insert(
+                    format!("{init_sid}:1"),
+                    UiSurfaceSnapshotEntry::Ready {
+                        image,
+                        png_bytes,
+                        cache_path: None,
+                        width: Some(900),
+                        height: Some(600),
+                    },
+                );
+                wb
+            });
+            let host = cx.new(|_| HtmlCanvasCardHost { workbench, row });
+            Root::new(host, window, cx)
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let viewport = cx
+            .debug_bounds("ui-html-thumb:uisurf_html_canvas_layout_test")
+            .expect("optical viewport bounds");
+        let frame = cx
+            .debug_bounds("ui-html-thumb-frame:uisurf_html_canvas_layout_test")
+            .expect("snapshot frame bounds");
+        let cue = cx
+            .debug_bounds("ui-html-thumb-cue:uisurf_html_canvas_layout_test")
+            .expect("floating launch cue bounds");
+
+        assert!(
+            viewport.size.width >= px(640.0),
+            "viewport should span the card width, got {:?}",
+            viewport.size.width
+        );
+        assert!(
+            (frame.size.width - viewport.size.width).abs() <= px(3.0),
+            "snapshot frame must span 100% of viewport width without dead side letterboxing: frame={:?}, viewport={:?}",
+            frame,
+            viewport
+        );
+        assert!(
+            (frame.top() - viewport.top()).abs() <= px(2.0),
+            "tall snapshot must anchor to the top of the viewport so headers stay visible: frame={:?}, viewport={:?}",
+            frame,
+            viewport
+        );
+        assert!(
+            viewport.size.height <= px(HTML_CANVAS_PREVIEW_MAX_HEIGHT_PX + 2.0),
+            "viewport height must stay bounded, got {:?}",
+            viewport.size.height
+        );
+        assert!(
+            cue.right() <= viewport.right() && cue.bottom() <= viewport.bottom(),
+            "floating launch cue must stay inside visible viewport bounds: cue={:?}, viewport={:?}",
+            cue,
+            viewport
         );
     }
 }
