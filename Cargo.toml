@@ -178,6 +178,10 @@ hkdf = "0.12"
 hmac = "0.12"
 ignore = "0.4"
 libc = "0.2"
+# Dedicated global allocator for the long-lived desktop and server runtimes so
+# cross-thread bursts (SQLite/JSON decoding, Tokio workers, GPUI/NSH caches)
+# return freed pages promptly instead of pinning glibc per-thread arenas.
+mimalloc = "3.7.3"
 rand_core = "0.6"
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }

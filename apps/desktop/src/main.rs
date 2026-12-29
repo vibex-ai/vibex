@@ -50,15 +50,20 @@ enum LaunchMode {
     },
 }
 
-/// Caps the glibc malloc arenas the process may create.
+/// Global allocator for Rust heap allocations in the desktop process.
 ///
-/// glibc opens up to 8 arenas per core (128 on a 16-core machine), and each
-/// keeps the pages it once touched: with the desktop's mix of GPUI workers,
-/// Tokio workers, PTY readers and artifact renderers, a long session ends up
-/// with over a hundred megabytes spread across thread arenas that is never
-/// returned to the system. A small cap keeps the fragmentation bounded — a
-/// handful of arenas contend slightly more, which is invisible next to the
-/// syscalls this process already makes.
+/// The desktop runs a high-concurrency mix of GPUI workers, Tokio async and
+/// blocking workers, NSH engines, and JSON/SQLite decoders. Under Linux glibc
+/// `ptmalloc2`, short-lived bursts interleaved with long-lived UI state pin
+/// multiple 64 MiB thread subheaps in RSS even with `M_ARENA_MAX` capped.
+/// `mimalloc` purges and decommits unused pages promptly across threads while
+/// leaving C-library allocations (`libsqlite3`, GTK, Vulkan/Mesa) on the
+/// platform allocator without risky symbol interposition.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Caps the glibc malloc arenas used by C libraries (SQLite, GTK, Vulkan/Mesa)
+/// that allocate directly through libc rather than Rust's global allocator.
 ///
 /// Only meaningful for glibc; musl and the macOS/Windows allocators ignore it.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -66,7 +71,7 @@ fn configure_allocator() {
     // SAFETY: `mallopt` is a plain glibc tuning call made before any threads
     // exist; M_ARENA_MAX takes an integer and has no failure mode.
     unsafe {
-        libc::mallopt(libc::M_ARENA_MAX, 4);
+        libc::mallopt(libc::M_ARENA_MAX, 2);
     }
 }
 

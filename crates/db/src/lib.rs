@@ -10705,13 +10705,16 @@ impl TimelineRepository {
             .map(|index| format!("?{}", index + 4))
             .collect::<Vec<_>>()
             .join(", ");
-        let mut rows = Vec::new();
+        // Phase 1: scan lightweight metadata without loading `payload_json`.
+        // Standalone rows (no sequence-adjacent neighbor sharing the same
+        // metadata) can never fold, so skipping their payloads avoids decoding
+        // thousands of multi-kilobyte/megabyte JSON blobs per chunk.
+        let mut candidate_sequences: Vec<i64> = Vec::new();
         {
             let mut stmt = conn
                 .prepare_cached(&format!(
                     "
-                    SELECT session_id, sequence, timeline_item_id, kind, source, timestamp_ms,
-                        correlation_id, provider_correlation_id, payload_json, redaction_state,
+                    SELECT sequence, kind, source, provider_correlation_id, redaction_state,
                         execution_attribution_json
                     FROM agent_timeline_items
                     WHERE session_id = ?1
@@ -10733,49 +10736,110 @@ impl TimelineRepository {
             ];
             params.extend(kinds.iter().cloned().map(rusqlite::types::Value::Text));
             let mapped = stmt
-                .query_map(rusqlite::params_from_iter(params), map_timeline_item)
+                .query_map(rusqlite::params_from_iter(params), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                })
                 .map_err(storage_err(
                     "timeline_compaction_scan_failed",
                     "failed to query operation updates",
                 ))?;
+            let mut previous: Option<(i64, String, String, String, String, Option<String>)> = None;
+            let mut previous_added = false;
             for row in mapped {
-                rows.push(row.map_err(storage_err(
+                let current = row.map_err(storage_err(
                     "timeline_compaction_scan_failed",
                     "failed to decode an operation update",
-                ))?);
+                ))?;
+                let adjacent = previous.as_ref().is_some_and(|prev| {
+                    prev.0 + 1 == current.0
+                        && prev.1 == current.1
+                        && prev.2 == current.2
+                        && prev.3 == current.3
+                        && prev.4 == current.4
+                        && prev.5 == current.5
+                });
+                if adjacent {
+                    if !previous_added && let Some(prev) = previous.as_ref() {
+                        candidate_sequences.push(prev.0);
+                    }
+                    candidate_sequences.push(current.0);
+                    previous_added = true;
+                } else {
+                    previous_added = false;
+                }
+                previous = Some(current);
             }
         }
+        if candidate_sequences.is_empty() {
+            return Ok(0);
+        }
 
+        // Phase 2: decode full rows only for candidate sequence-adjacent runs.
         // The run key carries the same identity the projection folds on, plus
         // the row's own coordinates, so two rows only ever collapse when they
         // agree about what they are and where they came from.
         let mut run_key: Option<String> = None;
         let mut run_sequence: Option<i64> = None;
         let mut superseded = Vec::new();
-        for item in &rows {
-            let Some(key) = item.process_compaction_key() else {
-                run_key = None;
-                run_sequence = None;
-                continue;
-            };
-            let identity = serde_json::to_string(&(
-                key.as_str(),
-                item.kind,
-                item.source,
-                item.provider_correlation_id.as_deref(),
-                item.redaction_state,
-                item.execution_attribution.as_ref(),
-            ))
-            .unwrap_or_default();
-            let continues = run_sequence.is_some_and(|previous| previous + 1 == item.sequence)
-                && run_key.as_deref() == Some(identity.as_str());
-            if continues && let Some(previous) = run_sequence {
-                // The update just read describes the operation; the one before
-                // it described a state that had already moved on.
-                superseded.push(previous);
+        {
+            let mut item_stmt = conn
+                .prepare_cached(
+                    "
+                    SELECT session_id, sequence, timeline_item_id, kind, source, timestamp_ms,
+                        correlation_id, provider_correlation_id, payload_json, redaction_state,
+                        execution_attribution_json
+                    FROM agent_timeline_items
+                    WHERE session_id = ?1 AND sequence = ?2
+                    ",
+                )
+                .map_err(storage_err(
+                    "timeline_compaction_scan_failed",
+                    "failed to prepare candidate operation update fetch",
+                ))?;
+            for sequence in candidate_sequences {
+                let Some(item) = item_stmt
+                    .query_row(params![session_id.as_str(), sequence], map_timeline_item)
+                    .optional()
+                    .map_err(storage_err(
+                        "timeline_compaction_scan_failed",
+                        "failed to decode a candidate operation update",
+                    ))?
+                else {
+                    run_key = None;
+                    run_sequence = None;
+                    continue;
+                };
+                let Some(key) = item.process_compaction_key() else {
+                    run_key = None;
+                    run_sequence = None;
+                    continue;
+                };
+                let identity = serde_json::to_string(&(
+                    key.as_str(),
+                    item.kind,
+                    item.source,
+                    item.provider_correlation_id.as_deref(),
+                    item.redaction_state,
+                    item.execution_attribution.as_ref(),
+                ))
+                .unwrap_or_default();
+                let continues = run_sequence.is_some_and(|previous| previous + 1 == item.sequence)
+                    && run_key.as_deref() == Some(identity.as_str());
+                if continues && let Some(previous) = run_sequence {
+                    // The update just read describes the operation; the one before
+                    // it described a state that had already moved on.
+                    superseded.push(previous);
+                }
+                run_key = Some(identity);
+                run_sequence = Some(item.sequence);
             }
-            run_key = Some(identity);
-            run_sequence = Some(item.sequence);
         }
         remove_timeline_sequences(conn, session_id, &superseded)
     }
@@ -10836,18 +10900,29 @@ impl TimelineRepository {
             .map(|index| format!("?{}", index + 1))
             .collect::<Vec<_>>()
             .join(", ");
+        // Drive the scan from the partial covering index
+        // `idx_agent_timeline_items_session_provider_correlation`
+        // (`(session_id, provider_correlation_id, sequence DESC) WHERE provider_correlation_id IS NOT NULL`)
+        // and materialize the small set of adjacent `(session_id, sequence, sequence + 1)`
+        // pairs before joining back to `agent_timeline_items` for `kind` / `source`.
+        // Without `MATERIALIZED`, SQLite dereferences every row of the multi-GB
+        // `agent_timeline_items` table on every startup sweep.
         let mut stmt = conn
             .prepare_cached(&format!(
                 "
-                WITH scanned AS (
-                    SELECT session_id, sequence, kind, source, provider_correlation_id,
-                        LAG(sequence) OVER (PARTITION BY session_id ORDER BY sequence) AS previous_sequence,
-                        LAG(kind) OVER (PARTITION BY session_id ORDER BY sequence) AS previous_kind,
-                        LAG(source) OVER (PARTITION BY session_id ORDER BY sequence) AS previous_source,
-                        LAG(provider_correlation_id) OVER (PARTITION BY session_id ORDER BY sequence) AS previous_correlation
+                WITH idx_pairs AS (
+                    SELECT session_id, provider_correlation_id, sequence,
+                        LAG(sequence) OVER (
+                            PARTITION BY session_id, provider_correlation_id
+                            ORDER BY sequence DESC
+                        ) AS next_sequence
                     FROM agent_timeline_items
-                    WHERE kind IN ({placeholders})
-                        AND provider_correlation_id IS NOT NULL
+                    WHERE provider_correlation_id IS NOT NULL
+                ),
+                adjacent_coords AS MATERIALIZED (
+                    SELECT session_id, sequence, next_sequence
+                    FROM idx_pairs
+                    WHERE next_sequence = sequence + 1
                         -- A turn in flight is still writing its updates, and
                         -- folding them as they arrive would take the row the
                         -- live stream is about to update.
@@ -10855,12 +10930,17 @@ impl TimelineRepository {
                             SELECT session_id FROM agent_sessions WHERE state NOT IN (?{}, ?{})
                         )
                 )
-                SELECT session_id, COUNT(*) AS runs FROM scanned
-                WHERE previous_sequence = sequence - 1
-                    AND previous_kind = kind
-                    AND previous_source = source
-                    AND previous_correlation = provider_correlation_id
-                GROUP BY session_id
+                SELECT a.session_id, COUNT(*) AS runs
+                FROM adjacent_coords ac
+                JOIN agent_timeline_items a
+                    ON a.session_id = ac.session_id AND a.sequence = ac.sequence
+                JOIN agent_timeline_items b
+                    ON b.session_id = ac.session_id AND b.sequence = ac.next_sequence
+                WHERE a.kind IN ({placeholders})
+                    AND a.kind = b.kind
+                    AND a.source = b.source
+                    AND a.provider_correlation_id = b.provider_correlation_id
+                GROUP BY a.session_id
                 ORDER BY runs DESC
                 LIMIT ?{}
                 ",
@@ -10921,13 +11001,16 @@ impl TimelineRepository {
             Self::compact_replacement_segments(conn, session_id, from_sequence, through_sequence)?;
         let delta_kind = enum_to_db(&TimelineItemKind::AgentMessageDelta)?;
         let reasoning_kind = enum_to_db(&TimelineItemKind::Reasoning)?;
-        let mut rows = Vec::new();
+        // Phase 1: scan lightweight metadata without loading `payload_json`.
+        // Only sequence-adjacent groups with identical metadata can merge, so
+        // clean chunks allocate zero payload memory and skip JSON parsing.
+        let mut metadata_groups: Vec<Vec<i64>> = Vec::new();
         {
             let mut stmt = conn
                 .prepare_cached(
                     "
                     SELECT sequence, kind, source, provider_correlation_id, redaction_state,
-                        execution_attribution_json, payload_json
+                        execution_attribution_json
                     FROM agent_timeline_items
                     WHERE session_id = ?1
                         AND sequence > ?2
@@ -10958,7 +11041,6 @@ impl TimelineRepository {
                             row.get::<_, String>(3)?,
                             row.get::<_, String>(4)?,
                             row.get::<_, Option<String>>(5)?,
-                            row.get::<_, String>(6)?,
                         ))
                     },
                 )
@@ -10966,43 +11048,100 @@ impl TimelineRepository {
                     "timeline_compaction_scan_failed",
                     "failed to scan streamed segments",
                 ))?;
+            let mut previous: Option<(i64, String, String, String, String, Option<String>)> = None;
+            let mut current_group: Vec<i64> = Vec::new();
             for row in mapped {
-                rows.push(row.map_err(storage_err(
+                let current = row.map_err(storage_err(
                     "timeline_compaction_scan_failed",
                     "failed to read a streamed segment row",
-                ))?);
+                ))?;
+                let continues = previous.as_ref().is_some_and(|prev| {
+                    prev.0 + 1 == current.0
+                        && prev.1 == current.1
+                        && prev.2 == current.2
+                        && prev.3 == current.3
+                        && prev.4 == current.4
+                        && prev.5 == current.5
+                });
+                if continues {
+                    current_group.push(current.0);
+                } else {
+                    if current_group.len() > 1 {
+                        metadata_groups.push(std::mem::take(&mut current_group));
+                    } else {
+                        current_group.clear();
+                    }
+                    current_group.push(current.0);
+                }
+                previous = Some(current);
             }
+            if current_group.len() > 1 {
+                metadata_groups.push(current_group);
+            }
+        }
+        if metadata_groups.is_empty() {
+            return Ok(replaced);
         }
 
-        let mut runs: Vec<Vec<usize>> = Vec::new();
-        let mut current: Vec<usize> = Vec::new();
-        for (index, row) in rows.iter().enumerate() {
-            let continues = match current.last() {
-                None => false,
-                Some(previous) => {
-                    let previous = &rows[*previous];
-                    previous.0 + 1 == row.0
-                        && previous.1 == row.1
-                        && previous.2 == row.2
-                        && previous.3 == row.3
-                        && previous.4 == row.4
-                        && previous.5 == row.5
-                        && streamed_payload_group(&previous.6) == streamed_payload_group(&row.6)
+        // Phase 2: fetch `payload_json` only for candidate runs and split on
+        // streamed payload phase before merging.
+        let mut runs: Vec<Vec<(i64, String)>> = Vec::new();
+        {
+            let mut payload_stmt = conn
+                .prepare_cached(
+                    "
+                    SELECT payload_json
+                    FROM agent_timeline_items
+                    WHERE session_id = ?1 AND sequence = ?2
+                    ",
+                )
+                .map_err(storage_err(
+                    "timeline_compaction_scan_failed",
+                    "failed to prepare streamed segment payload lookup",
+                ))?;
+            for group in metadata_groups {
+                let mut current: Vec<(i64, String)> = Vec::new();
+                let mut current_phase: Option<String> = None;
+                for sequence in group {
+                    let Some(payload_json) = payload_stmt
+                        .query_row(params![session_id.as_str(), sequence], |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .optional()
+                        .map_err(storage_err(
+                            "timeline_compaction_scan_failed",
+                            "failed to load streamed segment payload",
+                        ))?
+                    else {
+                        if current.len() > 1 {
+                            runs.push(std::mem::take(&mut current));
+                        } else {
+                            current.clear();
+                        }
+                        current_phase = None;
+                        continue;
+                    };
+                    let phase = streamed_payload_group(&payload_json);
+                    let continues = current
+                        .last()
+                        .is_some_and(|(prev_seq, _)| prev_seq + 1 == sequence)
+                        && current_phase.as_deref() == Some(phase.as_str());
+                    if continues {
+                        current.push((sequence, payload_json));
+                    } else {
+                        if current.len() > 1 {
+                            runs.push(std::mem::take(&mut current));
+                        } else {
+                            current.clear();
+                        }
+                        current_phase = Some(phase);
+                        current.push((sequence, payload_json));
+                    }
                 }
-            };
-            if continues {
-                current.push(index);
-            } else {
                 if current.len() > 1 {
-                    runs.push(std::mem::take(&mut current));
-                } else {
-                    current.clear();
+                    runs.push(current);
                 }
-                current.push(index);
             }
-        }
-        if current.len() > 1 {
-            runs.push(current);
         }
         if runs.is_empty() {
             return Ok(replaced);
@@ -11016,11 +11155,11 @@ impl TimelineRepository {
             ))?;
         let mut removed = 0_usize;
         for run in runs {
-            let head = &rows[run[0]];
+            let head_sequence = run[0].0;
             let mut merged: Option<TimelinePayload> = None;
-            for index in &run {
+            for (_, payload_json) in &run {
                 let payload: TimelinePayload =
-                    json_from_db_sql(rows[*index].6.clone()).map_err(storage_err(
+                    json_from_db_sql(payload_json.clone()).map_err(storage_err(
                         "timeline_compaction_failed",
                         "failed to decode a streamed segment payload",
                     ))?;
@@ -11056,19 +11195,23 @@ impl TimelineRepository {
                 SET payload_json = ?3
                 WHERE session_id = ?1 AND sequence = ?2
                 ",
-                params![session_id.as_str(), head.0, timeline_payload_json(&merged)?],
+                params![
+                    session_id.as_str(),
+                    head_sequence,
+                    timeline_payload_json(&merged)?
+                ],
             )
             .map_err(storage_err(
                 "timeline_compaction_failed",
                 "failed to write the merged streamed segment",
             ))?;
-            for index in &run[1..] {
+            for (sequence, _) in &run[1..] {
                 tx.execute(
                     "
                     DELETE FROM agent_timeline_items
                     WHERE session_id = ?1 AND sequence = ?2
                     ",
-                    params![session_id.as_str(), rows[*index].0],
+                    params![session_id.as_str(), sequence],
                 )
                 .map_err(storage_err(
                     "timeline_compaction_failed",
@@ -28328,6 +28471,76 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "a collapsed session is not scanned again"
+        );
+
+        cleanup_db(temp);
+    }
+
+    #[test]
+    fn uncompacted_timeline_selector_drives_from_covering_index_and_skips_running_sessions() {
+        let temp = temp_db_path("uncompacted-selector-plan");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let idle = insert_session(&conn, "/tmp/vibex-db-selector-idle");
+        let running = insert_session(&conn, "/tmp/vibex-db-selector-running");
+        SessionRepository::update_state(&conn, &running.id, AgentSessionState::Running).unwrap();
+
+        append_operation_update(&mut conn, &idle.id, "call-1", "step 0");
+        append_operation_update(&mut conn, &idle.id, "call-1", "step 1");
+        append_operation_update(&mut conn, &running.id, "call-2", "step 0");
+        append_operation_update(&mut conn, &running.id, "call-2", "step 1");
+
+        let candidates =
+            TimelineRepository::sessions_with_uncompacted_timelines(&conn, 16).unwrap();
+        assert_eq!(
+            candidates,
+            vec![idle.id.clone()],
+            "running sessions must be skipped while idle adjacent runs are returned"
+        );
+
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 WITH idx_pairs AS (
+                     SELECT session_id, provider_correlation_id, sequence,
+                         LAG(sequence) OVER (
+                             PARTITION BY session_id, provider_correlation_id
+                             ORDER BY sequence DESC
+                         ) AS next_sequence
+                     FROM agent_timeline_items
+                     WHERE provider_correlation_id IS NOT NULL
+                 ),
+                 adjacent_coords AS MATERIALIZED (
+                     SELECT session_id, sequence, next_sequence
+                     FROM idx_pairs
+                     WHERE next_sequence = sequence + 1
+                 )
+                 SELECT a.session_id, COUNT(*) AS runs
+                 FROM adjacent_coords ac
+                 JOIN agent_timeline_items a
+                     ON a.session_id = ac.session_id AND a.sequence = ac.sequence
+                 JOIN agent_timeline_items b
+                     ON b.session_id = ac.session_id AND b.sequence = ac.next_sequence
+                 GROUP BY a.session_id",
+            )
+            .unwrap();
+        let details: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail
+                    .contains("idx_agent_timeline_items_session_provider_correlation")),
+            "expected covering index scan on idx_agent_timeline_items_session_provider_correlation: {details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("MATERIALIZE adjacent_coords")),
+            "expected adjacent_coords CTE to be materialized before table lookup: {details:?}"
         );
 
         cleanup_db(temp);

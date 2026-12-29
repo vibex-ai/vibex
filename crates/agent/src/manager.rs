@@ -142,6 +142,10 @@ struct TimelineCompactionSweep {
     pending: VecDeque<VibexSessionId>,
     /// The session being swept and the sequence the next chunk starts at.
     current: Option<TimelineCompactionCursor>,
+    /// True when the last selector query returned fewer than a full batch,
+    /// meaning every eligible historical session was already returned and
+    /// draining `pending` settles the sweep without a redundant second scan.
+    selector_exhausted: bool,
 }
 
 /// One session's place in the sweep.
@@ -301,6 +305,10 @@ pub struct AgentManager {
     /// the manager; the mutex serialises the synchronous writes the way
     /// SQLite's own write lock would.
     stream_writer: StdMutex<Option<DbConnection>>,
+    /// Dedicated connection reused by the 1-second delegation deadline and
+    /// cancellation maintenance loop so idle ticks do not open a cold SQLite
+    /// connection and re-parse `sqlite_master` every second.
+    maintenance_connection: StdMutex<Option<DbConnection>>,
     context_bridge: ContextBridgeService,
     /// The out-of-turn provider event pump of each session, by the sink it
     /// reads. The pump ends when the provider drops its last sender, which
@@ -908,6 +916,7 @@ impl AgentManager {
             ui_surface_waiters: StdMutex::new(HashMap::new()),
             timeline_reader: StdMutex::new(None),
             stream_writer: StdMutex::new(None),
+            maintenance_connection: StdMutex::new(None),
             context_bridge,
             session_event_pumps: Arc::new(StdMutex::new(HashMap::new())),
             agent_initiated_turns: Arc::new(StdMutex::new(HashMap::new())),
@@ -3705,7 +3714,7 @@ impl AgentManager {
     /// running while the sweep advances is never folded underneath the live
     /// stream.
     pub fn compact_historical_timelines(&self) -> VibexResult<TimelineCompactionPass> {
-        let has_current = {
+        let (has_current, selector_exhausted) = {
             let mut sweep = self
                 .timeline_compaction_sweep
                 .lock()
@@ -3727,8 +3736,16 @@ impl AgentManager {
                     });
                 }
             }
-            sweep.current.is_some()
+            let exhausted = sweep.current.is_none() && sweep.selector_exhausted;
+            if exhausted {
+                sweep.selector_exhausted = false;
+            }
+            (sweep.current.is_some(), exhausted)
         };
+
+        if selector_exhausted {
+            return Ok(TimelineCompactionPass::settled());
+        }
 
         if !has_current {
             // Run the read-only selector scan on a dedicated connection so live
@@ -3739,6 +3756,7 @@ impl AgentManager {
                 &selector_conn,
                 TIMELINE_COMPACTION_SESSION_BATCH,
             )?;
+            let batch_exhausted = batch.len() < TIMELINE_COMPACTION_SESSION_BATCH as usize;
             let mut sweep = self
                 .timeline_compaction_sweep
                 .lock()
@@ -3751,6 +3769,7 @@ impl AgentManager {
                 });
             }
             sweep.pending = batch.into();
+            sweep.selector_exhausted = batch_exhausted;
             while let Some(session_id) = sweep.pending.pop_front() {
                 if sweep.settled.contains(&session_id) {
                     continue;
@@ -3770,6 +3789,7 @@ impl AgentManager {
             // question is coarser than the fold's. When a whole batch is
             // settled there is nothing left this sweep is willing to take, and
             // asking again would only return the same answer.
+            sweep.selector_exhausted = false;
             return Ok(TimelineCompactionPass::settled());
         }
 
@@ -3856,6 +3876,34 @@ impl AgentManager {
             Ok(value) => Ok(value),
             Err(error) => {
                 *writer = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// Runs `f` against the dedicated maintenance connection used by periodic
+    /// deadline/cancellation sweeps, keeping a warm statement cache and
+    /// dropping the connection on error so the next tick recovers cleanly.
+    pub(super) fn with_maintenance_connection<R>(
+        &self,
+        f: impl FnOnce(&mut DbConnection) -> VibexResult<R>,
+    ) -> VibexResult<R> {
+        let mut guard = self
+            .maintenance_connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            let conn = self.open_migrated()?;
+            conn.set_prepared_statement_cache_capacity(32);
+            *guard = Some(conn);
+        }
+        let conn = guard
+            .as_mut()
+            .expect("the maintenance connection was opened just above");
+        match f(conn) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                *guard = None;
                 Err(error)
             }
         }

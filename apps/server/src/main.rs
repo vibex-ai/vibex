@@ -42,6 +42,27 @@ const HOME_YIELD_SCHEMA_VERSION: &str = "vibex-home-yield.v1";
 const HOME_GATEWAY_SCHEMA_VERSION: &str = "vibex-home-gateway.v1";
 const DEFAULT_HOME_YIELD_TIMEOUT_MS: u64 = 15_000;
 
+/// Global allocator for Rust heap allocations in the headless server runtime.
+///
+/// `vibex-server` hosts the same multi-threaded `DesktopRuntime` (Tokio async
+/// and blocking pools, SQLite decoders, Remote v2 gateway) as the desktop app;
+/// `mimalloc` returns freed pages to the OS promptly instead of retaining
+/// fragmented glibc per-thread arenas.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_allocator() {
+    // SAFETY: `mallopt` is called before spawning threads; `M_ARENA_MAX` bounds
+    // residual C-library (`libsqlite3`) arenas on glibc.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn configure_allocator() {}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ServerState {
@@ -411,6 +432,7 @@ where
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    configure_allocator();
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     // The delegation broker spawns this same executable once per session that
     // uses sub-agents, so the headless runtime serves delegation from the

@@ -16793,6 +16793,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:libmimalloc-sys@3.7.3:c19b7c6f923b580a",
+      "name": "libmimalloc-sys",
+      "version": "3.7.3",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/libmimalloc-sys@3.7.3",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/microsoft/mimalloc"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:libredox@0.1.17:c19b7c6f923b580a",
       "name": "libredox",
       "version": "0.1.17",
@@ -18048,6 +18084,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/Gilnaa/memoffset"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:mimalloc@3.7.3:c19b7c6f923b580a",
+      "name": "mimalloc",
+      "version": "3.7.3",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/mimalloc@3.7.3",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/microsoft/mimalloc"
         }
       ]
     },
@@ -47921,6 +47993,13 @@
       "dependsOn": []
     },
     {
+      "ref": "cargo:libmimalloc-sys@3.7.3:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:cc@1.11.2:c19b7c6f923b580a",
+        "cargo:rustversion@1.0.22:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:libredox@0.1.17:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:libc@0.2.191:c19b7c6f923b580a"
@@ -48132,6 +48211,13 @@
       "ref": "cargo:memoffset@0.9.1:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:autocfg@1.5.1:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:mimalloc@3.7.3:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:libmimalloc-sys@3.7.3:c19b7c6f923b580a",
+        "cargo:rustversion@1.0.22:c19b7c6f923b580a"
       ]
     },
     {
@@ -52416,6 +52502,7 @@
         "cargo:jiff@1.0.3:c19b7c6f923b580a",
         "cargo:libc@0.2.191:c19b7c6f923b580a",
         "cargo:markdown@1.0.0:c19b7c6f923b580a",
+        "cargo:mimalloc@3.7.3:c19b7c6f923b580a",
         "cargo:notify@9.0.0:c19b7c6f923b580a",
         "cargo:nsh-base@0.11.1:c19b7c6f923b580a",
         "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
