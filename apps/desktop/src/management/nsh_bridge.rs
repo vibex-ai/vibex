@@ -130,9 +130,13 @@ pub(super) struct ManagementNshState {
     pub auth_terminal_modal_open: bool,
     pub last_auth_terminal_id: Option<String>,
     pub mcp_editor_nonce: u64,
+    pub mcp_pending_discard_nonce: u64,
+    pub mcp_pending_discard_section: Option<ManagementSection>,
     pub mcp_market_query_nonce: u64,
     pub mcp_install_nonce: u64,
     pub skill_editor_nonce: u64,
+    pub skill_pending_discard_nonce: u64,
+    pub skill_pending_discard_section: Option<ManagementSection>,
     pub skill_market_query_nonce: u64,
     pub skill_install_nonce: u64,
     pub prompt_editor_nonce: u64,
@@ -192,6 +196,10 @@ impl ManagementNshState {
         self.mcp_editor_nonce = self.mcp_editor_nonce.wrapping_add(1);
     }
 
+    pub fn bump_mcp_pending_discard(&mut self) {
+        self.mcp_pending_discard_nonce = self.mcp_pending_discard_nonce.wrapping_add(1);
+    }
+
     pub fn bump_mcp_market_query(&mut self) {
         self.mcp_market_query_nonce = self.mcp_market_query_nonce.wrapping_add(1);
     }
@@ -202,6 +210,10 @@ impl ManagementNshState {
 
     pub fn bump_skill_editor(&mut self) {
         self.skill_editor_nonce = self.skill_editor_nonce.wrapping_add(1);
+    }
+
+    pub fn bump_skill_pending_discard(&mut self) {
+        self.skill_pending_discard_nonce = self.skill_pending_discard_nonce.wrapping_add(1);
     }
 
     pub fn bump_skill_market_query(&mut self) {
@@ -582,6 +594,9 @@ impl ManagementCenter {
             editor_open: self.mcp_editor_open,
             editor_nonce: self.nsh.mcp_editor_nonce,
             editor_init: mcp_editor_init,
+            dirty: self.navigation.is_dirty(ManagementSection::Mcp),
+            pending_discard_nonce: self.nsh.mcp_pending_discard_nonce,
+            pending_discard_section: self.nsh.mcp_pending_discard_section,
             import_open: self.mcp_import_open,
             discovery: self.mcp_discovery.clone(),
             market_open: self.mcp_market_open,
@@ -611,6 +626,9 @@ impl ManagementCenter {
             editor_open: self.skill_editor_open,
             editor_nonce: self.nsh.skill_editor_nonce,
             editor_init: skill_editor_init,
+            dirty: self.navigation.is_dirty(ManagementSection::Skills),
+            pending_discard_nonce: self.nsh.skill_pending_discard_nonce,
+            pending_discard_section: self.nsh.skill_pending_discard_section,
             import_open: self.skill_import_open,
             discovery: self.skill_discovery.clone(),
             market_open: self.skill_market_open,

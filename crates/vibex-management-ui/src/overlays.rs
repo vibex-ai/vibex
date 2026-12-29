@@ -16,8 +16,10 @@ use crate::{
     bridge::{
         ManagementBridge, ManagementCommand, ManagementSnapshot, ProviderNativeImportModalView,
     },
+    mcp::McpLocalState,
     prompts::PromptsLocalState,
     providers::{health_tone_color, ws_bare_provider_mark},
+    skills::SkillsLocalState,
 };
 
 /// Active confirmation modal mounted in the root overlay layer.
@@ -56,6 +58,20 @@ pub enum ConfirmModalState {
     DiscardPromptBackToList {
         prompt_name: Option<String>,
     },
+    DiscardMcpChanges {
+        target_section: ManagementSection,
+        name: Option<String>,
+    },
+    DiscardMcpEditor {
+        name: Option<String>,
+    },
+    DiscardSkillChanges {
+        target_section: ManagementSection,
+        name: Option<String>,
+    },
+    DiscardSkillEditor {
+        name: Option<String>,
+    },
     // Phase 3: Providers, Route Groups & Gateway
     DeleteSharedProvider {
         profile_id: String,
@@ -89,8 +105,11 @@ pub enum ConfirmModalState {
 }
 
 /// Render the active confirmation dialog in the NSH root overlay portal.
+#[allow(clippy::too_many_arguments)]
 pub fn render_confirm_modal(
     modal_state: Signal<Option<ConfirmModalState>>,
+    mcp_local: McpLocalState,
+    skills_local: SkillsLocalState,
     prompts_local: PromptsLocalState,
     providers_detail_open: Signal<bool>,
     locale: NshLocale,
@@ -284,6 +303,170 @@ pub fn render_confirm_modal(
                             "The current prompt draft has unsaved edits. Returning to the Prompts list will discard them.",
                             "当前提示词草稿仍有未保存的修改，返回列表将会丢弃这些改动。",
                             "目前提示詞草稿仍有未儲存的修改，返回列表將會丟棄這些改動。",
+                        )
+                        .to_string(),
+                )
+            };
+            (
+                title,
+                description,
+                locale.tr("Discard and return", "放弃并返回", "放棄並返回"),
+                locale.tr("Keep editing", "继续编辑", "繼續編輯"),
+            )
+        }
+        ConfirmModalState::DiscardMcpChanges { name, .. } => {
+            let (title, description) = if let Some(name) = name.as_deref() {
+                (
+                    locale.tr_fmt(
+                        "Discard changes to \"{name}\"?",
+                        "放弃对「{name}」的修改？",
+                        "放棄對「{name}」的修改？",
+                        &[("name", name.to_string())],
+                    ),
+                    locale.tr_fmt(
+                        "MCP server \"{name}\" has unsaved edits. Switching sections will discard them.",
+                        "MCP 服务器「{name}」仍有未保存的修改，切换分区将会丢弃这些改动。",
+                        "MCP 伺服器「{name}」仍有未儲存的修改，切換分區將會丟棄這些改動。",
+                        &[("name", name.to_string())],
+                    ),
+                )
+            } else {
+                (
+                    locale
+                        .tr(
+                            "Discard unsaved MCP changes?",
+                            "放弃未保存的 MCP 修改？",
+                            "放棄未儲存的 MCP 修改？",
+                        )
+                        .to_string(),
+                    locale
+                        .tr(
+                            "The current MCP server draft has unsaved edits. Switching sections will discard them.",
+                            "当前 MCP 服务器草稿仍有未保存的修改，切换分区将会丢弃这些改动。",
+                            "目前 MCP 伺服器草稿仍有未儲存的修改，切換分區將會丟棄這些改動。",
+                        )
+                        .to_string(),
+                )
+            };
+            (
+                title,
+                description,
+                locale.tr("Discard and switch", "放弃并切换", "放棄並切換"),
+                locale.tr("Keep editing", "继续编辑", "繼續編輯"),
+            )
+        }
+        ConfirmModalState::DiscardMcpEditor { name } => {
+            let (title, description) = if let Some(name) = name.as_deref() {
+                (
+                    locale.tr_fmt(
+                        "Discard changes to \"{name}\"?",
+                        "放弃对「{name}」的修改？",
+                        "放棄對「{name}」的修改？",
+                        &[("name", name.to_string())],
+                    ),
+                    locale.tr_fmt(
+                        "MCP server \"{name}\" has unsaved edits. Leaving the editor will discard them.",
+                        "MCP 服务器「{name}」仍有未保存的修改，离开编辑页将会丢弃这些改动。",
+                        "MCP 伺服器「{name}」仍有未儲存的修改，離開編輯頁將會丟棄這些改動。",
+                        &[("name", name.to_string())],
+                    ),
+                )
+            } else {
+                (
+                    locale
+                        .tr(
+                            "Discard unsaved MCP changes?",
+                            "放弃未保存的 MCP 修改？",
+                            "放棄未儲存的 MCP 修改？",
+                        )
+                        .to_string(),
+                    locale
+                        .tr(
+                            "The current MCP server draft has unsaved edits. Leaving the editor will discard them.",
+                            "当前 MCP 服务器草稿仍有未保存的修改，离开编辑页将会丢弃这些改动。",
+                            "目前 MCP 伺服器草稿仍有未儲存的修改，離開編輯頁將會丟棄這些改動。",
+                        )
+                        .to_string(),
+                )
+            };
+            (
+                title,
+                description,
+                locale.tr("Discard and return", "放弃并返回", "放棄並返回"),
+                locale.tr("Keep editing", "继续编辑", "繼續編輯"),
+            )
+        }
+        ConfirmModalState::DiscardSkillChanges { name, .. } => {
+            let (title, description) = if let Some(name) = name.as_deref() {
+                (
+                    locale.tr_fmt(
+                        "Discard changes to \"{name}\"?",
+                        "放弃对「{name}」的修改？",
+                        "放棄對「{name}」的修改？",
+                        &[("name", name.to_string())],
+                    ),
+                    locale.tr_fmt(
+                        "Skill \"{name}\" has unsaved edits. Switching sections will discard them.",
+                        "Skill「{name}」仍有未保存的修改，切换分区将会丢弃这些改动。",
+                        "Skill「{name}」仍有未儲存的修改，切換分區將會丟棄這些改動。",
+                        &[("name", name.to_string())],
+                    ),
+                )
+            } else {
+                (
+                    locale
+                        .tr(
+                            "Discard unsaved Skill changes?",
+                            "放弃未保存的 Skill 修改？",
+                            "放棄未儲存的 Skill 修改？",
+                        )
+                        .to_string(),
+                    locale
+                        .tr(
+                            "The current Skill draft has unsaved edits. Switching sections will discard them.",
+                            "当前 Skill 草稿仍有未保存的修改，切换分区将会丢弃这些改动。",
+                            "目前 Skill 草稿仍有未儲存的修改，切換分區將會丟棄這些改動。",
+                        )
+                        .to_string(),
+                )
+            };
+            (
+                title,
+                description,
+                locale.tr("Discard and switch", "放弃并切换", "放棄並切換"),
+                locale.tr("Keep editing", "继续编辑", "繼續編輯"),
+            )
+        }
+        ConfirmModalState::DiscardSkillEditor { name } => {
+            let (title, description) = if let Some(name) = name.as_deref() {
+                (
+                    locale.tr_fmt(
+                        "Discard changes to \"{name}\"?",
+                        "放弃对「{name}」的修改？",
+                        "放棄對「{name}」的修改？",
+                        &[("name", name.to_string())],
+                    ),
+                    locale.tr_fmt(
+                        "Skill \"{name}\" has unsaved edits. Leaving the editor will discard them.",
+                        "Skill「{name}」仍有未保存的修改，离开编辑页将会丢弃这些改动。",
+                        "Skill「{name}」仍有未儲存的修改，離開編輯頁將會丟棄這些改動。",
+                        &[("name", name.to_string())],
+                    ),
+                )
+            } else {
+                (
+                    locale
+                        .tr(
+                            "Discard unsaved Skill changes?",
+                            "放弃未保存的 Skill 修改？",
+                            "放棄未儲存的 Skill 修改？",
+                        )
+                        .to_string(),
+                    locale
+                        .tr(
+                            "The current Skill draft has unsaved edits. Leaving the editor will discard them.",
+                            "当前 Skill 草稿仍有未保存的修改，离开编辑页将会丢弃這些改动。",
+                            "目前 Skill 草稿仍有未儲存的修改，離開編輯頁將會丟棄這些改動。",
                         )
                         .to_string(),
                 )
@@ -516,6 +699,52 @@ pub fn render_confirm_modal(
                 ConfirmModalState::DiscardPromptBackToList { .. } => {
                     prompts_local.discard_draft();
                     b_confirm.send(ManagementCommand::SetPromptDirty { dirty: false });
+                }
+                ConfirmModalState::DiscardMcpChanges { target_section, .. } => {
+                    mcp_local.discard_draft();
+                    b_confirm.send(ManagementCommand::SetMcpDirty { dirty: false });
+                    b_confirm.send(ManagementCommand::CloseMcpEditor);
+                    if *target_section == ManagementSection::Gateway {
+                        b_confirm.send(ManagementCommand::SelectSection {
+                            section: ManagementSection::Providers,
+                            discard_dirty: true,
+                        });
+                        providers_detail_open.set(true);
+                        b_confirm.send(ManagementCommand::SelectWorkspaceGateway);
+                    } else {
+                        b_confirm.send(ManagementCommand::SelectSection {
+                            section: *target_section,
+                            discard_dirty: true,
+                        });
+                    }
+                }
+                ConfirmModalState::DiscardMcpEditor { .. } => {
+                    mcp_local.discard_draft();
+                    b_confirm.send(ManagementCommand::SetMcpDirty { dirty: false });
+                    b_confirm.send(ManagementCommand::CloseMcpEditor);
+                }
+                ConfirmModalState::DiscardSkillChanges { target_section, .. } => {
+                    skills_local.discard_draft();
+                    b_confirm.send(ManagementCommand::SetSkillDirty { dirty: false });
+                    b_confirm.send(ManagementCommand::CloseSkillEditor);
+                    if *target_section == ManagementSection::Gateway {
+                        b_confirm.send(ManagementCommand::SelectSection {
+                            section: ManagementSection::Providers,
+                            discard_dirty: true,
+                        });
+                        providers_detail_open.set(true);
+                        b_confirm.send(ManagementCommand::SelectWorkspaceGateway);
+                    } else {
+                        b_confirm.send(ManagementCommand::SelectSection {
+                            section: *target_section,
+                            discard_dirty: true,
+                        });
+                    }
+                }
+                ConfirmModalState::DiscardSkillEditor { .. } => {
+                    skills_local.discard_draft();
+                    b_confirm.send(ManagementCommand::SetSkillDirty { dirty: false });
+                    b_confirm.send(ManagementCommand::CloseSkillEditor);
                 }
                 ConfirmModalState::DeleteSharedProvider { profile_id, .. } => {
                     b_confirm.send(ManagementCommand::DeleteSharedProvider {

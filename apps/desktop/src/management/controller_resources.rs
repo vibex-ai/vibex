@@ -77,6 +77,8 @@ impl ManagementCenter {
                 self.mcp_market_open = false;
                 self.mcp_import_open = false;
                 self.mcp_editor_open = false;
+                self.navigation.mark_dirty(ManagementSection::Mcp, false);
+                self.nsh.mcp_pending_discard_section = None;
                 self.mcp_market_install_target = None;
                 cx.notify();
             }
@@ -90,6 +92,15 @@ impl ManagementCenter {
             }
             ManagementCommand::SaveMcpEditor(submit) => {
                 self.save_mcp_editor_submit(submit, cx);
+            }
+            ManagementCommand::SetMcpDirty { dirty } => {
+                let effective = dirty && self.mcp_editor_open;
+                self.navigation
+                    .mark_dirty(ManagementSection::Mcp, effective);
+                if !effective {
+                    self.nsh.mcp_pending_discard_section = None;
+                }
+                cx.notify();
             }
             ManagementCommand::DeleteMcpServer { id } => {
                 self.delete_mcp_server_direct(id, cx);
@@ -190,6 +201,8 @@ impl ManagementCenter {
                 self.skill_market_open = false;
                 self.skill_import_open = false;
                 self.skill_editor_open = false;
+                self.navigation.mark_dirty(ManagementSection::Skills, false);
+                self.nsh.skill_pending_discard_section = None;
                 self.skill_market_install_target = None;
                 self.skill_market_document = None;
                 self.skill_market_install_armed = false;
@@ -205,6 +218,15 @@ impl ManagementCenter {
             }
             ManagementCommand::SaveSkillEditor(submit) => {
                 self.save_skill_editor_submit(submit, cx);
+            }
+            ManagementCommand::SetSkillDirty { dirty } => {
+                let effective = dirty && self.skill_editor_open;
+                self.navigation
+                    .mark_dirty(ManagementSection::Skills, effective);
+                if !effective {
+                    self.nsh.skill_pending_discard_section = None;
+                }
+                cx.notify();
             }
             ManagementCommand::DeleteSkill { id } => {
                 self.delete_skill_direct(id, cx);
@@ -555,6 +577,8 @@ impl ManagementCenter {
         });
         self.mcp_editor_open = false;
         self.editing_mcp_server_id = None;
+        self.navigation.mark_dirty(ManagementSection::Mcp, false);
+        self.nsh.mcp_pending_discard_section = None;
     }
 
     fn delete_mcp_server_direct(&mut self, id: String, cx: &mut Context<Self>) {
@@ -812,6 +836,8 @@ impl ManagementCenter {
         );
         self.skill_editor_open = false;
         self.editing_skill_id = None;
+        self.navigation.mark_dirty(ManagementSection::Skills, false);
+        self.nsh.skill_pending_discard_section = None;
     }
 
     fn delete_skill_direct(&mut self, id: String, cx: &mut Context<Self>) {

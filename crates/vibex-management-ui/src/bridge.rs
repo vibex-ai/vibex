@@ -119,6 +119,12 @@ pub struct McpSlice {
     pub editor_open: bool,
     pub editor_nonce: u64,
     pub editor_init: McpEditorDraftInit,
+    /// Authoritative host-side unsaved flag for `ManagementSection::Mcp`.
+    pub dirty: bool,
+    /// Bumped when a host-side section switch is blocked by unsaved MCP edits.
+    pub pending_discard_nonce: u64,
+    /// Target section that triggered the host-side MCP unsaved-changes guard.
+    pub pending_discard_section: Option<ManagementSection>,
     pub import_open: bool,
     pub discovery: Option<McpServerDiscoveryResponse>,
     pub market_open: bool,
@@ -147,6 +153,9 @@ impl Default for McpSlice {
             editor_open: false,
             editor_nonce: 0,
             editor_init: McpEditorDraftInit::default(),
+            dirty: false,
+            pending_discard_nonce: 0,
+            pending_discard_section: None,
             import_open: false,
             discovery: None,
             market_open: false,
@@ -178,6 +187,12 @@ pub struct SkillsSlice {
     pub editor_open: bool,
     pub editor_nonce: u64,
     pub editor_init: SkillEditorDraftInit,
+    /// Authoritative host-side unsaved flag for `ManagementSection::Skills`.
+    pub dirty: bool,
+    /// Bumped when a host-side section switch is blocked by unsaved Skill edits.
+    pub pending_discard_nonce: u64,
+    /// Target section that triggered the host-side Skill unsaved-changes guard.
+    pub pending_discard_section: Option<ManagementSection>,
     pub import_open: bool,
     pub discovery: Option<SkillDiscoveryResponse>,
     pub market_open: bool,
@@ -211,6 +226,9 @@ impl Default for SkillsSlice {
             editor_open: false,
             editor_nonce: 0,
             editor_init: SkillEditorDraftInit::default(),
+            dirty: false,
+            pending_discard_nonce: 0,
+            pending_discard_section: None,
             import_open: false,
             discovery: None,
             market_open: false,
@@ -2142,6 +2160,9 @@ pub enum ManagementCommand {
     },
     CloseMcpEditor,
     SaveMcpEditor(McpEditorSubmit),
+    SetMcpDirty {
+        dirty: bool,
+    },
     DeleteMcpServer {
         id: String,
     },
@@ -2193,6 +2214,9 @@ pub enum ManagementCommand {
     },
     CloseSkillEditor,
     SaveSkillEditor(SkillEditorSubmit),
+    SetSkillDirty {
+        dirty: bool,
+    },
     DeleteSkill {
         id: String,
     },
@@ -2806,8 +2830,31 @@ pub fn normalized_prompt_draft(name: &str, body: &str, locale: NshLocale) -> (St
     (display_name, body_value)
 }
 
-fn prompt_bodies_match(saved: &str, draft: &str) -> bool {
+fn text_matches_ignoring_crlf(saved: &str, draft: &str) -> bool {
     saved == draft || saved.replace("\r\n", "\n") == draft.replace("\r\n", "\n")
+}
+
+/// Compute whether the MCP editor draft differs from its initial seed values.
+pub fn mcp_draft_differs_from(baseline: &McpEditorDraftInit, draft: &McpEditorDraftInit) -> bool {
+    baseline.transport != draft.transport
+        || baseline.scope != draft.scope
+        || baseline.name != draft.name
+        || baseline.command != draft.command
+        || !text_matches_ignoring_crlf(&baseline.args_text, &draft.args_text)
+        || baseline.url != draft.url
+        || !text_matches_ignoring_crlf(&baseline.env_text, &draft.env_text)
+        || !text_matches_ignoring_crlf(&baseline.headers_text, &draft.headers_text)
+        || baseline.description != draft.description
+}
+
+/// Compute whether the Skill editor draft differs from its initial seed values.
+pub fn skill_draft_differs_from(
+    baseline: &SkillEditorDraftInit,
+    draft: &SkillEditorDraftInit,
+) -> bool {
+    baseline.name != draft.name
+        || baseline.description != draft.description
+        || !text_matches_ignoring_crlf(&baseline.body, &draft.body)
 }
 
 /// Compute whether the Prompt editor draft differs from the saved record.
@@ -2820,13 +2867,13 @@ pub fn prompt_draft_differs_from(
     match saved {
         None => !name.trim().is_empty() || !body.trim().is_empty(),
         Some(prompt) => {
-            if prompt.display_name == name && prompt_bodies_match(&prompt.body, body) {
+            if prompt.display_name == name && text_matches_ignoring_crlf(&prompt.body, body) {
                 return false;
             }
             let (saved_name, saved_body) =
                 normalized_prompt_draft(&prompt.display_name, &prompt.body, locale);
             let (norm_name, norm_body) = normalized_prompt_draft(name, body, locale);
-            saved_name != norm_name || !prompt_bodies_match(&saved_body, &norm_body)
+            saved_name != norm_name || !text_matches_ignoring_crlf(&saved_body, &norm_body)
         }
     }
 }

@@ -1549,7 +1549,11 @@ impl ManagementCenter {
         self.selected_prompt_id = None;
         self.navigation
             .mark_dirty(ManagementSection::PromptsHooks, false);
+        self.navigation.mark_dirty(ManagementSection::Mcp, false);
+        self.navigation.mark_dirty(ManagementSection::Skills, false);
         self.nsh.pending_discard_section = None;
+        self.nsh.mcp_pending_discard_section = None;
+        self.nsh.skill_pending_discard_section = None;
         self.catalog_status = None;
         self.revealed_provider_keys.clear();
         self.revealing_provider_key = None;
@@ -4010,24 +4014,52 @@ impl ManagementCenter {
         let previous = self.navigation.active;
         let section = management_primary_section(section);
         if !self.navigation.switch(section, discard_dirty) {
-            if previous == ManagementSection::PromptsHooks {
-                self.nsh.pending_discard_section = Some(section);
-                self.nsh.bump_pending_discard();
-                self.notice = None;
-            } else {
-                self.notice = Some(
-                    management_locale_text(
-                        "Unsaved changes are still present; confirm discard first",
-                        "仍有未保存的修改，请先确认是否放弃",
-                        "仍有未儲存的修改，請先確認是否放棄",
-                    )
-                    .into(),
-                );
+            match previous {
+                ManagementSection::PromptsHooks => {
+                    self.nsh.pending_discard_section = Some(section);
+                    self.nsh.bump_pending_discard();
+                    self.notice = None;
+                }
+                ManagementSection::Mcp => {
+                    self.nsh.mcp_pending_discard_section = Some(section);
+                    self.nsh.bump_mcp_pending_discard();
+                    self.notice = None;
+                }
+                ManagementSection::Skills => {
+                    self.nsh.skill_pending_discard_section = Some(section);
+                    self.nsh.bump_skill_pending_discard();
+                    self.notice = None;
+                }
+                _ => {
+                    self.notice = Some(
+                        management_locale_text(
+                            "Unsaved changes are still present; confirm discard first",
+                            "仍有未保存的修改，请先确认是否放弃",
+                            "仍有未儲存的修改，請先確認是否放棄",
+                        )
+                        .into(),
+                    );
+                }
             }
             cx.notify();
             return false;
         }
         self.nsh.pending_discard_section = None;
+        self.nsh.mcp_pending_discard_section = None;
+        self.nsh.skill_pending_discard_section = None;
+        if discard_dirty {
+            match previous {
+                ManagementSection::Mcp => {
+                    self.mcp_editor_open = false;
+                    self.editing_mcp_server_id = None;
+                }
+                ManagementSection::Skills => {
+                    self.skill_editor_open = false;
+                    self.editing_skill_id = None;
+                }
+                _ => {}
+            }
+        }
         self.error = None;
         // A create view belongs to the Providers page. Leaving the section
         // hides it, but the page keeps its draft so New can restore it.
@@ -6206,6 +6238,8 @@ impl ManagementCenter {
 
         self.editing_mcp_server_id = server_id;
         self.mcp_editor_open = true;
+        self.navigation.mark_dirty(ManagementSection::Mcp, false);
+        self.nsh.mcp_pending_discard_section = None;
         self.error = None;
         cx.notify();
     }
@@ -6213,6 +6247,8 @@ impl ManagementCenter {
     fn close_mcp_editor(&mut self, cx: &mut Context<Self>) {
         self.mcp_editor_open = false;
         self.editing_mcp_server_id = None;
+        self.navigation.mark_dirty(ManagementSection::Mcp, false);
+        self.nsh.mcp_pending_discard_section = None;
         cx.notify();
     }
 
@@ -6268,6 +6304,8 @@ impl ManagementCenter {
         });
         self.editing_skill_id = skill_id;
         self.skill_editor_open = true;
+        self.navigation.mark_dirty(ManagementSection::Skills, false);
+        self.nsh.skill_pending_discard_section = None;
         self.error = None;
         cx.notify();
     }
@@ -6275,6 +6313,8 @@ impl ManagementCenter {
     fn close_skill_editor(&mut self, cx: &mut Context<Self>) {
         self.skill_editor_open = false;
         self.editing_skill_id = None;
+        self.navigation.mark_dirty(ManagementSection::Skills, false);
+        self.nsh.skill_pending_discard_section = None;
         cx.notify();
     }
 
@@ -6304,6 +6344,8 @@ impl ManagementCenter {
         }
         self.mcp_market_open = false;
         self.mcp_editor_open = false;
+        self.navigation.mark_dirty(ManagementSection::Mcp, false);
+        self.nsh.mcp_pending_discard_section = None;
         self.mcp_import_open = true;
         self.mcp_discovery = None;
         self.discover_mcp_servers(cx);
@@ -6389,6 +6431,8 @@ impl ManagementCenter {
         self.mcp_market_open = true;
         self.mcp_import_open = false;
         self.mcp_editor_open = false;
+        self.navigation.mark_dirty(ManagementSection::Mcp, false);
+        self.nsh.mcp_pending_discard_section = None;
         self.mcp_market_install_target = None;
         self.mcp_market_install_agents = self.market_default_agents();
         // Every open is a fresh question: the registry is asked again rather
@@ -6649,6 +6693,8 @@ impl ManagementCenter {
         self.skill_market_open = true;
         self.skill_import_open = false;
         self.skill_editor_open = false;
+        self.navigation.mark_dirty(ManagementSection::Skills, false);
+        self.nsh.skill_pending_discard_section = None;
         self.skill_market_install_target = None;
         self.skill_market_document = None;
         self.skill_market_install_armed = false;
@@ -7424,6 +7470,8 @@ impl ManagementCenter {
         }
         self.skill_market_open = false;
         self.skill_editor_open = false;
+        self.navigation.mark_dirty(ManagementSection::Skills, false);
+        self.nsh.skill_pending_discard_section = None;
         self.skill_import_open = true;
         self.skill_discovery = None;
         self.discover_skills(cx);
@@ -13724,6 +13772,84 @@ mod tests {
             assert_eq!(center.active_section(), ManagementSection::Skills);
             assert!(!center.navigation.is_dirty(ManagementSection::PromptsHooks));
             assert_eq!(center.nsh.pending_discard_section, None);
+        });
+    }
+
+    #[gpui::test]
+    fn mcp_and_skill_dirty_guard_requests_discard_confirmation_and_clears_on_close(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (center, cx) = cx.add_window_view(ManagementCenter::new);
+
+        center.update_in(cx, |center, window, cx| {
+            // MCP editor: clean on open, blocks switch with interactive dialog request when dirty.
+            assert!(center.select_section(ManagementSection::Mcp, false, cx));
+            center.open_mcp_editor(None, window, cx);
+            assert!(!center.navigation.is_dirty(ManagementSection::Mcp));
+
+            center.handle_nsh_management_command(
+                vibex_management_ui::ManagementCommand::SetMcpDirty { dirty: true },
+                window,
+                cx,
+            );
+            assert!(center.navigation.is_dirty(ManagementSection::Mcp));
+            assert!(!center.select_section(ManagementSection::Agents, false, cx));
+            assert_eq!(center.active_section(), ManagementSection::Mcp);
+            assert!(center.notice.is_none());
+            assert_eq!(
+                center.nsh.mcp_pending_discard_section,
+                Some(ManagementSection::Agents)
+            );
+            let snap = center.build_management_nsh_snapshot(1, false, cx);
+            assert!(snap.mcp.dirty);
+            assert_eq!(
+                snap.mcp.pending_discard_section,
+                Some(ManagementSection::Agents)
+            );
+            assert!(snap.mcp.pending_discard_nonce > 0);
+
+            assert!(center.select_section(ManagementSection::Agents, true, cx));
+            assert_eq!(center.active_section(), ManagementSection::Agents);
+            assert!(!center.mcp_editor_open);
+            assert!(!center.navigation.is_dirty(ManagementSection::Mcp));
+            assert_eq!(center.nsh.mcp_pending_discard_section, None);
+
+            // Skills editor: blocks switch when dirty, clears on close, ignores stale SetSkillDirty.
+            assert!(center.select_section(ManagementSection::Skills, false, cx));
+            center.open_skill_editor(None, window, cx);
+            assert!(!center.navigation.is_dirty(ManagementSection::Skills));
+
+            center.handle_nsh_management_command(
+                vibex_management_ui::ManagementCommand::SetSkillDirty { dirty: true },
+                window,
+                cx,
+            );
+            assert!(center.navigation.is_dirty(ManagementSection::Skills));
+            assert!(!center.select_section(ManagementSection::Mcp, false, cx));
+            assert_eq!(center.active_section(), ManagementSection::Skills);
+            assert!(center.notice.is_none());
+            let snap = center.build_management_nsh_snapshot(2, false, cx);
+            assert!(snap.skills.dirty);
+            assert_eq!(
+                snap.skills.pending_discard_section,
+                Some(ManagementSection::Mcp)
+            );
+            assert!(snap.skills.pending_discard_nonce > 0);
+
+            center.close_skill_editor(cx);
+            assert!(!center.navigation.is_dirty(ManagementSection::Skills));
+            assert_eq!(center.nsh.skill_pending_discard_section, None);
+
+            // A stray SetSkillDirty after closing must not re-dirty Skills or trap navigation.
+            center.handle_nsh_management_command(
+                vibex_management_ui::ManagementCommand::SetSkillDirty { dirty: true },
+                window,
+                cx,
+            );
+            assert!(!center.navigation.is_dirty(ManagementSection::Skills));
+            assert!(center.select_section(ManagementSection::Mcp, false, cx));
+            assert_eq!(center.active_section(), ManagementSection::Mcp);
         });
     }
 

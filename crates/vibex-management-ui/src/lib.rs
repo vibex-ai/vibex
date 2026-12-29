@@ -59,13 +59,14 @@ pub use bridge::{
     SelectedAgentDetailView, SkillEditorDraftInit, SkillEditorSubmit, SkillsSlice,
     TrafficMetricsView, TrafficRangeKind, agent_matches_search, classify_plugin_permission_tier,
     classify_preset_category, format_compact_tokens, group_installed_plugins, market_page_slice,
-    market_timestamp_date, mcp_market_command_preview, mcp_server_endpoint_summary,
-    nearest_rank_percentile, normalized_prompt_draft, parse_mcp_args_lines, parse_mcp_env_lines,
-    parse_mcp_header_lines, parse_safe_external_link_host, preset_matches_search,
-    prompt_body_preview, prompt_draft_differs_from, provider_matches_filter,
-    provider_matches_search, provider_tls_override_locked, reasoning_effort_label,
-    reorder_ids_by_step, resource_market_icon_url, route_group_matches_search,
-    served_model_safe_label, skill_market_repo_url, skill_market_search_query,
+    market_timestamp_date, mcp_draft_differs_from, mcp_market_command_preview,
+    mcp_server_endpoint_summary, nearest_rank_percentile, normalized_prompt_draft,
+    parse_mcp_args_lines, parse_mcp_env_lines, parse_mcp_header_lines,
+    parse_safe_external_link_host, preset_matches_search, prompt_body_preview,
+    prompt_draft_differs_from, provider_matches_filter, provider_matches_search,
+    provider_tls_override_locked, reasoning_effort_label, reorder_ids_by_step,
+    resource_market_icon_url, route_group_matches_search, served_model_safe_label,
+    skill_draft_differs_from, skill_market_repo_url, skill_market_search_query,
     sort_provider_sidebar_items, validate_proxy_url, wire_api_compact_label, wire_api_short_label,
 };
 
@@ -179,7 +180,31 @@ impl Component for ManagementRoot {
             agents_local.sync_from_snapshot(&snap);
             providers_local.sync_from_snapshot(&snap);
             mcp_local.sync_from_snapshot(&snap);
+            if mcp_local.pending_discard_nonce.get_untracked() != snap.mcp.pending_discard_nonce {
+                mcp_local
+                    .pending_discard_nonce
+                    .set(snap.mcp.pending_discard_nonce);
+                if let Some(target_section) = snap.mcp.pending_discard_section {
+                    confirm_modal.set(Some(ConfirmModalState::DiscardMcpChanges {
+                        target_section,
+                        name: mcp_local.active_editor_name(&snap),
+                    }));
+                }
+            }
             skills_local.sync_from_snapshot(&snap);
+            if skills_local.pending_discard_nonce.get_untracked()
+                != snap.skills.pending_discard_nonce
+            {
+                skills_local
+                    .pending_discard_nonce
+                    .set(snap.skills.pending_discard_nonce);
+                if let Some(target_section) = snap.skills.pending_discard_section {
+                    confirm_modal.set(Some(ConfirmModalState::DiscardSkillChanges {
+                        target_section,
+                        name: skills_local.active_editor_name(&snap),
+                    }));
+                }
+            }
             prompts_local.sync_from_snapshot(&snap);
             if prompts_local.pending_discard_nonce.get_untracked()
                 != snap.prompts.pending_discard_nonce
@@ -239,6 +264,8 @@ impl Component for ManagementRoot {
                 render_top_nav_bar(
                     &snap,
                     compact_stacked,
+                    mcp_local,
+                    skills_local,
                     prompts_local,
                     confirm_modal,
                     providers_local.detail_open,
@@ -256,12 +283,16 @@ impl Component for ManagementRoot {
                         }
                         ManagementSection::Mcp => {
                             mcp_local.detail_id.set(None);
+                            mcp_local.discard_draft();
+                            b_reset.send(ManagementCommand::SetMcpDirty { dirty: false });
                             b_reset.send(ManagementCommand::CloseMcpEditor);
                             b_reset.send(ManagementCommand::CloseMcpImport);
                             b_reset.send(ManagementCommand::CancelMcpMarketInstall);
                         }
                         ManagementSection::Skills => {
                             skills_local.detail_id.set(None);
+                            skills_local.discard_draft();
+                            b_reset.send(ManagementCommand::SetSkillDirty { dirty: false });
                             b_reset.send(ManagementCommand::CloseSkillEditor);
                             b_reset.send(ManagementCommand::CloseSkillImport);
                             b_reset.send(ManagementCommand::CancelSkillMarketInstall);
@@ -394,6 +425,8 @@ impl Component for ManagementRoot {
                     .text_color(theme.fg)
                     .child(render_confirm_modal(
                         confirm_modal,
+                        mcp_local,
+                        skills_local,
                         prompts_local,
                         providers_local.detail_open,
                         locale,
@@ -876,6 +909,53 @@ mod tests {
             "",
             NshLocale::ZhCn
         ));
+    }
+
+    #[test]
+    fn mcp_and_skill_dirty_detection_ignores_crlf_and_tracks_real_edits() {
+        let mcp_base = McpEditorDraftInit {
+            editing_id: Some("mcp_1".into()),
+            transport: McpServerTransportKind::Stdio,
+            scope: McpServerScopeKind::User,
+            name: "GitHub MCP".into(),
+            command: "npx".into(),
+            args_text: "-y\r\n@modelcontextprotocol/server-github\r\n".into(),
+            url: String::new(),
+            env_text: "GITHUB_TOKEN=abc\r\n".into(),
+            headers_text: "Authorization: Bearer tok\r\n".into(),
+            description: "GitHub tools".into(),
+        };
+        assert!(!mcp_draft_differs_from(&mcp_base, &mcp_base));
+
+        let mut mcp_lf = mcp_base.clone();
+        mcp_lf.args_text = "-y\n@modelcontextprotocol/server-github\n".into();
+        mcp_lf.env_text = "GITHUB_TOKEN=abc\n".into();
+        mcp_lf.headers_text = "Authorization: Bearer tok\n".into();
+        assert!(!mcp_draft_differs_from(&mcp_base, &mcp_lf));
+
+        let mut mcp_edited = mcp_base.clone();
+        mcp_edited.command = "uvx".into();
+        assert!(mcp_draft_differs_from(&mcp_base, &mcp_edited));
+        mcp_edited.command = "npx".into();
+        assert!(!mcp_draft_differs_from(&mcp_base, &mcp_edited));
+
+        let skill_base = SkillEditorDraftInit {
+            editing_id: Some("skill_1".into()),
+            name: "Code Review".into(),
+            description: "Review checklist".into(),
+            body: "# Checklist\r\n\r\n- Check tests\r\n".into(),
+        };
+        assert!(!skill_draft_differs_from(&skill_base, &skill_base));
+
+        let mut skill_lf = skill_base.clone();
+        skill_lf.body = "# Checklist\n\n- Check tests\n".into();
+        assert!(!skill_draft_differs_from(&skill_base, &skill_lf));
+
+        let mut skill_edited = skill_base.clone();
+        skill_edited.body = "# Checklist\n\n- Check tests\n- Check clippy\n".into();
+        assert!(skill_draft_differs_from(&skill_base, &skill_edited));
+        skill_edited.body = skill_base.body.clone();
+        assert!(!skill_draft_differs_from(&skill_base, &skill_edited));
     }
 
     #[test]
