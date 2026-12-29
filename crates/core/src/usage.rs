@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgentId, MessageSubmissionId, ProjectId, RuntimeAuthSource, RuntimeBindingId, UsageExecutionId,
-    VibexSessionId, WorkspaceId,
+    AgentId, MessageSubmissionId, ProjectId, RuntimeAuthSource, RuntimeBindingId, TimelineItemId,
+    UsageExecutionId, VibexSessionId, WorkspaceId,
 };
 
 pub const MAX_AGENT_USAGE_TOKEN_VALUE: u64 = i64::MAX as u64;
@@ -436,6 +436,95 @@ pub struct AgentTurnUsageFact {
     pub last_observed_at_ms: Option<i64>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+/// Per-turn token usage summary associated with a conversation turn in a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSessionTurnTokenUsage {
+    pub usage_execution_id: UsageExecutionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_submission_id: Option<MessageSubmissionId>,
+    /// Timeline item ID of the user message that opened this turn, when linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_message_timeline_item_id: Option<TimelineItemId>,
+    pub agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    pub execution_status: AgentUsageExecutionStatus,
+    #[serde(default)]
+    pub counter_scope: AgentUsageCounterScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_requests: Option<u64>,
+    /// Uncached input tokens for this turn (exclusive of cached read/write).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_used_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_size_tokens: Option<u64>,
+    pub dispatched_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
+}
+
+impl AgentSessionTurnTokenUsage {
+    /// Total input tokens processed by the model (uncached + cache read + cache write).
+    pub fn total_input_tokens(&self) -> Option<u64> {
+        if self.input_tokens.is_none()
+            && self.cached_read_tokens.is_none()
+            && self.cached_write_tokens.is_none()
+        {
+            return None;
+        }
+        Some(
+            self.input_tokens
+                .unwrap_or(0)
+                .saturating_add(self.cached_read_tokens.unwrap_or(0))
+                .saturating_add(self.cached_write_tokens.unwrap_or(0)),
+        )
+    }
+
+    /// Best positive total token count for this turn across explicit total and breakdown parts.
+    pub fn effective_total_tokens(&self) -> Option<u64> {
+        let output = self.output_tokens.unwrap_or(0);
+        let thought = self.thought_tokens.unwrap_or(0);
+        let parts = self
+            .input_tokens
+            .unwrap_or(0)
+            .saturating_add(self.cached_read_tokens.unwrap_or(0))
+            .saturating_add(self.cached_write_tokens.unwrap_or(0))
+            .saturating_add(if output > 0 { output } else { thought });
+        let combined = self.total_tokens.unwrap_or(0).max(parts);
+        (combined > 0).then_some(combined)
+    }
+
+    /// Prompt cache hit fraction (`cached_read / (uncached_input + cached_read)`).
+    pub fn cache_hit_fraction(&self) -> Option<f32> {
+        let cached = self.cached_read_tokens?;
+        let uncached = self.input_tokens.unwrap_or(0);
+        let denom = uncached.saturating_add(cached);
+        if denom == 0 {
+            return None;
+        }
+        Some(((cached as f64 / denom as f64).clamp(0.0, 1.0)) as f32)
+    }
+
+    /// Whether any token or context-window signal was observed for this turn.
+    pub fn has_any_usage(&self) -> bool {
+        self.effective_total_tokens().is_some()
+            || self.context_window_used_tokens.is_some_and(|used| used > 0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -4,7 +4,7 @@ use vibex_core::{
     AgentUsageCounterScope, AgentUsageCoverage, AgentUsageExecution, AgentUsageExecutionStatus,
     AgentUsageExecutionStatusUpdate, AgentUsageObservation, AgentUsageObservationSource,
     AgentUsageReportedFields, AgentUsageTokenValues, MessageSubmissionId, ModelRouteId, ProjectId,
-    ProviderProfileId, RuntimeAuthSource, RuntimeAuthSourceKind, RuntimeBindingId,
+    ProviderProfileId, RuntimeAuthSource, RuntimeAuthSourceKind, RuntimeBindingId, TimelineItemId,
     UsageExecutionId, VibexError, VibexResult, VibexSessionId, WorkspaceId,
     agent_usage_counter_scope,
 };
@@ -428,6 +428,58 @@ impl AgentUsageRepository {
                 "failed to load the latest Agent usage fact",
             ))?;
         raw.map(decode_raw_fact).transpose()
+    }
+
+    /// Lists per-turn usage facts for one session in chronological dispatch
+    /// order, joined with each submission's `user_message_timeline_item_id`
+    /// when present so timeline turns can bind directly to their usage row.
+    pub fn list_session_turn_facts(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+        limit: usize,
+    ) -> VibexResult<Vec<(AgentTurnUsageFact, Option<TimelineItemId>)>> {
+        let limit = limit.clamp(1, MAX_AGENT_USAGE_QUERY_ROWS);
+        let mut statement = conn
+            .prepare(&format!(
+                "
+                SELECT {}, ms.user_message_timeline_item_id
+                FROM agent_turn_usage_facts f
+                LEFT JOIN agent_message_submissions ms
+                    ON ms.submission_id = f.message_submission_id
+                WHERE f.session_id = ?1
+                ORDER BY f.dispatched_at_ms ASC, f.rowid ASC
+                LIMIT ?2
+                ",
+                fact_columns("f")
+            ))
+            .map_err(storage_err(
+                "agent_usage_session_turns_prepare_failed",
+                "failed to prepare session turn usage query",
+            ))?;
+        let rows = statement
+            .query_map(params![session_id.as_str(), limit as i64], |row| {
+                Ok((
+                    read_raw_fact(row)?,
+                    row.get::<_, Option<String>>(FACT_COLUMNS.len())?,
+                ))
+            })
+            .map_err(storage_err(
+                "agent_usage_session_turns_query_failed",
+                "failed to query session turn usage facts",
+            ))?;
+        rows.map(|row| {
+            let (raw, user_timeline_item_id) = row.map_err(storage_err(
+                "agent_usage_session_turns_row_failed",
+                "failed to read session turn usage fact row",
+            ))?;
+            let fact = decode_raw_fact(raw)?;
+            let user_timeline_item_id = user_timeline_item_id
+                .filter(|value| !value.trim().is_empty())
+                .map(TimelineItemId::parse)
+                .transpose()?;
+            Ok((fact, user_timeline_item_id))
+        })
+        .collect()
     }
 
     pub fn list_facts_in_range(
@@ -2780,6 +2832,61 @@ mod tests {
             assert_eq!(fact.delta.input_tokens, Some(expected_in_delta));
             assert_eq!(fact.delta.cached_read_tokens, Some(expected_cached_delta));
         }
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn list_session_turn_facts_returns_chronological_facts_with_submission_user_item_link() {
+        let path = temp_db("session-turn-facts");
+        let mut conn = open_database(&path).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let seed = seeded(&conn, "session-turn-facts");
+        let session_id = seed.stream.session_id.clone();
+
+        let submission_id = MessageSubmissionId::new();
+        let user_item_id = TimelineItemId::new();
+        conn.execute(
+            "
+            INSERT INTO agent_message_submissions (
+                submission_id, session_id, message_idempotency_key,
+                desired_runtime_selection_json, message_payload_reference,
+                user_message_timeline_item_id, status, created_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, 'idem-1', '{}', 'payload-1', ?3, 'dispatched', 1000, 1000)
+            ",
+            params![
+                submission_id.as_str(),
+                session_id.as_str(),
+                user_item_id.as_str(),
+            ],
+        )
+        .unwrap();
+
+        let mut first = seed.dispatched_at(1_000);
+        first.message_submission_id = Some(submission_id);
+        let mut second = seed.dispatched_at(2_000);
+        second.usage_execution_id = UsageExecutionId::new();
+        second.message_submission_id = None;
+
+        AgentUsageRepository::apply_observation(
+            &mut conn,
+            &observation(first.clone(), 1, 1_500, AgentUsageCounterOrigin::KnownZero),
+        )
+        .unwrap();
+        AgentUsageRepository::apply_observation(
+            &mut conn,
+            &observation(second.clone(), 2, 4_000, AgentUsageCounterOrigin::KnownZero),
+        )
+        .unwrap();
+
+        let rows = AgentUsageRepository::list_session_turn_facts(&conn, &session_id, 100).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0.usage_execution_id, first.usage_execution_id);
+        assert_eq!(rows[0].1, Some(user_item_id));
+        assert_eq!(rows[0].0.delta.total_tokens, Some(1_500));
+        assert_eq!(rows[1].0.usage_execution_id, second.usage_execution_id);
+        assert_eq!(rows[1].1, None);
+        assert_eq!(rows[1].0.delta.total_tokens, Some(2_500));
 
         cleanup(&path);
     }

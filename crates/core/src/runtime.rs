@@ -1593,6 +1593,43 @@ pub struct RuntimeLiveToolCallSnapshot {
     pub output_summary: Option<String>,
 }
 
+/// Live per-turn token counters for an active running turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentActiveTurnTokenUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub thought_tokens: Option<u64>,
+    pub cached_read_tokens: Option<u64>,
+    pub cached_write_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    /// Context window occupancy (`usage_update.used`) captured when this turn started.
+    pub context_start_used_tokens: Option<u64>,
+    /// Latest context window occupancy reported while this turn is running.
+    pub context_used_tokens: Option<u64>,
+    pub context_size_tokens: Option<u64>,
+}
+
+impl AgentActiveTurnTokenUsage {
+    /// Positive context-window growth observed during this turn, when both
+    /// the start baseline and a newer `used` reading are known.
+    pub fn context_delta_tokens(&self) -> Option<u64> {
+        let start = self.context_start_used_tokens?;
+        let used = self.context_used_tokens?;
+        (used > start).then_some(used - start)
+    }
+
+    pub fn any_reported(&self) -> bool {
+        self.input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.thought_tokens.is_some()
+            || self.cached_read_tokens.is_some()
+            || self.cached_write_tokens.is_some()
+            || self.total_tokens.is_some()
+            || self.context_used_tokens.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AgentTokenUsage {
@@ -1604,6 +1641,9 @@ pub struct AgentTokenUsage {
     pub total_tokens: Option<u64>,
     pub context_window_used_tokens: Option<u64>,
     pub context_window_size_tokens: Option<u64>,
+    /// Live per-turn token counters while a turn is currently running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn: Option<Box<AgentActiveTurnTokenUsage>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

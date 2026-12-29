@@ -462,6 +462,8 @@ pub struct SessionView {
     timeline: TimelineModel,
     runtime_selection: Option<AgentSessionRuntimeSelectionState>,
     token_usage: Option<AgentTokenUsage>,
+    session_turn_usage: Rc<Vec<vibex_core::AgentSessionTurnTokenUsage>>,
+    session_turn_usage_map: HashMap<String, crate::turn_token_usage::ResolvedTurnTokenUsage>,
     agent_generation_stats: Option<AgentGenerationStats>,
     agent_loading: bool,
     agent_error: Option<String>,
@@ -1994,6 +1996,9 @@ pub struct VibexWorkbench {
     /// and migrate the database on a cold binding, so it never runs on the UI
     /// thread; this set keeps a burst of attachments from queueing duplicates.
     token_usage_reads_in_flight: BTreeSet<VibexSessionId>,
+    token_usage_reads_dirty: BTreeSet<VibexSessionId>,
+    session_turn_usage_reads_in_flight: BTreeSet<VibexSessionId>,
+    session_turn_usage_reads_dirty: BTreeSet<VibexSessionId>,
     composer_runtime_menu_open: bool,
     composer_runtime_menu_session_id: Option<VibexSessionId>,
     composer_runtime_menu_view: ComposerRuntimeMenuView,

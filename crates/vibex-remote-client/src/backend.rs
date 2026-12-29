@@ -3389,6 +3389,36 @@ impl AgentBackend for WebRemoteBackend {
         })
     }
 
+    fn session_turn_token_usage(
+        &self,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, Vec<vibex_core::AgentSessionTurnTokenUsage>> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteAgentRequest::GetSessionTurnTokenUsage(
+                vibex_core::RemoteAgentSessionTurnTokenUsageRequest {
+                    auth: this.auth(),
+                    session_id,
+                },
+            );
+            match this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await
+            {
+                Ok(value) => {
+                    Ok(decode::<vibex_core::RemoteAgentSessionTurnTokenUsageResponse>(value)?.turns)
+                }
+                Err(_) => Ok(Vec::new()),
+            }
+        })
+    }
+
     fn usage_statistics(
         &self,
         request: AgentUsageStatisticsRequest,

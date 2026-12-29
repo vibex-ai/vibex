@@ -561,6 +561,7 @@ pub use remote::{
     RemoteAgentSessionDetailResponse, RemoteAgentSessionListRequest,
     RemoteAgentSessionListResponse, RemoteAgentSessionSearchHit,
     RemoteAgentSessionTokenUsageRequest, RemoteAgentSessionTokenUsageResponse,
+    RemoteAgentSessionTurnTokenUsageRequest, RemoteAgentSessionTurnTokenUsageResponse,
     RemoteAgentSessionsSinceRequest, RemoteAgentSessionsSinceResponse,
     RemoteAgentSetComposerDraftRequest, RemoteAgentSetDesiredRuntimeRequest,
     RemoteAgentSetDesiredRuntimeResponse, RemoteAgentSetTimelineDisplaySettingsRequest,
@@ -775,8 +776,8 @@ pub use remote::{
 pub use remote_connectivity::*;
 pub use remote_v2::*;
 pub use runtime::{
-    AGENT_ACCOUNT_LABEL, AcpAdapterId, ActiveWorkKind, AgentRuntimeRouteKey,
-    AgentSessionRestoreAttempt, AgentSessionRestoreCompatibility,
+    AGENT_ACCOUNT_LABEL, AcpAdapterId, ActiveWorkKind, AgentActiveTurnTokenUsage,
+    AgentRuntimeRouteKey, AgentSessionRestoreAttempt, AgentSessionRestoreCompatibility,
     AgentSessionRestoreCompatibilityKey, AgentSessionRestoreMethod, AgentSessionRestoreOutcome,
     AgentSessionRestoreResult, AgentSessionRestoreStrategy, AgentSessionRuntimeSelectionEvent,
     AgentSessionRuntimeSelectionState, AgentSessionRuntimeSnapshot, AgentTokenUsage,
@@ -871,18 +872,19 @@ pub use timeline::{
 };
 pub use ui_surface::*;
 pub use usage::{
-    AgentTurnUsageFact, AgentUsageAggregate, AgentUsageAnnualDay, AgentUsageAnnualProjection,
-    AgentUsageBreakdowns, AgentUsageCacheHitRate, AgentUsageCounterOrigin, AgentUsageCounterScope,
-    AgentUsageCoverage, AgentUsageCoverageSummary, AgentUsageDailyModelUsage, AgentUsageDimension,
-    AgentUsageDimensionRow, AgentUsageEffectiveRange, AgentUsageExecution,
-    AgentUsageExecutionContext, AgentUsageExecutionStatus, AgentUsageExecutionStatusUpdate,
-    AgentUsageFilterOption, AgentUsageFilterOptions, AgentUsageMetricCoverage,
-    AgentUsageMetricValue, AgentUsageObservation, AgentUsageObservationSource, AgentUsageRange,
-    AgentUsageRankedEntry, AgentUsageReportedFields, AgentUsageReportingContract,
-    AgentUsageSortDirection, AgentUsageSortMetric, AgentUsageStatistics,
-    AgentUsageStatisticsRequest, AgentUsageStreamAttribution, AgentUsageTimeZone,
-    AgentUsageTokenValues, AgentUsageTrendBucket, AgentUsageTrendMetric, AgentUsageWeekdayHourCell,
-    MAX_AGENT_USAGE_TOKEN_VALUE, agent_usage_counter_scope, agent_usage_reporting_contract,
+    AgentSessionTurnTokenUsage, AgentTurnUsageFact, AgentUsageAggregate, AgentUsageAnnualDay,
+    AgentUsageAnnualProjection, AgentUsageBreakdowns, AgentUsageCacheHitRate,
+    AgentUsageCounterOrigin, AgentUsageCounterScope, AgentUsageCoverage, AgentUsageCoverageSummary,
+    AgentUsageDailyModelUsage, AgentUsageDimension, AgentUsageDimensionRow,
+    AgentUsageEffectiveRange, AgentUsageExecution, AgentUsageExecutionContext,
+    AgentUsageExecutionStatus, AgentUsageExecutionStatusUpdate, AgentUsageFilterOption,
+    AgentUsageFilterOptions, AgentUsageMetricCoverage, AgentUsageMetricValue,
+    AgentUsageObservation, AgentUsageObservationSource, AgentUsageRange, AgentUsageRankedEntry,
+    AgentUsageReportedFields, AgentUsageReportingContract, AgentUsageSortDirection,
+    AgentUsageSortMetric, AgentUsageStatistics, AgentUsageStatisticsRequest,
+    AgentUsageStreamAttribution, AgentUsageTimeZone, AgentUsageTokenValues, AgentUsageTrendBucket,
+    AgentUsageTrendMetric, AgentUsageWeekdayHourCell, MAX_AGENT_USAGE_TOKEN_VALUE,
+    agent_usage_counter_scope, agent_usage_reporting_contract,
     uncached_input_tokens_without_cache_double_count,
 };
 pub use vibex_use::{

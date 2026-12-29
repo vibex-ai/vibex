@@ -3782,31 +3782,43 @@ impl VibexWorkbench {
         {
             return None;
         }
-        let attribution = attribution?;
-        let agent_identity = self.agent_identity_for_label(&attribution.agent_label);
+        let turn_usage = self.session_turn_usage_map.get(&turn.id);
+        let token_usage_chip = turn_usage.and_then(|usage| {
+            crate::turn_token_usage::render_completed_turn_token_usage(
+                &row.id,
+                usage,
+                self.resolved_locale(),
+                cx,
+            )
+        });
+        if attribution.is_none() && token_usage_chip.is_none() {
+            return None;
+        }
         let muted_foreground = cx.theme().muted_foreground;
-        let runtime_label = format!(
-            "{} · {}",
-            runtime_attribution_auth_label(attribution),
-            attribution.model_label
-        );
         let duration = format_compact_duration(
             turn.started_at_ms,
             timeline_turn_duration_end(timeline_turn_finished(turn), turn.ended_at_ms),
         );
-        let tooltip_label = attribution.agent_label.clone();
-        Some(
-            h_flex()
-                .id(SharedString::from(format!(
-                    "agent-answer-metadata:{}",
-                    row.id
-                )))
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .text_xs()
-                .text_color(muted_foreground)
+        let mut metadata = h_flex()
+            .id(SharedString::from(format!(
+                "agent-answer-metadata:{}",
+                row.id
+            )))
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .text_color(muted_foreground);
+        if let Some(attribution) = attribution {
+            let agent_identity = self.agent_identity_for_label(&attribution.agent_label);
+            let runtime_label = format!(
+                "{} · {}",
+                runtime_attribution_auth_label(attribution),
+                attribution.model_label
+            );
+            let tooltip_label = attribution.agent_label.clone();
+            metadata = metadata
                 .child(
                     div()
                         .id(SharedString::from(format!("agent-answer-logo:{}", row.id)))
@@ -3817,9 +3829,13 @@ impl VibexWorkbench {
                             Tooltip::new(tooltip_label.clone()).build(window, cx)
                         }),
                 )
-                .child(div().min_w_0().truncate().child(runtime_label))
+                .child(div().min_w_0().truncate().child(runtime_label));
+        }
+        Some(
+            metadata
                 .child(Icon::default().path("icons/vibex/clock.svg").size(px(14.0)))
                 .child(div().flex_none().child(duration))
+                .when_some(token_usage_chip, |this, chip| this.child(chip))
                 .into_any_element(),
         )
     }

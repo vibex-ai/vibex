@@ -3873,6 +3873,13 @@ pub(in crate::app) fn runtime_token_usage_snapshot(
     runtime.agent_token_usage_snapshot(session_id)
 }
 
+pub(in crate::app) fn runtime_session_turn_token_usage(
+    runtime: &DesktopRuntime,
+    session_id: &VibexSessionId,
+) -> vibex_core::VibexResult<Vec<vibex_core::AgentSessionTurnTokenUsage>> {
+    runtime.agent_session_turn_token_usage(session_id)
+}
+
 pub(in crate::app) async fn announce_created_session_before_initial_message<C, F, T>(
     created_tx: mpsc::UnboundedSender<C>,
     created: C,
