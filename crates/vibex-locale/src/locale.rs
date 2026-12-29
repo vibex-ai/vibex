@@ -675,7 +675,10 @@ mod tests {
         ];
         let keys = [
             "Blocked by the Relay",
+            "Could not connect to the Relay. Check your network or proxy settings and try again",
+            "Could not reach the Relay. Check your network or proxy settings and try again",
             "Daily limit reached",
+            "The Relay connection timed out. Check your network or proxy settings and try again",
             "The Relay has temporarily blocked this network. Vibex will retry automatically",
             "The Relay has temporarily blocked this network. Try again later.",
             "The Relay refused the connection at one of its limits",

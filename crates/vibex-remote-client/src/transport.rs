@@ -1900,13 +1900,41 @@ type Shared<T> = std::rc::Rc<T>;
 type AsyncMutex<T> = futures_util::lock::Mutex<T>;
 
 #[cfg(not(target_family = "wasm"))]
-struct NativeSocketWriter {
-    sink: futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+enum NativeSocketWriter {
+    Upgraded(
+        futures_util::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<reqwest::Upgraded>,
+            tokio_tungstenite::tungstenite::Message,
         >,
-        tokio_tungstenite::tungstenite::Message,
-    >,
+    ),
+    Pinned(
+        futures_util::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            tokio_tungstenite::tungstenite::Message,
+        >,
+    ),
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl NativeSocketWriter {
+    async fn send(
+        &mut self,
+        message: tokio_tungstenite::tungstenite::Message,
+    ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+        match self {
+            Self::Upgraded(sink) => sink.send(message).await,
+            Self::Pinned(sink) => sink.send(message).await,
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+        match self {
+            Self::Upgraded(sink) => sink.close().await,
+            Self::Pinned(sink) => sink.close().await,
+        }
+    }
 }
 
 #[cfg(target_family = "wasm")]
@@ -5100,12 +5128,31 @@ trait WireReader {
 }
 
 #[cfg(not(target_family = "wasm"))]
-struct NativeReader {
-    stream: futures_util::stream::SplitStream<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+enum NativeReader {
+    Upgraded(
+        futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<reqwest::Upgraded>>,
+    ),
+    Pinned(
+        futures_util::stream::SplitStream<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
         >,
-    >,
+    ),
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl NativeReader {
+    async fn next(
+        &mut self,
+    ) -> Option<
+        Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>,
+    > {
+        match self {
+            Self::Upgraded(stream) => stream.next().await,
+            Self::Pinned(stream) => stream.next().await,
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -5113,7 +5160,7 @@ impl WireReader for NativeReader {
     fn next_wire(&mut self) -> BackendFuture<'_, Option<WireMessage>> {
         Box::pin(async move {
             loop {
-                match self.stream.next().await {
+                match self.next().await {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
                         return Ok(Some(WireMessage::Text(text.to_string())));
                     }
@@ -5481,30 +5528,304 @@ fn decode_relay_binary(value: &JsonValue) -> BackendResult<Option<Vec<u8>>> {
     })
 }
 
+#[cfg(not(target_family = "wasm"))]
+const REMOTE_WS_ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
+#[cfg(not(target_family = "wasm"))]
+const REMOTE_WS_TCP_KEEPALIVE: Duration = Duration::from_secs(20);
+#[cfg(not(target_family = "wasm"))]
+const REMOTE_WS_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(not(target_family = "wasm"))]
+const REMOTE_WS_TCP_KEEPALIVE_RETRIES: u32 = 3;
+
 #[cfg(target_os = "android")]
-fn android_websocket_connector() -> BackendResult<tokio_tungstenite::Connector> {
-    let mut roots = rustls::RootCertStore::empty();
-    let (added, _) =
-        roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    if added == 0 {
-        return Err(BackendError::failed(
-            "remote_tls_root_certificate_invalid",
-            "bundled remote TLS root certificate set is empty",
-        ));
+fn remote_websocket_client_builder(http_url: &Url) -> BackendResult<reqwest::ClientBuilder> {
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|certificate| {
+            reqwest::Certificate::from_der(certificate.as_ref()).map_err(|_| {
+                BackendError::failed(
+                    "remote_tls_root_certificate_invalid",
+                    "bundled remote TLS root certificate is invalid",
+                )
+            })
+        })
+        .collect::<BackendResult<Vec<_>>>()?;
+    let mut builder = reqwest::Client::builder().tls_certs_only(roots);
+    if is_proxy_bypassed_remote_url(http_url) {
+        builder = builder.no_proxy();
     }
-    let config = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::aws_lc_rs::default_provider().into(),
-    )
-    .with_safe_default_protocol_versions()
-    .map_err(|_| {
+    Ok(builder)
+}
+
+#[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
+fn remote_websocket_client_builder(http_url: &Url) -> BackendResult<reqwest::ClientBuilder> {
+    let mut builder = reqwest::Client::builder();
+    if is_proxy_bypassed_remote_url(http_url) {
+        builder = builder.no_proxy();
+    }
+    Ok(builder)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn remote_ws_http_url(url: &Url) -> BackendResult<Url> {
+    let mut http_url = url.clone();
+    let target_scheme = match url.scheme() {
+        "ws" => "http",
+        "wss" => "https",
+        _ => {
+            return Err(BackendError::failed(
+                "remote_ws_request_invalid",
+                "remote WebSocket request is invalid",
+            ));
+        }
+    };
+    http_url.set_scheme(target_scheme).map_err(|_| {
         BackendError::failed(
-            "remote_tls_config_invalid",
-            "remote WebSocket TLS configuration is invalid",
+            "remote_ws_request_invalid",
+            "remote WebSocket request is invalid",
+        )
+    })?;
+    Ok(http_url)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn remote_ws_origin(url: &Url) -> String {
+    format!(
+        "{}://{}{}",
+        if url.scheme() == "wss" {
+            "https"
+        } else {
+            "http"
+        },
+        url.host_str().unwrap_or_default(),
+        url.port()
+            .map(|port| format!(":{port}"))
+            .unwrap_or_default()
+    )
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn ws_header_contains_token(
+    headers: &reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+    expected: &str,
+) -> bool {
+    headers.get_all(name).iter().any(|value| {
+        value.to_str().ok().is_some_and(|text| {
+            text.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(expected))
+        })
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn read_bounded_ws_error_body(mut response: reqwest::Response) -> Vec<u8> {
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = REMOTE_WS_ERROR_BODY_MAX_BYTES.saturating_sub(body.len());
+        if remaining == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if body.len() >= REMOTE_WS_ERROR_BODY_MAX_BYTES {
+            break;
+        }
+    }
+    body
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn format_reqwest_ws_error(error: reqwest::Error) -> String {
+    let mut deepest: Option<String> = None;
+    let mut current = std::error::Error::source(&error);
+    while let Some(source) = current {
+        let text = source.to_string();
+        if !text.trim().is_empty() {
+            deepest = Some(text);
+        }
+        current = source.source();
+    }
+    let message = deepest.unwrap_or_else(|| error.without_url().to_string());
+    scrub_ws_url_credentials(&message)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn scrub_ws_url_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_end) = rest.find("://") {
+        let authority_start = scheme_end + 3;
+        out.push_str(&rest[..authority_start]);
+        rest = &rest[authority_start..];
+        let authority_end = rest
+            .find(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | ')' | ']' | '"' | '\'' | ',')
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn open_reqwest_websocket_with_builder(
+    url: &Url,
+    subprotocol: &str,
+    builder: reqwest::ClientBuilder,
+) -> BackendResult<(NativeSocketWriter, NativeReader)> {
+    use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let http_url = remote_ws_http_url(url)?;
+    let origin = remote_ws_origin(url);
+    let origin_header = reqwest::header::HeaderValue::from_str(&origin).map_err(|_| {
+        BackendError::failed(
+            "remote_origin_invalid",
+            "remote WebSocket origin is invalid",
+        )
+    })?;
+    let subprotocol_header = if !subprotocol.trim().is_empty() {
+        Some(
+            reqwest::header::HeaderValue::from_str(subprotocol).map_err(|_| {
+                BackendError::failed(
+                    "remote_ws_subprotocol_invalid",
+                    "remote WebSocket subprotocol is invalid",
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+
+    with_runtime_context(async move {
+        tokio::time::timeout(SOCKET_CONNECT_TIMEOUT, async move {
+            // Force HTTP/1.1 (including TLS ALPN `http/1.1`) so RFC 6455 Upgrade
+            // succeeds through HTTP/HTTPS/SOCKS5 proxies and reverse proxies.
+            // Do not set a total client timeout: the upgraded WebSocket is
+            // long-lived, while handshake duration is bounded by the timeout above.
+            let client = builder
+                .http1_only()
+                .connect_timeout(SOCKET_CONNECT_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .pool_max_idle_per_host(0)
+                .tcp_nodelay(true)
+                .tcp_keepalive(Some(REMOTE_WS_TCP_KEEPALIVE))
+                .tcp_keepalive_interval(Some(REMOTE_WS_TCP_KEEPALIVE_INTERVAL))
+                .tcp_keepalive_retries(Some(REMOTE_WS_TCP_KEEPALIVE_RETRIES))
+                .build()
+                .map_err(|error| {
+                    BackendError::offline(
+                        "remote_ws_connect_failed",
+                        format!(
+                            "remote WebSocket connection failed: {}",
+                            format_reqwest_ws_error(error)
+                        ),
+                    )
+                })?;
+
+            let ws_key = generate_key();
+            let mut request = client
+                .get(http_url)
+                .version(reqwest::Version::HTTP_11)
+                .header(reqwest::header::ORIGIN, origin_header)
+                .header(reqwest::header::CONNECTION, "Upgrade")
+                .header(reqwest::header::UPGRADE, "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", &ws_key);
+            if let Some(subprotocol_header) = subprotocol_header {
+                request = request.header(
+                    reqwest::header::SEC_WEBSOCKET_PROTOCOL,
+                    subprotocol_header,
+                );
+            }
+            let response = request.send().await.map_err(|error| {
+                BackendError::offline(
+                    "remote_ws_connect_failed",
+                    format!(
+                        "remote WebSocket connection failed: {}",
+                        format_reqwest_ws_error(error)
+                    ),
+                )
+            })?;
+
+            let status = response.status();
+            if status != reqwest::StatusCode::SWITCHING_PROTOCOLS {
+                let body = read_bounded_ws_error_body(response).await;
+                if let Ok(relay_error) = serde_json::from_slice::<RelayError>(&body) {
+                    return Err(map_relay_error(relay_error));
+                }
+                return Err(BackendError::offline(
+                    "remote_ws_connect_failed",
+                    format!("remote WebSocket connection failed: HTTP error: {status}"),
+                ));
+            }
+
+            if !ws_header_contains_token(
+                response.headers(),
+                reqwest::header::UPGRADE,
+                "websocket",
+            ) || !ws_header_contains_token(
+                response.headers(),
+                reqwest::header::CONNECTION,
+                "upgrade",
+            ) {
+                return Err(BackendError::offline(
+                    "remote_ws_connect_failed",
+                    "remote WebSocket connection failed: upgrade response missed Upgrade/Connection headers",
+                ));
+            }
+
+            let expected_accept = derive_accept_key(ws_key.as_bytes());
+            let actual_accept = response
+                .headers()
+                .get("sec-websocket-accept")
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim);
+            if actual_accept != Some(expected_accept.as_str()) {
+                return Err(BackendError::offline(
+                    "remote_ws_connect_failed",
+                    "remote WebSocket connection failed: invalid Sec-WebSocket-Accept header",
+                ));
+            }
+
+            let upgraded = response.upgrade().await.map_err(|error| {
+                BackendError::offline(
+                    "remote_ws_connect_failed",
+                    format!(
+                        "remote WebSocket connection failed: {}",
+                        format_reqwest_ws_error(error)
+                    ),
+                )
+            })?;
+            let ws_stream = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                upgraded,
+                Role::Client,
+                None,
+            )
+            .await;
+            let (sink, stream) = ws_stream.split();
+            Ok((
+                NativeSocketWriter::Upgraded(sink),
+                NativeReader::Upgraded(stream),
+            ))
+        })
+        .await
+    })
+    .await
+    .map_err(|_| {
+        BackendError::offline(
+            "remote_ws_connect_timeout",
+            "remote WebSocket connection timed out",
         )
     })?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -5615,6 +5936,12 @@ async fn open_socket(
     _queue_capacity: usize,
     pinned_tls_certificate_der: Option<&str>,
 ) -> BackendResult<(NativeSocketWriter, NativeReader)> {
+    let Some(certificate) = pinned_tls_certificate_der else {
+        let http_url = remote_ws_http_url(url)?;
+        let builder = remote_websocket_client_builder(&http_url)?;
+        return open_reqwest_websocket_with_builder(url, subprotocol, builder).await;
+    };
+
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::header::{
         HeaderValue, ORIGIN, SEC_WEBSOCKET_PROTOCOL,
@@ -5625,18 +5952,7 @@ async fn open_socket(
             "remote WebSocket request is invalid",
         )
     })?;
-    let origin = format!(
-        "{}://{}{}",
-        if url.scheme() == "wss" {
-            "https"
-        } else {
-            "http"
-        },
-        url.host_str().unwrap_or_default(),
-        url.port()
-            .map(|port| format!(":{port}"))
-            .unwrap_or_default()
-    );
+    let origin = remote_ws_origin(url);
     request.headers_mut().insert(
         ORIGIN,
         HeaderValue::from_str(&origin).map_err(|_| {
@@ -5657,18 +5973,7 @@ async fn open_socket(
             })?,
         );
     }
-    let connector = if let Some(certificate) = pinned_tls_certificate_der {
-        Some(pinned_websocket_connector(certificate)?)
-    } else {
-        #[cfg(target_os = "android")]
-        {
-            Some(android_websocket_connector()?)
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            None
-        }
-    };
+    let connector = Some(pinned_websocket_connector(certificate)?);
     let socket_result = with_runtime_context(async move {
         tokio::time::timeout(
             SOCKET_CONNECT_TIMEOUT,
@@ -5697,7 +6002,10 @@ async fn open_socket(
     })?;
     let _ = configure_tcp_keepalive(stream.get_ref().get_ref());
     let (sink, stream) = stream.split();
-    Ok((NativeSocketWriter { sink }, NativeReader { stream }))
+    Ok((
+        NativeSocketWriter::Pinned(sink),
+        NativeReader::Pinned(stream),
+    ))
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -5817,9 +6125,7 @@ async fn send_socket_text(writer: &mut SocketWriter, text: &str) -> BackendResul
         with_runtime_context(async move {
             tokio::time::timeout(
                 SOCKET_WRITE_TIMEOUT,
-                writer
-                    .sink
-                    .send(tokio_tungstenite::tungstenite::Message::Text(text.into())),
+                writer.send(tokio_tungstenite::tungstenite::Message::Text(text.into())),
             )
             .await
         })
@@ -5854,11 +6160,9 @@ async fn send_writer_binary(writer: &mut SocketWriter, bytes: Vec<u8>) -> Backen
         with_runtime_context(async move {
             tokio::time::timeout(
                 SOCKET_WRITE_TIMEOUT,
-                writer
-                    .sink
-                    .send(tokio_tungstenite::tungstenite::Message::Binary(
-                        bytes.into(),
-                    )),
+                writer.send(tokio_tungstenite::tungstenite::Message::Binary(
+                    bytes.into(),
+                )),
             )
             .await
         })
@@ -5892,11 +6196,9 @@ async fn send_socket_pong(writer: &mut SocketWriter, payload: Vec<u8>) -> Backen
     with_runtime_context(async move {
         tokio::time::timeout(
             SOCKET_WRITE_TIMEOUT,
-            writer
-                .sink
-                .send(tokio_tungstenite::tungstenite::Message::Pong(
-                    payload.into(),
-                )),
+            writer.send(tokio_tungstenite::tungstenite::Message::Pong(
+                payload.into(),
+            )),
         )
         .await
     })
@@ -6229,7 +6531,7 @@ async fn close_writer(writer: &mut SocketWriter) {
         // WebSocket close handshake. Route selection must not hold its
         // transition lock indefinitely while waiting for that acknowledgement.
         with_runtime_context(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(1), writer.sink.close()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), writer.close()).await;
         })
         .await;
     }
@@ -11785,5 +12087,188 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_some()
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn scrub_ws_url_credentials_redacts_proxy_userinfo() {
+        assert_eq!(
+            scrub_ws_url_credentials("proxy error for http://alice:s3cr3t@127.0.0.1:7890"),
+            "proxy error for http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            scrub_ws_url_credentials("socks5h://a@b:pw@proxy.local:1080/ws"),
+            "socks5h://proxy.local:1080/ws"
+        );
+        assert_eq!(
+            scrub_ws_url_credentials("https://relay.vibex-ai.dev/ws"),
+            "https://relay.vibex-ai.dev/ws"
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn open_reqwest_websocket_dials_through_socks5h_proxy_preserving_origin_and_subprotocol()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let (headers_tx, headers_rx) = oneshot::channel::<(Option<String>, Option<String>)>();
+        let ws_server = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut headers_tx = Some(headers_tx);
+            #[allow(clippy::result_large_err)]
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                      mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    let origin = req
+                        .headers()
+                        .get("origin")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let protocol = req
+                        .headers()
+                        .get("sec-websocket-protocol")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    if let Some(tx) = headers_tx.take() {
+                        let _ = tx.send((origin, protocol));
+                    }
+                    resp.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static("vibex-v2"),
+                    );
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            let frame = socket.next().await.unwrap().unwrap();
+            assert_eq!(frame.into_text().unwrap(), "hello-via-proxy");
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    "ack-via-proxy".into(),
+                ))
+                .await
+                .unwrap();
+        });
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let (domain_tx, domain_rx) = oneshot::channel::<String>();
+        let proxy_task = tokio::spawn(async move {
+            let Ok((mut client, _)) = proxy_listener.accept().await else {
+                return;
+            };
+            let mut greeting = [0_u8; 2];
+            if client.read_exact(&mut greeting).await.is_err() || greeting[0] != 0x05 {
+                return;
+            }
+            let mut methods = vec![0_u8; usize::from(greeting[1])];
+            if client.read_exact(&mut methods).await.is_err() {
+                return;
+            }
+            if client.write_all(&[0x05, 0x00]).await.is_err() {
+                return;
+            }
+            let mut req_head = [0_u8; 4];
+            if client.read_exact(&mut req_head).await.is_err()
+                || req_head[0] != 0x05
+                || req_head[1] != 0x01
+                || req_head[3] != 0x03
+            {
+                return;
+            }
+            let mut len_buf = [0_u8; 1];
+            if client.read_exact(&mut len_buf).await.is_err() {
+                return;
+            }
+            let mut domain = vec![0_u8; usize::from(len_buf[0])];
+            if client.read_exact(&mut domain).await.is_err() {
+                return;
+            }
+            let mut port = [0_u8; 2];
+            if client.read_exact(&mut port).await.is_err() {
+                return;
+            }
+            let _ = domain_tx.send(String::from_utf8_lossy(&domain).into_owned());
+            let Ok(mut upstream) = tokio::net::TcpStream::connect(ws_addr).await else {
+                return;
+            };
+            if client
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+
+        let ws_url = Url::parse("ws://remote.socks.invalid:8080/ws").unwrap();
+        let builder = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(format!("socks5h://{proxy_addr}")).unwrap());
+        let (mut writer, mut reader) =
+            open_reqwest_websocket_with_builder(&ws_url, "vibex-v2, vibex-ticket.abc", builder)
+                .await
+                .expect("remote client WebSocket must dial through SOCKS5h proxy");
+
+        assert_eq!(domain_rx.await.unwrap(), "remote.socks.invalid");
+        assert_eq!(
+            headers_rx.await.unwrap(),
+            (
+                Some("http://remote.socks.invalid:8080".to_string()),
+                Some("vibex-v2, vibex-ticket.abc".to_string()),
+            )
+        );
+
+        send_socket_text(&mut writer, "hello-via-proxy")
+            .await
+            .unwrap();
+        let msg = reader.next_wire().await.unwrap();
+        assert!(matches!(msg, Some(WireMessage::Text(ref t)) if t == "ack-via-proxy"));
+        close_writer(&mut writer).await;
+        drop(writer);
+        drop(reader);
+        ws_server.await.unwrap();
+        proxy_task.abort();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn open_reqwest_websocket_maps_non_101_relay_error_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let body = serde_json::to_string(&RelayError::new(
+                RelayErrorCode::TrafficLimitExceeded,
+                "Relay traffic limit reached",
+            ))
+            .unwrap();
+            let response = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+
+        let ws_url = Url::parse(&format!("ws://{addr}/ws")).unwrap();
+        let err = open_socket(&ws_url, "", 32, None)
+            .await
+            .err()
+            .expect("HTTP 503 RelayError must fail handshake");
+        assert_eq!(
+            err.code,
+            vibex_core::RelayErrorCode::TrafficLimitExceeded.as_str()
+        );
+        server.await.unwrap();
     }
 }
