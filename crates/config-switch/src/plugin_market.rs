@@ -722,6 +722,15 @@ fn market_entry_matches_category(entry: &PluginMarketEntry, category: PluginCate
     }
 }
 
+fn market_item_matches_category(item: &SignedCatalogItem, category: PluginCategory) -> bool {
+    if category == PluginCategory::BotExtension
+        && !item.manifest.contributes.cloud_assistants.is_empty()
+    {
+        return true;
+    }
+    market_entry_matches_category(&item.entry, category)
+}
+
 impl PluginConfigService {
     // -----------------------------------------------------------------------
     // Marketplace Search, Detail & Icon Proxy
@@ -762,7 +771,7 @@ impl PluginConfigService {
                     return false;
                 }
                 if let Some(cat) = req.category
-                    && !market_entry_matches_category(&item.entry, cat)
+                    && !market_item_matches_category(item, cat)
                 {
                     return false;
                 }
