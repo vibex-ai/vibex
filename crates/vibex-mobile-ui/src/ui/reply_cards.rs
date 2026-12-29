@@ -2839,6 +2839,11 @@ mod tests {
         assert!(bg.light.a > 0.05 && bg.dark.a > 0.05);
         assert!(fg.light.l < 0.50, "light inline code fg should be dark");
         assert!(fg.dark.l > 0.55, "dark inline code fg should be light");
+        assert!(
+            (10.0 / 360.0..=35.0 / 360.0).contains(&fg.dark.h),
+            "Vibex Dark inline code should use warm orange hue, got {:?}",
+            fg.dark
+        );
         view().size_full().child(markdown::static_block(
             "Use `cargo clippy` before commit.".to_string(),
             theme::font_body(),

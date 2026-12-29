@@ -584,18 +584,30 @@ fn resolve_inline_code_tint(dark_mode: bool) -> (Hsla, Hsla) {
         }
     };
     let active = theme();
-    let candidates = [
-        Some(pick(active.primary)),
-        active.color("sidebar-primary").map(pick),
-        active.color("warning").map(pick),
-        active.color("chart-category-1").map(pick),
-    ];
-    let fallback_seed = hsla(32.0 / 360.0, 0.78, if dark_mode { 0.62 } else { 0.45 }, 1.0);
-    let seed = candidates
-        .into_iter()
-        .flatten()
-        .find(|c| c.a > 0.05 && rgb_chroma(*c) >= INLINE_CODE_MIN_TINT_CHROMA)
-        .unwrap_or(fallback_seed);
+    // Vibex's default light/dark palette (`apps/mobile/theme.json`) keeps
+    // `primary` neutral and uses indigo-blue `sidebar-primary` in dark mode.
+    // Match Desktop's warm orange tint for Vibex Dark so inline code stays
+    // visually distinct from blue file links while still honoring any chromatic
+    // `primary` override.
+    let vibex_warm_seed = hsla(20.0 / 360.0, 0.84, if dark_mode { 0.71 } else { 0.40 }, 1.0);
+    let primary = pick(active.primary);
+    let seed = if primary.a > 0.05 && rgb_chroma(primary) >= INLINE_CODE_MIN_TINT_CHROMA {
+        primary
+    } else if dark_mode {
+        vibex_warm_seed
+    } else {
+        let candidates = [
+            active.color("sidebar-primary").map(pick),
+            Some(vibex_warm_seed),
+            active.color("warning").map(pick),
+            active.color("chart-category-1").map(pick),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .find(|c| c.a > 0.05 && rgb_chroma(*c) >= INLINE_CODE_MIN_TINT_CHROMA)
+            .unwrap_or(vibex_warm_seed)
+    };
 
     let bg = hsla(
         seed.h,

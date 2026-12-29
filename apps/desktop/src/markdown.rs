@@ -198,17 +198,36 @@ fn syntax_highlight_color(style: Option<gpui_component::highlighter::ThemeStyle>
     style.and_then(|entry| HighlightStyle::from(entry).color)
 }
 
+const VIBEX_DARK_THEME_NAME: &str = "Vibex Dark";
+const VIBEX_DARK_INLINE_CODE_SEED: Hsla = Hsla {
+    h: 20.0 / 360.0,
+    s: 0.84,
+    l: 0.71,
+    a: 1.0,
+};
+
+fn is_vibex_dark_theme(theme: &gpui_component::Theme) -> bool {
+    theme.is_dark() && theme.highlight_theme.name == VIBEX_DARK_THEME_NAME
+}
+
 /// Picks the active theme's signature chromatic hue for tinted inline code.
 ///
-/// Custom/plugin themes that assign a chromatic `primary` take priority,
-/// followed by `sidebar_primary` (the signature accent carried by built-in
-/// themes and theme packs). Neutral-primary themes such as `vibex-light` fall
-/// back to their own syntax palette (`type`, `constant`, `keyword`,
-/// `text.code.span`) and finally semantic `warning` / `info`.
+/// Custom/plugin themes that assign a chromatic `primary` take priority.
+/// Built-in `vibex-dark` uses a warm orange seed matching `vibex-light` so
+/// inline code stays visually distinct from blue file links (`#7FAEF9`)
+/// instead of inheriting its indigo-blue `sidebar-primary`. Other themes use
+/// `sidebar_primary` (the signature accent carried by built-in themes and
+/// theme packs), falling back to their own syntax palette (`type`, `constant`,
+/// `keyword`, `text.code.span`) and finally semantic `warning` / `info`.
 fn inline_code_tint_seed(theme: &gpui_component::Theme) -> Hsla {
+    if rgb_chroma(theme.primary) >= INLINE_CODE_MIN_TINT_CHROMA {
+        return theme.primary;
+    }
+    if is_vibex_dark_theme(theme) {
+        return VIBEX_DARK_INLINE_CODE_SEED;
+    }
     let syntax = &theme.highlight_theme.style.syntax;
     let candidates = [
-        Some(theme.primary),
         Some(theme.sidebar_primary),
         syntax_highlight_color(syntax.type_),
         syntax_highlight_color(syntax.constant),
@@ -695,7 +714,16 @@ mod tests {
         assert!((em_fg.h - cat_fg.h).abs() > 0.10);
 
         // Every bundled light and dark theme maintains WCAG AA+ readability on
-        // its composited pill surface.
+        // its composited pill surface, and `vibex-dark` uses warm orange to
+        // stay visually distinct from blue file links.
+        assert_eq!(
+            vibex_ui::default_theme(vibex_ui::GpuiThemeMode::Dark)
+                .name
+                .as_ref(),
+            VIBEX_DARK_THEME_NAME
+        );
+        let mut vibex_dark_hue = None;
+        let mut catppuccin_mocha_hue = None;
         for mode in vibex_ui::GpuiThemeMode::ALL {
             for definition in vibex_ui::themes_for(mode) {
                 let mut theme = gpui_component::Theme::default();
@@ -720,7 +748,9 @@ mod tests {
                     } else {
                         gpui_component::highlighter::HighlightTheme::default_light()
                     };
-                    std::sync::Arc::make_mut(&mut highlight).style = style;
+                    let highlight_mut = std::sync::Arc::make_mut(&mut highlight);
+                    highlight_mut.name = definition.name.to_string();
+                    highlight_mut.style = style;
                     theme.highlight_theme = highlight;
                 }
 
@@ -733,8 +763,24 @@ mod tests {
                     definition.id,
                     mode
                 );
+                if definition.id.as_ref() == "vibex-dark" {
+                    assert!(
+                        (10.0 / 360.0..=35.0 / 360.0).contains(&fg.h)
+                            && (10.0 / 360.0..=35.0 / 360.0).contains(&bg.h),
+                        "vibex-dark inline code should use warm orange, got fg={fg:?}, bg={bg:?}"
+                    );
+                    vibex_dark_hue = Some(fg.h);
+                } else if definition.id.as_ref() == "catppuccin-mocha" {
+                    catppuccin_mocha_hue = Some(fg.h);
+                }
             }
         }
+        let vibex_dark_h = vibex_dark_hue.expect("vibex-dark theme should be audited");
+        let catppuccin_h = catppuccin_mocha_hue.expect("catppuccin-mocha theme should be audited");
+        assert!(
+            (vibex_dark_h - catppuccin_h).abs() > 0.20,
+            "non-Vibex dark themes should keep their own accent hue"
+        );
     }
 
     #[test]
