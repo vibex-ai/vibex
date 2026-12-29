@@ -144,6 +144,28 @@ pub trait ImAgentPort: Send + Sync + 'static {
             "this channel host cannot execute Repo Hub cleanup actions",
         ))
     }
+
+    /// Resolves a pending Cloud Assistant approval ticket (`Allow once` / `Deny`).
+    async fn resolve_cloud_assistant_approval(
+        &self,
+        _request: vibex_core::CloudAssistantResolveApprovalRequest,
+    ) -> VibexResult<vibex_core::CloudAssistantApprovalTicket> {
+        Err(vibex_core::VibexError::capability(
+            "im_cloud_assistant_unavailable",
+            "this channel host cannot resolve Cloud Assistant approvals",
+        ))
+    }
+
+    /// Resolves an outbound Cloud Assistant handoff consent request (`Send` / `Decline`).
+    async fn resolve_cloud_assistant_handoff_consent(
+        &self,
+        _request: vibex_core::CloudAssistantResolveHandoffConsentRequest,
+    ) -> VibexResult<vibex_core::CloudAssistantHandoffRecord> {
+        Err(vibex_core::VibexError::capability(
+            "im_cloud_assistant_unavailable",
+            "this channel host cannot resolve Cloud Assistant handoff consent",
+        ))
+    }
 }
 
 /// The Agent port for administrative commands that never run a turn.

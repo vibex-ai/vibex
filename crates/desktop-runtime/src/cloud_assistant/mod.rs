@@ -74,6 +74,9 @@ const MAX_BACKOFF_MS: u64 = 300_000;
 const LONG_TURN_POLL_MS: u64 = 10_000;
 const MAX_TURN_FOLLOW_DURATION: Duration = Duration::from_secs(30 * 60);
 const CLOUD_HANDOFF_MAX_TITLE_CHARS: usize = 160;
+const CLOUD_ASSISTANT_MAX_ROUTINE_RUNS_PER_DAY: u32 = 20;
+const CLOUD_ASSISTANT_ROUTINE_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+const CLOUD_ROOM_REPLY_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Per-call runtime credentials and opaque connector metadata.
 #[derive(Debug, Clone)]
@@ -535,7 +538,9 @@ impl CloudAssistantHandle {
             target_account_id: request.target_account_id,
             auto_approve_handoff: request.auto_approve_handoff,
             allow_in_routines: request.allow_in_routines,
-            max_routine_runs_day: request.max_routine_runs_day.clamp(1, 50),
+            max_routine_runs_day: request
+                .max_routine_runs_day
+                .clamp(1, CLOUD_ASSISTANT_MAX_ROUTINE_RUNS_PER_DAY),
             granted_at_ms: now,
             updated_at_ms: now,
         };
@@ -551,6 +556,20 @@ impl CloudAssistantHandle {
     ) -> VibexResult<Vec<TimelineItem>> {
         self.service
             .send_direct_message(bot_id, session_id, text, attachments)
+            .await
+    }
+
+    /// Dispatches an explicitly `@mention`ed `BotRoom` turn to a Cloud Assistant
+    /// using a bounded redacted context window and returns the cloud reply text.
+    pub async fn dispatch_room_mention(
+        &self,
+        bot_id: &BotId,
+        room_id: &str,
+        room_title: &str,
+        outbound_text: String,
+    ) -> VibexResult<String> {
+        self.service
+            .dispatch_room_mention(bot_id, room_id, room_title, outbound_text)
             .await
     }
 
@@ -1934,6 +1953,143 @@ impl CloudAssistantService {
         Ok(())
     }
 
+    async fn dispatch_room_mention(
+        self: &Arc<Self>,
+        bot_id: &BotId,
+        room_id: &str,
+        room_title: &str,
+        outbound_text: String,
+    ) -> VibexResult<String> {
+        let (account, bot) = {
+            let conn = self.open()?;
+            let account = CloudAssistantRepository::get_account_by_bot_id(&conn, bot_id)?
+                .ok_or_else(|| {
+                    VibexError::storage(
+                        "cloud_assistant_account_not_found",
+                        "Cloud Assistant account not found for Bot",
+                    )
+                })?;
+            if !account.connection_state.accepts_dispatch() {
+                return Err(VibexError::conflict(
+                    match account.connection_state {
+                        CloudAssistantConnectionState::SignedOut => "cloud_assistant_signed_out",
+                        CloudAssistantConnectionState::Paused => "cloud_assistant_paused",
+                        CloudAssistantConnectionState::DisabledByAdvisory => {
+                            "cloud_assistant_advisory_disabled"
+                        }
+                        _ => "cloud_assistant_unreachable",
+                    },
+                    format!(
+                        "Cloud Assistant is currently {} and cannot respond in this room",
+                        account.connection_state.as_db_str()
+                    ),
+                ));
+            }
+            let bot = BotRepository::get(&conn, bot_id)?.ok_or_else(|| {
+                VibexError::storage("bot_not_found", "Cloud Assistant Bot not found")
+            })?;
+            (account, bot)
+        };
+
+        let connector = self.get_connector(&account.connector_id)?;
+        let remote_conv_id = if connector.capabilities().create_conversation {
+            format!("room:{room_id}")
+        } else {
+            CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID.to_string()
+        };
+
+        let (conv, seq_before) = {
+            let mut conn = self.open()?;
+            let conv = match CloudAssistantRepository::get_conversation(
+                &conn,
+                &account.account_id,
+                &remote_conv_id,
+            )? {
+                Some(existing) => existing,
+                None => {
+                    let is_primary = remote_conv_id == CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID;
+                    let (_sess, created) = self.create_cloud_mirror_session(
+                        &mut conn,
+                        &bot,
+                        &account.account_id,
+                        &remote_conv_id,
+                        &format!("{} · {room_title}", bot.name),
+                        is_primary,
+                    )?;
+                    created
+                }
+            };
+            let seq_before = TimelineRepository::fetch_before(&conn, &conv.session_id, None, 1)
+                .ok()
+                .and_then(|page| page.items.last().map(|item| item.sequence))
+                .unwrap_or(0);
+            (conv, seq_before)
+        };
+
+        let _ = self
+            .send_direct_message(
+                bot_id,
+                Some(conv.session_id.clone()),
+                outbound_text,
+                Vec::new(),
+            )
+            .await?;
+
+        // Poll until the cloud turn settles and yields an assistant reply.
+        let poll_ms = connector.poll_profile().turn_poll_ms.clamp(250, 5_000);
+        let deadline = tokio::time::Instant::now() + CLOUD_ROOM_REPLY_WAIT_TIMEOUT;
+        loop {
+            let still_working = self
+                .sync_conversation(&account.account_id, &conv.remote_conversation_id, true)
+                .await?;
+            let reply_text = {
+                let conn = self.open()?;
+                let page = TimelineRepository::fetch_before(&conn, &conv.session_id, None, 40)?;
+                let chunks: Vec<String> = page
+                    .items
+                    .into_iter()
+                    .filter(|item| item.sequence > seq_before)
+                    .filter_map(|item| match item.payload {
+                        TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                            Some(msg.text)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if chunks.is_empty() {
+                    None
+                } else {
+                    Some(chunks.join("\n\n"))
+                }
+            };
+
+            if !still_working && let Some(reply) = reply_text {
+                return Ok(
+                    truncate_utf8_bytes(&reply, CLOUD_ASSISTANT_MAX_HANDOFF_RESULT_BYTES)
+                        .to_string(),
+                );
+            }
+            if tokio::time::Instant::now() >= deadline {
+                if let Some(reply) = reply_text {
+                    return Ok(truncate_utf8_bytes(
+                        &reply,
+                        CLOUD_ASSISTANT_MAX_HANDOFF_RESULT_BYTES,
+                    )
+                    .to_string());
+                }
+                return Err(VibexError::new(
+                    ErrorCategory::Remote,
+                    "cloud_assistant_room_reply_timeout",
+                    format!(
+                        "{} is still working in the cloud. Check its direct chat for the completed reply.",
+                        bot.name
+                    ),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        }
+    }
+
     async fn send_direct_message(
         self: &Arc<Self>,
         bot_id: &BotId,
@@ -3172,6 +3328,66 @@ impl CloudAssistantService {
 
         // Secret redaction gate runs unconditionally BEFORE persistence or dispatch.
         let redaction = evaluate_cloud_handoff_redaction(trimmed_prompt, trimmed_summary);
+
+        // Phase 3 §8.2: Scheduled Routine Delegation enforces explicit opt-in,
+        // daily quota cap, and zero-redaction-hit policy so routines fail cleanly
+        // with typed diagnostics without leaking secrets or stalling future runs.
+        if source_origin == CloudAssistantHandoffOrigin::RoutineRun {
+            let Some(ref src_bot_id) = source_bot_id else {
+                return Err(VibexError::permission(
+                    "cloud_assistant_routine_not_authorized",
+                    "Routine delegation requires a local Bot identity",
+                ));
+            };
+            let Some(ref active_grant) = grant else {
+                return Err(VibexError::permission(
+                    "cloud_assistant_routine_not_authorized",
+                    format!(
+                        "Scheduled routines for this Bot are not authorized to delegate to '{}'. Enable 'Allow in scheduled routines' in Cloud Assistant Inspector.",
+                        target_bot.name
+                    ),
+                ));
+            };
+            if !active_grant.allow_in_routines {
+                return Err(VibexError::permission(
+                    "cloud_assistant_routine_not_authorized",
+                    format!(
+                        "Scheduled routines for this Bot are not authorized to delegate to '{}'. Enable 'Allow in scheduled routines' in Cloud Assistant Inspector.",
+                        target_bot.name
+                    ),
+                ));
+            }
+            if redaction.redaction_warning {
+                return Err(VibexError::permission(
+                    "cloud_assistant_redaction_blocked",
+                    "Scheduled routine cloud handoff blocked: outbound payload matched a potential secret or credential.",
+                ));
+            }
+            let daily_cap = active_grant
+                .max_routine_runs_day
+                .clamp(1, CLOUD_ASSISTANT_MAX_ROUTINE_RUNS_PER_DAY);
+            let since_ms = unix_timestamp_ms().saturating_sub(CLOUD_ASSISTANT_ROUTINE_WINDOW_MS);
+            let used_today = {
+                let conn = self.open()?;
+                CloudAssistantRepository::count_routine_handoffs_since(
+                    &conn,
+                    src_bot_id,
+                    &target_account.account_id,
+                    since_ms,
+                )?
+            };
+            if used_today >= daily_cap {
+                return Err(VibexError::new(
+                    ErrorCategory::Permission,
+                    "cloud_assistant_routine_budget_exceeded",
+                    format!(
+                        "Daily routine cloud handoff budget reached ({used_today}/{daily_cap}) for '{}'",
+                        target_bot.name
+                    ),
+                ));
+            }
+        }
+
         let auto_approved = !redaction.redaction_warning
             && match source_origin {
                 CloudAssistantHandoffOrigin::OwnerDirect => true,
@@ -3179,9 +3395,9 @@ impl CloudAssistantService {
                 | CloudAssistantHandoffOrigin::RoomTurn => {
                     grant.as_ref().is_some_and(|g| g.auto_approve_handoff)
                 }
-                CloudAssistantHandoffOrigin::RoutineRun => grant
-                    .as_ref()
-                    .is_some_and(|g| g.auto_approve_handoff && g.allow_in_routines),
+                CloudAssistantHandoffOrigin::RoutineRun => {
+                    grant.as_ref().is_some_and(|g| g.allow_in_routines)
+                }
             };
 
         let now = unix_timestamp_ms();

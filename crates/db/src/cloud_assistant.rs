@@ -1993,6 +1993,63 @@ impl CloudAssistantRepository {
         Ok(u32::try_from(count.max(0)).unwrap_or(0))
     }
 
+    /// Counts scheduled-routine handoffs dispatched from `source_bot_id` to
+    /// `target_account_id` since `since_ms` (excluding declined/canceled before
+    /// dispatch), used to enforce the daily routine delegation quota.
+    pub fn count_routine_handoffs_since(
+        conn: &Connection,
+        source_bot_id: &BotId,
+        target_account_id: &CloudAssistantAccountId,
+        since_ms: i64,
+    ) -> VibexResult<u32> {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cloud_assistant_handoffs
+                 WHERE source_bot_id = ?1
+                   AND target_account_id = ?2
+                   AND source_origin = 'routine_run'
+                   AND created_at_ms >= ?3
+                   AND phase != 'declined'",
+                params![source_bot_id.as_str(), target_account_id.as_str(), since_ms],
+                |row| row.get(0),
+            )
+            .map_err(storage_err(
+                "cloud_assistant_routine_count_failed",
+                "failed to count daily routine cloud handoffs",
+            ))?;
+        Ok(u32::try_from(count.max(0)).unwrap_or(0))
+    }
+
+    pub fn list_handoffs_for_session(
+        conn: &Connection,
+        source_session_id: &VibexSessionId,
+    ) -> VibexResult<Vec<CloudAssistantHandoffRecord>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT * FROM cloud_assistant_handoffs
+                 WHERE source_session_id = ?1
+                 ORDER BY created_at_ms ASC",
+            )
+            .map_err(storage_err(
+                "cloud_assistant_session_handoffs_failed",
+                "failed to prepare session cloud handoffs query",
+            ))?;
+        let rows = stmt
+            .query_map(params![source_session_id.as_str()], map_handoff_row)
+            .map_err(storage_err(
+                "cloud_assistant_session_handoffs_failed",
+                "failed to query session cloud handoffs",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "cloud_assistant_handoff_decode_failed",
+                "failed to decode cloud handoff row",
+            ))?);
+        }
+        Ok(out)
+    }
+
     pub fn list_handoffs(
         conn: &Connection,
         bot_id: Option<&BotId>,

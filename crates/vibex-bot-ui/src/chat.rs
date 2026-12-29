@@ -5629,6 +5629,7 @@ fn resolve_room_pending_responders(
             bot_id: st.bot.id.clone(),
             slug: st.bot.slug.clone(),
             name: st.bot.name.clone(),
+            is_cloud_assistant: st.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant,
         })
         .collect();
 
@@ -6500,6 +6501,8 @@ fn room_composer_top_memo(
                 bot_id: st.bot.id.clone(),
                 slug: st.bot.slug.clone(),
                 name: st.bot.name.clone(),
+                is_cloud_assistant: st.bot.backing_kind
+                    == vibex_core::BotBackingKind::CloudAssistant,
             });
         }
     }
@@ -18034,7 +18037,17 @@ pub fn render_new_group_composer(
 
     let b_close = bridge.clone();
     let b_create = bridge;
-    let can_create = total_selected > 0;
+    let has_non_cloud_selected = selected.iter().any(|id| {
+        status_by_id
+            .get(id)
+            .is_some_and(|st| st.bot.backing_kind != vibex_core::BotBackingKind::CloudAssistant)
+    });
+    let has_cloud_selected = selected.iter().any(|id| {
+        status_by_id
+            .get(id)
+            .is_some_and(|st| st.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant)
+    });
+    let can_create = total_selected > 0 && (has_non_cloud_selected || !selected_remotes.is_empty());
 
     // Live 3D group troupe preview built from currently selected local & linked Bots
     let mut hero_troupe_members: Vec<GroupTroupeMember> = Vec::with_capacity(3);
@@ -18447,7 +18460,17 @@ pub fn render_new_group_composer(
                 || st.bot.description.to_ascii_lowercase().contains(&query)
         })
         .collect();
-    if has_remote_groups && !matching_local.is_empty() {
+    let matching_local_runtime: Vec<_> = matching_local
+        .iter()
+        .copied()
+        .filter(|st| st.bot.backing_kind != vibex_core::BotBackingKind::CloudAssistant)
+        .collect();
+    let matching_cloud: Vec<_> = matching_local
+        .iter()
+        .copied()
+        .filter(|st| st.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant)
+        .collect();
+    if (has_remote_groups || !matching_cloud.is_empty()) && !matching_local_runtime.is_empty() {
         picker_rows = picker_rows.child(
             view().w_full().px(px(6.0)).pt(px(2.0)).pb(px(1.0)).child(
                 text(locale.tr("This Instance", "当前实例", "目前實例"))
@@ -18457,7 +18480,7 @@ pub fn render_new_group_composer(
             ),
         );
     }
-    for st in matching_local {
+    for st in matching_local_runtime {
         matched_count += 1;
         let is_sel = selected.contains(&st.bot.id);
         let pal = bot_palette(st.bot.avatar.tile_color, theme.dark);
@@ -18552,6 +18575,137 @@ pub fn render_new_group_composer(
                         )),
                 ),
         );
+    }
+
+    if !matching_cloud.is_empty() {
+        picker_rows = picker_rows.child(
+            view()
+                .w_full()
+                .px(px(6.0))
+                .pt(px(6.0))
+                .pb(px(1.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(svg(icons::cloud()).size(px(11.5)).text_color(theme.primary))
+                .child(
+                    text(locale.tr(
+                        "Cloud Assistants · @mention only",
+                        "云端助手 · 仅 @ 提及时响应",
+                        "雲端助手 · 僅 @ 提及時回應",
+                    ))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg_muted),
+                ),
+        );
+        for st in matching_cloud {
+            matched_count += 1;
+            let is_sel = selected.contains(&st.bot.id);
+            let pal = bot_palette(st.bot.avatar.tile_color, theme.dark);
+            let toggle_id = st.bot.id.clone();
+
+            picker_rows = picker_rows.child(
+                button()
+                    .on_press(move || {
+                        let mut next = selected_ids.get();
+                        if let Some(pos) = next.iter().position(|id| id == &toggle_id) {
+                            next.remove(pos);
+                        } else {
+                            next.push(toggle_id.clone());
+                        }
+                        selected_ids.set(next);
+                    })
+                    .w_full()
+                    .px(px(11.0))
+                    .py(px(8.5))
+                    .rounded(px(12.0))
+                    .bg(if is_sel {
+                        theme.surface_card
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .border_1()
+                    .border_color(if is_sel {
+                        with_alpha(pal.accent, 0.42)
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .flex_row()
+                    .items_center()
+                    .gap(px(11.0))
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(130.0)
+                    .ease_out()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(bot_avatar_live_passive(
+                        &format!("new-group-cloud:{}", st.bot.id.as_str()),
+                        &st.bot.avatar,
+                        st.expression,
+                        36.0,
+                        theme.dark,
+                        false,
+                        avatar_clock,
+                    ))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        text(st.bot.name.clone())
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.fg)
+                                            .truncate(),
+                                    )
+                                    .child(badge_pill(
+                                        locale.tr("@mention only", "仅 @ 响应", "僅 @ 回應"),
+                                        with_alpha(theme.primary, 0.12),
+                                        theme.primary,
+                                    )),
+                            )
+                            .child(
+                                text(crate::controls::resolved_bot_description(&st.bot, locale))
+                                    .text_size(px(11.5))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .size(px(20.0))
+                            .rounded_full()
+                            .bg(if is_sel {
+                                pal.accent
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .border_1()
+                            .border_color(if is_sel {
+                                pal.accent
+                            } else {
+                                theme.border_strong
+                            })
+                            .items_center()
+                            .justify_center()
+                            .child(when(
+                                move || is_sel,
+                                move || {
+                                    svg(icons::check())
+                                        .size(px(11.5))
+                                        .text_color(contrast_fg(pal.accent))
+                                },
+                            )),
+                    ),
+            );
+        }
     }
 
     let matching_remote_groups: Vec<(
@@ -18888,10 +19042,58 @@ pub fn render_new_group_composer(
                         ),
                 ),
         )
-        .child(picker_rows);
+        .child(picker_rows)
+        .child(when(
+            move || has_cloud_selected,
+            move || {
+                view()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(9.0))
+                    .bg(with_alpha(theme.primary, if theme.dark { 0.10 } else { 0.06 }))
+                    .border_1()
+                    .border_color(with_alpha(theme.primary, 0.22))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        svg(icons::shield_alert())
+                            .size(px(13.0))
+                            .flex_shrink_0()
+                            .text_color(theme.primary),
+                    )
+                    .child(
+                        text(if has_non_cloud_selected {
+                            locale.tr(
+                                "Only messages that explicitly @mention a Cloud Assistant are sent to the cloud; other group chatter stays local.",
+                                "仅在你明确 @ 提及云端助手时才会发送该条消息，不会把群里其他聊天同步给云端。",
+                                "僅在你明確 @ 提及雲端助手時才會傳送該條訊息，不會把群內其他聊天同步給雲端。",
+                            )
+                        } else {
+                            locale.tr(
+                                "Select at least one local Bot to serve as Room Lead; Cloud Assistants cannot lead a room.",
+                                "请至少选择一位本地 Bot 担任群主；云端助手不能作为群主 Bot。",
+                                "請至少選擇一位本機 Bot 擔任群主；雲端助手不能作為群主 Bot。",
+                            )
+                        })
+                        .flex_1()
+                        .text_size(px(11.0))
+                        .text_color(theme.fg_secondary),
+                    )
+            },
+        ));
 
     // Centered monochrome studio primary pill CTA
     let selected_for_create = selected.clone();
+    let default_lead_for_create = selected
+        .iter()
+        .find(|id| {
+            status_by_id
+                .get(id)
+                .is_some_and(|st| st.bot.backing_kind != vibex_core::BotBackingKind::CloudAssistant)
+        })
+        .cloned();
     let member_refs_for_create = if selected_remotes.is_empty() {
         None
     } else {
@@ -18921,7 +19123,9 @@ pub fn render_new_group_composer(
     let mut create_cta = button()
         .disabled(!can_create)
         .on_press(move || {
-            let lead = selected_for_create.first().cloned();
+            let lead = default_lead_for_create
+                .clone()
+                .or_else(|| selected_for_create.first().cloned());
             b_create.send(BotSpaceCommand::CreateRoom {
                 title: group_title.get_untracked().trim().to_string(),
                 member_bot_ids: selected_for_create.clone(),

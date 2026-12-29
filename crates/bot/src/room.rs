@@ -26,6 +26,11 @@ pub struct BotRoomMember {
     pub bot_id: BotId,
     pub slug: String,
     pub name: String,
+    /// `true` when backed by an external hosted Cloud Assistant. Cloud Assistant
+    /// members NEVER receive unmentioned room broadcasts (`@everyone`,
+    /// `ReplyMode::All`, natural-language broadcasts, bare-name matches, or
+    /// `DefaultBot` fallbacks) and are invoked ONLY on explicit `@CloudBot`.
+    pub is_cloud_assistant: bool,
 }
 
 fn is_mention_boundary_char(ch: char) -> bool {
@@ -421,23 +426,37 @@ fn extract_leading_bare_name_targets(text: &str, members: &[BotRoomMember]) -> V
     targets
 }
 
-fn collect_unique_room_members(room: &BotRoomRecord) -> (Vec<BotId>, bool) {
+fn cloud_assistant_member_ids(members: &[BotRoomMember]) -> HashSet<&BotId> {
+    members
+        .iter()
+        .filter(|m| m.is_cloud_assistant)
+        .map(|m| &m.bot_id)
+        .collect()
+}
+
+fn collect_broadcast_room_members(
+    room: &BotRoomRecord,
+    members: &[BotRoomMember],
+) -> (Vec<BotId>, bool) {
+    let cloud_ids = cloud_assistant_member_ids(members);
     let effective = room.effective_member_refs();
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
+    let mut eligible_count = 0usize;
     for member_ref in &effective {
         let bot_id = &member_ref.bot_id;
-        if seen.insert(bot_id.clone()) {
+        if cloud_ids.contains(bot_id) {
+            continue;
+        }
+        eligible_count += 1;
+        if seen.insert(bot_id.clone()) && targets.len() < MAX_ROOM_BROADCAST_TARGETS {
             targets.push(bot_id.clone());
-            if targets.len() >= MAX_ROOM_BROADCAST_TARGETS {
-                break;
-            }
         }
     }
-    if targets.is_empty() {
+    if targets.is_empty() && !cloud_ids.contains(&room.lead_bot_id) {
         targets.push(room.lead_bot_id.clone());
     }
-    let truncated = effective.len() > targets.len();
+    let truncated = eligible_count > targets.len();
     (targets, truncated)
 }
 
@@ -666,8 +685,14 @@ pub fn preview_room_draft_audience(
     let member_set: HashSet<&BotId> = room.member_bot_ids.iter().collect();
     let (explicit_mentions, has_everyone_mention) = extract_room_mentions(draft, members);
 
+    let cloud_ids = cloud_assistant_member_ids(members);
     if has_everyone_mention {
-        let (targets, _) = collect_unique_room_members(room);
+        let (mut targets, _) = collect_broadcast_room_members(room, members);
+        for bot_id in explicit_mentions {
+            if member_set.contains(&bot_id) && !targets.contains(&bot_id) {
+                targets.push(bot_id);
+            }
+        }
         return if targets.is_empty() {
             BotRoomDraftAudience::None
         } else {
@@ -694,7 +719,7 @@ pub fn preview_room_draft_audience(
             if !is_natural_broadcast_message(draft) {
                 let bare_targets: Vec<BotId> = extract_leading_bare_name_targets(draft, members)
                     .into_iter()
-                    .filter(|bot_id| member_set.contains(bot_id))
+                    .filter(|bot_id| member_set.contains(bot_id) && !cloud_ids.contains(bot_id))
                     .collect();
                 if !bare_targets.is_empty() {
                     return BotRoomDraftAudience::Mentioned {
@@ -702,7 +727,7 @@ pub fn preview_room_draft_audience(
                     };
                 }
             }
-            let (targets, _) = collect_unique_room_members(room);
+            let (targets, _) = collect_broadcast_room_members(room, members);
             if targets.is_empty() {
                 BotRoomDraftAudience::None
             } else {
@@ -714,7 +739,7 @@ pub fn preview_room_draft_audience(
         }
         BotRoomReplyMode::DefaultBot => {
             if is_natural_broadcast_message(draft) {
-                let (targets, _) = collect_unique_room_members(room);
+                let (targets, _) = collect_broadcast_room_members(room, members);
                 return if targets.is_empty() {
                     BotRoomDraftAudience::None
                 } else {
@@ -730,7 +755,10 @@ pub fn preview_room_draft_audience(
                 let mut others = Vec::new();
                 let mut seen_others = HashSet::new();
                 for bot_id in &room.member_bot_ids {
-                    if bot_id != last_bot_id && seen_others.insert(bot_id.clone()) {
+                    if bot_id != last_bot_id
+                        && !cloud_ids.contains(bot_id)
+                        && seen_others.insert(bot_id.clone())
+                    {
                         others.push(bot_id.clone());
                         if others.len() >= MAX_ROOM_BROADCAST_TARGETS {
                             break;
@@ -743,17 +771,22 @@ pub fn preview_room_draft_audience(
             }
             let bare_targets: Vec<BotId> = extract_leading_bare_name_targets(draft, members)
                 .into_iter()
-                .filter(|bot_id| member_set.contains(bot_id))
+                .filter(|bot_id| member_set.contains(bot_id) && !cloud_ids.contains(bot_id))
                 .collect();
             if !bare_targets.is_empty() {
                 return BotRoomDraftAudience::Mentioned {
                     bot_ids: bare_targets,
                 };
             }
-            let fallback = if member_set.contains(&room.lead_bot_id) {
+            let fallback = if member_set.contains(&room.lead_bot_id)
+                && !cloud_ids.contains(&room.lead_bot_id)
+            {
                 Some(room.lead_bot_id.clone())
             } else {
-                room.member_bot_ids.first().cloned()
+                room.member_bot_ids
+                    .iter()
+                    .find(|id| !cloud_ids.contains(id))
+                    .cloned()
             };
             match fallback {
                 Some(bot_id) => BotRoomDraftAudience::DefaultTarget {
@@ -812,17 +845,25 @@ pub fn route_bot_room_message(
 ) -> BotRoomRouteOutcome {
     let effective_refs = room.effective_member_refs();
     let member_set: HashSet<&BotId> = effective_refs.iter().map(|r| &r.bot_id).collect();
+    let cloud_ids = cloud_assistant_member_ids(members);
     let (explicit_mentions, has_everyone_mention) = extract_room_mentions(text, members);
 
-    // 1. Explicit `@everyone` / `@所有人` always broadcasts to all active members.
+    // 1. Explicit `@everyone` / `@所有人` broadcasts to all non-cloud room members
+    // (plus any Cloud Assistant that was ALSO explicitly `@mention`ed).
     if has_everyone_mention {
-        let (targets, truncated) = collect_unique_room_members(room);
-        let seen: HashSet<&BotId> = targets.iter().collect();
+        let (mut targets, truncated) = collect_broadcast_room_members(room, members);
+        let mut seen: HashSet<BotId> = targets.iter().cloned().collect();
         let mut deduped = Vec::new();
-        for bot_id in explicit_mentions
-            .iter()
-            .chain(peer_requested_bot_ids.iter())
-        {
+        for bot_id in &explicit_mentions {
+            if member_set.contains(bot_id) {
+                if seen.insert(bot_id.clone()) {
+                    targets.push(bot_id.clone());
+                } else if !deduped.contains(bot_id) {
+                    deduped.push(bot_id.clone());
+                }
+            }
+        }
+        for bot_id in peer_requested_bot_ids {
             if member_set.contains(bot_id) && seen.contains(bot_id) && !deduped.contains(bot_id) {
                 deduped.push(bot_id.clone());
             }
@@ -882,7 +923,7 @@ pub fn route_bot_room_message(
             if !is_natural_broadcast_message(text) {
                 let bare_targets: Vec<BotId> = extract_leading_bare_name_targets(text, members)
                     .into_iter()
-                    .filter(|bot_id| member_set.contains(bot_id))
+                    .filter(|bot_id| member_set.contains(bot_id) && !cloud_ids.contains(bot_id))
                     .collect();
                 if !bare_targets.is_empty() {
                     return build_room_route_outcome(
@@ -895,7 +936,7 @@ pub fn route_bot_room_message(
                     );
                 }
             }
-            let (targets, truncated) = collect_unique_room_members(room);
+            let (targets, truncated) = collect_broadcast_room_members(room, members);
             build_room_route_outcome(
                 room,
                 targets,
@@ -906,9 +947,9 @@ pub fn route_bot_room_message(
             )
         }
         BotRoomReplyMode::DefaultBot => {
-            // 3a. Natural-language all-member prompt wakes all active room members.
+            // 3a. Natural-language all-member prompt wakes all active non-cloud members.
             if is_natural_broadcast_message(text) {
-                let (targets, truncated) = collect_unique_room_members(room);
+                let (targets, truncated) = collect_broadcast_room_members(room, members);
                 return build_room_route_outcome(
                     room,
                     targets,
@@ -920,7 +961,7 @@ pub fn route_bot_room_message(
                 );
             }
 
-            // 3b. Addressing "the others" wakes remaining member(s) besides `last_addressed_bot_id`.
+            // 3b. Addressing "the others" wakes remaining non-cloud member(s) besides `last_addressed_bot_id`.
             if is_addressing_others_message(text)
                 && let Some(last_bot_id) = room.last_addressed_bot_id.as_ref()
             {
@@ -928,7 +969,10 @@ pub fn route_bot_room_message(
                 let mut seen_others = HashSet::new();
                 for bot_ref in &effective_refs {
                     let bot_id = &bot_ref.bot_id;
-                    if bot_id != last_bot_id && seen_others.insert(bot_id.clone()) {
+                    if bot_id != last_bot_id
+                        && !cloud_ids.contains(bot_id)
+                        && seen_others.insert(bot_id.clone())
+                    {
                         others.push(bot_id.clone());
                         if others.len() >= MAX_ROOM_BROADCAST_TARGETS {
                             break;
@@ -947,10 +991,10 @@ pub fn route_bot_room_message(
                 }
             }
 
-            // 3c. Unambiguous leading bare-name addressing (e.g. "小猫你评价下吧").
+            // 3c. Unambiguous leading bare-name addressing (local Bots only; Cloud Assistants require explicit `@mention`).
             let bare_targets: Vec<BotId> = extract_leading_bare_name_targets(text, members)
                 .into_iter()
-                .filter(|bot_id| member_set.contains(bot_id))
+                .filter(|bot_id| member_set.contains(bot_id) && !cloud_ids.contains(bot_id))
                 .collect();
             if !bare_targets.is_empty() {
                 return build_room_route_outcome(
@@ -963,12 +1007,17 @@ pub fn route_bot_room_message(
                 );
             }
 
-            // 3d. Deterministic default route to `lead_bot_id` (falling back to first member)
+            // 3d. Deterministic default route to `lead_bot_id` (falling back to first non-cloud member)
             // without sticky drift to whichever Bot happened to speak last.
-            let default_bot = if member_set.contains(&room.lead_bot_id) {
+            let default_bot = if member_set.contains(&room.lead_bot_id)
+                && !cloud_ids.contains(&room.lead_bot_id)
+            {
                 Some(room.lead_bot_id.clone())
             } else {
-                effective_refs.first().map(|r| r.bot_id.clone())
+                effective_refs
+                    .iter()
+                    .find(|r| !cloud_ids.contains(&r.bot_id))
+                    .map(|r| r.bot_id.clone())
             };
 
             let target_bot_ids = default_bot.into_iter().collect();
@@ -1009,16 +1058,19 @@ mod tests {
                 bot_id: lead.clone(),
                 slug: "eng-lead".to_string(),
                 name: "Eng Lead".to_string(),
+                is_cloud_assistant: false,
             },
             BotRoomMember {
                 bot_id: review.clone(),
                 slug: "reviewer".to_string(),
                 name: "Reviewer".to_string(),
+                is_cloud_assistant: false,
             },
             BotRoomMember {
                 bot_id: release.clone(),
                 slug: "release-bot".to_string(),
                 name: "Release Bot".to_string(),
+                is_cloud_assistant: false,
             },
         ];
         (room, members, lead, review, release)
@@ -1219,11 +1271,13 @@ Topic: \u{201C}Midnight Lamp\u{201D} — over to @release-bot to cut the tag!";
                 bot_id: cat.clone(),
                 slug: "xiao-mao".to_string(),
                 name: "小猫".to_string(),
+                is_cloud_assistant: false,
             },
             BotRoomMember {
                 bot_id: big.clone(),
                 slug: "big-bot".to_string(),
                 name: "我的大 Bot".to_string(),
+                is_cloud_assistant: false,
             },
         ];
 
@@ -1329,5 +1383,77 @@ Topic: \u{201C}Midnight Lamp\u{201D} — over to @release-bot to cut the tag!";
         );
         assert!(quoted_only.is_empty());
         let _ = big;
+    }
+
+    #[test]
+    fn cloud_assistant_members_require_explicit_mention_and_ignore_broadcasts() {
+        let lead = BotId::new();
+        let peer = BotId::new();
+        let cloud = BotId::new();
+        let mut room = BotRoomRecord {
+            id: "room-cloud-guard".to_string(),
+            group_id: None,
+            title: "Mixed Team".to_string(),
+            member_bot_ids: vec![lead.clone(), peer.clone(), cloud.clone()],
+            member_refs: Vec::new(),
+            lead_bot_id: lead.clone(),
+            reply_mode: BotRoomReplyMode::All,
+            last_addressed_bot_id: Some(lead.clone()),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let members = vec![
+            BotRoomMember {
+                bot_id: lead.clone(),
+                slug: "eng-lead".to_string(),
+                name: "Eng Lead".to_string(),
+                is_cloud_assistant: false,
+            },
+            BotRoomMember {
+                bot_id: peer.clone(),
+                slug: "reviewer".to_string(),
+                name: "Reviewer".to_string(),
+                is_cloud_assistant: false,
+            },
+            BotRoomMember {
+                bot_id: cloud.clone(),
+                slug: "manus".to_string(),
+                name: "Manus".to_string(),
+                is_cloud_assistant: true,
+            },
+        ];
+
+        // 1. ReplyMode::All unmentioned message MUST NOT leak to Cloud Assistant.
+        let all_outcome =
+            route_bot_room_message(&room, &members, "Let's review the release diff", &[]);
+        assert_eq!(all_outcome.target_bot_ids, vec![lead.clone(), peer.clone()]);
+        assert!(!all_outcome.target_bot_ids.contains(&cloud));
+
+        // 2. `@everyone` MUST NOT include Cloud Assistant unless explicitly `@Manus`ed.
+        let everyone = route_bot_room_message(&room, &members, "@everyone standup check-in", &[]);
+        assert_eq!(everyone.target_bot_ids, vec![lead.clone(), peer.clone()]);
+
+        // 3. Bare-name prefix MUST NOT wake Cloud Assistant (explicit `@` required).
+        let bare = route_bot_room_message(&room, &members, "Manus check this", &[]);
+        assert!(!bare.target_bot_ids.contains(&cloud));
+
+        // 4. DefaultBot "the others" & natural broadcast MUST NOT include Cloud Assistant.
+        room.reply_mode = BotRoomReplyMode::DefaultBot;
+        let others = route_bot_room_message(&room, &members, "What do the others think?", &[]);
+        assert_eq!(others.target_bot_ids, vec![peer.clone()]);
+        let natural = route_bot_room_message(&room, &members, "hi，各位，一起看看这个方案", &[]);
+        assert_eq!(natural.target_bot_ids, vec![lead.clone(), peer.clone()]);
+        assert!(!natural.target_bot_ids.contains(&cloud));
+
+        // 5. Explicit `@Manus` DOES route cleanly to the Cloud Assistant.
+        let explicit =
+            route_bot_room_message(&room, &members, "@Manus research Stripe webhooks", &[]);
+        assert_eq!(explicit.target_bot_ids, vec![cloud.clone()]);
+        assert_eq!(
+            preview_room_draft_audience(&room, &members, "@Manus research Stripe webhooks"),
+            BotRoomDraftAudience::Mentioned {
+                bot_ids: vec![cloud],
+            }
+        );
     }
 }

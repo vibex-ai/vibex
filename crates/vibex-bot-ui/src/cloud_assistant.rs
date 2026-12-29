@@ -2012,12 +2012,13 @@ pub fn render_cloud_assistant_inspector(
             .child(sync_actions);
         content = content.child(sync_card);
 
-        // Local Bot Delegation Grants card
-        let grants: Vec<_> = snap
-            .cloud_assistant_grants
+        // Local Bot Delegation Grants card (includes Phase 3 scheduled routine quota controls)
+        let local_bots: Vec<&BotStatusSnapshot> = snap
+            .statuses
             .iter()
-            .filter(|g| g.target_account_id == acc.account_id)
+            .filter(|s| s.bot.backing_kind != vibex_core::BotBackingKind::CloudAssistant)
             .collect();
+        let since_24h_ms = unix_timestamp_ms().saturating_sub(24 * 60 * 60 * 1000);
         let mut grants_card = view()
             .w_full()
             .p(px(12.0))
@@ -2025,7 +2026,7 @@ pub fn render_cloud_assistant_inspector(
             .bg(theme.surface_card)
             .border_1()
             .border_color(theme.border_subtle)
-            .gap(px(8.0))
+            .gap(px(10.0))
             .child(
                 text(locale.tr(
                     "Local Bot delegation grants",
@@ -2036,77 +2037,209 @@ pub fn render_cloud_assistant_inspector(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg),
             );
-        if grants.is_empty() {
+        if local_bots.is_empty() {
             grants_card = grants_card.child(
                 text(locale.tr(
-                    "No local Bots are pre-authorized yet. Every autonomous handoff will ask for your confirmation first.",
-                    "尚无免确认授权的本地 Bot；每次自主委派都会先向你确认。",
-                    "尚無免確認授權的本地 Bot；每次自主委派都會先向你確認。",
+                    "Create a local Bot first to authorize handoffs or scheduled routine delegations.",
+                    "创建本地 Bot 后即可在此管理委派与定时任务授权。",
+                    "建立本機 Bot 後即可在此管理委派與排程任務授權。",
                 ))
                 .text_size(px(11.5))
                 .text_color(theme.fg_muted),
             );
         } else {
-            for grant in grants {
-                let bot_name = snap
-                    .statuses
+            for local_st in local_bots {
+                let existing_grant = snap.cloud_assistant_grants.iter().find(|g| {
+                    g.source_bot_id == local_st.bot.id && g.target_account_id == acc.account_id
+                });
+                let auto = existing_grant.is_some_and(|g| g.auto_approve_handoff);
+                let allow_routines = existing_grant.is_some_and(|g| g.allow_in_routines);
+                let max_runs = existing_grant
+                    .map(|g| g.max_routine_runs_day.clamp(1, 20))
+                    .unwrap_or(5);
+                let used_today = snap
+                    .cloud_assistant_handoffs
                     .iter()
-                    .find(|s| s.bot.id == grant.source_bot_id)
-                    .map(|s| s.bot.name.clone())
-                    .unwrap_or_else(|| grant.source_bot_id.as_str().to_string());
-                let src_id = grant.source_bot_id.clone();
-                let tgt_id = grant.target_account_id.clone();
-                let auto = grant.auto_approve_handoff;
-                let allow_routines = grant.allow_in_routines;
-                let max_runs = grant.max_routine_runs_day;
-                let b_grant = bridge.clone();
-                grants_card = grants_card.child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(
-                                    text(bot_name)
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.fg),
-                                )
-                                .child(
-                                    text(if auto {
-                                        locale.tr(
-                                            "Auto-send non-sensitive handoffs",
-                                            "允许免确认发送非敏感委派",
-                                            "允許免確認發送非敏感委派",
-                                        )
-                                    } else {
-                                        locale.tr(
-                                            "Ask before sending",
-                                            "每次发送前确认",
-                                            "每次發送前確認",
-                                        )
-                                    })
-                                    .text_size(px(11.0))
-                                    .text_color(theme.fg_muted),
-                                ),
-                        )
-                        .child(toggle_switch(auto, theme.primary, theme, move || {
-                            b_grant.send(BotSpaceCommand::UpdateCloudAssistantHandoffGrant(
-                                CloudAssistantHandoffGrantRequest {
-                                    source_bot_id: src_id.clone(),
-                                    target_account_id: tgt_id.clone(),
-                                    auto_approve_handoff: !auto,
-                                    allow_in_routines: allow_routines,
-                                    max_routine_runs_day: max_runs,
+                    .filter(|h| {
+                        h.source_bot_id.as_ref() == Some(&local_st.bot.id)
+                            && h.target_account_id == acc.account_id
+                            && h.source_origin
+                                == vibex_core::CloudAssistantHandoffOrigin::RoutineRun
+                            && h.created_at_ms >= since_24h_ms
+                            && h.phase != CloudAssistantHandoffPhase::Declined
+                    })
+                    .count();
+
+                let src_auto = local_st.bot.id.clone();
+                let tgt_auto = acc.account_id.clone();
+                let b_auto = bridge.clone();
+                let src_routine = local_st.bot.id.clone();
+                let tgt_routine = acc.account_id.clone();
+                let b_routine = bridge.clone();
+                let src_dec = local_st.bot.id.clone();
+                let tgt_dec = acc.account_id.clone();
+                let b_dec = bridge.clone();
+                let src_inc = local_st.bot.id.clone();
+                let tgt_inc = acc.account_id.clone();
+                let b_inc = bridge.clone();
+
+                let mut bot_block = view()
+                    .w_full()
+                    .p(px(9.0))
+                    .rounded(px(9.0))
+                    .bg(theme.surface_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .gap(px(7.0))
+                    .child(
+                        text(local_st.bot.name.clone())
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                text(locale.tr(
+                                    "Skip handoff confirmation",
+                                    "免确认发送非敏感委派",
+                                    "免確認傳送非敏感委派",
+                                ))
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_secondary),
+                            )
+                            .child(toggle_switch(auto, theme.primary, theme, move || {
+                                b_auto.send(BotSpaceCommand::UpdateCloudAssistantHandoffGrant(
+                                    CloudAssistantHandoffGrantRequest {
+                                        source_bot_id: src_auto.clone(),
+                                        target_account_id: tgt_auto.clone(),
+                                        auto_approve_handoff: !auto,
+                                        allow_in_routines: allow_routines,
+                                        max_routine_runs_day: max_runs,
+                                    },
+                                ));
+                            })),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                text(locale.tr(
+                                    "Allow in scheduled routines",
+                                    "允许定时任务委派",
+                                    "允許定時任務委派",
+                                ))
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_secondary),
+                            )
+                            .child(toggle_switch(
+                                allow_routines,
+                                theme.primary,
+                                theme,
+                                move || {
+                                    b_routine.send(
+                                        BotSpaceCommand::UpdateCloudAssistantHandoffGrant(
+                                            CloudAssistantHandoffGrantRequest {
+                                                source_bot_id: src_routine.clone(),
+                                                target_account_id: tgt_routine.clone(),
+                                                auto_approve_handoff: auto,
+                                                allow_in_routines: !allow_routines,
+                                                max_routine_runs_day: max_runs,
+                                            },
+                                        ),
+                                    );
                                 },
-                            ));
-                        })),
-                );
+                            )),
+                    );
+
+                if allow_routines {
+                    bot_block = bot_block.child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                text(locale.tr_fmt(
+                                    "Daily cap: {used} / {cap}",
+                                    "今日配额：{used} / {cap} 次",
+                                    "今日配額：{used} / {cap} 次",
+                                    &[
+                                        ("used", used_today.to_string()),
+                                        ("cap", max_runs.to_string()),
+                                    ],
+                                ))
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(pill_button(
+                                        "-",
+                                        None,
+                                        theme.surface_card,
+                                        theme.border,
+                                        theme.fg,
+                                        None,
+                                        move || {
+                                            let next = max_runs.saturating_sub(1).max(1);
+                                            if next != max_runs {
+                                                b_dec.send(
+                                                    BotSpaceCommand::UpdateCloudAssistantHandoffGrant(
+                                                        CloudAssistantHandoffGrantRequest {
+                                                            source_bot_id: src_dec.clone(),
+                                                            target_account_id: tgt_dec.clone(),
+                                                            auto_approve_handoff: auto,
+                                                            allow_in_routines: allow_routines,
+                                                            max_routine_runs_day: next,
+                                                        },
+                                                    ),
+                                                );
+                                            }
+                                        },
+                                    ))
+                                    .child(pill_button(
+                                        "+",
+                                        None,
+                                        theme.surface_card,
+                                        theme.border,
+                                        theme.fg,
+                                        None,
+                                        move || {
+                                            let next = max_runs.saturating_add(1).min(20);
+                                            if next != max_runs {
+                                                b_inc.send(
+                                                    BotSpaceCommand::UpdateCloudAssistantHandoffGrant(
+                                                        CloudAssistantHandoffGrantRequest {
+                                                            source_bot_id: src_inc.clone(),
+                                                            target_account_id: tgt_inc.clone(),
+                                                            auto_approve_handoff: auto,
+                                                            allow_in_routines: allow_routines,
+                                                            max_routine_runs_day: next,
+                                                        },
+                                                    ),
+                                                );
+                                            }
+                                        },
+                                    )),
+                            ),
+                    );
+                }
+
+                grants_card = grants_card.child(bot_block);
             }
         }
         content = content.child(grants_card);

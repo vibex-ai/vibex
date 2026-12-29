@@ -2030,6 +2030,7 @@ fn render_room_settings_view(
             rendered_member_rows += 1;
 
             let is_lead = &room.lead_bot_id == bid;
+            let is_cloud_member = st.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
             let b_dm = bridge.clone();
             let bid_dm = bid.clone();
             let b_lead = bridge.clone();
@@ -2092,6 +2093,12 @@ fn render_room_settings_view(
                                     locale.tr("Lead", "主责", "主責"),
                                     with_alpha(theme.primary, 0.14),
                                     theme.primary,
+                                ))
+                            } else if is_cloud_member {
+                                view().child(badge_pill(
+                                    locale.tr("@mention only", "仅 @ 响应", "僅 @ 回應"),
+                                    with_alpha(theme.primary, 0.10),
+                                    theme.fg_muted,
                                 ))
                             } else {
                                 view().child(pill_button(
@@ -2286,6 +2293,8 @@ fn render_room_settings_view(
                 bot_id: st.bot.id.clone(),
                 cached_name: Some(st.bot.name.clone()),
             });
+            let is_cloud_candidate =
+                st.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
             add_rows = add_rows.child(
                 view()
                     .w_full()
@@ -2314,7 +2323,17 @@ fn render_room_settings_view(
                                     .text_size(px(12.5))
                                     .text_color(theme.fg)
                                     .truncate(),
-                            ),
+                            )
+                            .child(when(
+                                move || is_cloud_candidate,
+                                move || {
+                                    badge_pill(
+                                        locale.tr("Cloud · @mention", "云端 · 仅 @", "雲端 · 僅 @"),
+                                        with_alpha(theme.primary, 0.12),
+                                        theme.primary,
+                                    )
+                                },
+                            )),
                     )
                     .child(pill_button(
                         locale.tr("Add", "添加", "新增"),

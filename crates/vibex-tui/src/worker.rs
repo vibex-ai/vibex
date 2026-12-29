@@ -1339,8 +1339,72 @@ impl Dispatch {
                 peer_collaboration_id,
                 peer_action_kind,
                 peer_reply_draft,
+                cloud_action,
             } => {
-                let outcome: BackendResult<()> = if let Some(collab_id) = peer_collaboration_id {
+                let outcome: BackendResult<()> = if let Some(cloud) = cloud_action {
+                    match cloud.kind {
+                        vibex_core::CloudAssistantNeedsYouKind::ApproveHandoffSend => {
+                            if let Some(handoff_id) = cloud.handoff_id {
+                                self.facade
+                                    .bot()
+                                    .resolve_cloud_assistant_handoff_consent(
+                                        vibex_core::CloudAssistantResolveHandoffConsentRequest {
+                                            handoff_id,
+                                            decision: vibex_core::CloudAssistantHandoffConsentDecision::SendOnce,
+                                            edited_prompt: None,
+                                        },
+                                    )
+                                    .await
+                                    .map(|_| ())
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        vibex_core::CloudAssistantNeedsYouKind::ApproveCloudAction => {
+                            if let Some(ticket_id) = cloud.ticket_id
+                                && let Some(opt) = cloud
+                                    .approval_options
+                                    .iter()
+                                    .find(|o| {
+                                        o.kind == vibex_core::CloudAssistantApprovalOptionKind::AllowOnce
+                                    })
+                                    .or_else(|| {
+                                        (!cloud.once_only)
+                                            .then(|| {
+                                                cloud
+                                                    .approval_options
+                                                    .iter()
+                                                    .find(|o| o.kind.is_allow())
+                                            })
+                                            .flatten()
+                                    })
+                            {
+                                self.facade
+                                    .bot()
+                                    .resolve_cloud_assistant_approval(
+                                        vibex_core::CloudAssistantResolveApprovalRequest {
+                                            ticket_id,
+                                            option_id: opt.id.clone(),
+                                        },
+                                    )
+                                    .await
+                                    .map(|_| ())
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        vibex_core::CloudAssistantNeedsYouKind::ExternalAppRequired => self
+                            .facade
+                            .bot()
+                            .mark_inbox_state(
+                                bot_id,
+                                entry_id,
+                                vibex_core::BotInboxMarkState::Cleared,
+                            )
+                            .await
+                            .map(|_| ()),
+                    }
+                } else if let Some(collab_id) = peer_collaboration_id {
                     let action = match peer_action_kind
                         .unwrap_or(vibex_core::PeerNeedsYouActionKind::AnswerColleagueQuestion)
                     {
@@ -1434,8 +1498,68 @@ impl Dispatch {
                 source_instance_id,
                 session_id,
                 peer_collaboration_id,
+                cloud_action,
             } => {
-                let outcome: BackendResult<()> = if let Some(collab_id) = peer_collaboration_id {
+                let outcome: BackendResult<()> = if let Some(cloud) = cloud_action {
+                    match cloud.kind {
+                        vibex_core::CloudAssistantNeedsYouKind::ApproveHandoffSend => {
+                            if let Some(handoff_id) = cloud.handoff_id {
+                                self.facade
+                                    .bot()
+                                    .resolve_cloud_assistant_handoff_consent(
+                                        vibex_core::CloudAssistantResolveHandoffConsentRequest {
+                                            handoff_id,
+                                            decision: vibex_core::CloudAssistantHandoffConsentDecision::Decline,
+                                            edited_prompt: None,
+                                        },
+                                    )
+                                    .await
+                                    .map(|_| ())
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        vibex_core::CloudAssistantNeedsYouKind::ApproveCloudAction => {
+                            if let Some(ticket_id) = cloud.ticket_id
+                                && let Some(opt) = cloud
+                                    .approval_options
+                                    .iter()
+                                    .find(|o| {
+                                        o.kind == vibex_core::CloudAssistantApprovalOptionKind::RejectOnce
+                                    })
+                                    .or_else(|| {
+                                        cloud
+                                            .approval_options
+                                            .iter()
+                                            .find(|o| !o.kind.is_allow())
+                                    })
+                            {
+                                self.facade
+                                    .bot()
+                                    .resolve_cloud_assistant_approval(
+                                        vibex_core::CloudAssistantResolveApprovalRequest {
+                                            ticket_id,
+                                            option_id: opt.id.clone(),
+                                        },
+                                    )
+                                    .await
+                                    .map(|_| ())
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        vibex_core::CloudAssistantNeedsYouKind::ExternalAppRequired => self
+                            .facade
+                            .bot()
+                            .mark_inbox_state(
+                                bot_id,
+                                entry_id,
+                                vibex_core::BotInboxMarkState::Cleared,
+                            )
+                            .await
+                            .map(|_| ()),
+                    }
+                } else if let Some(collab_id) = peer_collaboration_id {
                     self.facade
                         .bot()
                         .resolve_peer_inbound_collaboration(

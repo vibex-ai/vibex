@@ -180,6 +180,32 @@ impl ImAgentPort for AgentManagerImPort {
         self.forge.decide_cleanup_offer(input)
     }
 
+    async fn resolve_cloud_assistant_approval(
+        &self,
+        request: vibex_core::CloudAssistantResolveApprovalRequest,
+    ) -> VibexResult<vibex_core::CloudAssistantApprovalTicket> {
+        let cloud = self.bots.cloud_assistants().ok_or_else(|| {
+            vibex_core::VibexError::capability(
+                "cloud_assistant_unavailable",
+                "Cloud Assistant runtime is not attached",
+            )
+        })?;
+        cloud.resolve_approval(request).await
+    }
+
+    async fn resolve_cloud_assistant_handoff_consent(
+        &self,
+        request: vibex_core::CloudAssistantResolveHandoffConsentRequest,
+    ) -> VibexResult<vibex_core::CloudAssistantHandoffRecord> {
+        let cloud = self.bots.cloud_assistants().ok_or_else(|| {
+            vibex_core::VibexError::capability(
+                "cloud_assistant_unavailable",
+                "Cloud Assistant runtime is not attached",
+            )
+        })?;
+        cloud.resolve_handoff_consent(request).await
+    }
+
     async fn interrupt(&self, session_id: &VibexSessionId) -> VibexResult<()> {
         self.manager.interrupt(session_id).await
     }

@@ -479,6 +479,82 @@ pub fn render_tui_needs_you_overlay_for_locale(
                     )));
                 }
             }
+            if let Some(ref cloud) = entry.cloud_action {
+                let header_line = match cloud.kind {
+                    vibex_core::CloudAssistantNeedsYouKind::ApproveHandoffSend => locale
+                        .text_filled(
+                            "    [Cloud Handoff] Will send to {name} (external cloud service)",
+                            "    [云端委派] 将发给 {name}（外部云端服务）",
+                            "    [雲端委派] 將傳送給 {name}（外部雲端服務）",
+                            &[("name", cloud.cloud_bot_name.clone())],
+                        ),
+                    vibex_core::CloudAssistantNeedsYouKind::ApproveCloudAction => {
+                        if cloud.once_only {
+                            locale.text_filled(
+                                "    [Cloud Approval] From {name} · External account · Single-use only",
+                                "    [云端审批] 来自 {name} · 外部账号执行 · 仅限本次生效",
+                                "    [雲端審批] 來自 {name} · 外部帳號執行 · 僅限本次生效",
+                                &[("name", cloud.cloud_bot_name.clone())],
+                            )
+                        } else {
+                            locale.text_filled(
+                                "    [Cloud Approval] From {name} · Acts on external account",
+                                "    [云端审批] 来自 {name} · 将在外部账号中执行",
+                                "    [雲端審批] 來自 {name} · 將在外部帳號中執行",
+                                &[("name", cloud.cloud_bot_name.clone())],
+                            )
+                        }
+                    }
+                    vibex_core::CloudAssistantNeedsYouKind::ExternalAppRequired => locale
+                        .text_filled(
+                            "    [External App] Complete this confirmation in {service}",
+                            "    [原应用处理] 请前往 {service} 完成此确认",
+                            "    [原應用處理] 請前往 {service} 完成此確認",
+                            &[("service", cloud.connector_display_name.clone())],
+                        ),
+                };
+                lines.push(Line::from(Span::styled(
+                    header_line,
+                    Style::default().fg(Color::Yellow),
+                )));
+                if cloud.redaction_warning {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "    [!] {}",
+                            locale.text(
+                                "Potential secret detected & masked; inspect before sending.",
+                                "检测到疑似密钥并已自动遮蔽，请检查后再发送。",
+                                "偵測到疑似金鑰並已自動遮蔽，請檢查後再傳送。",
+                            )
+                        ),
+                        Style::default().fg(Color::Red),
+                    )));
+                }
+                if let Some(draft) = cloud
+                    .outbound_draft
+                    .as_deref()
+                    .filter(|d| !d.trim().is_empty())
+                {
+                    let preview: String = draft.trim().chars().take(160).collect();
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "    {}: {preview}",
+                            locale.text("Outbound", "发送内容", "傳送內容")
+                        ),
+                        Style::default().fg(Color::Cyan),
+                    )));
+                }
+                if let Some(url) = cloud
+                    .external_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                {
+                    lines.push(Line::from(Span::styled(
+                        format!("    URL: {url}"),
+                        Style::default().fg(Color::Cyan),
+                    )));
+                }
+            }
             if !entry.detail.trim().is_empty() {
                 lines.push(Line::from(Span::styled(
                     format!("    {}", entry.detail),

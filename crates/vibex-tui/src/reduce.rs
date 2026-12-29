@@ -7807,6 +7807,7 @@ impl App {
             peer_collaboration_id: entry.peer_collaboration_id,
             peer_action_kind: entry.peer_action_kind,
             peer_reply_draft: entry.peer_reply_draft,
+            cloud_action: entry.cloud_action,
         }])
     }
 
@@ -7845,6 +7846,7 @@ impl App {
             source_instance_id: entry.source_instance_id,
             session_id: target_session,
             peer_collaboration_id: entry.peer_collaboration_id,
+            cloud_action: entry.cloud_action,
         }])
     }
 
@@ -14070,6 +14072,133 @@ mod tests {
             crossterm::event::KeyModifiers::NONE,
         ));
         assert_eq!(app.overlay, None);
+    }
+
+    #[test]
+    fn bot_needs_you_overlay_handles_cloud_assistant_approval_and_handoff_keys() {
+        let mut app = App::new(
+            vibex_backend::DisconnectedBackend::facade(),
+            crate::app::AppOptions::default(),
+        );
+        let bot_id = vibex_core::BotId::new();
+        let account_id = vibex_core::CloudAssistantAccountId::new();
+        let sid = VibexSessionId::new();
+        app.bot_needs_you = vec![
+            vibex_core::BotNeedsYouEntry {
+                id: "ca_approval:tkt_1".to_string(),
+                bot_id: bot_id.clone(),
+                bot_name: "Manus".to_string(),
+                session_id: sid.clone(),
+                worker_session_id: None,
+                item_id: None,
+                item_number: None,
+                title: "Allow sending external email".to_string(),
+                detail: "Send weekly summary".to_string(),
+                question_detail: None,
+                linked_pr_url: None,
+                options: vec!["Allow once".to_string(), "Deny".to_string()],
+                approval_request_id: None,
+                source_instance_id: None,
+                source_instance_label: None,
+                peer_collaboration_id: None,
+                peer_action_kind: None,
+                peer_recipient_label: None,
+                peer_reply_draft: None,
+                peer_redaction_warning: None,
+                cloud_action: Some(vibex_core::CloudAssistantNeedsYouPayload {
+                    kind: vibex_core::CloudAssistantNeedsYouKind::ApproveCloudAction,
+                    account_id: account_id.clone(),
+                    connector_display_name: "Manus".to_string(),
+                    cloud_bot_id: bot_id.clone(),
+                    cloud_bot_name: "Manus".to_string(),
+                    ticket_id: Some("tkt_1".to_string()),
+                    handoff_id: None,
+                    source_bot_name: None,
+                    outbound_draft: None,
+                    redaction_warning: false,
+                    once_only: true,
+                    approval_options: vec![
+                        vibex_core::CloudAssistantApprovalOption {
+                            id: "allow_once".to_string(),
+                            label: Some("Allow once".to_string()),
+                            kind: vibex_core::CloudAssistantApprovalOptionKind::AllowOnce,
+                        },
+                        vibex_core::CloudAssistantApprovalOption {
+                            id: "deny".to_string(),
+                            label: Some("Deny".to_string()),
+                            kind: vibex_core::CloudAssistantApprovalOptionKind::RejectOnce,
+                        },
+                    ],
+                    external_url: None,
+                }),
+                unread: true,
+                created_at_ms: 100,
+            },
+            vibex_core::BotNeedsYouEntry {
+                id: "ca_handoff:hoff_1".to_string(),
+                bot_id: bot_id.clone(),
+                bot_name: "Local Eng".to_string(),
+                session_id: sid,
+                worker_session_id: None,
+                item_id: None,
+                item_number: None,
+                title: "Research Stripe docs".to_string(),
+                detail: String::new(),
+                question_detail: None,
+                linked_pr_url: None,
+                options: Vec::new(),
+                approval_request_id: None,
+                source_instance_id: None,
+                source_instance_label: None,
+                peer_collaboration_id: None,
+                peer_action_kind: None,
+                peer_recipient_label: None,
+                peer_reply_draft: None,
+                peer_redaction_warning: None,
+                cloud_action: Some(vibex_core::CloudAssistantNeedsYouPayload {
+                    kind: vibex_core::CloudAssistantNeedsYouKind::ApproveHandoffSend,
+                    account_id,
+                    connector_display_name: "Manus".to_string(),
+                    cloud_bot_id: bot_id,
+                    cloud_bot_name: "Manus".to_string(),
+                    ticket_id: None,
+                    handoff_id: Some("hoff_1".to_string()),
+                    source_bot_name: Some("Local Eng".to_string()),
+                    outbound_draft: Some("Check webhook docs".to_string()),
+                    redaction_warning: false,
+                    once_only: false,
+                    approval_options: Vec::new(),
+                    external_url: None,
+                }),
+                unread: true,
+                created_at_ms: 90,
+            },
+        ];
+
+        let _ = app.perform(Intent::OpenBotNeedsYou);
+        let approve_outcome = app.handle_bot_needs_you_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('a'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(approve_outcome.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::ApproveBotNeedsYou {
+                cloud_action: Some(c),
+                ..
+            } if c.ticket_id.as_deref() == Some("tkt_1")
+        )));
+
+        let dismiss_outcome = app.handle_bot_needs_you_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('d'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(dismiss_outcome.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::DismissBotNeedsYou {
+                cloud_action: Some(c),
+                ..
+            } if c.handoff_id.as_deref() == Some("hoff_1")
+        )));
     }
 }
 

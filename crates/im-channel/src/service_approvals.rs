@@ -766,6 +766,23 @@ pub(super) const ACTION_FORGE_COMMENT_APPROVE: &str = "forge:comment:approve";
 pub(super) const ACTION_FORGE_CLEANUP_APPROVE: &str = "forge:cleanup:approve";
 pub(super) const ACTION_FORGE_CLEANUP_KEEP: &str = "forge:cleanup:keep";
 pub(super) const ACTION_FORGE_DENY: &str = "forge:deny";
+pub(super) const ACTION_CLOUD_APPROVAL_DECIDE: &str = "cloud_assistant:approval:decide";
+pub(super) const ACTION_CLOUD_HANDOFF_CONSENT: &str = "cloud_assistant:handoff:consent";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CloudApprovalActionPayload {
+    ticket_id: String,
+    option_id: String,
+    label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CloudHandoffConsentActionPayload {
+    handoff_id: String,
+    decision: vibex_core::CloudAssistantHandoffConsentDecision,
+    target_bot_name: String,
+    title: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ForgeMergeActionPayload {
@@ -1384,6 +1401,438 @@ impl ImChannelService {
             }
         }
         Ok(delivered)
+    }
+
+    /// Sends an interactive Cloud Assistant approval card (`Allow once` / `Deny`)
+    /// to every active IM binding for `session_id`, honoring `once_only` by
+    /// stripping persistent `AllowAlways` / `RejectAlways` options.
+    pub async fn send_cloud_assistant_approval_card(
+        &self,
+        session_id: &VibexSessionId,
+        bot_name: &str,
+        ticket: &vibex_core::CloudAssistantApprovalTicket,
+    ) -> VibexResult<usize> {
+        let narrowed_options: Vec<&vibex_core::CloudAssistantApprovalOption> = ticket
+            .options
+            .iter()
+            .filter(|opt| !ticket.once_only || opt.kind.is_single_use())
+            .collect();
+        if narrowed_options.is_empty() {
+            return self
+                .send_cloud_assistant_notice(
+                    session_id,
+                    &format!("{bot_name} · Action needs confirmation"),
+                    &ticket.title,
+                )
+                .await;
+        }
+
+        let conn = self.open()?;
+        let bindings = ImBindingRepository::list_active_for_session(&conn, session_id)?;
+        let mut delivered = 0usize;
+        let now = unix_timestamp_ms();
+        let dedup_key = format!("ca_approval:{}", ticket.ticket_id);
+
+        for binding in bindings {
+            if !self.claim_forge_card_delivery(&binding.binding_id, &dedup_key) {
+                continue;
+            }
+            let Some(runtime) = self
+                .inner
+                .channels
+                .read()
+                .await
+                .get(&binding.channel_id)
+                .cloned()
+            else {
+                continue;
+            };
+            let card_id = format!("imca_{}", Uuid::new_v4().simple());
+            let locale = self.locale_for_channel(&binding.channel_id);
+            let mut buttons = Vec::with_capacity(narrowed_options.len());
+            let mut code_hints = Vec::with_capacity(narrowed_options.len());
+
+            for opt in &narrowed_options {
+                let label = opt
+                    .label
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| match opt.kind {
+                        vibex_core::CloudAssistantApprovalOptionKind::AllowOnce => locale
+                            .text("Allow once", "允许本次", "允許本次")
+                            .to_string(),
+                        vibex_core::CloudAssistantApprovalOptionKind::AllowAlways => locale
+                            .text("Always allow", "始终允许", "始終允許")
+                            .to_string(),
+                        vibex_core::CloudAssistantApprovalOptionKind::RejectOnce
+                        | vibex_core::CloudAssistantApprovalOptionKind::RejectAlways => {
+                            locale.text("Deny", "拒绝", "拒絕").to_string()
+                        }
+                    });
+                let action_id = ImActionId::new();
+                let short_code = action_short_code(&action_id);
+                let payload_json = serde_json::to_string(&CloudApprovalActionPayload {
+                    ticket_id: ticket.ticket_id.clone(),
+                    option_id: opt.id.clone(),
+                    label: label.clone(),
+                })
+                .map_err(|_| {
+                    VibexError::validation(
+                        "im_cloud_approval_payload_invalid",
+                        "failed to encode cloud approval action payload",
+                    )
+                })?;
+                ImActionRepository::insert(
+                    &conn,
+                    &ImActionRecord {
+                        action_id: action_id.clone(),
+                        short_code: short_code.clone(),
+                        card_id: Some(card_id.clone()),
+                        channel_id: binding.channel_id.clone(),
+                        binding_id: binding.binding_id.clone(),
+                        kind: ACTION_CLOUD_APPROVAL_DECIDE.to_string(),
+                        payload_json,
+                        expires_at_ms: now.saturating_add(PAIRING_TTL_MS),
+                        consumed_at_ms: None,
+                        consumed_by_principal_id: None,
+                        created_at_ms: now,
+                    },
+                )?;
+                code_hints.push(format!("{label}: {short_code}"));
+                buttons.push(ImButton {
+                    action_id,
+                    label: format!("{label} ({short_code})"),
+                });
+            }
+
+            let context_line = if ticket.once_only {
+                match locale {
+                    ImLocale::En => {
+                        format!("From {bot_name} · Acts on your external account · Single-use only")
+                    }
+                    ImLocale::ZhCn => {
+                        format!("来自 {bot_name} · 将在外部账号中执行 · 仅限本次生效")
+                    }
+                    ImLocale::ZhTw => {
+                        format!("來自 {bot_name} · 將在外部帳號中執行 · 僅限本次生效")
+                    }
+                }
+            } else {
+                match locale {
+                    ImLocale::En => format!("From {bot_name} · Acts on your external account"),
+                    ImLocale::ZhCn => format!("来自 {bot_name} · 将在外部账号中执行"),
+                    ImLocale::ZhTw => format!("來自 {bot_name} · 將在外部帳號中執行"),
+                }
+            };
+            let mut text = format!("{context_line}\n\n{}", ticket.title.trim());
+            if !ticket.detail.trim().is_empty() {
+                let preview: String = ticket.detail.trim().chars().take(600).collect();
+                text.push_str(&format!("\n{preview}"));
+            }
+            text.push_str(&format!("\n\n{}", code_hints.join(" · ")));
+
+            let target = ImTarget {
+                chat_id: binding.external_chat_id.clone(),
+                thread_key: binding.thread_key.clone(),
+            };
+            if runtime
+                .outbox
+                .send(target, text, buttons, false, OutboundPriority::Critical)
+                .await
+                .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+        Ok(delivered)
+    }
+
+    /// Sends an interactive Cloud Assistant outbound handoff consent card
+    /// (`Send to <Cloud>` / `Decline`) to active IM bindings for `session_id`.
+    pub async fn send_cloud_assistant_handoff_consent_card(
+        &self,
+        session_id: &VibexSessionId,
+        target_bot_name: &str,
+        handoff: &vibex_core::CloudAssistantHandoffRecord,
+    ) -> VibexResult<usize> {
+        let conn = self.open()?;
+        let bindings = ImBindingRepository::list_active_for_session(&conn, session_id)?;
+        let mut delivered = 0usize;
+        let now = unix_timestamp_ms();
+        let dedup_key = format!("ca_handoff:{}", handoff.handoff_id);
+
+        for binding in bindings {
+            if !self.claim_forge_card_delivery(&binding.binding_id, &dedup_key) {
+                continue;
+            }
+            let Some(runtime) = self
+                .inner
+                .channels
+                .read()
+                .await
+                .get(&binding.channel_id)
+                .cloned()
+            else {
+                continue;
+            };
+            let card_id = format!("imcah_{}", Uuid::new_v4().simple());
+            let locale = self.locale_for_channel(&binding.channel_id);
+            let send_id = ImActionId::new();
+            let send_code = action_short_code(&send_id);
+            let decline_id = ImActionId::new();
+            let decline_code = action_short_code(&decline_id);
+
+            let send_payload = serde_json::to_string(&CloudHandoffConsentActionPayload {
+                handoff_id: handoff.handoff_id.clone(),
+                decision: vibex_core::CloudAssistantHandoffConsentDecision::SendOnce,
+                target_bot_name: target_bot_name.to_string(),
+                title: handoff.title.clone(),
+            })
+            .map_err(|_| {
+                VibexError::validation(
+                    "im_cloud_handoff_payload_invalid",
+                    "failed to encode cloud handoff consent payload",
+                )
+            })?;
+            let decline_payload = serde_json::to_string(&CloudHandoffConsentActionPayload {
+                handoff_id: handoff.handoff_id.clone(),
+                decision: vibex_core::CloudAssistantHandoffConsentDecision::Decline,
+                target_bot_name: target_bot_name.to_string(),
+                title: handoff.title.clone(),
+            })
+            .map_err(|_| {
+                VibexError::validation(
+                    "im_cloud_handoff_payload_invalid",
+                    "failed to encode cloud handoff decline payload",
+                )
+            })?;
+
+            ImActionRepository::insert(
+                &conn,
+                &ImActionRecord {
+                    action_id: send_id.clone(),
+                    short_code: send_code.clone(),
+                    card_id: Some(card_id.clone()),
+                    channel_id: binding.channel_id.clone(),
+                    binding_id: binding.binding_id.clone(),
+                    kind: ACTION_CLOUD_HANDOFF_CONSENT.to_string(),
+                    payload_json: send_payload,
+                    expires_at_ms: now.saturating_add(PAIRING_TTL_MS),
+                    consumed_at_ms: None,
+                    consumed_by_principal_id: None,
+                    created_at_ms: now,
+                },
+            )?;
+            ImActionRepository::insert(
+                &conn,
+                &ImActionRecord {
+                    action_id: decline_id.clone(),
+                    short_code: decline_code.clone(),
+                    card_id: Some(card_id.clone()),
+                    channel_id: binding.channel_id.clone(),
+                    binding_id: binding.binding_id.clone(),
+                    kind: ACTION_CLOUD_HANDOFF_CONSENT.to_string(),
+                    payload_json: decline_payload,
+                    expires_at_ms: now.saturating_add(PAIRING_TTL_MS),
+                    consumed_at_ms: None,
+                    consumed_by_principal_id: None,
+                    created_at_ms: now,
+                },
+            )?;
+
+            let send_label = match locale {
+                ImLocale::En => format!("Send to {target_bot_name}"),
+                ImLocale::ZhCn => format!("发给 {target_bot_name}"),
+                ImLocale::ZhTw => format!("傳送給 {target_bot_name}"),
+            };
+            let decline_label = locale.text("Decline", "取消委派", "取消委派");
+            let header = match locale {
+                ImLocale::En => {
+                    format!("Will send to {target_bot_name} (external cloud service)")
+                }
+                ImLocale::ZhCn => format!("将发给 {target_bot_name}（外部云端服务）"),
+                ImLocale::ZhTw => format!("將傳送給 {target_bot_name}（外部雲端服務）"),
+            };
+            let mut text = format!("{header}\n{}", handoff.title.trim());
+            if handoff.redaction_warning {
+                text.push('\n');
+                text.push_str(locale.text(
+                    "Warning: potential secret detected and masked. Review carefully before sending.",
+                    "警告：检测到疑似密钥或令牌，已自动遮蔽，请核对后再发送。",
+                    "警告：偵測到疑似金鑰或權杖，已自動遮蔽，請核對後再傳送。",
+                ));
+            }
+            let preview: String = handoff.outbound_prompt.trim().chars().take(500).collect();
+            if !preview.is_empty() {
+                text.push_str(&format!("\n\n{preview}"));
+            }
+            text.push_str(&format!(
+                "\n\n{send_label}: {send_code} · {decline_label}: {decline_code}"
+            ));
+            let buttons = vec![
+                ImButton {
+                    action_id: send_id,
+                    label: format!("{send_label} ({send_code})"),
+                },
+                ImButton {
+                    action_id: decline_id,
+                    label: format!("{decline_label} ({decline_code})"),
+                },
+            ];
+            let target = ImTarget {
+                chat_id: binding.external_chat_id.clone(),
+                thread_key: binding.thread_key.clone(),
+            };
+            if runtime
+                .outbox
+                .send(target, text, buttons, false, OutboundPriority::Critical)
+                .await
+                .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+        Ok(delivered)
+    }
+
+    /// Handles interactive Cloud Assistant approval & handoff consent buttons
+    /// atomically against the authoritative Cloud Assistant runtime.
+    pub(super) async fn handle_cloud_assistant_action(
+        &self,
+        event: &ImInboundEvent,
+        runtime: &ChannelRuntime,
+        principal: &ImPrincipalRecord,
+        action: &ImActionRecord,
+    ) -> VibexResult<bool> {
+        let kind = action.kind.as_str();
+        if !matches!(
+            kind,
+            ACTION_CLOUD_APPROVAL_DECIDE | ACTION_CLOUD_HANDOFF_CONSENT
+        ) {
+            return Ok(false);
+        }
+        let locale = self.locale(event);
+        let conn = self.open()?;
+        let now = unix_timestamp_ms();
+        if !ImActionRepository::consume(&conn, &action.action_id, &principal.principal_id, now)? {
+            self.reply(
+                event,
+                runtime,
+                locale.text(
+                    "That Cloud Assistant request was already handled.",
+                    "该云端助手确认请求已处理。",
+                    "該雲端助手確認請求已處理。",
+                ),
+            )
+            .await?;
+            return Ok(true);
+        }
+        if let Some(card_id) = action.card_id.as_deref() {
+            let _ = ImActionRepository::invalidate_for_card(&conn, card_id, now);
+        }
+
+        match kind {
+            ACTION_CLOUD_APPROVAL_DECIDE => {
+                let payload: CloudApprovalActionPayload =
+                    serde_json::from_str(&action.payload_json).map_err(|_| {
+                        VibexError::validation(
+                            "im_action_payload_invalid",
+                            "cloud approval action payload is invalid",
+                        )
+                    })?;
+                match self
+                    .inner
+                    .agent
+                    .resolve_cloud_assistant_approval(
+                        vibex_core::CloudAssistantResolveApprovalRequest {
+                            ticket_id: payload.ticket_id,
+                            option_id: payload.option_id,
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        let msg = match locale {
+                            ImLocale::En => format!("Submitted decision: {}", payload.label),
+                            ImLocale::ZhCn => format!("已提交确认结果：{}", payload.label),
+                            ImLocale::ZhTw => format!("已提交確認結果：{}", payload.label),
+                        };
+                        self.reply(event, runtime, &msg).await?;
+                    }
+                    Err(err) => {
+                        let msg = match locale {
+                            ImLocale::En => {
+                                format!("Could not resolve cloud approval: {}", err.message)
+                            }
+                            ImLocale::ZhCn => format!("无法提交云端审批：{}", err.message),
+                            ImLocale::ZhTw => format!("無法提交雲端審批：{}", err.message),
+                        };
+                        self.reply(event, runtime, &msg).await?;
+                    }
+                }
+            }
+            ACTION_CLOUD_HANDOFF_CONSENT => {
+                let payload: CloudHandoffConsentActionPayload =
+                    serde_json::from_str(&action.payload_json).map_err(|_| {
+                        VibexError::validation(
+                            "im_action_payload_invalid",
+                            "cloud handoff consent payload is invalid",
+                        )
+                    })?;
+                let declined =
+                    payload.decision == vibex_core::CloudAssistantHandoffConsentDecision::Decline;
+                match self
+                    .inner
+                    .agent
+                    .resolve_cloud_assistant_handoff_consent(
+                        vibex_core::CloudAssistantResolveHandoffConsentRequest {
+                            handoff_id: payload.handoff_id,
+                            decision: payload.decision,
+                            edited_prompt: None,
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        let msg = if declined {
+                            match locale {
+                                ImLocale::En => format!("Declined handoff: {}", payload.title),
+                                ImLocale::ZhCn => format!("已取消委派：{}", payload.title),
+                                ImLocale::ZhTw => format!("已取消委派：{}", payload.title),
+                            }
+                        } else {
+                            match locale {
+                                ImLocale::En => format!(
+                                    "Sent handoff to {}: {}",
+                                    payload.target_bot_name, payload.title
+                                ),
+                                ImLocale::ZhCn => {
+                                    format!("已发给 {}：{}", payload.target_bot_name, payload.title)
+                                }
+                                ImLocale::ZhTw => format!(
+                                    "已傳送給 {}：{}",
+                                    payload.target_bot_name, payload.title
+                                ),
+                            }
+                        };
+                        self.reply(event, runtime, &msg).await?;
+                    }
+                    Err(err) => {
+                        let msg = match locale {
+                            ImLocale::En => {
+                                format!("Could not resolve cloud handoff: {}", err.message)
+                            }
+                            ImLocale::ZhCn => format!("无法处理云端委派：{}", err.message),
+                            ImLocale::ZhTw => format!("無法處理雲端委派：{}", err.message),
+                        };
+                        self.reply(event, runtime, &msg).await?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
     }
 
     /// Handles interactive Forge approval buttons (`forge:merge:approve`,

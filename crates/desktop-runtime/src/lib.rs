@@ -8063,23 +8063,35 @@ impl DesktopRuntime {
                         }
                     }
                     Ok(vibex_core::BotEvent::CloudAssistantProactiveMessage {
+                        account_id,
                         bot_id,
                         session_id,
                         preview,
                         ..
                     }) => {
-                        let bot_name = bots_for_im_items
-                            .get_bot(&bot_id)
-                            .ok()
-                            .map(|b| b.name)
-                            .unwrap_or_else(|| "Cloud Assistant".to_string());
-                        let _ = bot_im_channels
-                            .send_cloud_assistant_notice(
-                                &session_id,
-                                &format!("{bot_name} · Proactive update"),
-                                &preview,
-                            )
-                            .await;
+                        let proactive_enabled = bots_for_im_items
+                            .cloud_assistants()
+                            .and_then(|c| c.list_accounts().ok())
+                            .and_then(|list| {
+                                list.into_iter()
+                                    .find(|a| a.account_id == account_id)
+                                    .map(|a| a.receive_proactive)
+                            })
+                            .unwrap_or(true);
+                        if proactive_enabled {
+                            let bot_name = bots_for_im_items
+                                .get_bot(&bot_id)
+                                .ok()
+                                .map(|b| b.name)
+                                .unwrap_or_else(|| "Cloud Assistant".to_string());
+                            let _ = bot_im_channels
+                                .send_cloud_assistant_notice(
+                                    &session_id,
+                                    &format!("{bot_name} · Proactive update"),
+                                    &preview,
+                                )
+                                .await;
+                        }
                     }
                     Ok(vibex_core::BotEvent::CloudAssistantApprovalUpdated { ticket })
                         if ticket.status.is_pending() =>
@@ -8093,39 +8105,47 @@ impl DesktopRuntime {
                             && let Ok(bot) = bots_for_im_items.get_bot(&acc.bot_id)
                             && let Some(session_id) = bot.home_session_id
                         {
-                            let detail = if ticket.options.is_empty() {
-                                format!(
+                            if ticket.options.is_empty() {
+                                let detail = format!(
                                     "{}\nOpen {} to complete this action.",
                                     ticket.title,
                                     ticket
                                         .external_url
                                         .as_deref()
                                         .unwrap_or(&acc.connector_display_name)
-                                )
+                                );
+                                let _ = bot_im_channels
+                                    .send_cloud_assistant_notice(
+                                        &session_id,
+                                        &format!("{} · Action needs confirmation", bot.name),
+                                        &detail,
+                                    )
+                                    .await;
                             } else {
-                                format!(
-                                    "{}\nOpen Vibex Needs you to approve or deny.",
-                                    ticket.title
-                                )
-                            };
-                            let _ = bot_im_channels
-                                .send_cloud_assistant_notice(
-                                    &session_id,
-                                    &format!("{} · Action needs confirmation", bot.name),
-                                    &detail,
-                                )
-                                .await;
+                                let _ = bot_im_channels
+                                    .send_cloud_assistant_approval_card(
+                                        &session_id,
+                                        &bot.name,
+                                        &ticket,
+                                    )
+                                    .await;
+                            }
                         }
                     }
                     Ok(vibex_core::BotEvent::CloudAssistantHandoffUpdated { handoff })
                         if handoff.phase
                             == vibex_core::CloudAssistantHandoffPhase::AwaitingConsent =>
                     {
+                        let target_name = bots_for_im_items
+                            .get_bot(&handoff.target_bot_id)
+                            .ok()
+                            .map(|b| b.name)
+                            .unwrap_or_else(|| "Cloud Assistant".to_string());
                         let _ = bot_im_channels
-                            .send_cloud_assistant_notice(
+                            .send_cloud_assistant_handoff_consent_card(
                                 &handoff.source_session_id,
-                                &format!("Review cloud handoff · {}", handoff.title),
-                                "Open Vibex Needs you to review and confirm sending this request.",
+                                &target_name,
+                                &handoff,
                             )
                             .await;
                     }

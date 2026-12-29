@@ -1326,6 +1326,164 @@ fn render_automation_and_watches_section(
         ));
     }
 
+    // 3b. Phase 3 §4: Scheduled routine Cloud Assistant delegations & daily quota summary
+    let since_24h = now_ms.saturating_sub(24 * 60 * 60 * 1000);
+    let routine_grants: Vec<_> = snap
+        .cloud_assistant_grants
+        .iter()
+        .filter(|g| g.source_bot_id == bot.id && g.allow_in_routines)
+        .collect();
+    let routine_handoffs: Vec<_> = snap
+        .cloud_assistant_handoffs
+        .iter()
+        .filter(|h| {
+            h.source_bot_id.as_ref() == Some(&bot.id)
+                && h.source_origin == vibex_core::CloudAssistantHandoffOrigin::RoutineRun
+        })
+        .collect();
+    if !routine_grants.is_empty() || !routine_handoffs.is_empty() {
+        let used_today = routine_handoffs
+            .iter()
+            .filter(|h| {
+                h.created_at_ms >= since_24h
+                    && h.phase != vibex_core::CloudAssistantHandoffPhase::Declined
+            })
+            .count();
+        let total_cap: u32 = routine_grants
+            .iter()
+            .map(|g| g.max_routine_runs_day.clamp(1, 20))
+            .sum();
+        let mut cloud_routine_box = view()
+            .w_full()
+            .p(px(8.0))
+            .rounded(px(9.0))
+            .bg(theme.surface_subtle)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .gap(px(5.0))
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(svg(icons::cloud()).size(px(12.0)).text_color(theme.primary))
+                            .child(
+                                text(locale.tr(
+                                    "Routine cloud handoffs",
+                                    "定时任务云端委派",
+                                    "定時任務雲端委派",
+                                ))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg_secondary),
+                            ),
+                    )
+                    .child(if total_cap > 0 {
+                        text(locale.tr_fmt(
+                            "Today: {used} / {cap}",
+                            "今日：{used} / {cap}",
+                            "今日：{used} / {cap}",
+                            &[
+                                ("used", used_today.to_string()),
+                                ("cap", total_cap.to_string()),
+                            ],
+                        ))
+                        .text_size(px(10.5))
+                        .text_color(if used_today >= total_cap as usize {
+                            theme.warning
+                        } else {
+                            theme.fg_muted
+                        })
+                    } else {
+                        text(locale.tr_fmt(
+                            "{count} total",
+                            "共 {count} 次",
+                            "共 {count} 次",
+                            &[("count", routine_handoffs.len().to_string())],
+                        ))
+                        .text_size(px(10.5))
+                        .text_color(theme.fg_muted)
+                    }),
+            );
+
+        for handoff in routine_handoffs.iter().take(3) {
+            let (phase_label, phase_color) = match handoff.phase {
+                vibex_core::CloudAssistantHandoffPhase::Completed => {
+                    (locale.tr("Completed", "已完成", "已完成"), theme.success)
+                }
+                vibex_core::CloudAssistantHandoffPhase::Running
+                | vibex_core::CloudAssistantHandoffPhase::Dispatching => {
+                    (locale.tr("Working", "处理中", "處理中"), theme.primary)
+                }
+                vibex_core::CloudAssistantHandoffPhase::AwaitingConsent
+                | vibex_core::CloudAssistantHandoffPhase::AwaitingApproval => {
+                    (locale.tr("Needs you", "待确认", "待確認"), theme.warning)
+                }
+                vibex_core::CloudAssistantHandoffPhase::Failed => {
+                    (locale.tr("Failed", "失败", "失敗"), theme.danger)
+                }
+                _ => (locale.tr("Closed", "已结束", "已結束"), theme.fg_muted),
+            };
+            let summary_line = handoff
+                .failure_message
+                .as_deref()
+                .or(handoff.result_summary.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut row = view()
+                .w_full()
+                .px(px(6.0))
+                .py(px(4.5))
+                .rounded(px(7.0))
+                .bg(theme.surface_card)
+                .gap(px(2.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            text(handoff.title.clone())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .child(badge_pill(
+                            phase_label,
+                            with_alpha(phase_color, 0.14),
+                            phase_color,
+                        )),
+                );
+            if let Some(detail) = summary_line {
+                row = row.child(
+                    text(detail.to_string())
+                        .text_size(px(10.5))
+                        .text_color(if handoff.failure_message.is_some() {
+                            theme.danger
+                        } else {
+                            theme.fg_muted
+                        })
+                        .truncate(),
+                );
+            }
+            cloud_routine_box = cloud_routine_box.child(row);
+        }
+
+        section = section.child(cloud_routine_box);
+    }
+
     // 4. Standalone Look Around toggle row if no LookAround ScheduledTask row exists yet
     if !has_look_around_task {
         let b_look = bridge;

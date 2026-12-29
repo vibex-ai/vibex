@@ -1381,3 +1381,108 @@ async fn plugin_cloud_assistant_mcp_http_bridge_calls_jsonrpc_tools_and_filters_
     // Unsafe loopback externalUrl from plugin MUST be stripped!
     assert_eq!(approvals[0].external_url, None);
 }
+
+#[tokio::test]
+async fn routine_delegation_enforces_opt_in_redaction_and_daily_quota_cap() {
+    let state = Arc::new(Mutex::new(MockManusState {
+        expected_key: "routine-key".to_string(),
+        user_id: "usr_routine_1".to_string(),
+        ..Default::default()
+    }));
+    let base_url = spawn_mock_manus(Arc::clone(&state)).await;
+    let (_dir, db_path, handle, _events, _wakes) = setup_test_service(Some(&base_url));
+
+    let connected = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id: CloudAssistantConnectorId::builtin_manus(),
+            api_key: Some("routine-key".to_string()),
+            display_name: Some("Manus Routine".to_string()),
+            accent_color: None,
+        })
+        .await
+        .unwrap();
+    let (local_bot, local_session_id) = seed_local_bot(&db_path);
+
+    // 1. Without explicit allow_in_routines grant -> rejected cleanly with typed code.
+    let err = handle
+        .initiate_handoff(
+            Some(local_bot.id.clone()),
+            local_session_id.clone(),
+            CloudAssistantHandoffOrigin::RoutineRun,
+            connected.bot.id.as_str(),
+            "Daily news digest".to_string(),
+            "Summarize AI tooling releases today".to_string(),
+            String::new(),
+            CloudAssistantHandoffConversationMode::Primary,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "cloud_assistant_routine_not_authorized");
+
+    // 2. Grant routine delegation with daily cap = 2.
+    let saved_grant = handle
+        .update_handoff_grant(CloudAssistantHandoffGrantRequest {
+            source_bot_id: local_bot.id.clone(),
+            target_account_id: connected.account.account_id.clone(),
+            auto_approve_handoff: false,
+            allow_in_routines: true,
+            max_routine_runs_day: 2,
+        })
+        .unwrap();
+    assert!(saved_grant.allow_in_routines);
+    assert_eq!(saved_grant.max_routine_runs_day, 2);
+
+    // 3. Routine handoff with embedded secret -> blocked with cloud_assistant_redaction_blocked.
+    let redact_err = handle
+        .initiate_handoff(
+            Some(local_bot.id.clone()),
+            local_session_id.clone(),
+            CloudAssistantHandoffOrigin::RoutineRun,
+            connected.bot.id.as_str(),
+            "Leaked token".to_string(),
+            "Check sk-proj-abcdefghijklmnopqrstuvwxyz1234567890".to_string(),
+            String::new(),
+            CloudAssistantHandoffConversationMode::Primary,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(redact_err.code, "cloud_assistant_redaction_blocked");
+
+    // 4. First 2 clean routine runs succeed and dispatch immediately.
+    for idx in 1..=2 {
+        let h = handle
+            .initiate_handoff(
+                Some(local_bot.id.clone()),
+                local_session_id.clone(),
+                CloudAssistantHandoffOrigin::RoutineRun,
+                connected.bot.id.as_str(),
+                format!("Digest #{idx}"),
+                format!("Run daily check #{idx}"),
+                String::new(),
+                CloudAssistantHandoffConversationMode::Primary,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(h.phase, CloudAssistantHandoffPhase::Running);
+    }
+
+    // 5. Third run in the same 24h window hits daily quota cap cleanly.
+    let quota_err = handle
+        .initiate_handoff(
+            Some(local_bot.id.clone()),
+            local_session_id,
+            CloudAssistantHandoffOrigin::RoutineRun,
+            connected.bot.id.as_str(),
+            "Digest #3".to_string(),
+            "Run daily check #3".to_string(),
+            String::new(),
+            CloudAssistantHandoffConversationMode::Primary,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(quota_err.code, "cloud_assistant_routine_budget_exceeded");
+}

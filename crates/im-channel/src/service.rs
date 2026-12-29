@@ -1803,6 +1803,12 @@ impl ImChannelService {
         {
             return Ok(());
         }
+        if self
+            .handle_cloud_assistant_action(event, runtime, &principal, &action)
+            .await?
+        {
+            return Ok(());
+        }
         // Command cards share the action table with approvals; a non-approval
         // kind is answered here and never reaches the approval payload.
         if self

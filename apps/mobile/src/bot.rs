@@ -2700,6 +2700,16 @@ impl BotController {
         let Ok(parsed) = BotId::parse(bot_id) else {
             return;
         };
+        let is_cloud = {
+            let cache = self.cache.borrow();
+            cache.statuses.iter().any(|s| {
+                s.bot.id == parsed
+                    && s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+            })
+        };
+        if is_cloud {
+            return;
+        }
         self.update_room(UpdateBotRoomRequest {
             room_id: room_id.to_owned(),
             title: None,
@@ -2905,11 +2915,20 @@ impl BotController {
                 names.join("、")
             }
         };
+        let is_non_cloud = |id: &BotId| -> bool {
+            let cache = self.cache.borrow();
+            cache
+                .statuses
+                .iter()
+                .find(|s| &s.bot.id == id)
+                .is_none_or(|s| s.bot.backing_kind != vibex_core::BotBackingKind::CloudAssistant)
+        };
         let lead_bot_id = self
             .create_room_lead_bot_id
             .get_untracked()
             .and_then(|raw| BotId::parse(raw.as_str()).ok())
-            .filter(|id| member_bot_ids.contains(id))
+            .filter(|id| member_bot_ids.contains(id) && is_non_cloud(id))
+            .or_else(|| member_bot_ids.iter().find(|id| is_non_cloud(id)).cloned())
             .or_else(|| member_bot_ids.first().cloned());
         let reply_mode = Some(room_reply_mode_from_view(
             self.create_room_reply_mode.get_untracked(),
@@ -3702,7 +3721,62 @@ impl BotController {
         detach(async move {
             let result = crate::runtime::handle()
                 .spawn(async move {
-                    if entry.source_instance_id.is_some()
+                    if let Some(cloud) = entry.cloud_action.clone() {
+                        match cloud.kind {
+                            vibex_core::CloudAssistantNeedsYouKind::ApproveHandoffSend => {
+                                if let Some(handoff_id) = cloud.handoff_id {
+                                    bot_backend
+                                        .resolve_cloud_assistant_handoff_consent(
+                                            vibex_core::CloudAssistantResolveHandoffConsentRequest {
+                                                handoff_id,
+                                                decision: vibex_core::CloudAssistantHandoffConsentDecision::SendOnce,
+                                                edited_prompt: None,
+                                            },
+                                        )
+                                        .await?;
+                                }
+                            }
+                            vibex_core::CloudAssistantNeedsYouKind::ApproveCloudAction => {
+                                if let Some(ticket_id) = cloud.ticket_id
+                                    && let Some(opt) = cloud
+                                        .approval_options
+                                        .iter()
+                                        .find(|o| {
+                                            o.kind
+                                                == vibex_core::CloudAssistantApprovalOptionKind::AllowOnce
+                                        })
+                                        .or_else(|| {
+                                            (!cloud.once_only)
+                                                .then(|| {
+                                                    cloud
+                                                        .approval_options
+                                                        .iter()
+                                                        .find(|o| o.kind.is_allow())
+                                                })
+                                                .flatten()
+                                        })
+                                {
+                                    bot_backend
+                                        .resolve_cloud_assistant_approval(
+                                            vibex_core::CloudAssistantResolveApprovalRequest {
+                                                ticket_id,
+                                                option_id: opt.id.clone(),
+                                            },
+                                        )
+                                        .await?;
+                                }
+                            }
+                            vibex_core::CloudAssistantNeedsYouKind::ExternalAppRequired => {
+                                bot_backend
+                                    .mark_inbox_state(
+                                        entry.bot_id.clone(),
+                                        entry.id.clone(),
+                                        BotInboxMarkState::Cleared,
+                                    )
+                                    .await?;
+                            }
+                        }
+                    } else if entry.source_instance_id.is_some()
                         && let Some(local_approval_id) = entry.approval_request_id.clone()
                     {
                         bot_backend
@@ -3938,7 +4012,58 @@ impl BotController {
         detach(async move {
             let result = crate::runtime::handle()
                 .spawn(async move {
-                    if entry.source_instance_id.is_some()
+                    if let Some(cloud) = entry.cloud_action.clone() {
+                        match cloud.kind {
+                            vibex_core::CloudAssistantNeedsYouKind::ApproveHandoffSend => {
+                                if let Some(handoff_id) = cloud.handoff_id {
+                                    bot_backend
+                                        .resolve_cloud_assistant_handoff_consent(
+                                            vibex_core::CloudAssistantResolveHandoffConsentRequest {
+                                                handoff_id,
+                                                decision: vibex_core::CloudAssistantHandoffConsentDecision::Decline,
+                                                edited_prompt: None,
+                                            },
+                                        )
+                                        .await?;
+                                }
+                            }
+                            vibex_core::CloudAssistantNeedsYouKind::ApproveCloudAction => {
+                                if let Some(ticket_id) = cloud.ticket_id
+                                    && let Some(opt) = cloud
+                                        .approval_options
+                                        .iter()
+                                        .find(|o| {
+                                            o.kind
+                                                == vibex_core::CloudAssistantApprovalOptionKind::RejectOnce
+                                        })
+                                        .or_else(|| {
+                                            cloud
+                                                .approval_options
+                                                .iter()
+                                                .find(|o| !o.kind.is_allow())
+                                        })
+                                {
+                                    bot_backend
+                                        .resolve_cloud_assistant_approval(
+                                            vibex_core::CloudAssistantResolveApprovalRequest {
+                                                ticket_id,
+                                                option_id: opt.id.clone(),
+                                            },
+                                        )
+                                        .await?;
+                                }
+                            }
+                            vibex_core::CloudAssistantNeedsYouKind::ExternalAppRequired => {
+                                bot_backend
+                                    .mark_inbox_state(
+                                        entry.bot_id.clone(),
+                                        entry.id.clone(),
+                                        BotInboxMarkState::Cleared,
+                                    )
+                                    .await?;
+                            }
+                        }
+                    } else if entry.source_instance_id.is_some()
                         && let Some(local_approval_id) = entry.approval_request_id.clone()
                     {
                         bot_backend
@@ -6603,14 +6728,88 @@ fn project_needs_you_cards(
                 .unwrap_or(&entry.session_id)
                 .as_str()
                 .to_owned();
-            let title = match entry
-                .source_instance_label
-                .as_deref()
-                .or(entry.source_instance_id.as_deref())
-            {
-                Some(label) => format!("@{label} · {}", entry.title),
-                None => entry.title.clone(),
-            };
+            let (title, detail, cloud_can_approve, is_cloud_card) =
+                if let Some(ref cloud) = entry.cloud_action {
+                    let prefix = match cloud.kind {
+                        vibex_core::CloudAssistantNeedsYouKind::ApproveHandoffSend => {
+                            format!("→ {} · {}", cloud.cloud_bot_name, entry.title)
+                        }
+                        vibex_core::CloudAssistantNeedsYouKind::ApproveCloudAction => {
+                            format!("{} · {}", cloud.cloud_bot_name, entry.title)
+                        }
+                        vibex_core::CloudAssistantNeedsYouKind::ExternalAppRequired => {
+                            format!("{} · {}", cloud.connector_display_name, entry.title)
+                        }
+                    };
+                    let mut parts = Vec::new();
+                    match cloud.kind {
+                        vibex_core::CloudAssistantNeedsYouKind::ApproveHandoffSend => {
+                            parts.push(format!(
+                                "Will send to {} (external cloud service)",
+                                cloud.cloud_bot_name
+                            ));
+                            if cloud.redaction_warning {
+                                parts.push(
+                                    "Potential secret detected and masked. Review before sending."
+                                        .to_string(),
+                                );
+                            }
+                            if let Some(draft) = cloud
+                                .outbound_draft
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                parts.push(draft.trim().to_string());
+                            }
+                        }
+                        vibex_core::CloudAssistantNeedsYouKind::ApproveCloudAction => {
+                            if cloud.once_only {
+                                parts.push(format!(
+                                    "From {} · Acts on external account · Single-use only",
+                                    cloud.cloud_bot_name
+                                ));
+                            } else {
+                                parts.push(format!(
+                                    "From {} · Acts on external account",
+                                    cloud.cloud_bot_name
+                                ));
+                            }
+                            if !entry.detail.trim().is_empty() {
+                                parts.push(entry.detail.trim().to_string());
+                            }
+                        }
+                        vibex_core::CloudAssistantNeedsYouKind::ExternalAppRequired => {
+                            parts.push(format!(
+                                "Open {} to complete this confirmation.",
+                                cloud.connector_display_name
+                            ));
+                            if let Some(url) = cloud.external_url.as_deref() {
+                                parts.push(url.to_string());
+                            }
+                        }
+                    }
+                    let can_app = match cloud.kind {
+                        vibex_core::CloudAssistantNeedsYouKind::ApproveHandoffSend => true,
+                        vibex_core::CloudAssistantNeedsYouKind::ApproveCloudAction => {
+                            cloud.approval_options.iter().any(|o| {
+                                o.kind == vibex_core::CloudAssistantApprovalOptionKind::AllowOnce
+                                    || (!cloud.once_only && o.kind.is_allow())
+                            })
+                        }
+                        vibex_core::CloudAssistantNeedsYouKind::ExternalAppRequired => false,
+                    };
+                    (prefix, parts.join("\n"), can_app, true)
+                } else {
+                    let t = match entry
+                        .source_instance_label
+                        .as_deref()
+                        .or(entry.source_instance_id.as_deref())
+                    {
+                        Some(label) => format!("@{label} · {}", entry.title),
+                        None => entry.title.clone(),
+                    };
+                    (t, entry.detail.clone(), false, false)
+                };
             let peer_action_kind = entry.peer_action_kind.map(|k| match k {
                 vibex_core::PeerNeedsYouActionKind::ReviewOutboundDraft => {
                     PeerNeedsYouCardKind::ReviewOutboundDraft
@@ -6631,13 +6830,17 @@ fn project_needs_you_cards(
                 bot_name: entry.bot_name.clone(),
                 avatar_svg,
                 title,
-                detail: entry.detail.clone(),
+                detail,
                 options: entry.options.clone(),
                 target_session_id,
-                can_approve: entry.approval_request_id.is_some(),
-                can_snooze: entry.item_id.is_some() && entry.peer_collaboration_id.is_none(),
-                can_dismiss: entry.peer_collaboration_id.is_none(),
-                snooze_presets: if entry.item_id.is_some() && entry.peer_collaboration_id.is_none()
+                can_approve: entry.approval_request_id.is_some() || cloud_can_approve,
+                can_snooze: entry.item_id.is_some()
+                    && entry.peer_collaboration_id.is_none()
+                    && !is_cloud_card,
+                can_dismiss: entry.peer_collaboration_id.is_none() || is_cloud_card,
+                snooze_presets: if entry.item_id.is_some()
+                    && entry.peer_collaboration_id.is_none()
+                    && !is_cloud_card
                 {
                     presets.to_vec()
                 } else {

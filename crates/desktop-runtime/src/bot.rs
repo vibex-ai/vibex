@@ -40,8 +40,8 @@ use vibex_core::{
     AgentSession, AgentSessionSafety, AgentSessionState, BOT_CHECK_BACK_MAX_MS,
     BOT_CHECK_BACK_MAX_PER_BOT, BOT_CHECK_BACK_MAX_PER_SESSION, BOT_CHECK_BACK_MIN_MS,
     BOT_FIRST_LOOK_GREETING_POLICY_ID, BOT_NOOP_CORRELATION_PREFIX,
-    BOT_TIMELINE_EVENT_CORRELATION_PREFIX, BotAutonomyPreset, BotBtwRequest, BotBtwResponse,
-    BotDirectContextResetState, BotDreamReport, BotEvent, BotExecutionPolicy,
+    BOT_TIMELINE_EVENT_CORRELATION_PREFIX, BotAutonomyPreset, BotBackingKind, BotBtwRequest,
+    BotBtwResponse, BotDirectContextResetState, BotDreamReport, BotEvent, BotExecutionPolicy,
     BotExportBundleResult, BotExpressionState, BotHomeSessionSummary, BotId, BotInboxMark,
     BotInboxMarkState, BotInputAuthority, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
     BotManagedSessionOrigin, BotManagedSessionRecord, BotManagedSessionState,
@@ -19272,11 +19272,43 @@ impl BotService {
             .map(|m| m.bot_id.clone())
             .collect();
         let all_bot_ids: Vec<BotId> = member_refs.iter().map(|m| m.bot_id.clone()).collect();
-        let lead_bot_id = request
-            .lead_bot_id
-            .filter(|id| all_bot_ids.contains(id))
-            .or_else(|| unique_local_ids.first().cloned())
-            .unwrap_or_else(|| all_bot_ids[0].clone());
+
+        // Phase 3 §8.1: Cloud Assistants can participate in BotRooms when explicitly
+        // `@mention`ed, but can NEVER be elected as the Room Lead.
+        if let Some(ref requested_lead) = request.lead_bot_id
+            && let Ok(lead_bot) = self.get_bot(requested_lead)
+            && lead_bot.backing_kind == BotBackingKind::CloudAssistant
+        {
+            return Err(VibexError::validation(
+                "cloud_assistant_cannot_lead_room",
+                "Cloud Assistants cannot be selected as the Room Lead; choose a local Bot as Lead.",
+            ));
+        }
+        let first_non_cloud_local = unique_local_ids.iter().find(|id| {
+            self.get_bot(id)
+                .ok()
+                .is_none_or(|b| b.backing_kind != BotBackingKind::CloudAssistant)
+        });
+        let lead_bot_id = match request.lead_bot_id.filter(|id| all_bot_ids.contains(id)) {
+            Some(id) => id,
+            None => match first_non_cloud_local.cloned() {
+                Some(id) => id,
+                None => {
+                    let fallback = all_bot_ids[0].clone();
+                    if self
+                        .get_bot(&fallback)
+                        .ok()
+                        .is_some_and(|b| b.backing_kind == BotBackingKind::CloudAssistant)
+                    {
+                        return Err(VibexError::validation(
+                            "cloud_assistant_cannot_lead_room",
+                            "A BotRoom must include at least one local Bot to serve as Room Lead.",
+                        ));
+                    }
+                    fallback
+                }
+            },
+        };
 
         let stored_member_refs = if member_refs.iter().any(QualifiedBotRef::is_remote) {
             member_refs
@@ -19331,6 +19363,16 @@ impl BotService {
             request.member_bot_ids
         };
 
+        if let Some(ref requested_lead) = request.lead_bot_id
+            && let Ok(lead_bot) = self.get_bot(requested_lead)
+            && lead_bot.backing_kind == BotBackingKind::CloudAssistant
+        {
+            return Err(VibexError::validation(
+                "cloud_assistant_cannot_lead_room",
+                "Cloud Assistants cannot be selected as the Room Lead; choose a local Bot as Lead.",
+            ));
+        }
+
         let conn = self.open()?;
         let room = BotRoomRepository::update_with_refs(
             &conn,
@@ -19382,6 +19424,7 @@ impl BotService {
                         bot_id: bot.id,
                         slug: bot.slug,
                         name: bot.name,
+                        is_cloud_assistant: bot.backing_kind == BotBackingKind::CloudAssistant,
                     });
                 }
             } else {
@@ -19397,6 +19440,7 @@ impl BotService {
                     bot_id: member_ref.bot_id,
                     slug,
                     name,
+                    is_cloud_assistant: false,
                 });
             }
         }
@@ -19555,6 +19599,20 @@ impl BotService {
             return;
         };
         if target_bot.paused || target_bot.archived_at_ms.is_some() {
+            return;
+        }
+        if target_bot.backing_kind == BotBackingKind::CloudAssistant {
+            self.dispatch_room_turn_for_cloud_assistant(
+                room,
+                target_bot,
+                sender_label,
+                text,
+                recent_transcript,
+                is_handoff,
+                initial_guard,
+                turn_tracker,
+            )
+            .await;
             return;
         }
         let room_external_ref = format!("bot_room:{}", room.id);
@@ -19973,6 +20031,199 @@ impl BotService {
             bot: target_bot.clone(),
         });
         inserted_any
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_room_turn_for_cloud_assistant(
+        self: &Arc<Self>,
+        room: BotRoomRecord,
+        target_bot: BotRecord,
+        sender_label: String,
+        text: String,
+        recent_transcript: String,
+        is_handoff: bool,
+        mut initial_guard: Option<InitialTurnGuard>,
+        turn_tracker: Arc<RoomTurnTracker>,
+    ) {
+        const ROOM_CLOUD_CONTEXT_MAX_BYTES: usize = 4096;
+
+        let post_room_notice = |notice_text: String| {
+            if let Ok(conn) = open_database(&self.db_path) {
+                let _ = BotRoomMessageRepository::insert(
+                    &conn,
+                    &BotRoomMessage {
+                        id: format!("rmsg-{}", BotWaitId::new().as_str()),
+                        room_id: room.id.clone(),
+                        sender_kind: BotRoomSenderKind::System,
+                        sender_bot_id: Some(target_bot.id.clone()),
+                        sender_instance_id: None,
+                        sender_label: target_bot.name.clone(),
+                        text: notice_text,
+                        routed_bot_ids: Vec::new(),
+                        created_at_ms: unix_timestamp_ms(),
+                    },
+                );
+            }
+            self.emit(BotEvent::RoomReplyCompleted {
+                room_id: room.id.clone(),
+                bot_id: target_bot.id.clone(),
+            });
+            self.emit(BotEvent::BotUpdated {
+                bot: target_bot.clone(),
+            });
+        };
+
+        let Some(cloud) = self
+            .cloud_assistants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            post_room_notice(format!(
+                "{} is unavailable because the Cloud Assistant service is not running.",
+                target_bot.name
+            ));
+            if let Some(guard) = initial_guard.take() {
+                let _ = guard.finish(false);
+            }
+            return;
+        };
+
+        // Bound context window to <= 4 KiB and run mandatory secret redaction gate.
+        let bounded_prompt = vibex_bot::truncate_utf8_bytes(text.trim(), 2048).to_string();
+        let bounded_context =
+            vibex_bot::truncate_utf8_bytes(recent_transcript.trim(), 1800).to_string();
+        let redaction =
+            vibex_bot::evaluate_cloud_handoff_redaction(&bounded_prompt, &bounded_context);
+
+        if redaction.redaction_warning || is_handoff {
+            let lead_session = self
+                .get_bot(&room.lead_bot_id)
+                .ok()
+                .and_then(|b| b.home_session_id)
+                .or_else(|| target_bot.home_session_id.clone());
+            if let Some(source_session_id) = lead_session {
+                let source_bot_id = (!is_handoff)
+                    .then(|| room.lead_bot_id.clone())
+                    .or_else(|| Some(room.lead_bot_id.clone()));
+                match cloud
+                    .initiate_handoff(
+                        source_bot_id,
+                        source_session_id,
+                        vibex_core::CloudAssistantHandoffOrigin::RoomTurn,
+                        target_bot.id.as_str(),
+                        format!("Room {}: @{}", room.title, target_bot.name),
+                        bounded_prompt.clone(),
+                        bounded_context.clone(),
+                        vibex_core::CloudAssistantHandoffConversationMode::NewIfSupported,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(handoff)
+                        if handoff.phase
+                            == vibex_core::CloudAssistantHandoffPhase::AwaitingConsent =>
+                    {
+                        let notice = if redaction.redaction_warning {
+                            format!(
+                                "Blocked automatic send to @{}: potential secret or token detected. Review and approve in Needs you before sending to the cloud.",
+                                target_bot.name
+                            )
+                        } else {
+                            format!(
+                                "Waiting for owner confirmation in Needs you before sending room handoff to @{}.",
+                                target_bot.name
+                            )
+                        };
+                        post_room_notice(notice);
+                        if let Some(guard) = initial_guard.take() {
+                            let _ = guard.finish(false);
+                        }
+                        return;
+                    }
+                    Ok(_) => {
+                        post_room_notice(format!(
+                            "Delegated room request to @{}. Reply will arrive once the cloud turn settles.",
+                            target_bot.name
+                        ));
+                        if let Some(guard) = initial_guard.take() {
+                            let _ = guard.finish(false);
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        post_room_notice(format!(
+                            "Could not send room request to @{}: {}",
+                            target_bot.name, err.message
+                        ));
+                        if let Some(guard) = initial_guard.take() {
+                            let _ = guard.finish(false);
+                        }
+                        return;
+                    }
+                }
+            }
+            if redaction.redaction_warning {
+                post_room_notice(format!(
+                    "Blocked sending to @{}: potential secret or token detected in the room message.",
+                    target_bot.name
+                ));
+                if let Some(guard) = initial_guard.take() {
+                    let _ = guard.finish(false);
+                }
+                return;
+            }
+        }
+
+        self.emit(BotEvent::RoomReplyStreaming {
+            room_id: room.id.clone(),
+            bot_id: target_bot.id.clone(),
+            sender_label: target_bot.name.clone(),
+            text: String::new(),
+        });
+
+        let sender_display = if sender_label.trim().is_empty() {
+            "User"
+        } else {
+            sender_label.as_str()
+        };
+        let combined = if bounded_context.is_empty() {
+            format!(
+                "[Room: {} · From: {}]\n{}",
+                room.title, sender_display, bounded_prompt
+            )
+        } else {
+            format!(
+                "[Room: {} · Recent context]\n{}\n\n[Message from {}]\n{}",
+                room.title, bounded_context, sender_display, bounded_prompt
+            )
+        };
+        let outbound_text =
+            vibex_bot::truncate_utf8_bytes(&combined, ROOM_CLOUD_CONTEXT_MAX_BYTES).to_string();
+
+        match cloud
+            .dispatch_room_mention(&target_bot.id, &room.id, &room.title, outbound_text)
+            .await
+        {
+            Ok(reply_text) => {
+                // Cloud Assistant replies remain strictly advisory (`InfoOnly`):
+                // posted to the room timeline without auto-spawning privileged local handoffs.
+                let posted = self
+                    .settle_room_reply(&room.id, &target_bot, &reply_text, false, true)
+                    .await;
+                if let Some(guard) = initial_guard.take() {
+                    let _ = guard.finish(posted);
+                } else if posted {
+                    let _ = turn_tracker.record_spoke(&target_bot.id);
+                }
+            }
+            Err(err) => {
+                post_room_notice(format!("@{}: {}", target_bot.name, err.message));
+                if let Some(guard) = initial_guard.take() {
+                    let _ = guard.finish(false);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

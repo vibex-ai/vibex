@@ -10045,6 +10045,7 @@ pub enum Effect {
         peer_collaboration_id: Option<String>,
         peer_action_kind: Option<vibex_core::PeerNeedsYouActionKind>,
         peer_reply_draft: Option<String>,
+        cloud_action: Option<vibex_core::CloudAssistantNeedsYouPayload>,
     },
     /// Dismiss/deny a pending Bot `Needs you` entry, offer card, or colleague peer request (`d`).
     DismissBotNeedsYou {
@@ -10055,6 +10056,7 @@ pub enum Effect {
         source_instance_id: Option<String>,
         session_id: VibexSessionId,
         peer_collaboration_id: Option<String>,
+        cloud_action: Option<vibex_core::CloudAssistantNeedsYouPayload>,
     },
     /// Read one page of the session ownership tree.
     ///
