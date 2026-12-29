@@ -3465,6 +3465,28 @@ impl VibexWorkbench {
         }
     }
 
+    fn stage_bot_composer_pasted_text(&mut self, scope_key: &str, text: &str) -> bool {
+        let Ok(path) = self.persist_composer_pasted_text(text) else {
+            return false;
+        };
+        self.pasted_text_preview_cache.insert_for_path(&path, text);
+        let label =
+            crate::pasted_text_preview::pasted_text_attachment_label(text, self.resolved_locale());
+        let uri = Some(format!("file://{}", path.display()));
+        let entry = self
+            .bot_shell
+            .composer_attachments
+            .entry(scope_key.to_string())
+            .or_default();
+        entry.push(MessageAttachment {
+            label,
+            mime_type: Some(vibex_core::PASTED_TEXT_ATTACHMENT_MIME_TYPE.to_string()),
+            uri,
+            inline_text_offset: None,
+        });
+        true
+    }
+
     fn paste_bot_composer_clipboard(&mut self, scope_key: &str, cx: &mut Context<Self>) -> bool {
         let Some(clipboard) = cx.read_from_clipboard() else {
             return false;
@@ -3481,15 +3503,23 @@ impl VibexWorkbench {
                     }
                 }
                 ClipboardEntry::String(string) => {
+                    let mut captured_image = false;
                     if let Some((format, bytes)) = super::decode_html_data_image(&string.text) {
-                        captured |= self
+                        captured_image |= self
                             .stage_bot_composer_image(scope_key, &Image::from_bytes(format, bytes));
                     }
                     if let Some(meta) = string.metadata.as_deref()
                         && let Some((format, bytes)) = super::decode_html_data_image(meta)
                     {
-                        captured |= self
+                        captured_image |= self
                             .stage_bot_composer_image(scope_key, &Image::from_bytes(format, bytes));
+                    }
+                    if captured_image {
+                        captured = true;
+                        continue;
+                    }
+                    if crate::pasted_text_preview::should_collapse_pasted_text(&string.text) {
+                        captured |= self.stage_bot_composer_pasted_text(scope_key, &string.text);
                     }
                 }
             }
@@ -3523,6 +3553,10 @@ impl VibexWorkbench {
     }
 
     fn preview_bot_attachment(&mut self, att: MessageAttachment, cx: &mut Context<Self>) {
+        if vibex_core::is_pasted_text_attachment(&att) {
+            self.open_message_pasted_text_preview(att, None, cx);
+            return;
+        }
         if vibex_ui::inline_token::attachment_is_image(&att) {
             self.open_message_attachment_preview_without_window(att, cx);
             return;

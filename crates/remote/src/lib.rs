@@ -12976,7 +12976,8 @@ const MAX_REMOTE_INLINE_ITEM_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 fn remote_host_local_image_path_and_mime(
     attachment: &vibex_core::MessageAttachment,
 ) -> Option<(PathBuf, String)> {
-    let mime = vibex_core::host_local_image_attachment_mime(attachment)?;
+    let mime = vibex_core::host_local_image_attachment_mime(attachment)
+        .or_else(|| vibex_core::host_local_pasted_text_attachment_mime(attachment))?;
     let uri = attachment.uri.as_deref()?.trim();
     let path = if let Ok(url) = url::Url::parse(uri)
         && url.scheme().eq_ignore_ascii_case("file")

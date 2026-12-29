@@ -576,6 +576,9 @@ impl VibexWorkbench {
             artifact_pin_input,
             artifact_show_delta: BTreeSet::new(),
             file_hover_preview: crate::file_hover_preview::FileHoverPreviewStore::default(),
+            pasted_text_preview: None,
+            pasted_text_preview_cache: crate::pasted_text_preview::PastedTextPreviewCache::default(
+            ),
             reply_cards: crate::reply_cards::ReplyCardStore::default(),
             ui_surface_html_cache: BTreeMap::new(),
             ui_surface_measured_heights: BTreeMap::new(),

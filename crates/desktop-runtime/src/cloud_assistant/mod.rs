@@ -2158,7 +2158,9 @@ impl CloudAssistantService {
 
         let connector = self.get_connector(&account.connector_id)?;
         let caps = connector.capabilities();
-        let images = decode_outbound_images(&attachments, caps.image_input)?;
+        let (outbound_text, outbound_attachments) =
+            vibex_core::expand_pasted_text_attachments(&text, &attachments);
+        let images = decode_outbound_images(&outbound_attachments, caps.image_input)?;
         let client_ref = format!("ca_msg_{}", TimelineItemId::new().as_str());
         let now = unix_timestamp_ms();
 
@@ -2194,7 +2196,7 @@ impl CloudAssistantService {
                     remote_conversation_id: conv.remote_conversation_id.clone(),
                     timeline_item_id: item.id.clone(),
                     client_ref: Some(client_ref.clone()),
-                    normalized_text_sha256: normalize_cloud_echo_text_sha256(&text),
+                    normalized_text_sha256: normalize_cloud_echo_text_sha256(&outbound_text),
                     created_at_ms: now,
                     expires_at_ms: now + CLOUD_ASSISTANT_PENDING_ECHO_TTL_MS,
                 },
@@ -2221,7 +2223,7 @@ impl CloudAssistantService {
                 &ctx,
                 Some(&conv.remote_conversation_id),
                 CloudOutboundMessage {
-                    text: text.clone(),
+                    text: outbound_text,
                     images,
                     client_ref: Some(client_ref),
                 },

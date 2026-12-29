@@ -65,6 +65,14 @@ pub(super) type InlineTokenActivate = Arc<dyn Fn(InlineToken, &mut Window, &mut 
 /// Invoked when the user clicks an inline attachment link (`vibex-attachment:N`).
 pub(super) type InlineAttachmentActivate = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
 
+/// Builds an interactive hover preview card for an inline attachment chip
+/// (such as a collapsed pasted-text block).
+pub(super) type InlineAttachmentHoverRender = Arc<
+    dyn Fn(String, gpui::WeakEntity<HoverCardState>, &mut Window, &mut App) -> Option<AnyElement>
+        + Send
+        + Sync,
+>;
+
 /// Invoked when a file chip hover card opens so the workbench can ensure the
 /// file/folder preview payload is loaded into the shared cache.
 pub(super) type FileHoverOpenCallback = Arc<dyn Fn(FileHoverTarget, &mut App) + Send + Sync>;
@@ -96,7 +104,7 @@ fn is_chromatic(color: Hsla) -> bool {
 /// Distinct semantic foreground color for each inline token category, derived
 /// from the user's active theme palette so icons and labels change harmoniously
 /// whenever the theme switches (built-in or custom).
-pub(super) fn inline_token_color(kind: InlineTokenKind, cx: &App) -> Hsla {
+pub(crate) fn inline_token_color(kind: InlineTokenKind, cx: &App) -> Hsla {
     let theme = cx.theme();
     let syntax = &theme.highlight_theme.style.syntax;
     match kind {
@@ -765,6 +773,7 @@ pub(super) struct InlineTokenMarkdownPlugin {
     side_chat_parent_titles: Arc<BTreeMap<String, Option<String>>>,
     known: Arc<Vec<KnownInlineEntity>>,
     file_hover: Option<FileHoverProvider>,
+    attachment_hover: Option<InlineAttachmentHoverRender>,
     locale: ResolvedLocale,
     on_activate: InlineTokenActivate,
     on_attachment_activate: Option<InlineAttachmentActivate>,
@@ -815,11 +824,17 @@ impl InlineTokenMarkdownPlugin {
             side_chat_parent_titles,
             known,
             file_hover,
+            attachment_hover: None,
             locale,
             on_activate,
             on_attachment_activate,
             parser_revision: hasher.finish(),
         }
+    }
+
+    pub(super) fn with_attachment_hover(mut self, hover: InlineAttachmentHoverRender) -> Self {
+        self.attachment_hover = Some(hover);
+        self
     }
 
     pub(super) fn parser_revision(&self) -> u64 {
@@ -1057,6 +1072,9 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
                 resolve_file_hover_target(raw_target, &provider.workspace_index)
             })
             .flatten();
+        let paste_hover_key = (kind == InlineTokenKind::Paste && self.attachment_hover.is_some())
+            .then(|| click_attachment_key.clone())
+            .flatten();
 
         let element = h_flex()
             .id(ElementId::Name(id.clone()))
@@ -1081,12 +1099,15 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
             .tab_stop(true)
             .role(Role::Button)
             .aria_label(aria_label)
-            .when(file_hover_target.is_none(), |this| {
-                let tooltip_label = tooltip_label.clone();
-                this.tooltip(move |window, cx| {
-                    Tooltip::new(tooltip_label.clone()).build(window, cx)
-                })
-            })
+            .when(
+                file_hover_target.is_none() && paste_hover_key.is_none(),
+                |this| {
+                    let tooltip_label = tooltip_label.clone();
+                    this.tooltip(move |window, cx| {
+                        Tooltip::new(tooltip_label.clone()).build(window, cx)
+                    })
+                },
+            )
             .hover(move |style| style.bg(hover_bg))
             .active(move |style| style.bg(active_bg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1204,7 +1225,46 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
             element.into_any_element()
         };
 
-        let final_element = if let (Some(hover_target), Some(provider)) =
+        let final_element = if let (Some(hover_key), Some(render_hover)) =
+            (paste_hover_key, self.attachment_hover.as_ref())
+        {
+            let render_hover = render_hover.clone();
+            let bounds_state = window.use_keyed_state(
+                SharedString::from(format!("paste-hover-bounds:{id}")),
+                cx,
+                |_, _| Rc::new(Cell::new(None::<Bounds<Pixels>>)),
+            );
+            let bounds_cell = bounds_state.read(cx).clone();
+            let anchor = crate::pasted_text_preview::resolve_pasted_text_hover_anchor(
+                bounds_cell.get(),
+                window.viewport_size(),
+                true,
+            );
+            let tracked_trigger = div().relative().child(element).child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(Some(bounds));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full()
+                .top_0()
+                .left_0(),
+            );
+            HoverCard::new(SharedString::from(format!("paste-hover-card:{id}")))
+                .anchor(anchor)
+                .open_delay(crate::pasted_text_preview::PASTE_HOVER_OPEN_DELAY)
+                .close_delay(crate::pasted_text_preview::PASTE_HOVER_CLOSE_DELAY)
+                .p_0()
+                .trigger(tracked_trigger)
+                .content(move |_, window, cx| {
+                    let hover_entity = cx.entity().downgrade();
+                    render_hover(hover_key.clone(), hover_entity, window, cx)
+                        .unwrap_or_else(|| div().into_any_element())
+                })
+                .into_any_element()
+        } else if let (Some(hover_target), Some(provider)) =
             (file_hover_target, self.file_hover.as_ref())
         {
             let on_hover_open = provider.on_hover_open.clone();

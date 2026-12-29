@@ -3519,6 +3519,12 @@ impl VibexWorkbench {
                 action: UserMessageAttachmentAction,
                 thumbnail_key: user_message_thumbnails::UserMessageThumbnailKey,
             },
+            PastedText {
+                index: usize,
+                attachment_index: usize,
+                label: SharedString,
+                action: UserMessageAttachmentAction,
+            },
             File {
                 index: usize,
                 label: SharedString,
@@ -3556,6 +3562,13 @@ impl VibexWorkbench {
                         quote,
                         action,
                     });
+                } else if vibex_core::is_pasted_text_attachment(attachment) {
+                    entries.push(StripEntry::PastedText {
+                        index,
+                        attachment_index,
+                        label: SharedString::from(attachment.display_label().to_string()),
+                        action,
+                    });
                 } else if message_attachment_is_image(attachment) {
                     let Some(thumbnail_key) = user_message_attachment_thumbnail_key(attachment)
                     else {
@@ -3584,7 +3597,7 @@ impl VibexWorkbench {
         }
         let entity = cx.weak_entity();
         let mut image_tiles = Vec::new();
-        let mut file_cards = Vec::new();
+        let mut file_cards: Vec<AnyElement> = Vec::new();
         for entry in entries {
             match entry {
                 StripEntry::UiQuote {
@@ -3592,11 +3605,45 @@ impl VibexWorkbench {
                     quote,
                     action,
                 } => {
-                    file_cards.push(render_user_message_ui_quote_card(
+                    file_cards.push(
+                        render_user_message_ui_quote_card(
+                            &row.id,
+                            index,
+                            &quote,
+                            action,
+                            entity.clone(),
+                            locale,
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                }
+                StripEntry::PastedText {
+                    index,
+                    attachment_index,
+                    label,
+                    action,
+                } => {
+                    let summary_line = self
+                        .resolve_user_message_attachment_at(&locator, attachment_index)
+                        .and_then(|attachment| {
+                            self.pasted_text_preview_cache
+                                .get_or_load_attachment(&attachment)
+                        })
+                        .map(|snippet| snippet.summary_line)
+                        .filter(|line| !line.is_empty())
+                        .unwrap_or_else(|| {
+                            locale::text_for(locale, "Pasted text", "粘贴文本", "貼上文字")
+                                .to_string()
+                        });
+                    file_cards.push(render_user_message_pasted_text_card(
                         &row.id,
                         index,
-                        &quote,
+                        attachment_index,
+                        label,
+                        SharedString::from(summary_line),
                         action,
+                        locator.clone(),
                         entity.clone(),
                         locale,
                         cx,
@@ -3634,16 +3681,19 @@ impl VibexWorkbench {
                     type_label,
                     action,
                 } => {
-                    file_cards.push(render_user_message_file_card(
-                        &row.id,
-                        index,
-                        label,
-                        type_label,
-                        action,
-                        entity.clone(),
-                        locale,
-                        cx,
-                    ));
+                    file_cards.push(
+                        render_user_message_file_card(
+                            &row.id,
+                            index,
+                            label,
+                            type_label,
+                            action,
+                            entity.clone(),
+                            locale,
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
                 }
             }
         }
@@ -8546,6 +8596,14 @@ impl VibexWorkbench {
                             this.open_message_attachment_preview(attachment, window, cx)
                         }
                     }
+                    UserMessageAttachmentAction::PreviewPastedText(attachment) => {
+                        if let Some(attachment) = this.resolve_user_message_image_preview_target(
+                            Some(&plugin_locator),
+                            attachment,
+                        ) {
+                            this.open_message_pasted_text_preview(attachment, Some(window), cx)
+                        }
+                    }
                     UserMessageAttachmentAction::OpenFile(path) => {
                         this.open_code_file(path, window, cx)
                     }
@@ -8554,12 +8612,93 @@ impl VibexWorkbench {
                     }
                 });
             });
-        let token_plugin = self.inline_token_markdown_plugin(
+        let has_pasted_text_attachment = attachment_actions
+            .values()
+            .any(|action| matches!(action, UserMessageAttachmentAction::PreviewPastedText(_)));
+        let mut token_plugin = self.inline_token_markdown_plugin(
             view.clone(),
             attachment_kinds,
             Some(on_attachment_activate),
             cx,
         );
+        if has_pasted_text_attachment {
+            let hover_view = view.clone();
+            let hover_actions = attachment_actions.clone();
+            let hover_locator = row_locator.clone();
+            let hover_locale = self.resolved_locale();
+            let hover_row_id = row.id.clone();
+            token_plugin = token_plugin.with_attachment_hover(Arc::new(
+                move |key, hover_state, _, cx| {
+                    let Some(UserMessageAttachmentAction::PreviewPastedText(target)) =
+                        hover_actions.get(&key).cloned()
+                    else {
+                        return None;
+                    };
+                    let (label, snippet) = hover_view
+                        .update(cx, |this, _| {
+                            let attachment = this.resolve_user_message_image_preview_target(
+                                Some(&hover_locator),
+                                target.clone(),
+                            )?;
+                            let label = attachment.display_label().to_string();
+                            let snippet = this
+                                .pasted_text_preview_cache
+                                .get_or_load_attachment(&attachment);
+                            Some((label, snippet))
+                        })
+                        .ok()
+                        .flatten()?;
+                    let copy_view = hover_view.clone();
+                    let copy_locator = hover_locator.clone();
+                    let copy_target = target.clone();
+                    let open_view = hover_view.clone();
+                    let open_locator = hover_locator.clone();
+                    let open_target = target;
+                    let card_id = format!("inline-paste:{hover_row_id}:{key}");
+                    Some(
+                        crate::pasted_text_preview::render_pasted_text_hover_card_content(
+                            &card_id,
+                            &label,
+                            snippet.as_ref(),
+                            hover_state,
+                            hover_locale,
+                            Arc::new(move |_, cx| {
+                                let _ = copy_view.update(cx, |this, cx| {
+                                    if let Some(attachment) = this
+                                        .resolve_user_message_image_preview_target(
+                                            Some(&copy_locator),
+                                            copy_target.clone(),
+                                        )
+                                    {
+                                        crate::pasted_text_preview::copy_pasted_text_attachment_to_clipboard(
+                                            &attachment,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }),
+                            Arc::new(move |window, cx| {
+                                let _ = open_view.update(cx, |this, cx| {
+                                    if let Some(attachment) = this
+                                        .resolve_user_message_image_preview_target(
+                                            Some(&open_locator),
+                                            open_target.clone(),
+                                        )
+                                    {
+                                        this.open_message_pasted_text_preview(
+                                            attachment,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }),
+                            cx,
+                        ),
+                    )
+                },
+            ));
+        }
         let parser_revision = token_plugin.parser_revision();
         let link_view = view;
         let underlines = self.render_surface_translation_underlines(&id, &state, cx);
@@ -8578,6 +8717,16 @@ impl VibexWorkbench {
                                 )
                             {
                                 this.open_message_attachment_preview(attachment, window, cx)
+                            }
+                        }
+                        UserMessageAttachmentAction::PreviewPastedText(attachment) => {
+                            if let Some(attachment) = this
+                                .resolve_user_message_image_preview_target(
+                                    Some(&row_locator),
+                                    attachment,
+                                )
+                            {
+                                this.open_message_pasted_text_preview(attachment, Some(window), cx)
                             }
                         }
                         UserMessageAttachmentAction::OpenFile(path) => {

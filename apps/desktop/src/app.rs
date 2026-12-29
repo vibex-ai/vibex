@@ -32,7 +32,7 @@ mod composer_rephrase;
 mod speech_host;
 use composer_rephrase::ComposerRephrase;
 #[path = "inline_tokens.rs"]
-mod inline_tokens;
+pub(crate) mod inline_tokens;
 #[path = "message_schedule.rs"]
 mod message_schedule;
 use message_schedule::{MessageSchedule, MessageScheduleEditor, MessageScheduleTarget};
@@ -1024,6 +1024,8 @@ pub struct VibexWorkbench {
     artifact_pin_input: Entity<InputState>,
     artifact_show_delta: BTreeSet<String>,
     file_hover_preview: crate::file_hover_preview::FileHoverPreviewStore,
+    pub(crate) pasted_text_preview: Option<crate::pasted_text_preview::PastedTextPreviewState>,
+    pub(crate) pasted_text_preview_cache: crate::pasted_text_preview::PastedTextPreviewCache,
     reply_cards: crate::reply_cards::ReplyCardStore,
     ui_surface_html_cache: BTreeMap<String, String>,
     ui_surface_measured_heights: BTreeMap<String, u32>,

@@ -220,6 +220,63 @@ impl VibexWorkbench {
         true
     }
 
+    pub(in crate::app) fn persist_composer_pasted_text(
+        &self,
+        text: &str,
+    ) -> std::io::Result<std::path::PathBuf> {
+        let Some(config) = self.config.as_ref() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "isolated desktop home is unavailable",
+            ));
+        };
+        crate::pasted_text_preview::persist_clipboard_pasted_text(
+            &config.home_dir.join("clipboard-attachments"),
+            text,
+        )
+    }
+
+    pub(in crate::app) fn add_composer_pasted_text_to(
+        &mut self,
+        text: &str,
+        new_session: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Ok(path) = self.persist_composer_pasted_text(text) else {
+            return false;
+        };
+        self.pasted_text_preview_cache.insert_for_path(&path, text);
+        let label =
+            crate::pasted_text_preview::pasted_text_attachment_label(text, self.resolved_locale());
+        let path_string = path.to_string_lossy().to_string();
+        self.composer_attachment_serial = self.composer_attachment_serial.saturating_add(1);
+        let serial = self.composer_attachment_serial;
+        let marker = inline_composer_attachment_marker(serial);
+        let inline_attachment = InlineComposerAttachment {
+            attachment: ComposerAttachment {
+                id: format!("attachment:{serial}"),
+                label,
+                path: Some(path_string),
+                mime_type: Some(vibex_core::PASTED_TEXT_ATTACHMENT_MIME_TYPE.to_string()),
+            },
+            marker: marker.clone(),
+        };
+        let input = if new_session {
+            self.new_session_attachments.push(inline_attachment);
+            self.new_session_input.clone()
+        } else {
+            self.composer_attachments.push(inline_attachment);
+            self.ensure_composer_input(window, cx)
+        };
+        input.update(cx, |input, cx| {
+            input.replace(inline_composer_attachment_insertion(&marker), window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+        true
+    }
+
     pub(in crate::app) fn paste_composer_clipboard_to(
         &mut self,
         new_session: bool,
@@ -249,11 +306,20 @@ impl VibexWorkbench {
                         captured = true;
                         continue;
                     }
-                    captured |=
+                    let mut captured_image =
                         self.add_composer_html_data_image(&string.text, new_session, window, cx);
                     if let Some(metadata) = string.metadata.as_deref() {
-                        captured |=
+                        captured_image |=
                             self.add_composer_html_data_image(metadata, new_session, window, cx);
+                    }
+                    if captured_image {
+                        captured = true;
+                        continue;
+                    }
+                    if crate::pasted_text_preview::should_collapse_pasted_text(&string.text)
+                        && self.add_composer_pasted_text_to(&string.text, new_session, window, cx)
+                    {
+                        captured = true;
                     }
                 }
             }
@@ -381,6 +447,13 @@ impl VibexWorkbench {
                     self.resolve_user_message_image_preview_target(locator, attachment)
                 {
                     self.open_message_attachment_preview(attachment, window, cx);
+                }
+            }
+            UserMessageAttachmentAction::PreviewPastedText(attachment) => {
+                if let Some(attachment) =
+                    self.resolve_user_message_image_preview_target(locator, attachment)
+                {
+                    self.open_message_pasted_text_preview(attachment, Some(window), cx);
                 }
             }
             UserMessageAttachmentAction::OpenFile(path) => self.open_code_file(path, window, cx),
@@ -532,6 +605,221 @@ impl VibexWorkbench {
                 locator.and_then(|loc| self.resolve_user_message_attachment_at(loc, index))
             }
         }
+    }
+
+    pub(in crate::app) fn open_pasted_text_preview(
+        &mut self,
+        label: String,
+        content: String,
+        expand_target: Option<crate::pasted_text_preview::ComposerPasteExpandTarget>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let focus_handle = cx.focus_handle();
+        let state = crate::pasted_text_preview::PastedTextPreviewState::new(
+            label,
+            content,
+            expand_target,
+            focus_handle.clone(),
+        );
+        self.pasted_text_preview = Some(state);
+        if let Some(window) = window {
+            focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::app) fn open_composer_pasted_text_preview(
+        &mut self,
+        attachment: ComposerAttachment,
+        expand_target: Option<crate::pasted_text_preview::ComposerPasteExpandTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let message_attachment = MessageAttachment {
+            label: attachment.label.clone(),
+            mime_type: attachment.mime_type.clone(),
+            uri: attachment
+                .path
+                .as_ref()
+                .map(|path| format!("file://{path}")),
+            inline_text_offset: None,
+        };
+        let Some(content) = vibex_core::read_pasted_text_attachment_content(&message_attachment)
+        else {
+            self.agent_error = Some(format!(
+                "pasted text preview failed: `{}` could not be read",
+                attachment.label
+            ));
+            cx.notify();
+            return;
+        };
+        self.open_pasted_text_preview(attachment.label, content, expand_target, Some(window), cx);
+    }
+
+    pub(in crate::app) fn open_message_pasted_text_preview(
+        &mut self,
+        attachment: MessageAttachment,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(content) = vibex_core::read_pasted_text_attachment_content(&attachment) else {
+            self.agent_error = Some(format!(
+                "pasted text preview failed: `{}` could not be read",
+                attachment.display_label()
+            ));
+            cx.notify();
+            return;
+        };
+        let label = attachment.display_label().to_string();
+        self.open_pasted_text_preview(label, content, None, window, cx);
+    }
+
+    pub(crate) fn close_pasted_text_preview(&mut self, cx: &mut Context<Self>) {
+        if self.pasted_text_preview.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_pasted_text_preview_wrap(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preview) = self.pasted_text_preview.as_mut() else {
+            return;
+        };
+        preview.soft_wrap = !preview.soft_wrap;
+        let wrap = preview.soft_wrap;
+        if let Some(editor) = preview.editor.clone() {
+            editor.update(cx, |state, cx| state.set_soft_wrap(wrap, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn copy_active_pasted_text_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self.pasted_text_preview.as_mut() else {
+            return;
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(preview.content.clone()));
+        preview.copied = true;
+        cx.notify();
+    }
+
+    pub(crate) fn expand_active_pasted_text_into_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preview) = self.pasted_text_preview.take() else {
+            return;
+        };
+        let Some(target) = preview.expand_target else {
+            cx.notify();
+            return;
+        };
+        let content = preview.content;
+        match target {
+            crate::pasted_text_preview::ComposerPasteExpandTarget::MainComposer {
+                session_id,
+                attachment_id,
+            } => {
+                self.with_session_view_for_render(session_id.as_ref(), |this| {
+                    let marker = this
+                        .composer_attachments
+                        .iter()
+                        .find(|item| item.attachment.id == attachment_id)
+                        .map(|item| item.marker.clone());
+                    if let Some(marker) = marker {
+                        let input = this.ensure_composer_input(window, cx);
+                        let text = input.read(cx).value().to_string();
+                        if let Some(start) = text.find(&marker) {
+                            let range = inline_composer_attachment_padded_range(
+                                &text,
+                                start..start + marker.len(),
+                            );
+                            input.update(cx, |input, cx| {
+                                input.set_selected_range(range, cx);
+                                input.replace(content.clone(), window, cx);
+                                input.focus(window, cx);
+                            });
+                            this.sync_inline_composer_attachments(false, cx);
+                        }
+                    }
+                });
+            }
+            crate::pasted_text_preview::ComposerPasteExpandTarget::NewSession { attachment_id } => {
+                let marker = self
+                    .new_session_attachments
+                    .iter()
+                    .find(|item| item.attachment.id == attachment_id)
+                    .map(|item| item.marker.clone());
+                if let Some(marker) = marker {
+                    let text = self.new_session_input.read(cx).value().to_string();
+                    if let Some(start) = text.find(&marker) {
+                        let range = inline_composer_attachment_padded_range(
+                            &text,
+                            start..start + marker.len(),
+                        );
+                        self.new_session_input.update(cx, |input, cx| {
+                            input.set_selected_range(range, cx);
+                            input.replace(content, window, cx);
+                            input.focus(window, cx);
+                        });
+                        self.sync_inline_composer_attachments(true, cx);
+                    }
+                }
+            }
+            crate::pasted_text_preview::ComposerPasteExpandTarget::UserMessageEdit {
+                attachment_id,
+            } => {
+                let marker = self
+                    .inline_user_message_edit
+                    .as_ref()
+                    .and_then(|edit| {
+                        edit.attachments
+                            .iter()
+                            .find(|item| item.attachment.id == attachment_id)
+                    })
+                    .map(|item| item.marker.clone());
+                if let Some(marker) = marker {
+                    let text = self.user_message_edit_input.read(cx).value().to_string();
+                    if let Some(start) = text.find(&marker) {
+                        let range = inline_composer_attachment_padded_range(
+                            &text,
+                            start..start + marker.len(),
+                        );
+                        self.user_message_edit_input.update(cx, |input, cx| {
+                            input.set_selected_range(range, cx);
+                            input.replace(content, window, cx);
+                            input.focus(window, cx);
+                        });
+                    }
+                }
+            }
+            crate::pasted_text_preview::ComposerPasteExpandTarget::QueueEdit { attachment_id } => {
+                let marker = self
+                    .composer_queue_edit_attachments
+                    .iter()
+                    .find(|item| item.attachment.id == attachment_id)
+                    .map(|item| item.marker.clone());
+                if let Some(marker) = marker {
+                    let text = self.composer_queue_edit_input.read(cx).value().to_string();
+                    if let Some(start) = text.find(&marker) {
+                        let range = inline_composer_attachment_padded_range(
+                            &text,
+                            start..start + marker.len(),
+                        );
+                        self.composer_queue_edit_input.update(cx, |input, cx| {
+                            input.set_selected_range(range, cx);
+                            input.replace(content, window, cx);
+                            input.focus(window, cx);
+                        });
+                    }
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Open a picture a message carries, wherever its bytes live.

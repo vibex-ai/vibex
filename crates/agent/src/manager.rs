@@ -6213,10 +6213,12 @@ impl AgentManager {
             on_turn_dispatched(appended.clone());
         }
 
+        let (expanded_request_text, provider_attachments) =
+            vibex_core::expand_pasted_text_attachments(&request.text, &request.attachments);
         let provider_turn_text = prepared_context_bridge
             .as_ref()
-            .map(|bridge| bridge.provider_text(&request.text))
-            .unwrap_or_else(|| request.text.clone());
+            .map(|bridge| bridge.provider_text(&expanded_request_text))
+            .unwrap_or(expanded_request_text);
         // Authority-composed instructions open the prompt. They are provider
         // input only: the user timeline item above was written from
         // `request.text`, so the transcript, the auto title and search all keep
@@ -6282,7 +6284,7 @@ impl AgentManager {
                 Arc::clone(&provider),
                 binding.clone(),
                 provider_turn_text.clone(),
-                &request.attachments,
+                &provider_attachments,
                 message_submission_id.clone(),
                 usage_execution_id,
                 usage_counter_origin,
@@ -6336,7 +6338,7 @@ impl AgentManager {
                             Arc::clone(&provider),
                             binding.clone(),
                             provider_turn_text,
-                            &request.attachments,
+                            &provider_attachments,
                             message_submission_id.clone(),
                             usage_execution_id,
                             usage_counter_origin,
@@ -8074,7 +8076,9 @@ impl AgentManager {
         let _ = self.dismiss_waiting_ui_surfaces_for_session(&session.id, "user_sent_message");
         let capabilities = provider
             .capabilities_for_auth_source(Some(&selection.agent_id), &selection.auth_source);
-        let base_provider_text = provider_text.unwrap_or_else(|| request.text.clone());
+        let raw_steer_text = provider_text.unwrap_or_else(|| request.text.clone());
+        let (base_provider_text, steer_attachments) =
+            vibex_core::expand_pasted_text_attachments(&raw_steer_text, &request.attachments);
         let provider_steer_text = match request.prompt_context.as_deref() {
             Some(context) if !context.trim().is_empty() => {
                 format!("{}\n\n{base_provider_text}", context.trim())
@@ -8090,7 +8094,7 @@ impl AgentManager {
                 ProviderSteerRequest {
                     session_id: session.id.clone(),
                     text: provider_steer_text,
-                    attachments: request.attachments.clone(),
+                    attachments: steer_attachments,
                     binding,
                 },
             )

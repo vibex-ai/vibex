@@ -7005,6 +7005,11 @@ impl Render for VibexWorkbench {
         let attachment_image_preview = (!opaque_cover_active)
             .then(|| self.render_attachment_image_preview(window, cx))
             .flatten();
+        let pasted_text_preview = (!opaque_cover_active)
+            .then(|| {
+                crate::pasted_text_preview::render_pasted_text_preview_overlay(self, window, cx)
+            })
+            .flatten();
         let whats_new_overlay = (!opaque_cover_active)
             .then(|| crate::whats_new_dialog::render_whats_new_overlay(self, window, cx))
             .flatten();
@@ -7256,6 +7261,9 @@ impl Render for VibexWorkbench {
                 } else if this.conversation_find_open && event.keystroke.key == "escape" {
                     this.close_conversation_find(window, cx);
                     cx.stop_propagation();
+                } else if this.pasted_text_preview.is_some() && event.keystroke.key == "escape" {
+                    this.close_pasted_text_preview(cx);
+                    cx.stop_propagation();
                 } else if this.attachment_image_preview.is_some() && event.keystroke.key == "escape"
                 {
                     this.close_attachment_preview(cx);
@@ -7468,6 +7476,7 @@ impl Render for VibexWorkbench {
             .when_some(attachment_image_preview, |this, preview| {
                 this.child(preview)
             })
+            .when_some(pasted_text_preview, |this, preview| this.child(preview))
             .when_some(command_palette_overlay, |this, overlay| this.child(overlay))
             .when_some(whats_new_overlay, |this, overlay| this.child(overlay))
             .when_some(onboarding_overlay, |this, overlay| this.child(overlay))
@@ -9988,6 +9997,13 @@ pub(in crate::app) fn user_message_attachment_action_at(
             quote.surface_id.to_string(),
         ));
     }
+    if vibex_core::is_pasted_text_attachment(attachment) {
+        let target = match attachment_index {
+            Some(index) => UserMessageImagePreviewTarget::AttachmentIndex(index),
+            None => UserMessageImagePreviewTarget::Owned(attachment.clone()),
+        };
+        return Some(UserMessageAttachmentAction::PreviewPastedText(target));
+    }
     if message_attachment_is_image(attachment) {
         let target = match attachment_index {
             Some(index) => UserMessageImagePreviewTarget::AttachmentIndex(index),
@@ -10233,6 +10249,144 @@ pub(in crate::app) fn render_user_message_file_card(
                 this.open_user_message_attachment(action, window, cx);
             });
         })
+}
+
+/// One collapsed pasted-text block rendered as a compact placeholder card above
+/// a user message bubble, with hover preview popover and click / View modal.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::app) fn render_user_message_pasted_text_card(
+    row_id: &str,
+    index: usize,
+    attachment_index: usize,
+    label: SharedString,
+    summary_line: SharedString,
+    action: UserMessageAttachmentAction,
+    locator: UserMessageRowAttachmentLocator,
+    entity: WeakEntity<VibexWorkbench>,
+    locale: locale::ResolvedLocale,
+    cx: &App,
+) -> AnyElement {
+    let view_label: SharedString = locale::text_for(locale, "View", "查看", "查看").into();
+    let action_label: SharedString = format!(
+        "{}: {label}",
+        locale::text_for(
+            locale,
+            "Preview pasted text",
+            "预览粘贴内容",
+            "預覽貼上內容"
+        )
+    )
+    .into();
+    let card_id = SharedString::from(format!("user-message-pasted-text:{row_id}:{index}"));
+    let accent =
+        inline_tokens::inline_token_color(vibex_ui::inline_token::InlineTokenKind::Paste, cx);
+    let click_entity = entity.clone();
+    let click_action = action.clone();
+    let click_locator = locator.clone();
+    let button_entity = entity.clone();
+    let button_action = action.clone();
+    let button_locator = locator.clone();
+    let card = Attachment::new()
+        .id(card_id.clone())
+        .media(
+            AttachmentMedia::new()
+                .child(Icon::new(IconName::Copy).size(px(18.0)).text_color(accent)),
+        )
+        .content(
+            AttachmentContent::new()
+                .title(AttachmentTitle::new(label.clone()))
+                .description(AttachmentDescription::new(summary_line)),
+        )
+        .actions(
+            AttachmentActions::new().child(
+                Button::new(SharedString::from(format!("{card_id}:view")))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .label(view_label)
+                    .accessibility_label(action_label)
+                    .on_click(move |_, window, cx| {
+                        let action = button_action.clone();
+                        let locator = button_locator.clone();
+                        let _ = button_entity.update(cx, |this, cx| {
+                            this.open_user_message_attachment_for_row(
+                                Some(&locator),
+                                action,
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            ),
+        )
+        .on_click(move |_, window, cx| {
+            let action = click_action.clone();
+            let locator = click_locator.clone();
+            let _ = click_entity.update(cx, |this, cx| {
+                this.open_user_message_attachment_for_row(Some(&locator), action, window, cx);
+            });
+        });
+
+    let hover_entity = entity;
+    let hover_locator = locator;
+    let hover_label = label;
+    let hover_card_id = SharedString::from(format!("user-message-pasted-hover:{row_id}:{index}"));
+    gpui_component::hover_card::HoverCard::new(hover_card_id.clone())
+        .anchor(gpui::Anchor::TopRight)
+        .open_delay(crate::pasted_text_preview::PASTE_HOVER_OPEN_DELAY)
+        .close_delay(crate::pasted_text_preview::PASTE_HOVER_CLOSE_DELAY)
+        .p_0()
+        .trigger(card)
+        .content(move |_, _, cx| {
+            let hover_state = cx.entity().downgrade();
+            let snippet = hover_entity
+                .update(cx, |this, _| {
+                    let attachment =
+                        this.resolve_user_message_attachment_at(&hover_locator, attachment_index)?;
+                    this.pasted_text_preview_cache
+                        .get_or_load_attachment(&attachment)
+                })
+                .ok()
+                .flatten();
+            let copy_entity = hover_entity.clone();
+            let copy_locator = hover_locator.clone();
+            let open_entity = hover_entity.clone();
+            let open_locator = hover_locator.clone();
+            let open_action = action.clone();
+            crate::pasted_text_preview::render_pasted_text_hover_card_content(
+                hover_card_id.as_ref(),
+                hover_label.as_ref(),
+                snippet.as_ref(),
+                hover_state,
+                locale,
+                Arc::new(move |_, cx| {
+                    let _ = copy_entity.update(cx, |this, cx| {
+                        if let Some(attachment) =
+                            this.resolve_user_message_attachment_at(&copy_locator, attachment_index)
+                        {
+                            crate::pasted_text_preview::copy_pasted_text_attachment_to_clipboard(
+                                &attachment,
+                                cx,
+                            );
+                        }
+                    });
+                }),
+                Arc::new(move |window, cx| {
+                    let action = open_action.clone();
+                    let locator = open_locator.clone();
+                    let _ = open_entity.update(cx, |this, cx| {
+                        this.open_user_message_attachment_for_row(
+                            Some(&locator),
+                            action,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+                cx,
+            )
+        })
+        .into_any_element()
 }
 
 /// One quoted UI surface reference rendered as a structured placeholder block

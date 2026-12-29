@@ -6362,11 +6362,11 @@ pub(in crate::app) fn user_message_clipboard_plain_text(
     attachments: &[MessageAttachment],
 ) -> String {
     let mut output = String::with_capacity(text.len() + attachments.len() * "image".len());
-    let mut image_needs_trailing_space = false;
+    let mut attachment_needs_trailing_space = false;
     for segment in user_message_inline_segments(text, attachments) {
         match segment {
             UserMessageInlineSegment::Text(value) => {
-                if image_needs_trailing_space
+                if attachment_needs_trailing_space
                     && value
                         .chars()
                         .next()
@@ -6375,18 +6375,34 @@ pub(in crate::app) fn user_message_clipboard_plain_text(
                     output.push(' ');
                 }
                 output.push_str(&value);
-                image_needs_trailing_space = false;
+                attachment_needs_trailing_space = false;
             }
-            UserMessageInlineSegment::Attachment(_) => {
-                if output
-                    .chars()
-                    .next_back()
-                    .is_some_and(|character| !character.is_whitespace())
-                {
-                    output.push(' ');
+            UserMessageInlineSegment::Attachment(attachment) => {
+                if vibex_core::is_pasted_text_attachment(&attachment) {
+                    let expanded = vibex_core::read_pasted_text_attachment_content(&attachment)
+                        .unwrap_or_else(|| attachment.display_label().to_string());
+                    if output
+                        .chars()
+                        .next_back()
+                        .is_some_and(|character| !character.is_whitespace())
+                        && !expanded.starts_with(char::is_whitespace)
+                    {
+                        output.push(' ');
+                    }
+                    let ends_ws = expanded.ends_with(char::is_whitespace);
+                    output.push_str(&expanded);
+                    attachment_needs_trailing_space = !ends_ws;
+                } else {
+                    if output
+                        .chars()
+                        .next_back()
+                        .is_some_and(|character| !character.is_whitespace())
+                    {
+                        output.push(' ');
+                    }
+                    output.push_str("image");
+                    attachment_needs_trailing_space = true;
                 }
-                output.push_str("image");
-                image_needs_trailing_space = true;
             }
         }
     }
@@ -6406,19 +6422,22 @@ pub(in crate::app) fn user_message_clipboard_item_with_mentions(
     attachments: &[MessageAttachment],
     mentions: &[VibexUseMention],
 ) -> ClipboardItem {
-    let image_attachments = attachments
+    let clipboard_attachments = attachments
         .iter()
-        .filter(|attachment| message_attachment_is_image(attachment))
+        .filter(|attachment| {
+            message_attachment_is_image(attachment)
+                || vibex_core::is_pasted_text_attachment(attachment)
+        })
         .take(VIBEX_MESSAGE_CLIPBOARD_MAX_ATTACHMENTS)
         .cloned()
         .collect::<Vec<_>>();
-    if image_attachments.is_empty() && mentions.is_empty() {
+    if clipboard_attachments.is_empty() && mentions.is_empty() {
         return ClipboardItem::new_string(text.to_string());
     }
-    let plain_text = user_message_clipboard_plain_text(text, &image_attachments);
+    let plain_text = user_message_clipboard_plain_text(text, &clipboard_attachments);
     ClipboardItem::new_string_with_json_metadata(
         plain_text,
-        VibexMessageClipboard::new(text.to_string(), image_attachments).with_mentions(mentions),
+        VibexMessageClipboard::new(text.to_string(), clipboard_attachments).with_mentions(mentions),
     )
 }
 
@@ -6439,7 +6458,8 @@ pub(in crate::app) fn inline_composer_clipboard_item(
     if selected_attachments.is_empty()
         || selected_attachments.len() > VIBEX_MESSAGE_CLIPBOARD_MAX_ATTACHMENTS
         || selected_attachments.iter().any(|attachment| {
-            !attachment.attachment.is_image() || attachment.attachment.path.is_none()
+            (!attachment.attachment.is_image() && !attachment.attachment.is_pasted_text())
+                || attachment.attachment.path.is_none()
         })
     {
         return None;
@@ -6509,12 +6529,22 @@ pub(in crate::app) fn vibex_message_composer_insertion_in(
             UserMessageInlineSegment::Attachment(attachment) => {
                 let mut composer_attachment =
                     composer_attachment_from_message(&attachment, String::new());
-                if composer_attachment.path.is_none()
-                    && let Some(path) = message_attachment_image_file(&attachment, clipboard_bucket)
-                {
-                    composer_attachment.path = Some(path.to_string_lossy().into_owned());
+                if composer_attachment.path.is_none() {
+                    if let Some(path) = message_attachment_image_file(&attachment, clipboard_bucket)
+                    {
+                        composer_attachment.path = Some(path.to_string_lossy().into_owned());
+                    } else if let Some(path) =
+                        crate::pasted_text_preview::message_attachment_pasted_text_file(
+                            &attachment,
+                            clipboard_bucket,
+                        )
+                    {
+                        composer_attachment.path = Some(path.to_string_lossy().into_owned());
+                    }
                 }
-                if !composer_attachment.is_image() || composer_attachment.path.is_none() {
+                if (!composer_attachment.is_image() && !composer_attachment.is_pasted_text())
+                    || composer_attachment.path.is_none()
+                {
                     return None;
                 }
                 serial = serial.saturating_add(1);
@@ -6646,10 +6676,9 @@ pub(in crate::app) fn timeline_item_has_data_image_attachment(
         return false;
     };
     message.attachments.iter().any(|attachment| {
-        attachment
-            .uri
-            .as_deref()
-            .is_some_and(vibex_core::is_data_image_uri)
+        attachment.uri.as_deref().is_some_and(|uri| {
+            vibex_core::is_data_image_uri(uri) || vibex_core::is_data_pasted_text_uri(uri)
+        })
     })
 }
 
@@ -6680,14 +6709,20 @@ pub(in crate::app) fn materialize_timeline_item_images(
         return;
     };
     for attachment in &mut message.attachments {
-        if !attachment
-            .uri
-            .as_deref()
-            .is_some_and(vibex_core::is_data_image_uri)
-        {
+        let Some(uri) = attachment.uri.as_deref() else {
             continue;
-        }
-        if let Some(path) = message_attachment_image_file(attachment, Some(bucket)) {
+        };
+        let materialized = if vibex_core::is_data_image_uri(uri) {
+            message_attachment_image_file(attachment, Some(bucket))
+        } else if vibex_core::is_data_pasted_text_uri(uri) {
+            crate::pasted_text_preview::message_attachment_pasted_text_file(
+                attachment,
+                Some(bucket),
+            )
+        } else {
+            None
+        };
+        if let Some(path) = materialized {
             let file_uri = url::Url::from_file_path(&path)
                 .map(|url| url.to_string())
                 .unwrap_or_else(|_| format!("file://{}", path.to_string_lossy()));

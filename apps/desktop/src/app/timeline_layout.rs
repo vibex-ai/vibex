@@ -1175,6 +1175,9 @@ pub(in crate::app) fn attachment_uri_is_inlinable_local_image(
     } else {
         return false;
     };
+    if vibex_core::is_pasted_text_attachment(attachment) {
+        return true;
+    }
     if attachment
         .mime_type
         .as_deref()
@@ -1206,7 +1209,8 @@ pub(in crate::app) fn clipboard_image_filename(uri: &str) -> Option<&str> {
     }
     let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
     let filename = without_query.rsplit(['/', '\\']).next()?;
-    filename.starts_with("clipboard-image-").then_some(filename)
+    (filename.starts_with("clipboard-image-") || filename.starts_with("clipboard-paste-"))
+        .then_some(filename)
 }
 
 /// Whether a local/optimistic attachment and an authoritative remote attachment

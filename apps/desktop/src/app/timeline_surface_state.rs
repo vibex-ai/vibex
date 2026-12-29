@@ -3004,8 +3004,9 @@ impl VibexWorkbench {
                         captured = true;
                         continue;
                     }
+                    let mut captured_image = false;
                     if let Some((format, bytes)) = decode_html_data_image(&string.text) {
-                        captured |= self.add_user_message_edit_image(
+                        captured_image |= self.add_user_message_edit_image(
                             &Image::from_bytes(format, bytes),
                             window,
                             cx,
@@ -3014,11 +3015,19 @@ impl VibexWorkbench {
                     if let Some(metadata) = string.metadata.as_deref()
                         && let Some((format, bytes)) = decode_html_data_image(metadata)
                     {
-                        captured |= self.add_user_message_edit_image(
+                        captured_image |= self.add_user_message_edit_image(
                             &Image::from_bytes(format, bytes),
                             window,
                             cx,
                         );
+                    }
+                    if captured_image {
+                        captured = true;
+                        continue;
+                    }
+                    if crate::pasted_text_preview::should_collapse_pasted_text(&string.text) {
+                        captured |=
+                            self.add_user_message_edit_pasted_text(&string.text, window, cx);
                     }
                 }
             }
@@ -3068,8 +3077,9 @@ impl VibexWorkbench {
                         captured = true;
                         continue;
                     }
+                    let mut captured_image = false;
                     if let Some((format, bytes)) = decode_html_data_image(&string.text) {
-                        captured |= self.add_composer_queue_edit_image(
+                        captured_image |= self.add_composer_queue_edit_image(
                             &Image::from_bytes(format, bytes),
                             window,
                             cx,
@@ -3078,11 +3088,19 @@ impl VibexWorkbench {
                     if let Some(metadata) = string.metadata.as_deref()
                         && let Some((format, bytes)) = decode_html_data_image(metadata)
                     {
-                        captured |= self.add_composer_queue_edit_image(
+                        captured_image |= self.add_composer_queue_edit_image(
                             &Image::from_bytes(format, bytes),
                             window,
                             cx,
                         );
+                    }
+                    if captured_image {
+                        captured = true;
+                        continue;
+                    }
+                    if crate::pasted_text_preview::should_collapse_pasted_text(&string.text) {
+                        captured |=
+                            self.add_composer_queue_edit_pasted_text(&string.text, window, cx);
                     }
                 }
             }
@@ -4926,6 +4944,8 @@ impl VibexWorkbench {
             format!("queue-attachment:{message_id}:{attachment_index}"),
         );
         let is_image = parsed_ui_quote.is_none() && composer_attachment.is_image();
+        let is_pasted_text =
+            parsed_ui_quote.is_none() && vibex_core::is_pasted_text_attachment(attachment);
         let chip_kind = if parsed_ui_quote.is_some() {
             vibex_ui::inline_token::InlineTokenKind::UiSurface
         } else {
@@ -4940,6 +4960,8 @@ impl VibexWorkbench {
         } else if attachment.label.trim().is_empty() {
             if is_image {
                 locale::text_for(locale, "Image", "图片", "圖片").to_string()
+            } else if is_pasted_text {
+                locale::text_for(locale, "Pasted text", "粘贴文本", "貼上文字").to_string()
             } else {
                 locale::text_for(locale, "Attachment", "附件", "附件").to_string()
             }
@@ -4950,6 +4972,13 @@ impl VibexWorkbench {
             locale::text_for(locale, "Reveal UI card", "定位卡片", "定位卡片")
         } else if is_image {
             locale::text_for(locale, "Preview image", "预览图片", "預覽圖片")
+        } else if is_pasted_text {
+            locale::text_for(
+                locale,
+                "Preview pasted text",
+                "预览粘贴内容",
+                "預覽貼上內容",
+            )
         } else {
             locale::text_for(locale, "Open attachment", "打开附件", "開啟附件")
         };
@@ -5007,7 +5036,13 @@ impl VibexWorkbench {
                         cx,
                     ),
                 ))
-                .child(div().min_w_0().flex_shrink(1.0).truncate().child(label));
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_shrink(1.0)
+                        .truncate()
+                        .child(label.clone()),
+                );
 
         if let Some(quote) = parsed_ui_quote {
             let surface_id = quote.surface_id.to_string();
@@ -5076,6 +5111,48 @@ impl VibexWorkbench {
                 })
                 .into_any_element()
             }
+        } else if is_pasted_text {
+            let preview_attachment = attachment.clone();
+            let tooltip_attachment = attachment.clone();
+            let tooltip_view = view.clone();
+            let tooltip_label = label;
+            chip.cursor_pointer()
+                .hover(move |style| style.bg(chip_hover_bg).border_color(chip_hover_border))
+                .active(move |style| style.bg(chip_active_bg))
+                .tooltip(move |window, cx| {
+                    let snippet = tooltip_view
+                        .update(cx, |this, _| {
+                            this.pasted_text_preview_cache
+                                .get_or_load_attachment(&tooltip_attachment)
+                        })
+                        .ok()
+                        .flatten();
+                    let label_copy = tooltip_label.clone();
+                    Tooltip::element(move |_, cx| {
+                        crate::pasted_text_preview::render_pasted_text_tooltip_body(
+                            &label_copy,
+                            snippet.as_ref(),
+                            locale,
+                            cx,
+                        )
+                    })
+                    .m_0()
+                    .rounded(px(12.0))
+                    .p_0()
+                    .shadow_lg()
+                    .build(window, cx)
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let _ = view.update(cx, |this, cx| {
+                        this.open_message_pasted_text_preview(
+                            preview_attachment.clone(),
+                            Some(window),
+                            cx,
+                        )
+                    });
+                })
+                .into_any_element()
         } else if can_open_in_tab {
             let tab_attachment = composer_attachment;
             let tooltip_label = action_label;
@@ -6201,6 +6278,41 @@ impl VibexWorkbench {
         }
     }
 
+    pub(in crate::app) fn add_user_message_edit_pasted_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Ok(path) = self.persist_composer_pasted_text(text) else {
+            return false;
+        };
+        self.pasted_text_preview_cache.insert_for_path(&path, text);
+        let label =
+            crate::pasted_text_preview::pasted_text_attachment_label(text, self.resolved_locale());
+        let serial = self.composer_attachment_serial.saturating_add(1);
+        self.composer_attachment_serial = serial;
+        let Some(edit) = self.view.inline_user_message_edit.as_mut() else {
+            return false;
+        };
+        let marker = inline_composer_attachment_marker(serial);
+        edit.attachments.push(InlineComposerAttachment {
+            attachment: ComposerAttachment {
+                id: format!("attachment:{serial}"),
+                label,
+                path: Some(path.to_string_lossy().into_owned()),
+                mime_type: Some(vibex_core::PASTED_TEXT_ATTACHMENT_MIME_TYPE.to_string()),
+            },
+            marker: marker.clone(),
+        });
+        self.user_message_edit_input.update(cx, |input, cx| {
+            input.replace(inline_composer_attachment_insertion(&marker), window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+        true
+    }
+
     pub(in crate::app) fn add_user_message_edit_clipboard(
         &mut self,
         clipboard: VibexMessageClipboard,
@@ -6305,6 +6417,42 @@ impl VibexWorkbench {
                 false
             }
         }
+    }
+
+    pub(in crate::app) fn add_composer_queue_edit_pasted_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.composer_queue_editing_id.is_none() {
+            return false;
+        }
+        let Ok(path) = self.persist_composer_pasted_text(text) else {
+            return false;
+        };
+        self.pasted_text_preview_cache.insert_for_path(&path, text);
+        let label =
+            crate::pasted_text_preview::pasted_text_attachment_label(text, self.resolved_locale());
+        let serial = self.composer_attachment_serial.saturating_add(1);
+        self.composer_attachment_serial = serial;
+        let marker = inline_composer_attachment_marker(serial);
+        self.composer_queue_edit_attachments
+            .push(InlineComposerAttachment {
+                attachment: ComposerAttachment {
+                    id: format!("attachment:{serial}"),
+                    label,
+                    path: Some(path.to_string_lossy().into_owned()),
+                    mime_type: Some(vibex_core::PASTED_TEXT_ATTACHMENT_MIME_TYPE.to_string()),
+                },
+                marker: marker.clone(),
+            });
+        self.composer_queue_edit_input.update(cx, |input, cx| {
+            input.replace(inline_composer_attachment_insertion(&marker), window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+        true
     }
 }
 
