@@ -366,6 +366,32 @@ pub enum BotRuntimeHealthTone {
     Muted,
 }
 
+/// Sort mode for the Bot & Group Room lists in the left sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotSidebarSort {
+    /// Ascending by creation time so earlier-created items stay anchored at the top.
+    #[default]
+    Created,
+    /// User-defined drag-and-drop manual order (Rooms fall back to creation time).
+    Manual,
+    /// Case-insensitive alphabetical order by display name / room title.
+    Name,
+    /// Descending by latest activity / update timestamp.
+    Updated,
+}
+
+/// Independent sort mode for a Bot's direct topics (sessions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotTopicSort {
+    /// Newest opened topic first (`created_at_ms DESC`), immune to background replies.
+    #[default]
+    Created,
+    /// Most recently active topic first (`updated_at_ms DESC`).
+    Updated,
+    /// Case-insensitive alphabetical order by resolved display title.
+    Name,
+}
+
 /// Per-instance Bot & Group Room slice projected into the Bot left sidebar
 /// when multi-instance `Tabs` or `Grouped` layout is active.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -393,6 +419,7 @@ pub struct BotRuntimeSectionSnapshot {
     pub custom_groups: Vec<BotSidebarGroup>,
     pub bot_group_assignments: HashMap<BotId, String>,
     pub bot_tags: HashMap<BotId, String>,
+    pub bot_order: Vec<BotId>,
 }
 
 /// Embedded brand SVG logo supplied by the desktop host for an Agent, Provider, or Model.
@@ -676,6 +703,9 @@ pub struct BotSpaceSnapshot {
 
     pub statuses: Vec<BotStatusSnapshot>,
     pub rooms: Vec<BotRoomRecord>,
+    pub sort_mode: BotSidebarSort,
+    pub topic_sort_mode: BotTopicSort,
+    pub bot_order: Vec<BotId>,
     pub pinned_keys: Vec<String>,
     pub custom_groups: Vec<BotSidebarGroup>,
     pub bot_group_assignments: HashMap<BotId, String>,
@@ -1085,6 +1115,19 @@ impl BotSpaceSnapshot {
         &[]
     }
 
+    /// Returns all known direct topics for `bot_id` sorted according to
+    /// [`Self::topic_sort_mode`], keeping the main home topic pinned first and
+    /// archived subtopics grouped at the bottom.
+    pub fn sorted_topics_for_bot(
+        &self,
+        bot_id: &BotId,
+        bot_name: &str,
+    ) -> Vec<BotHomeSessionSummary> {
+        let mut topics = self.topics_for_bot(bot_id).to_vec();
+        crate::sidebar::sort_bot_topics(&mut topics, bot_name, self.locale, self.topic_sort_mode);
+        topics
+    }
+
     /// Returns true if an outbound direct send is currently in flight for `bot_id`.
     pub fn is_sending_bot(&self, bot_id: &BotId) -> bool {
         self.sending_bot_ids.iter().any(|id| id == bot_id)
@@ -1248,6 +1291,7 @@ impl BotSpaceSnapshot {
             appearance: self.appearance.clone(),
             statuses: self.statuses.clone(),
             rooms: self.rooms.clone(),
+            topic_sort_mode: self.topic_sort_mode,
             pinned_keys: self.pinned_keys.clone(),
             custom_groups: self.custom_groups.clone(),
             bot_group_assignments: self.bot_group_assignments.clone(),
@@ -1329,6 +1373,9 @@ impl BotSpaceSnapshot {
             sending_session_ids: self.sending_session_ids.clone(),
             statuses: self.statuses.clone(),
             rooms: self.rooms.clone(),
+            sort_mode: self.sort_mode,
+            topic_sort_mode: self.topic_sort_mode,
+            bot_order: self.bot_order.clone(),
             pinned_keys: self.pinned_keys.clone(),
             custom_groups: self.custom_groups.clone(),
             bot_group_assignments: self.bot_group_assignments.clone(),
@@ -1461,6 +1508,16 @@ pub enum BotSpaceCommand {
     AssignBotGroup {
         bot_id: BotId,
         group_id: Option<String>,
+    },
+    SetBotSidebarSort(BotSidebarSort),
+    SetBotTopicSort(BotTopicSort),
+    /// Persists a manual drag-and-drop Bot order, switches the sidebar list
+    /// sort mode to [`BotSidebarSort::Manual`], and optionally updates the
+    /// dragged Bots' custom group assignment in the same drop action.
+    ReorderBots {
+        bot_order: Vec<BotId>,
+        moved_bot_ids: Vec<BotId>,
+        target_group_id: Option<Option<String>>,
     },
     SetBotTag {
         bot_id: BotId,

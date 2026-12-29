@@ -20,7 +20,7 @@ use crate::{
 };
 
 use super::{
-    BotSidebarSignals, BotSidebarSort, SidebarContextMenuState, SidebarContextTarget,
+    BotSidebarSignals, BotSidebarSort, BotTopicSort, SidebarContextMenuState, SidebarContextTarget,
     clamp_menu_position, create_room_command_for_selection, toggle_bot_selection,
 };
 
@@ -319,13 +319,16 @@ pub(crate) fn render_create_menu_overlay(
         .child(menu)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_filter_menu_overlay(
     active_filter: usize,
     hide_paused: bool,
     active_only: bool,
     active_sort: BotSidebarSort,
+    active_topic_sort: BotTopicSort,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
     signals: BotSidebarSignals,
 ) -> impl IntoElement {
     let backdrop = view()
@@ -334,8 +337,20 @@ pub(crate) fn render_filter_menu_overlay(
         .on_press_down(move |_ev: &PressEvent| signals.filter_menu_open.set(false))
         .on_context_menu(move |_ev: &ContextMenuEvent| signals.filter_menu_open.set(false));
 
-    let has_resettable =
-        active_filter != 0 || hide_paused || active_only || active_sort != BotSidebarSort::Smart;
+    let has_resettable = active_filter != 0
+        || hide_paused
+        || active_only
+        || active_sort != BotSidebarSort::Created
+        || active_topic_sort != BotTopicSort::Created;
+
+    let b_sort_created = bridge.clone();
+    let b_sort_manual = bridge.clone();
+    let b_sort_name = bridge.clone();
+    let b_sort_updated = bridge.clone();
+    let b_topic_created = bridge.clone();
+    let b_topic_updated = bridge.clone();
+    let b_topic_name = bridge.clone();
+    let b_reset = bridge;
 
     let mut menu = view()
         .absolute()
@@ -430,31 +445,31 @@ pub(crate) fn render_filter_menu_overlay(
         .child(render_menu_divider(theme))
         .child(
             view().px(px(8.0)).pt(px(2.0)).pb(px(4.0)).child(
-                text(locale.tr("Sort by", "排序", "排序"))
+                text(locale.tr("Sort list", "列表排序", "列表排序"))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg_muted),
             ),
         )
         .child(render_menu_row(
-            locale.tr("Smart", "智能排序", "智慧排序"),
+            locale.tr("Creation time", "创建时间", "建立時間"),
             None,
-            active_sort == BotSidebarSort::Smart,
+            active_sort == BotSidebarSort::Created,
             false,
             theme,
             move || {
-                signals.sort_mode.set(BotSidebarSort::Smart);
+                b_sort_created.send(BotSpaceCommand::SetBotSidebarSort(BotSidebarSort::Created));
                 signals.filter_menu_open.set(false);
             },
         ))
         .child(render_menu_row(
-            locale.tr("Updated", "更新时间", "更新時間"),
+            locale.tr("Manual order", "手动排序", "手動排序"),
             None,
-            active_sort == BotSidebarSort::Updated,
+            active_sort == BotSidebarSort::Manual,
             false,
             theme,
             move || {
-                signals.sort_mode.set(BotSidebarSort::Updated);
+                b_sort_manual.send(BotSpaceCommand::SetBotSidebarSort(BotSidebarSort::Manual));
                 signals.filter_menu_open.set(false);
             },
         ))
@@ -465,7 +480,60 @@ pub(crate) fn render_filter_menu_overlay(
             false,
             theme,
             move || {
-                signals.sort_mode.set(BotSidebarSort::Name);
+                b_sort_name.send(BotSpaceCommand::SetBotSidebarSort(BotSidebarSort::Name));
+                signals.filter_menu_open.set(false);
+            },
+        ))
+        .child(render_menu_row(
+            locale.tr("Last updated", "更新时间", "更新時間"),
+            None,
+            active_sort == BotSidebarSort::Updated,
+            false,
+            theme,
+            move || {
+                b_sort_updated.send(BotSpaceCommand::SetBotSidebarSort(BotSidebarSort::Updated));
+                signals.filter_menu_open.set(false);
+            },
+        ))
+        .child(render_menu_divider(theme))
+        .child(
+            view().px(px(8.0)).pt(px(2.0)).pb(px(4.0)).child(
+                text(locale.tr("Sort topics", "话题排序", "話題排序"))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_muted),
+            ),
+        )
+        .child(render_menu_row(
+            locale.tr("Creation time", "创建时间", "建立時間"),
+            None,
+            active_topic_sort == BotTopicSort::Created,
+            false,
+            theme,
+            move || {
+                b_topic_created.send(BotSpaceCommand::SetBotTopicSort(BotTopicSort::Created));
+                signals.filter_menu_open.set(false);
+            },
+        ))
+        .child(render_menu_row(
+            locale.tr("Last updated", "更新时间", "更新時間"),
+            None,
+            active_topic_sort == BotTopicSort::Updated,
+            false,
+            theme,
+            move || {
+                b_topic_updated.send(BotSpaceCommand::SetBotTopicSort(BotTopicSort::Updated));
+                signals.filter_menu_open.set(false);
+            },
+        ))
+        .child(render_menu_row(
+            locale.tr("Name", "名称", "名稱"),
+            None,
+            active_topic_sort == BotTopicSort::Name,
+            false,
+            theme,
+            move || {
+                b_topic_name.send(BotSpaceCommand::SetBotTopicSort(BotTopicSort::Name));
                 signals.filter_menu_open.set(false);
             },
         ));
@@ -481,6 +549,12 @@ pub(crate) fn render_filter_menu_overlay(
                 theme,
                 move || {
                     signals.clear_filters();
+                    if active_sort != BotSidebarSort::Created {
+                        b_reset.send(BotSpaceCommand::SetBotSidebarSort(BotSidebarSort::Created));
+                    }
+                    if active_topic_sort != BotTopicSort::Created {
+                        b_reset.send(BotSpaceCommand::SetBotTopicSort(BotTopicSort::Created));
+                    }
                     signals.filter_menu_open.set(false);
                 },
             ));
@@ -1497,7 +1571,7 @@ pub(crate) fn render_sidebar_overlays(
         let active_filter = signals.filter_tab.get().min(2);
         let hide_paused = signals.hide_paused.get();
         let active_only = signals.active_only.get();
-        let active_sort = signals.sort_mode.get();
+        let (active_sort, active_topic_sort) = snapshot.with(|s| (s.sort_mode, s.topic_sort_mode));
         let multi_select_active = signals.multi_select_mode.get_untracked();
         let valid_selected_ids: Vec<BotId> = signals
             .selected_bot_ids
@@ -1525,8 +1599,10 @@ pub(crate) fn render_sidebar_overlays(
                 hide_paused,
                 active_only,
                 active_sort,
+                active_topic_sort,
                 locale,
                 theme,
+                bridge.clone(),
                 signals,
             ));
         }
@@ -1747,5 +1823,120 @@ mod tests {
             .expect("clicking Settings should request revealing SettingsRoot");
         assert_eq!(reveal.bot_id, bot_id);
         assert_eq!(reveal.target, RevealInspectorTarget::SettingsRoot);
+    }
+
+    #[test]
+    fn filter_menu_dispatches_list_and_topic_sort_commands() {
+        let snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        let (bridge, mut cmd_rx) = BotSpaceBridge::new(snap.clone());
+        let bridge_for_view = bridge.clone();
+
+        TEST_MENU_FACTORY.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let signals = BotSidebarSignals::new();
+                signals.filter_menu_open.set(true);
+                let theme = SpaceTheme::for_mode(false);
+                view().size_full().child(render_filter_menu_overlay(
+                    0,
+                    false,
+                    false,
+                    BotSidebarSort::Created,
+                    BotTopicSort::Created,
+                    snap.locale,
+                    theme,
+                    bridge_for_view,
+                    signals,
+                ))
+            }));
+        });
+
+        let mut core = Core::new(
+            FixedTextEngine,
+            Size {
+                width: Points(800.0),
+                height: Points(700.0),
+            },
+        );
+        let root = Root::new::<MenuHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut pressable: HashSet<NodeId> = HashSet::new();
+        let mut ordered_texts: Vec<(NodeId, String)> = Vec::new();
+        for _ in 0..4 {
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                match item {
+                    MountItem::Insert { parent, child, .. } => {
+                        parents.insert(child, parent);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        ordered_texts.push((id, text.text.to_string()));
+                    }
+                    MountItem::Events { id, events } => {
+                        if events.contains(EventKind::Press) {
+                            pressable.insert(id);
+                        } else {
+                            pressable.remove(&id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let labels: Vec<&str> = ordered_texts.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(labels.contains(&"列表排序"));
+        assert!(labels.contains(&"话题排序"));
+        assert!(labels.contains(&"手动排序"));
+
+        // Click "手动排序" (Manual order) in List sort section.
+        let mut cur = ordered_texts
+            .iter()
+            .find_map(|(id, text)| (text == "手动排序").then_some(*id))
+            .expect("Manual order option should be present");
+        while !pressable.contains(&cur) {
+            cur = *parents
+                .get(&cur)
+                .expect("Manual order inside pressable row");
+        }
+        core.component_event(cur, EventKind::Press, &EventPayload::None);
+        let _ = core.commit();
+
+        let cmd = cmd_rx
+            .try_recv()
+            .expect("clicking Manual order should emit SetBotSidebarSort");
+        assert!(matches!(
+            cmd,
+            BotSpaceCommand::SetBotSidebarSort(BotSidebarSort::Manual)
+        ));
+
+        // Click the second "更新时间" (Last updated) in Topic sort section.
+        let topic_updated_ids: Vec<NodeId> = ordered_texts
+            .iter()
+            .filter_map(|(id, text)| (text == "更新时间").then_some(*id))
+            .collect();
+        assert_eq!(topic_updated_ids.len(), 2);
+        let mut cur = topic_updated_ids[1];
+        while !pressable.contains(&cur) {
+            cur = *parents
+                .get(&cur)
+                .expect("Topic Updated option inside pressable row");
+        }
+        core.component_event(cur, EventKind::Press, &EventPayload::None);
+        let _ = core.commit();
+
+        let cmd = cmd_rx
+            .try_recv()
+            .expect("clicking Topic Updated should emit SetBotTopicSort");
+        assert!(matches!(
+            cmd,
+            BotSpaceCommand::SetBotTopicSort(BotTopicSort::Updated)
+        ));
     }
 }

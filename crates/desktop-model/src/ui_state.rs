@@ -2969,12 +2969,63 @@ pub struct BotCustomGroupState {
     pub collapsed: bool,
 }
 
+/// Persisted list sort mode for Bots & Group Rooms in the Bots sidebar.
+///
+/// Defaults to [`Self::Created`] (ascending by creation time) so Bots stay
+/// anchored at stable positions instead of jumping when background messages or
+/// routines arrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BotSidebarSortMode {
+    Manual,
+    Name,
+    Updated,
+    #[default]
+    #[serde(other)]
+    Created,
+}
+
+impl BotSidebarSortMode {
+    /// All selectable list sort modes in menu display order.
+    pub const ALL: [Self; 4] = [Self::Created, Self::Manual, Self::Name, Self::Updated];
+
+    /// Whether this is the default mode, allowing compact serialization.
+    pub const fn is_created(&self) -> bool {
+        matches!(self, Self::Created)
+    }
+}
+
+/// Persisted independent sort mode for a Bot's direct topics (sessions).
+///
+/// Defaults to [`Self::Created`] (newest opened topic first) while keeping the
+/// main home topic pinned first and archived topics folded at the bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BotTopicSortMode {
+    Updated,
+    Name,
+    #[default]
+    #[serde(other)]
+    Created,
+}
+
+impl BotTopicSortMode {
+    /// All selectable topic sort modes in menu display order.
+    pub const ALL: [Self; 3] = [Self::Created, Self::Updated, Self::Name];
+
+    /// Whether this is the default mode, allowing compact serialization.
+    pub const fn is_created(&self) -> bool {
+        matches!(self, Self::Created)
+    }
+}
+
 /// Per-authority Bot sidebar organization state (pinned favorites, custom
-/// collapsible Bot groups, Bot-to-group assignments, and short Bot display tags).
+/// collapsible Bot groups, Bot-to-group assignments, short Bot display tags,
+/// and manual Bot order).
 ///
 /// Strictly isolated per runtime authority (`local`, `server:<id>`, etc.) so
 /// switching between instances never leaks or overwrites another instance's
-/// Bot groups, pins, or tags.
+/// Bot groups, pins, tags, or manual ordering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BotSidebarAuthorityState {
@@ -2986,6 +3037,8 @@ pub struct BotSidebarAuthorityState {
     pub bot_group_assignments: BTreeMap<String, String>,
     #[serde(default)]
     pub bot_tags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_order: Vec<String>,
 }
 
 impl BotSidebarAuthorityState {
@@ -2994,6 +3047,7 @@ impl BotSidebarAuthorityState {
             && self.groups.is_empty()
             && self.bot_group_assignments.is_empty()
             && self.bot_tags.is_empty()
+            && self.bot_order.is_empty()
     }
 
     pub fn normalize(&mut self) {
@@ -3054,12 +3108,26 @@ impl BotSidebarAuthorityState {
             })
             .take(512)
             .collect();
+
+        let mut seen_order = BTreeSet::new();
+        self.bot_order.retain_mut(|bot_id| {
+            let trimmed = bot_id.trim().chars().take(128).collect::<String>();
+            if trimmed.is_empty() || !seen_order.insert(trimmed.clone()) {
+                return false;
+            }
+            *bot_id = trimmed;
+            true
+        });
+        if self.bot_order.len() > 512 {
+            self.bot_order.truncate(512);
+        }
     }
 }
 
 /// Persisted organization preferences for the Bots sidebar (workspace enable
-/// switch, per-authority pinned favorites / custom Bot groups / assignments /
-/// short Bot tags, unread badge visibility, and right inspector drawer width).
+/// switch, list & topic sort modes, per-authority pinned favorites / custom
+/// Bot groups / assignments / short Bot tags / manual Bot order, unread badge
+/// visibility, and right inspector drawer width).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotSidebarUiState {
@@ -3067,8 +3135,14 @@ pub struct BotSidebarUiState {
     /// Developer Bot beta flag is active).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub enabled: bool,
+    /// Persisted sort mode for the Bot & Group Room lists.
+    #[serde(default, skip_serializing_if = "BotSidebarSortMode::is_created")]
+    pub sort_mode: BotSidebarSortMode,
+    /// Persisted independent sort mode for a Bot's direct topics.
+    #[serde(default, skip_serializing_if = "BotTopicSortMode::is_created")]
+    pub topic_sort_mode: BotTopicSortMode,
     /// Runtime authority currently loaded into the live `pinned_keys`, `groups`,
-    /// `bot_group_assignments`, and `bot_tags` fields. `None` means
+    /// `bot_group_assignments`, `bot_tags`, and `bot_order` fields. `None` means
     /// [`SidebarUiState::LOCAL_AUTHORITY`] for backward compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrangement_authority: Option<String>,
@@ -3080,6 +3154,9 @@ pub struct BotSidebarUiState {
     pub bot_group_assignments: BTreeMap<String, String>,
     #[serde(default)]
     pub bot_tags: BTreeMap<String, String>,
+    /// Persisted manual display order of Bot IDs for the active authority.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_order: Vec<String>,
     /// Parked per-authority Bot sidebar states for authorities other than
     /// [`Self::active_authority`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3096,11 +3173,14 @@ impl Default for BotSidebarUiState {
     fn default() -> Self {
         Self {
             enabled: true,
+            sort_mode: BotSidebarSortMode::Created,
+            topic_sort_mode: BotTopicSortMode::Created,
             arrangement_authority: None,
             pinned_keys: Vec::new(),
             groups: Vec::new(),
             bot_group_assignments: BTreeMap::new(),
             bot_tags: BTreeMap::new(),
+            bot_order: Vec::new(),
             authority_states: BTreeMap::new(),
             inspector_width: None,
             show_unread_badge: true,
@@ -3123,6 +3203,7 @@ impl BotSidebarUiState {
             groups: self.groups.clone(),
             bot_group_assignments: self.bot_group_assignments.clone(),
             bot_tags: self.bot_tags.clone(),
+            bot_order: self.bot_order.clone(),
         }
     }
 
@@ -3132,6 +3213,7 @@ impl BotSidebarUiState {
         self.groups = state.groups;
         self.bot_group_assignments = state.bot_group_assignments;
         self.bot_tags = state.bot_tags;
+        self.bot_order = state.bot_order;
     }
 
     /// Parks the live Bot sidebar state under the outgoing authority and loads
@@ -7453,6 +7535,75 @@ mod tests {
         );
         assert!(!sb.bot_tags.contains_key("bot_2"));
         assert_eq!(sb.inspector_width, Some(560));
+    }
+
+    #[test]
+    fn bot_sidebar_sort_modes_and_bot_order_round_trip_and_normalize() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        // Legacy JSON omitting sortMode, topicSortMode, and botOrder defaults safely.
+        let legacy: BotSidebarUiState =
+            serde_json::from_str(r#"{"pinnedKeys":["bot:a"]}"#).unwrap();
+        assert_eq!(legacy.sort_mode, BotSidebarSortMode::Created);
+        assert_eq!(legacy.topic_sort_mode, BotTopicSortMode::Created);
+        assert!(legacy.bot_order.is_empty());
+
+        // Unknown future/legacy enum strings also fall back cleanly to Created.
+        let unknown_modes: BotSidebarUiState =
+            serde_json::from_str(r#"{"sortMode":"smart","topicSortMode":"magic"}"#).unwrap();
+        assert_eq!(unknown_modes.sort_mode, BotSidebarSortMode::Created);
+        assert_eq!(unknown_modes.topic_sort_mode, BotTopicSortMode::Created);
+
+        let mut state = DesktopUiStateV1::default();
+        state.bot_sidebar.sort_mode = BotSidebarSortMode::Manual;
+        state.bot_sidebar.topic_sort_mode = BotTopicSortMode::Name;
+        let mut raw_order = vec![
+            " bot_b ".to_string(),
+            "".to_string(),
+            "   ".to_string(),
+            "bot_a".to_string(),
+            "bot_b".to_string(),
+        ];
+        for i in 0..600 {
+            raw_order.push(format!("bot_extra_{i}"));
+        }
+        state.bot_sidebar.bot_order = raw_order;
+
+        // Verify snake_case wire format before persistence round-trip.
+        let serialized = serde_json::to_string(&state.bot_sidebar).unwrap();
+        assert!(serialized.contains(r#""sortMode":"manual""#));
+        assert!(serialized.contains(r#""topicSortMode":"name""#));
+        assert!(serialized.contains(r#""botOrder""#));
+
+        store.save(&state).unwrap();
+        let reloaded = store.load_or_default(4_000).unwrap();
+        let sb = &reloaded.state.bot_sidebar;
+        assert_eq!(sb.sort_mode, BotSidebarSortMode::Manual);
+        assert_eq!(sb.topic_sort_mode, BotTopicSortMode::Name);
+        assert_eq!(sb.bot_order.len(), 512);
+        assert_eq!(sb.bot_order[0], "bot_b");
+        assert_eq!(sb.bot_order[1], "bot_a");
+        assert_eq!(sb.bot_order[2], "bot_extra_0");
+
+        // Manual bot_order is isolated per authority while sort modes stay shared.
+        let mut auth_state = DesktopUiStateV1::default();
+        auth_state.bot_sidebar.bot_order = vec!["bot_local_1".to_string()];
+        auth_state.bot_sidebar.switch_authority("server:remote-z");
+        assert!(auth_state.bot_sidebar.bot_order.is_empty());
+        auth_state.bot_sidebar.bot_order = vec!["bot_remote_9".to_string()];
+        assert_eq!(
+            auth_state
+                .bot_sidebar
+                .state_for(SidebarUiState::LOCAL_AUTHORITY)
+                .bot_order,
+            vec!["bot_local_1"]
+        );
+        auth_state
+            .bot_sidebar
+            .switch_authority(SidebarUiState::LOCAL_AUTHORITY);
+        assert_eq!(auth_state.bot_sidebar.bot_order, vec!["bot_local_1"]);
     }
 
     #[test]

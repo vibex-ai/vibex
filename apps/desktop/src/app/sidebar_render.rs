@@ -220,6 +220,9 @@ impl VibexWorkbench {
             || !sb.groups.is_empty()
             || !sb.bot_group_assignments.is_empty()
             || !sb.bot_tags.is_empty()
+            || !sb.bot_order.is_empty()
+            || sb.sort_mode != vibex_desktop_model::BotSidebarSortMode::Created
+            || sb.topic_sort_mode != vibex_desktop_model::BotTopicSortMode::Created
             || sb.inspector_width.is_some();
         if !changed {
             return;
@@ -228,6 +231,9 @@ impl VibexWorkbench {
         let prev_groups = std::mem::take(&mut sb.groups);
         sb.bot_group_assignments.clear();
         let prev_tags = std::mem::take(&mut sb.bot_tags);
+        sb.bot_order.clear();
+        sb.sort_mode = vibex_desktop_model::BotSidebarSortMode::Created;
+        sb.topic_sort_mode = vibex_desktop_model::BotTopicSortMode::Created;
         sb.inspector_width = None;
         sb.normalize();
         self.queue_ui_state();
