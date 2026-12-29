@@ -7160,6 +7160,7 @@ impl Render for VibexWorkbench {
             .on_action(cx.listener(Self::on_zoom_editor_reset))
             .on_action(cx.listener(Self::on_send_selection_to_chat))
             .on_action(cx.listener(Self::on_rephrase_composer_draft))
+            .on_action(cx.listener(Self::on_save_or_open_composer_draft))
             .on_action(cx.listener(Self::on_navigate_back))
             .on_action(cx.listener(Self::on_close_session_pane))
             .on_action(cx.listener(Self::on_split_session_right))
@@ -8410,6 +8411,9 @@ pub(in crate::app) fn bind_action(
         "rephrase_composer_draft" | "vibex::RephraseComposerDraft" => {
             push!(RephraseComposerDraft, "vibex::RephraseComposerDraft")
         }
+        "save_or_open_composer_draft" | "vibex::SaveOrOpenComposerDraft" => {
+            push!(SaveOrOpenComposerDraft, "vibex::SaveOrOpenComposerDraft")
+        }
         "open_settings" | "vibex::OpenSettings" => push!(OpenSettings, "vibex::OpenSettings"),
         "open_runtime_manager" | "vibex::OpenRuntimeManager" => {
             push!(OpenRuntimeManager, "vibex::OpenRuntimeManager")
@@ -8491,6 +8495,7 @@ pub(in crate::app) fn action_name(action: &str) -> &'static str {
         "toggle_right_rail" => "vibex::ToggleRightRail",
         "toggle_composer_mode" => "vibex::ToggleComposerMode",
         "rephrase_composer_draft" => "vibex::RephraseComposerDraft",
+        "save_or_open_composer_draft" => "vibex::SaveOrOpenComposerDraft",
         "open_settings" => "vibex::OpenSettings",
         "open_runtime_manager" => "vibex::OpenRuntimeManager",
         "open_conversation_find" => "vibex::OpenConversationFind",

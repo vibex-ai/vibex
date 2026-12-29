@@ -38,6 +38,17 @@ pub const COMPOSER_QUEUE_LIMIT: usize = 64;
 pub const COMPOSER_QUEUE_ATTACHMENT_LIMIT: usize = 32;
 const COMPOSER_QUEUE_TEXT_MAX_CHARS: usize = 32_768;
 const COMPOSER_QUEUE_ATTACHMENT_URI_MAX_CHARS: usize = 4_096;
+/// Maximum number of saved Composer prompt drafts retained across scopes.
+pub const COMPOSER_PROMPT_DRAFT_LIMIT: usize = 50;
+/// Maximum character count retained per saved Composer prompt draft.
+pub const COMPOSER_PROMPT_DRAFT_TEXT_MAX_CHARS: usize = 32_768;
+/// Maximum attachment count retained per saved Composer prompt draft.
+pub const COMPOSER_PROMPT_DRAFT_ATTACHMENT_LIMIT: usize = 32;
+/// Maximum inline reference token count retained per saved Composer prompt draft.
+pub const COMPOSER_PROMPT_DRAFT_TOKEN_LIMIT: usize = 128;
+/// URI prefix referencing a managed content-addressed draft attachment file
+/// under `<runtime-home>/draft-attachments/<sha256>.<ext>`.
+pub const COMPOSER_DRAFT_BLOB_URI_PREFIX: &str = "vibex-draft-blob:";
 /// Ceiling for an inline `data:` attachment URI persisted in the queue.
 ///
 /// Matches the 10 MiB remote inline image budget (base64 expands by 4/3 plus
@@ -2163,6 +2174,184 @@ pub struct ComposerQueueCommand {
     pub prompt_id: Option<PromptId>,
 }
 
+/// Which Composer surface owns a saved prompt draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum ComposerDraftScope {
+    NewSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+    },
+    Session {
+        session_id: String,
+    },
+}
+
+impl ComposerDraftScope {
+    /// Returns whether two scopes belong to the same Composer surface.
+    ///
+    /// New-session drafts remain visible across project selector changes on
+    /// the home page; session drafts match their owning session strictly.
+    pub fn matches_target(&self, target: &Self) -> bool {
+        match (self, target) {
+            (Self::NewSession { .. }, Self::NewSession { .. }) => true,
+            (Self::Session { session_id: left }, Self::Session { session_id: right }) => {
+                left == right
+            }
+            _ => false,
+        }
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Session { session_id } => Some(session_id.as_str()),
+            Self::NewSession { .. } => None,
+        }
+    }
+
+    pub fn project_id(&self) -> Option<&str> {
+        match self {
+            Self::NewSession { project_id } => project_id.as_deref(),
+            Self::Session { .. } => None,
+        }
+    }
+}
+
+/// Persisted atomic inline token span inside a saved Composer draft's `text`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedInlineToken {
+    pub id: String,
+    /// UTF-8 byte start offset in the draft's marker-free `text`.
+    pub start: usize,
+    /// UTF-8 byte end offset in the draft's marker-free `text`.
+    pub end: usize,
+    pub text: String,
+}
+
+fn default_draft_authority_id() -> String {
+    SidebarUiState::LOCAL_AUTHORITY.to_string()
+}
+
+/// One unsent prompt saved in the Composer Drafts scratchpad.
+///
+/// Drafts are never submitted automatically and never carry a send schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposerPromptDraftEntry {
+    pub id: String,
+    #[serde(default = "default_draft_authority_id")]
+    pub authority_id: String,
+    pub scope: ComposerDraftScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    pub created_at_ms: i64,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<PersistedInlineToken>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessageAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<ComposerQueueCommand>,
+}
+
+/// Validates a content-addressed managed draft attachment filename:
+/// `<64 lowercase hex>.<supported extension>`, rejecting path traversal.
+pub fn draft_blob_file_name_is_valid(file_name: &str) -> bool {
+    let Some((stem, ext)) = file_name.split_once('.') else {
+        return false;
+    };
+    if stem.len() != 64 || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "avif" | "tiff" | "svg" | "bin"
+    )
+}
+
+/// Extracts a validated managed blob filename from a `vibex-draft-blob:` URI.
+pub fn prompt_draft_blob_name(uri: Option<&str>) -> Option<&str> {
+    let uri = uri?.trim();
+    let rest = uri.strip_prefix(COMPOSER_DRAFT_BLOB_URI_PREFIX)?;
+    draft_blob_file_name_is_valid(rest).then_some(rest)
+}
+
+/// Inserts a new saved prompt draft at the front, enforces the bounded entry
+/// cap, and returns any oldest entries evicted by the cap.
+pub fn push_prompt_draft(
+    drafts: &mut Vec<ComposerPromptDraftEntry>,
+    entry: ComposerPromptDraftEntry,
+) -> Vec<ComposerPromptDraftEntry> {
+    let mut next = Vec::with_capacity(drafts.len() + 1);
+    next.push(entry);
+    next.extend(std::mem::take(drafts));
+    let evicted = normalize_composer_prompt_drafts_returning_evicted(&mut next);
+    *drafts = next;
+    evicted
+}
+
+/// Atomically pops `target_id` from `drafts` and optionally pushes
+/// `replacement` onto the top of the list. Returns `(restored, evicted)` when
+/// `target_id` exists, or `None` without mutating `drafts`.
+pub fn swap_prompt_draft(
+    drafts: &mut Vec<ComposerPromptDraftEntry>,
+    target_id: &str,
+    replacement: Option<ComposerPromptDraftEntry>,
+) -> Option<(ComposerPromptDraftEntry, Vec<ComposerPromptDraftEntry>)> {
+    let index = drafts.iter().position(|entry| entry.id == target_id)?;
+    let restored = drafts.remove(index);
+    let evicted = if let Some(replacement) = replacement {
+        push_prompt_draft(drafts, replacement)
+    } else {
+        Vec::new()
+    };
+    Some((restored, evicted))
+}
+
+/// Re-inserts previously removed prompt drafts (for undo), skipping duplicate
+/// IDs, preserving newest-first `created_at_ms` ordering, and returning any
+/// overflow entries evicted past [`COMPOSER_PROMPT_DRAFT_LIMIT`].
+pub fn restore_removed_prompt_drafts(
+    drafts: &mut Vec<ComposerPromptDraftEntry>,
+    removed: Vec<ComposerPromptDraftEntry>,
+) -> Vec<ComposerPromptDraftEntry> {
+    if removed.is_empty() {
+        return Vec::new();
+    }
+    let existing_ids: BTreeSet<String> = drafts.iter().map(|entry| entry.id.clone()).collect();
+    let mut merged = Vec::with_capacity(drafts.len() + removed.len());
+    for entry in removed {
+        if !existing_ids.contains(&entry.id) {
+            merged.push(entry);
+        }
+    }
+    merged.extend(std::mem::take(drafts));
+    let evicted = normalize_composer_prompt_drafts_returning_evicted(&mut merged);
+    *drafts = merged;
+    evicted
+}
+
+/// Permanently removes every saved prompt draft strictly owned by
+/// `(authority_id, Session { session_id })` and returns the removed entries.
+pub fn remove_prompt_drafts_for_session(
+    drafts: &mut Vec<ComposerPromptDraftEntry>,
+    authority_id: &str,
+    session_id: &str,
+) -> Vec<ComposerPromptDraftEntry> {
+    let mut kept = Vec::with_capacity(drafts.len());
+    let mut removed = Vec::new();
+    for entry in std::mem::take(drafts) {
+        if entry.authority_id == authority_id && entry.scope.session_id() == Some(session_id) {
+            removed.push(entry);
+        } else {
+            kept.push(entry);
+        }
+    }
+    *drafts = kept;
+    removed
+}
+
 /// Authority-scoped composer runtime preferences parked per runtime instance.
 ///
 /// Auth context ids, provider profile ids, and model route ids are generated
@@ -2302,6 +2491,9 @@ pub struct ComposerUiState {
     /// session that was not ready, including those waiting for a schedule.
     #[serde(default)]
     pub queue: Vec<ComposerQueueEntry>,
+    /// Unsent prompts saved in the Composer Drafts scratchpad, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_drafts: Vec<ComposerPromptDraftEntry>,
     /// The order the Agent page's route-group cards were dragged into,
     /// keyed by `agent_id:model_route_id`.
     ///
@@ -3780,6 +3972,7 @@ impl DesktopUiStateV1 {
             bounded_optional(self.right_rail.selected_activity_id.take(), 256);
         normalize_ids(&mut self.composer.terminal_ids, 64);
         normalize_composer_queue(&mut self.composer.queue);
+        normalize_composer_prompt_drafts(&mut self.composer.prompt_drafts);
         self.terminal_preferences.shell =
             bounded_optional(self.terminal_preferences.shell.take(), 4_096);
         self.browser.normalize();
@@ -4478,6 +4671,157 @@ fn normalize_composer_queue(queue: &mut Vec<ComposerQueueEntry>) {
         }
     }
     *queue = normalized;
+}
+
+fn bounded_draft_attachment_uri(value: Option<String>) -> Option<String> {
+    let value = value?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix(COMPOSER_DRAFT_BLOB_URI_PREFIX) {
+        return draft_blob_file_name_is_valid(rest).then(|| trimmed.to_string());
+    }
+    bounded_composer_queue_attachment_uri(Some(trimmed.to_string()))
+}
+
+fn normalize_draft_line_breaks(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn normalize_composer_prompt_drafts(drafts: &mut Vec<ComposerPromptDraftEntry>) {
+    let _ = normalize_composer_prompt_drafts_returning_evicted(drafts);
+}
+
+fn normalize_composer_prompt_drafts_returning_evicted(
+    drafts: &mut Vec<ComposerPromptDraftEntry>,
+) -> Vec<ComposerPromptDraftEntry> {
+    let mut normalized = std::mem::take(drafts)
+        .into_iter()
+        .filter_map(|mut entry| {
+            entry.authority_id = bounded_optional(Some(entry.authority_id), 128)
+                .unwrap_or_else(default_draft_authority_id);
+            entry.scope = match entry.scope {
+                ComposerDraftScope::NewSession { project_id } => ComposerDraftScope::NewSession {
+                    project_id: bounded_optional(project_id, 256),
+                },
+                ComposerDraftScope::Session { session_id } => ComposerDraftScope::Session {
+                    session_id: bounded_required(&session_id, 256)?,
+                },
+            };
+            entry.source_label = bounded_optional(entry.source_label.take(), 256);
+            entry.text = normalize_draft_line_breaks(&entry.text)
+                .chars()
+                .take(COMPOSER_PROMPT_DRAFT_TEXT_MAX_CHARS)
+                .collect();
+
+            // Validate persisted atomic token ranges against the normalized text.
+            let mut tokens = std::mem::take(&mut entry.tokens)
+                .into_iter()
+                .filter_map(|mut token| {
+                    token.id = bounded_required(&token.id, 512)?;
+                    if token.start >= token.end
+                        || token.end > entry.text.len()
+                        || !entry.text.is_char_boundary(token.start)
+                        || !entry.text.is_char_boundary(token.end)
+                        || entry.text.get(token.start..token.end) != Some(token.text.as_str())
+                    {
+                        return None;
+                    }
+                    Some(token)
+                })
+                .collect::<Vec<_>>();
+            tokens.sort_by_key(|token| (token.start, token.end));
+            let mut non_overlapping =
+                Vec::with_capacity(tokens.len().min(COMPOSER_PROMPT_DRAFT_TOKEN_LIMIT));
+            let mut last_end = 0usize;
+            for token in tokens {
+                if token.start < last_end {
+                    continue;
+                }
+                last_end = token.end;
+                non_overlapping.push(token);
+                if non_overlapping.len() >= COMPOSER_PROMPT_DRAFT_TOKEN_LIMIT {
+                    break;
+                }
+            }
+            entry.tokens = non_overlapping;
+
+            let utf16_len = u32::try_from(entry.text.encode_utf16().count()).unwrap_or(u32::MAX);
+            entry
+                .attachments
+                .truncate(COMPOSER_PROMPT_DRAFT_ATTACHMENT_LIMIT);
+            for attachment in &mut entry.attachments {
+                attachment.label = attachment.label.chars().take(4_096).collect();
+                attachment.mime_type = bounded_optional(attachment.mime_type.take(), 256);
+                attachment.uri = bounded_draft_attachment_uri(attachment.uri.take());
+                if let Some(offset) = attachment.inline_text_offset {
+                    attachment.inline_text_offset = Some(offset.min(utf16_len));
+                }
+            }
+
+            if let Some(mut command) = entry.command.take()
+                && let Some(command_text) = bounded_required(&command.command_text, 4_096)
+            {
+                command.command_id = bounded_optional(command.command_id.take(), 256);
+                command.command_text = command_text;
+                command.command_name = bounded_optional(command.command_name.take(), 256);
+                command.arguments = bounded_optional(command.arguments.take(), 4_096);
+                entry.command = Some(command);
+            }
+
+            if entry.text.trim().is_empty() && entry.attachments.is_empty() {
+                return None;
+            }
+            Some(entry)
+        })
+        .collect::<Vec<_>>();
+
+    // Newest first, preserving insertion order on equal timestamps.
+    normalized.sort_by_key(|entry| std::cmp::Reverse(entry.created_at_ms));
+
+    let mut seen_ids = BTreeSet::new();
+    let mut seq = 1u64;
+    for entry in &mut normalized {
+        let valid_id = bounded_required(&entry.id, 128);
+        if let Some(id) = valid_id
+            && seen_ids.insert(id.clone())
+        {
+            entry.id = id;
+            continue;
+        }
+        loop {
+            let candidate = format!("draft_{seq}");
+            seq = seq.saturating_add(1);
+            if seen_ids.insert(candidate.clone()) {
+                entry.id = candidate;
+                break;
+            }
+        }
+    }
+
+    let evicted = if normalized.len() > COMPOSER_PROMPT_DRAFT_LIMIT {
+        normalized.split_off(COMPOSER_PROMPT_DRAFT_LIMIT)
+    } else {
+        Vec::new()
+    };
+    *drafts = normalized;
+    evicted
 }
 
 /// Normalize the multi-tab preview layouts parked for the scopes that are not
@@ -8531,4 +8875,175 @@ mod tests {
         let round_trip: DesktopUiStateV1 = serde_json::from_str(&serialized).unwrap();
         assert_eq!(round_trip.whats_new, state.whats_new);
     }
+
+    #[test]
+    fn prompt_drafts_round_trip_legacy_compat_and_normalization_bounds() {
+        // Legacy composer JSON without `promptDrafts` decodes empty.
+        let legacy: ComposerUiState =
+            serde_json::from_str(r#"{"terminalIds":[]}"#).expect("legacy composer state decodes");
+        assert!(legacy.prompt_drafts.is_empty());
+
+        let valid_blob = format!("{}{}.png", COMPOSER_DRAFT_BLOB_URI_PREFIX, "a".repeat(64));
+        let traversal_blob = format!("{}../escape.png", COMPOSER_DRAFT_BLOB_URI_PREFIX);
+        let mut state = DesktopUiStateV1::default();
+        state.composer.prompt_drafts = vec![
+            // Empty entry should be dropped.
+            ComposerPromptDraftEntry {
+                id: "empty".into(),
+                authority_id: "local".into(),
+                scope: ComposerDraftScope::NewSession { project_id: None },
+                source_label: None,
+                created_at_ms: 100,
+                text: "   \n ".into(),
+                tokens: Vec::new(),
+                attachments: Vec::new(),
+                command: None,
+            },
+            // Older entry with valid token, corrupt token, valid blob, and traversal blob.
+            ComposerPromptDraftEntry {
+                id: "draft-old".into(),
+                authority_id: "  ".into(),
+                scope: ComposerDraftScope::Session {
+                    session_id: "sess-1".into(),
+                },
+                source_label: Some("vibex".into()),
+                created_at_ms: 200,
+                text: "check @src/lib.rs\r\nnow".into(),
+                tokens: vec![
+                    PersistedInlineToken {
+                        id: "reference:file:src/lib.rs".into(),
+                        start: 6,
+                        end: 17,
+                        text: "@src/lib.rs".into(),
+                    },
+                    // Overlapping / mismatched token must be dropped cleanly.
+                    PersistedInlineToken {
+                        id: "bad-overlap".into(),
+                        start: 10,
+                        end: 17,
+                        text: "lib.rs".into(),
+                    },
+                    PersistedInlineToken {
+                        id: "bad-oob".into(),
+                        start: 50,
+                        end: 60,
+                        text: "oob".into(),
+                    },
+                ],
+                attachments: vec![
+                    vibex_core::MessageAttachment {
+                        label: "shot.png".into(),
+                        mime_type: Some("image/png".into()),
+                        uri: Some(valid_blob.clone()),
+                        inline_text_offset: Some(0),
+                    },
+                    vibex_core::MessageAttachment {
+                        label: "bad.png".into(),
+                        mime_type: Some("image/png".into()),
+                        uri: Some(traversal_blob),
+                        inline_text_offset: Some(9999),
+                    },
+                ],
+                command: None,
+            },
+            // Newer entry.
+            ComposerPromptDraftEntry {
+                id: "draft-new".into(),
+                authority_id: "local".into(),
+                scope: ComposerDraftScope::NewSession {
+                    project_id: Some("proj-1".into()),
+                },
+                source_label: Some("Home".into()),
+                created_at_ms: 500,
+                text: "later task".into(),
+                tokens: Vec::new(),
+                attachments: Vec::new(),
+                command: None,
+            },
+        ];
+
+        state.normalize().expect("state normalizes");
+        assert_eq!(state.composer.prompt_drafts.len(), 2);
+        // Sorted newest first.
+        assert_eq!(state.composer.prompt_drafts[0].id, "draft-new");
+        assert_eq!(state.composer.prompt_drafts[1].id, "draft-old");
+        let old = &state.composer.prompt_drafts[1];
+        assert_eq!(old.authority_id, SidebarUiState::LOCAL_AUTHORITY);
+        assert_eq!(old.text, "check @src/lib.rs\nnow");
+        assert_eq!(old.tokens.len(), 1);
+        assert_eq!(old.tokens[0].id, "reference:file:src/lib.rs");
+        assert_eq!(old.attachments[0].uri.as_deref(), Some(valid_blob.as_str()));
+        assert_eq!(old.attachments[1].uri, None);
+        assert_eq!(
+            old.attachments[1].inline_text_offset,
+            Some(old.text.encode_utf16().count() as u32)
+        );
+
+        let encoded = serde_json::to_string(&state).unwrap();
+        let decoded: DesktopUiStateV1 = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.composer.prompt_drafts, state.composer.prompt_drafts);
+    }
+
+    #[test]
+    fn prompt_draft_transitions_enforce_cap_swap_undo_and_session_cleanup() {
+        let make = |id: &str, session: &str, ts: i64| ComposerPromptDraftEntry {
+            id: id.into(),
+            authority_id: "local".into(),
+            scope: ComposerDraftScope::Session {
+                session_id: session.into(),
+            },
+            source_label: None,
+            created_at_ms: ts,
+            text: format!("body {id}"),
+            tokens: Vec::new(),
+            attachments: Vec::new(),
+            command: None,
+        };
+
+        let mut drafts = Vec::new();
+        for idx in 0..(COMPOSER_PROMPT_DRAFT_LIMIT + 3) {
+            let evicted = push_prompt_draft(
+                &mut drafts,
+                make(&format!("d-{idx}"), "sess-a", idx as i64 + 1),
+            );
+            if idx < COMPOSER_PROMPT_DRAFT_LIMIT {
+                assert!(evicted.is_empty());
+            } else {
+                assert_eq!(evicted.len(), 1);
+            }
+        }
+        assert_eq!(drafts.len(), COMPOSER_PROMPT_DRAFT_LIMIT);
+        assert_eq!(
+            drafts[0].id,
+            format!("d-{}", COMPOSER_PROMPT_DRAFT_LIMIT + 2)
+        );
+
+        // Atomic swap removes target and pushes replacement at top.
+        let (restored, evicted) = swap_prompt_draft(
+            &mut drafts,
+            "d-10",
+            Some(make("swapped-in", "sess-a", 10_000)),
+        )
+        .expect("target exists");
+        assert_eq!(restored.id, "d-10");
+        assert!(evicted.is_empty());
+        assert_eq!(drafts[0].id, "swapped-in");
+        assert!(!drafts.iter().any(|entry| entry.id == "d-10"));
+
+        // Session cleanup only removes that session's entries.
+        push_prompt_draft(&mut drafts, make("other-sess", "sess-b", 20_000));
+        let removed = remove_prompt_drafts_for_session(&mut drafts, "local", "sess-a");
+        assert_eq!(removed.len(), COMPOSER_PROMPT_DRAFT_LIMIT - 1);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].id, "other-sess");
+
+        // Adding another draft before undo causes undo to evict 1 oldest entry past the cap.
+        push_prompt_draft(&mut drafts, make("other-sess-2", "sess-b", 21_000));
+        let undo_evicted = restore_removed_prompt_drafts(&mut drafts, removed);
+        assert_eq!(drafts.len(), COMPOSER_PROMPT_DRAFT_LIMIT);
+        assert_eq!(drafts[0].id, "other-sess-2");
+        assert_eq!(drafts[1].id, "other-sess");
+        assert_eq!(undo_evicted.len(), 1);
+    }
+
 }

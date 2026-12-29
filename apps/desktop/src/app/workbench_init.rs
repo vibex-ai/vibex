@@ -1005,6 +1005,10 @@ impl VibexWorkbench {
             message_schedule_editor: None,
             message_schedule_open: None,
             message_schedule_task: None,
+            prompt_drafts_open: None,
+            prompt_drafts_popover: None,
+            prompt_draft_preview: None,
+            prompt_draft_undo: None,
             composer_queue: Vec::new(),
             composer_queue_serial: 0,
             composer_queue_restore_pending: false,
@@ -4859,6 +4863,7 @@ impl VibexWorkbench {
             self.message_schedule_open = None;
             self.message_schedule_editor = None;
         }
+        self.clear_prompt_drafts_popover_without_window();
     }
 
     pub(in crate::app) fn restore_parked_composer_queue(&mut self, authority: &str) {

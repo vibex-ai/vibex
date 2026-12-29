@@ -8524,6 +8524,7 @@ impl VibexWorkbench {
             // carrying the open flag across would open the next session's clock.
             self.message_schedule_open = None;
             self.message_schedule_editor = None;
+            self.clear_prompt_drafts_popover_without_window();
         }
         let runtime_initializing = self
             .registered_session(session_id.as_str())

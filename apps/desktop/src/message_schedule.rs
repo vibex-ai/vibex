@@ -726,6 +726,7 @@ impl VibexWorkbench {
         {
             return;
         }
+        self.close_prompt_drafts_popover(window, cx);
         let initial = self.schedule_for_target(&target);
         let editor = MessageScheduleEditor::new(target, initial, window, cx);
         let view = editor.view.clone();
