@@ -1782,29 +1782,29 @@ impl VibexWorkbench {
                     .as_ref()
                     .filter(|_| is_pasted_text)
                     .map(std::path::PathBuf::from);
-                let paste_expand_target = is_pasted_text.then(|| {
+                let paste_target = is_pasted_text.then(|| {
                     if scope == "new-session" {
-                        crate::pasted_text_preview::ComposerPasteExpandTarget::NewSession {
+                        crate::pasted_text_preview::ComposerPasteTarget::NewSession {
                             attachment_id: attachment_id.clone(),
                         }
                     } else if scope == "user-message-edit" {
-                        crate::pasted_text_preview::ComposerPasteExpandTarget::UserMessageEdit {
+                        crate::pasted_text_preview::ComposerPasteTarget::UserMessageEdit {
                             attachment_id: attachment_id.clone(),
                         }
                     } else if scope == "queue-edit" {
-                        crate::pasted_text_preview::ComposerPasteExpandTarget::QueueEdit {
+                        crate::pasted_text_preview::ComposerPasteTarget::QueueEdit {
                             attachment_id: attachment_id.clone(),
                         }
                     } else if let Some(sid) = scope
                         .strip_prefix("side-chat-")
                         .and_then(|id| VibexSessionId::parse(id).ok())
                     {
-                        crate::pasted_text_preview::ComposerPasteExpandTarget::MainComposer {
+                        crate::pasted_text_preview::ComposerPasteTarget::MainComposer {
                             session_id: Some(sid),
                             attachment_id: attachment_id.clone(),
                         }
                     } else {
-                        crate::pasted_text_preview::ComposerPasteExpandTarget::MainComposer {
+                        crate::pasted_text_preview::ComposerPasteTarget::MainComposer {
                             session_id: None,
                             attachment_id: attachment_id.clone(),
                         }
@@ -1938,7 +1938,7 @@ impl VibexWorkbench {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_composer_pasted_text_preview(
                                         paste_attachment.clone(),
-                                        paste_expand_target.clone(),
+                                        paste_target.clone(),
                                         window,
                                         cx,
                                     )

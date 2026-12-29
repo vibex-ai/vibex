@@ -7158,6 +7158,9 @@ impl Render for VibexWorkbench {
                     }
                     return;
                 }
+                if this.pasted_text_preview.is_some() {
+                    return;
+                }
                 let modifiers = event.keystroke.modifiers;
                 let is_copy_shortcut = event.keystroke.key.eq_ignore_ascii_case("c")
                     && !modifiers.alt
@@ -7265,7 +7268,7 @@ impl Render for VibexWorkbench {
                     this.close_conversation_find(window, cx);
                     cx.stop_propagation();
                 } else if this.pasted_text_preview.is_some() && event.keystroke.key == "escape" {
-                    this.close_pasted_text_preview(cx);
+                    this.close_pasted_text_preview(Some(window), cx);
                     cx.stop_propagation();
                 } else if this.attachment_image_preview.is_some() && event.keystroke.key == "escape"
                 {

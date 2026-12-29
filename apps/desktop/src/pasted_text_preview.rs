@@ -19,17 +19,18 @@ use std::{
 };
 
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
-    FontWeight, InteractiveElement as _, IntoElement as _, KeyDownEvent, MouseButton,
-    ParentElement as _, Pixels, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
+    Anchor, AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement as _, KeyDownEvent, MouseButton, ParentElement as _,
+    Pixels, SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription,
     WeakEntity, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Rope, RopeExt as _, Sizable as _,
+    StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     hover_card::HoverCardState,
-    input::{Editor, EditorState, TabSize},
+    input::{Editor, EditorState, Escape as InputEscape},
     v_flex,
 };
 use sha2::{Digest, Sha256};
@@ -41,6 +42,7 @@ use vibex_core::{
 use vibex_ui::inline_token::InlineTokenKind;
 
 use crate::{
+    actions::SaveActiveFile,
     app::{VibexWorkbench, inline_tokens},
     locale::{self, ResolvedLocale},
     motion,
@@ -189,9 +191,58 @@ pub fn format_compact_bytes(bytes: usize) -> String {
     }
 }
 
+/// Counts logical lines, Unicode scalar characters, and UTF-8 bytes of a [`Rope`]
+/// in O(1) without materializing a contiguous `String`.
+pub fn rope_pasted_text_stats(rope: &Rope) -> PastedTextStats {
+    let bytes = rope.len();
+    if bytes == 0 {
+        return PastedTextStats {
+            lines: 0,
+            chars: 0,
+            bytes: 0,
+        };
+    }
+    let chars = rope.len_chars();
+    let ends_with_newline = matches!(rope.chars_at(bytes).reversed().next(), Some('\n' | '\r'));
+    let raw_lines = rope.lines_len();
+    let lines = if ends_with_newline {
+        raw_lines.saturating_sub(1).max(1)
+    } else {
+        raw_lines.max(1)
+    };
+    PastedTextStats {
+        lines,
+        chars,
+        bytes,
+    }
+}
+
+/// Checks whether a [`Rope`] has the exact UTF-8 contents of `expected` without allocating.
+pub fn rope_equals_str(rope: &Rope, expected: &str) -> bool {
+    if rope.len() != expected.len() {
+        return false;
+    }
+    let mut rest = expected.as_bytes();
+    for chunk in rope.chunks() {
+        let bytes = chunk.as_bytes();
+        if !rest.starts_with(bytes) {
+            return false;
+        }
+        rest = &rest[bytes.len()..];
+    }
+    rest.is_empty()
+}
+
 /// Compact localized label drawn inside a pasted-text chip or attachment card.
 pub fn pasted_text_attachment_label(text: &str, locale: ResolvedLocale) -> String {
-    let stats = pasted_text_stats(text);
+    pasted_text_attachment_label_for_stats(pasted_text_stats(text), locale)
+}
+
+/// Compact localized label computed directly from pre-measured [`PastedTextStats`].
+pub fn pasted_text_attachment_label_for_stats(
+    stats: PastedTextStats,
+    locale: ResolvedLocale,
+) -> String {
     if stats.lines > 1 {
         match locale {
             ResolvedLocale::ZhCn => format!("粘贴文本 · {} 行", stats.lines),
@@ -490,10 +541,11 @@ impl PastedTextPreviewCache {
     }
 }
 
-/// Identifies the composer buffer that owns an inline pasted-text chip so the
-/// full-content modal can offer an "Expand to input" action.
+/// Identifies the composer buffer that owns a pasted-text attachment so the
+/// full-content modal can save edits back to it (and, for inline composer chips,
+/// expand the text directly into the input).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ComposerPasteExpandTarget {
+pub enum ComposerPasteTarget {
     MainComposer {
         session_id: Option<VibexSessionId>,
         attachment_id: String,
@@ -507,38 +559,114 @@ pub enum ComposerPasteExpandTarget {
     QueueEdit {
         attachment_id: String,
     },
+    BotComposer {
+        scope_key: String,
+        index: usize,
+        original_uri: Option<String>,
+    },
 }
 
-/// Active state of the full-content pasted-text viewer modal.
+impl ComposerPasteTarget {
+    /// Whether this target represents an inline composer marker that can be
+    /// expanded verbatim back into its text buffer.
+    pub fn supports_expand(&self) -> bool {
+        !matches!(self, Self::BotComposer { .. })
+    }
+}
+
+/// Active state of the full-content pasted-text viewer/editor modal.
 pub struct PastedTextPreviewState {
     pub label: String,
+    pub original_content: String,
     pub content: String,
     pub stats: PastedTextStats,
-    pub expand_target: Option<ComposerPasteExpandTarget>,
+    pub target: Option<ComposerPasteTarget>,
     pub editor: Option<Entity<EditorState>>,
+    pub editor_subscription: Option<Subscription>,
     pub focus_handle: FocusHandle,
     pub soft_wrap: bool,
     pub copied: bool,
+    pub dirty: bool,
+    pub save_error: Option<String>,
 }
 
 impl PastedTextPreviewState {
     pub fn new(
         label: String,
         content: String,
-        expand_target: Option<ComposerPasteExpandTarget>,
+        target: Option<ComposerPasteTarget>,
         focus_handle: FocusHandle,
     ) -> Self {
         let stats = pasted_text_stats(&content);
         Self {
             label,
+            original_content: content.clone(),
             content,
             stats,
-            expand_target,
+            target,
             editor: None,
+            editor_subscription: None,
             focus_handle,
             soft_wrap: true,
             copied: false,
+            dirty: false,
+            save_error: None,
         }
+    }
+
+    pub fn editable(&self) -> bool {
+        self.target.is_some()
+    }
+
+    pub fn can_expand(&self) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(ComposerPasteTarget::supports_expand)
+    }
+
+    pub fn validation_error(&self, locale: ResolvedLocale) -> Option<String> {
+        if self.stats.bytes == 0 {
+            Some(
+                locale::text_for(
+                    locale,
+                    "Content cannot be empty",
+                    "内容不能为空",
+                    "內容不能為空",
+                )
+                .to_string(),
+            )
+        } else if self.stats.bytes > MAX_PASTED_TEXT_ATTACHMENT_BYTES {
+            Some(
+                locale::text_for(
+                    locale,
+                    "Content exceeds 8 MB limit",
+                    "内容超过 8 MB 限制",
+                    "內容超過 8 MB 限制",
+                )
+                .to_string(),
+            )
+        } else {
+            self.save_error.clone()
+        }
+    }
+
+    pub fn can_save(&self) -> bool {
+        self.editable()
+            && self.dirty
+            && self.stats.bytes > 0
+            && self.stats.bytes <= MAX_PASTED_TEXT_ATTACHMENT_BYTES
+    }
+
+    /// Synchronizes live header metrics, dirty state, and editable title from the
+    /// editor's underlying [`Rope`] without cloning the full buffer.
+    pub fn sync_from_rope(&mut self, rope: &Rope, locale: ResolvedLocale) {
+        self.stats = rope_pasted_text_stats(rope);
+        self.dirty = self.editable() && !rope_equals_str(rope, &self.original_content);
+        if self.editable() {
+            self.label = pasted_text_attachment_label_for_stats(self.stats, locale);
+        }
+        self.copied = false;
+        self.save_error = None;
     }
 }
 
@@ -959,31 +1087,9 @@ pub fn render_pasted_text_preview_overlay(
 ) -> Option<AnyElement> {
     workbench.pasted_text_preview.as_ref()?;
 
-    // Lazily initialize the virtualized read-only EditorState on the first frame
-    // after opening, so both windowed and windowless open paths share one viewer.
-    let editor = {
-        let preview = workbench.pasted_text_preview.as_mut()?;
-        if let Some(existing) = preview.editor.clone() {
-            existing
-        } else {
-            let content = preview.content.clone();
-            let soft_wrap = preview.soft_wrap;
-            let state = cx.new(|cx| {
-                let mut state = EditorState::new(window, cx)
-                    .searchable(false)
-                    .soft_wrap(soft_wrap)
-                    .tab_size(TabSize {
-                        tab_size: 4,
-                        hard_tabs: false,
-                    })
-                    .scroll_beyond_last_line(Some(2));
-                state.set_value(content, window, cx);
-                state
-            });
-            preview.editor = Some(state.clone());
-            state
-        }
-    };
+    // Ensure the virtualized EditorState is initialized (windowed open paths
+    // create it upfront; windowless paths such as Bot mode initialize lazily here).
+    let editor = workbench.ensure_pasted_text_preview_editor(window, cx)?;
 
     let preview = workbench.pasted_text_preview.as_ref()?;
     let locale = locale::current_locale();
@@ -997,16 +1103,38 @@ pub fn render_pasted_text_preview_overlay(
     let meta = pasted_text_meta_summary(preview.stats, locale);
     let soft_wrap = preview.soft_wrap;
     let copied = preview.copied;
-    let can_expand = preview.expand_target.is_some();
+    let editable = preview.editable();
+    let dirty = preview.dirty;
+    let can_expand = preview.can_expand();
+    let can_save = preview.can_save();
+    let is_empty = preview.stats.bytes == 0;
+    let validation_error = editable.then(|| preview.validation_error(locale)).flatten();
     let focus_handle = preview.focus_handle.clone();
     let accent = inline_tokens::inline_token_color(InlineTokenKind::Paste, cx);
     let theme = cx.theme();
+    let footer_hint = if cfg!(target_os = "macos") {
+        locale::text_for(
+            locale,
+            "Editable · ⌘S Save · Esc Cancel",
+            "可直接编辑 · ⌘S 保存 · Esc 取消",
+            "可直接編輯 · ⌘S 儲存 · Esc 取消",
+        )
+    } else {
+        locale::text_for(
+            locale,
+            "Editable · Ctrl+S Save · Esc Cancel",
+            "可直接编辑 · Ctrl+S 保存 · Esc 取消",
+            "可直接編輯 · Ctrl+S 儲存 · Esc 取消",
+        )
+    };
 
     let card = v_flex()
         .id("pasted-text-preview-dialog")
         .track_focus(&focus_handle)
         .w(px(modal_width))
         .h(px(modal_height))
+        .max_w_full()
+        .max_h_full()
         .overflow_hidden()
         .rounded(px(12.0))
         .border_1()
@@ -1018,9 +1146,24 @@ pub fn render_pasted_text_preview_overlay(
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
-        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+        .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+            this.close_pasted_text_preview(Some(window), cx);
+            cx.stop_propagation();
+        }))
+        .on_action(cx.listener(|this, _: &SaveActiveFile, window, cx| {
+            this.save_active_pasted_text_preview(Some(window), cx);
+            cx.stop_propagation();
+        }))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             if event.keystroke.key.eq_ignore_ascii_case("escape") {
-                this.close_pasted_text_preview(cx);
+                this.close_pasted_text_preview(Some(window), cx);
+                cx.stop_propagation();
+            } else if event.keystroke.modifiers.secondary(cx)
+                && !event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.shift
+                && event.keystroke.key.eq_ignore_ascii_case("s")
+            {
+                this.save_active_pasted_text_preview(Some(window), cx);
                 cx.stop_propagation();
             }
         }))
@@ -1059,13 +1202,38 @@ pub fn render_pasted_text_preview_overlay(
                                 .flex_1()
                                 .gap(px(1.0))
                                 .child(
-                                    div()
+                                    h_flex()
                                         .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .text_color(theme.popover_foreground)
-                                        .child(title),
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(theme.popover_foreground)
+                                                .child(title),
+                                        )
+                                        .when(dirty, |this| {
+                                            this.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded(px(4.0))
+                                                    .bg(theme.secondary)
+                                                    .text_size(px(11.0))
+                                                    .line_height(px(14.0))
+                                                    .text_color(theme.secondary_foreground)
+                                                    .child(locale::text_for(
+                                                        locale,
+                                                        "Unsaved",
+                                                        "未保存",
+                                                        "未儲存",
+                                                    )),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -1102,6 +1270,7 @@ pub fn render_pasted_text_preview_overlay(
                                 Button::new("pasted-text-preview-expand")
                                     .xsmall()
                                     .outline()
+                                    .disabled(is_empty)
                                     .label(locale::text_for(
                                         locale,
                                         "Expand to input",
@@ -1116,7 +1285,18 @@ pub fn render_pasted_text_preview_overlay(
                         .child(
                             Button::new("pasted-text-preview-copy")
                                 .xsmall()
-                                .map(|btn| if copied { btn.primary() } else { btn.outline() })
+                                .disabled(is_empty)
+                                .map(|btn| {
+                                    if copied {
+                                        if editable {
+                                            btn.secondary()
+                                        } else {
+                                            btn.primary()
+                                        }
+                                    } else {
+                                        btn.outline()
+                                    }
+                                })
                                 .icon(if copied {
                                     IconName::Check
                                 } else {
@@ -1139,13 +1319,13 @@ pub fn render_pasted_text_preview_overlay(
                                 .size(px(26.0))
                                 .icon(IconName::Close)
                                 .tooltip(locale::text_for(locale, "Close", "关闭", "關閉"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_pasted_text_preview(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_pasted_text_preview(Some(window), cx);
                                 })),
                         ),
                 ),
         )
-        // Virtualized full text body
+        // Virtualized full text body (editable for composer attachments, read-only for history)
         .child(
             div()
                 .flex_1()
@@ -1159,9 +1339,66 @@ pub fn render_pasted_text_preview_overlay(
                     Editor::new(&editor)
                         .appearance(false)
                         .h_full()
-                        .readonly(true),
+                        .readonly(!editable),
                 ),
-        );
+        )
+        // Footer for editable composer pasted-text attachments
+        .when(editable, |this| {
+            this.child(
+                h_flex()
+                    .flex_none()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_4()
+                    .py_2p5()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary.opacity(0.25))
+                    .child(match validation_error {
+                        Some(error) => div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .child(error),
+                        None => div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(footer_hint),
+                    })
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("pasted-text-preview-cancel")
+                                    .small()
+                                    .ghost()
+                                    .label(locale::text_for(locale, "Cancel", "取消", "取消"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_pasted_text_preview(Some(window), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("pasted-text-preview-save")
+                                    .small()
+                                    .primary()
+                                    .disabled(!can_save)
+                                    .label(locale::text_for(locale, "Save", "保存", "儲存"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_active_pasted_text_preview(Some(window), cx);
+                                    })),
+                            ),
+                    ),
+            )
+        });
 
     let backdrop = div()
         .id("pasted-text-preview-overlay")
@@ -1170,17 +1407,31 @@ pub fn render_pasted_text_preview_overlay(
         .flex()
         .items_center()
         .justify_center()
-        .bg(theme.background.opacity(0.60))
+        .p_4()
+        .bg(theme.overlay)
+        .occlude()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.close_pasted_text_preview(cx);
+            cx.listener(|this, _, window, cx| {
+                let is_dirty = this
+                    .pasted_text_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.dirty);
+                if !is_dirty {
+                    this.close_pasted_text_preview(Some(window), cx);
+                } else if let Some(preview) = this.pasted_text_preview.as_ref() {
+                    if let Some(editor) = preview.editor.clone() {
+                        editor.update(cx, |editor, cx| editor.focus(window, cx));
+                    } else {
+                        preview.focus_handle.focus(window, cx);
+                    }
+                }
                 cx.stop_propagation();
             }),
         )
-        .child(card);
+        .child(motion::dialog_in("pasted-text-preview-enter", card));
 
-    Some(motion::overlay_in("pasted-text-preview-enter", backdrop).into_any_element())
+    Some(backdrop.into_any_element())
 }
 
 /// Copies the full content of a pasted-text attachment to the system clipboard.
@@ -1365,5 +1616,107 @@ mod tests {
             resolve_pasted_text_hover_anchor(Some(bottom_right), viewport, true),
             Anchor::BottomRight
         );
+    }
+
+    #[test]
+    fn rope_stats_and_equality_match_string_helpers() {
+        let samples = [
+            "",
+            "\n",
+            "hello",
+            "hello\n",
+            "hello\nworld\n",
+            "a\r\nb\r\n",
+            "第一行\n第二行",
+            "SELECT 1\nFROM orders\nWHERE active = 1\nORDER BY id DESC;",
+        ];
+        for sample in samples {
+            let rope = Rope::from(sample);
+            assert_eq!(
+                rope_pasted_text_stats(&rope),
+                pasted_text_stats(sample),
+                "stats mismatch for {sample:?}"
+            );
+            assert!(rope_equals_str(&rope, sample));
+            assert!(!rope_equals_str(&rope, &format!("{sample}!")));
+        }
+
+        let rope = Rope::from("abcdef");
+        assert!(!rope_equals_str(&rope, "abcdeg"));
+        assert!(!rope_equals_str(&rope, "abcde"));
+    }
+
+    #[gpui::test]
+    fn preview_state_tracks_dirty_validation_and_label_updates(cx: &mut gpui::TestAppContext) {
+        let original = (1..=12)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let focus = cx.update(|cx| cx.focus_handle());
+
+        let mut editable = PastedTextPreviewState::new(
+            pasted_text_attachment_label(&original, ResolvedLocale::ZhCn),
+            original.clone(),
+            Some(ComposerPasteTarget::MainComposer {
+                session_id: None,
+                attachment_id: "attachment:1".to_string(),
+            }),
+            focus.clone(),
+        );
+        assert!(editable.editable());
+        assert!(editable.can_expand());
+        assert!(!editable.dirty);
+        assert!(!editable.can_save());
+        assert_eq!(editable.validation_error(ResolvedLocale::ZhCn), None);
+
+        // Editing updates stats, label, dirty flag, and resets copied/save_error.
+        editable.copied = true;
+        editable.save_error = Some("disk full".to_string());
+        let edited = format!("{original}\nline 13\nline 14");
+        editable.sync_from_rope(&Rope::from(edited.as_str()), ResolvedLocale::ZhCn);
+        assert!(editable.dirty);
+        assert!(editable.can_save());
+        assert!(!editable.copied);
+        assert_eq!(editable.save_error, None);
+        assert_eq!(editable.stats.lines, 14);
+        assert_eq!(editable.label, "粘贴文本 · 14 行");
+
+        // Clearing the editor blocks saving with a localized validation error.
+        editable.sync_from_rope(&Rope::from(""), ResolvedLocale::ZhCn);
+        assert!(editable.dirty);
+        assert!(!editable.can_save());
+        assert_eq!(
+            editable.validation_error(ResolvedLocale::ZhCn).as_deref(),
+            Some("内容不能为空")
+        );
+
+        // Reverting back to the original content clears dirty and disables Save.
+        editable.sync_from_rope(&Rope::from(original.as_str()), ResolvedLocale::ZhCn);
+        assert!(!editable.dirty);
+        assert!(!editable.can_save());
+        assert_eq!(editable.label, "粘贴文本 · 12 行");
+
+        // Bot composer target is editable but does not advertise inline expansion.
+        let bot_state = PastedTextPreviewState::new(
+            "粘贴文本 · 12 行".to_string(),
+            original.clone(),
+            Some(ComposerPasteTarget::BotComposer {
+                scope_key: "bot:1".to_string(),
+                index: 0,
+                original_uri: None,
+            }),
+            focus.clone(),
+        );
+        assert!(bot_state.editable());
+        assert!(!bot_state.can_expand());
+
+        // Sent-message target is read-only and never becomes dirty or savable.
+        let mut readonly =
+            PastedTextPreviewState::new("粘贴文本 · 12 行".to_string(), original, None, focus);
+        assert!(!readonly.editable());
+        assert!(!readonly.can_expand());
+        readonly.sync_from_rope(&Rope::from("changed"), ResolvedLocale::ZhCn);
+        assert!(!readonly.dirty);
+        assert!(!readonly.can_save());
     }
 }

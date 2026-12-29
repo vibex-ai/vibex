@@ -607,11 +607,83 @@ impl VibexWorkbench {
         }
     }
 
+    pub(crate) fn ensure_pasted_text_preview_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<gpui_component::input::EditorState>> {
+        let (existing, content, soft_wrap) = {
+            let preview = self.pasted_text_preview.as_ref()?;
+            (
+                preview.editor.clone(),
+                preview.content.clone(),
+                preview.soft_wrap,
+            )
+        };
+        if let Some(editor) = existing {
+            return Some(editor);
+        }
+        let state = cx.new(|cx| {
+            let mut state = gpui_component::input::EditorState::new(window, cx)
+                .searchable(false)
+                .soft_wrap(soft_wrap)
+                .tab_size(gpui_component::input::TabSize {
+                    tab_size: 4,
+                    hard_tabs: false,
+                })
+                .scroll_beyond_last_line(Some(2));
+            state.set_value(content, window, cx);
+            state
+        });
+        let initial_value = state.read(cx).value().to_string();
+        let initial_stats =
+            crate::pasted_text_preview::rope_pasted_text_stats(state.read(cx).text());
+        let subscription = cx.subscribe_in(
+            &state,
+            window,
+            |this, editor, event: &gpui_component::input::InputEvent, window, cx| match event {
+                gpui_component::input::InputEvent::Change => {
+                    this.sync_active_pasted_text_preview_from_editor(editor, cx);
+                }
+                gpui_component::input::InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {
+                    let should_save = this
+                        .pasted_text_preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.editable() && preview.dirty);
+                    let editable = this
+                        .pasted_text_preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.editable());
+                    if should_save {
+                        this.save_active_pasted_text_preview(Some(window), cx);
+                    } else if editable {
+                        this.close_pasted_text_preview(Some(window), cx);
+                    }
+                }
+                gpui_component::input::InputEvent::PressEnter { .. }
+                | gpui_component::input::InputEvent::Focus
+                | gpui_component::input::InputEvent::Blur => {}
+            },
+        );
+        state.update(cx, |editor, cx| editor.focus(window, cx));
+        if let Some(preview) = self.pasted_text_preview.as_mut() {
+            preview.original_content = initial_value.clone();
+            preview.content = initial_value;
+            preview.stats = initial_stats;
+            preview.dirty = false;
+            preview.editor = Some(state.clone());
+            preview.editor_subscription = Some(subscription);
+        }
+        Some(state)
+    }
+
     pub(in crate::app) fn open_pasted_text_preview(
         &mut self,
         label: String,
         content: String,
-        expand_target: Option<crate::pasted_text_preview::ComposerPasteExpandTarget>,
+        target: Option<crate::pasted_text_preview::ComposerPasteTarget>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
@@ -619,12 +691,12 @@ impl VibexWorkbench {
         let state = crate::pasted_text_preview::PastedTextPreviewState::new(
             label,
             content,
-            expand_target,
-            focus_handle.clone(),
+            target,
+            focus_handle,
         );
         self.pasted_text_preview = Some(state);
         if let Some(window) = window {
-            focus_handle.focus(window, cx);
+            self.ensure_pasted_text_preview_editor(window, cx);
         }
         cx.notify();
     }
@@ -632,7 +704,7 @@ impl VibexWorkbench {
     pub(in crate::app) fn open_composer_pasted_text_preview(
         &mut self,
         attachment: ComposerAttachment,
-        expand_target: Option<crate::pasted_text_preview::ComposerPasteExpandTarget>,
+        target: Option<crate::pasted_text_preview::ComposerPasteTarget>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -654,7 +726,31 @@ impl VibexWorkbench {
             cx.notify();
             return;
         };
-        self.open_pasted_text_preview(attachment.label, content, expand_target, Some(window), cx);
+        self.open_pasted_text_preview(attachment.label, content, target, Some(window), cx);
+    }
+
+    pub(in crate::app) fn open_bot_composer_pasted_text_preview(
+        &mut self,
+        scope_key: String,
+        index: usize,
+        attachment: MessageAttachment,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(content) = vibex_core::read_pasted_text_attachment_content(&attachment) else {
+            self.agent_error = Some(format!(
+                "pasted text preview failed: `{}` could not be read",
+                attachment.display_label()
+            ));
+            cx.notify();
+            return;
+        };
+        let label = attachment.display_label().to_string();
+        let target = crate::pasted_text_preview::ComposerPasteTarget::BotComposer {
+            scope_key,
+            index,
+            original_uri: attachment.uri,
+        };
+        self.open_pasted_text_preview(label, content, Some(target), None, cx);
     }
 
     pub(in crate::app) fn open_message_pasted_text_preview(
@@ -675,10 +771,75 @@ impl VibexWorkbench {
         self.open_pasted_text_preview(label, content, None, window, cx);
     }
 
-    pub(crate) fn close_pasted_text_preview(&mut self, cx: &mut Context<Self>) {
-        if self.pasted_text_preview.take().is_some() {
+    fn restore_focus_for_pasted_text_target(
+        &mut self,
+        target: &crate::pasted_text_preview::ComposerPasteTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            crate::pasted_text_preview::ComposerPasteTarget::MainComposer {
+                session_id, ..
+            } => {
+                self.with_session_view_for_render(session_id.as_ref(), |this| {
+                    let input = this.ensure_composer_input(window, cx);
+                    input.update(cx, |input, cx| input.focus(window, cx));
+                });
+            }
+            crate::pasted_text_preview::ComposerPasteTarget::NewSession { .. } => {
+                self.new_session_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            crate::pasted_text_preview::ComposerPasteTarget::UserMessageEdit { .. } => {
+                self.user_message_edit_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            crate::pasted_text_preview::ComposerPasteTarget::QueueEdit { .. } => {
+                self.composer_queue_edit_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            crate::pasted_text_preview::ComposerPasteTarget::BotComposer { .. } => {}
+        }
+    }
+
+    pub(crate) fn close_pasted_text_preview(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(preview) = self.pasted_text_preview.take() {
+            if let (Some(target), Some(window)) = (preview.target.as_ref(), window) {
+                self.restore_focus_for_pasted_text_target(target, window, cx);
+            }
             cx.notify();
         }
+    }
+
+    pub(crate) fn sync_active_pasted_text_preview_from_editor(
+        &mut self,
+        editor: &Entity<gpui_component::input::EditorState>,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.resolved_locale();
+        let Some(preview) = self.pasted_text_preview.as_mut() else {
+            return;
+        };
+        if preview.editor.as_ref() != Some(editor) {
+            return;
+        }
+        preview.sync_from_rope(editor.read(cx).text(), locale);
+        cx.notify();
+    }
+
+    fn active_pasted_text_preview_content(&self, cx: &App) -> Option<String> {
+        let preview = self.pasted_text_preview.as_ref()?;
+        Some(
+            preview
+                .editor
+                .as_ref()
+                .map(|editor| editor.read(cx).value().to_string())
+                .unwrap_or_else(|| preview.content.clone()),
+        )
     }
 
     pub(crate) fn toggle_pasted_text_preview_wrap(
@@ -698,12 +859,143 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn copy_active_pasted_text_preview(&mut self, cx: &mut Context<Self>) {
-        let Some(preview) = self.pasted_text_preview.as_mut() else {
+        let Some(content) = self.active_pasted_text_preview_content(cx) else {
             return;
         };
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(preview.content.clone()));
-        preview.copied = true;
+        if content.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(content));
+        if let Some(preview) = self.pasted_text_preview.as_mut() {
+            preview.copied = true;
+        }
         cx.notify();
+    }
+
+    pub(crate) fn save_active_pasted_text_preview(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(content) = self.active_pasted_text_preview_content(cx) else {
+            return false;
+        };
+        let (target, dirty) = match self.pasted_text_preview.as_ref() {
+            Some(preview) => (preview.target.clone(), preview.dirty),
+            None => return false,
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        if !dirty
+            || content.is_empty()
+            || content.len() > vibex_core::MAX_PASTED_TEXT_ATTACHMENT_BYTES
+        {
+            return false;
+        }
+        let path = match self.persist_composer_pasted_text(&content) {
+            Ok(path) => path,
+            Err(error) => {
+                if let Some(preview) = self.pasted_text_preview.as_mut() {
+                    preview.save_error = Some(error.to_string());
+                }
+                cx.notify();
+                return false;
+            }
+        };
+        self.pasted_text_preview_cache
+            .insert_for_path(&path, &content);
+        let new_label = crate::pasted_text_preview::pasted_text_attachment_label(
+            &content,
+            self.resolved_locale(),
+        );
+        let new_path = path.to_string_lossy().to_string();
+        let mime_type = Some(vibex_core::PASTED_TEXT_ATTACHMENT_MIME_TYPE.to_string());
+
+        match &target {
+            crate::pasted_text_preview::ComposerPasteTarget::MainComposer {
+                session_id,
+                attachment_id,
+            } => {
+                self.with_session_view_for_render(session_id.as_ref(), |this| {
+                    if let Some(item) = this
+                        .composer_attachments
+                        .iter_mut()
+                        .find(|item| item.attachment.id == *attachment_id)
+                    {
+                        item.attachment.label = new_label.clone();
+                        item.attachment.path = Some(new_path.clone());
+                        item.attachment.mime_type = mime_type.clone();
+                        this.remember_composer_draft(cx);
+                    }
+                });
+            }
+            crate::pasted_text_preview::ComposerPasteTarget::NewSession { attachment_id } => {
+                if let Some(item) = self
+                    .new_session_attachments
+                    .iter_mut()
+                    .find(|item| item.attachment.id == *attachment_id)
+                {
+                    item.attachment.label = new_label;
+                    item.attachment.path = Some(new_path);
+                    item.attachment.mime_type = mime_type;
+                }
+            }
+            crate::pasted_text_preview::ComposerPasteTarget::UserMessageEdit { attachment_id } => {
+                if let Some(item) = self.inline_user_message_edit.as_mut().and_then(|edit| {
+                    edit.attachments
+                        .iter_mut()
+                        .find(|item| item.attachment.id == *attachment_id)
+                }) {
+                    item.attachment.label = new_label;
+                    item.attachment.path = Some(new_path);
+                    item.attachment.mime_type = mime_type;
+                }
+            }
+            crate::pasted_text_preview::ComposerPasteTarget::QueueEdit { attachment_id } => {
+                if let Some(item) = self
+                    .composer_queue_edit_attachments
+                    .iter_mut()
+                    .find(|item| item.attachment.id == *attachment_id)
+                {
+                    item.attachment.label = new_label;
+                    item.attachment.path = Some(new_path);
+                    item.attachment.mime_type = mime_type;
+                }
+            }
+            crate::pasted_text_preview::ComposerPasteTarget::BotComposer {
+                scope_key,
+                index,
+                original_uri,
+            } => {
+                if let Some(list) = self.bot_shell.composer_attachments.get_mut(scope_key) {
+                    let target_index = (*index < list.len()
+                        && vibex_core::is_pasted_text_attachment(&list[*index])
+                        && (original_uri.is_none() || list[*index].uri == *original_uri))
+                        .then_some(*index)
+                        .or_else(|| {
+                            original_uri.as_ref().and_then(|uri| {
+                                list.iter().position(|att| {
+                                    vibex_core::is_pasted_text_attachment(att)
+                                        && att.uri.as_deref() == Some(uri.as_str())
+                                })
+                            })
+                        });
+                    if let Some(att) = target_index.and_then(|i| list.get_mut(i)) {
+                        att.label = new_label;
+                        att.uri = Some(format!("file://{}", path.display()));
+                        att.mime_type = mime_type;
+                    }
+                }
+            }
+        }
+
+        self.pasted_text_preview = None;
+        if let Some(window) = window {
+            self.restore_focus_for_pasted_text_target(&target, window, cx);
+        }
+        cx.notify();
+        true
     }
 
     pub(crate) fn expand_active_pasted_text_into_composer(
@@ -711,16 +1003,21 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(content) = self.active_pasted_text_preview_content(cx) else {
+            return;
+        };
+        if content.is_empty() {
+            return;
+        }
         let Some(preview) = self.pasted_text_preview.take() else {
             return;
         };
-        let Some(target) = preview.expand_target else {
+        let Some(target) = preview.target.filter(|target| target.supports_expand()) else {
             cx.notify();
             return;
         };
-        let content = preview.content;
         match target {
-            crate::pasted_text_preview::ComposerPasteExpandTarget::MainComposer {
+            crate::pasted_text_preview::ComposerPasteTarget::MainComposer {
                 session_id,
                 attachment_id,
             } => {
@@ -748,7 +1045,7 @@ impl VibexWorkbench {
                     }
                 });
             }
-            crate::pasted_text_preview::ComposerPasteExpandTarget::NewSession { attachment_id } => {
+            crate::pasted_text_preview::ComposerPasteTarget::NewSession { attachment_id } => {
                 let marker = self
                     .new_session_attachments
                     .iter()
@@ -770,9 +1067,7 @@ impl VibexWorkbench {
                     }
                 }
             }
-            crate::pasted_text_preview::ComposerPasteExpandTarget::UserMessageEdit {
-                attachment_id,
-            } => {
+            crate::pasted_text_preview::ComposerPasteTarget::UserMessageEdit { attachment_id } => {
                 let marker = self
                     .inline_user_message_edit
                     .as_ref()
@@ -797,7 +1092,7 @@ impl VibexWorkbench {
                     }
                 }
             }
-            crate::pasted_text_preview::ComposerPasteExpandTarget::QueueEdit { attachment_id } => {
+            crate::pasted_text_preview::ComposerPasteTarget::QueueEdit { attachment_id } => {
                 let marker = self
                     .composer_queue_edit_attachments
                     .iter()
@@ -818,6 +1113,7 @@ impl VibexWorkbench {
                     }
                 }
             }
+            crate::pasted_text_preview::ComposerPasteTarget::BotComposer { .. } => {}
         }
         cx.notify();
     }

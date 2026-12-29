@@ -778,6 +778,7 @@ impl VibexWorkbench {
             || self.conversation_find_open
             || self.onboarding.open
             || self.attachment_image_preview.is_some()
+            || self.pasted_text_preview.is_some()
             || self.bot_shell.nsh_idle_review_open
             || window.has_active_dialog(cx)
             || window.has_active_sheet(cx)
@@ -3597,6 +3598,10 @@ impl VibexWorkbench {
         else {
             return;
         };
+        if vibex_core::is_pasted_text_attachment(&att) {
+            self.open_bot_composer_pasted_text_preview(scope_key.to_string(), index, att, cx);
+            return;
+        }
         self.preview_bot_attachment(att, cx);
     }
 
