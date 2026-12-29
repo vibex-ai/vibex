@@ -1620,9 +1620,9 @@ impl VibexWorkbench {
         .when(port_available, |menu| {
             menu.item(
                 PopupMenuItem::new(locale::text(
-                    "Import Project from Another Machine…",
-                    "从其他设备导入项目…",
-                    "從其他裝置匯入專案…",
+                    "Import Project from Another Machine",
+                    "从其他设备导入项目",
+                    "從其他裝置匯入專案",
                 ))
                 .icon(sidebar_icon("icons/vibex/monitor.svg"))
                 .on_click(move |_, window, cx| {
@@ -1872,9 +1872,9 @@ impl VibexWorkbench {
             .when(can_port_here, |menu| {
                 menu.item(
                     PopupMenuItem::new(locale::text(
-                        "Import to This Machine…",
-                        "导入到本机…",
-                        "匯入到本機…",
+                        "Import to This Machine",
+                        "导入到本机",
+                        "匯入到本機",
                     ))
                     .icon(sidebar_icon("icons/vibex/import.svg"))
                     .on_click(move |_, window, cx| {

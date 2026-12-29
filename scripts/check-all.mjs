@@ -67,6 +67,14 @@ export async function runFrontendChecks({ failFast = false } = {}) {
   results.push(
     await executeCheck("frontend-lint", "Frontend lint", () => runPnpmCommand(["run", "lint"]))
   );
+  if (failFast && results.some((item) => item.status === "fail")) {
+    return { ok: false, results };
+  }
+  results.push(
+    await executeCheck("design-tokens", "Design tokens & WCAG contrast gate", () =>
+      runPnpmCommand(["run", "check:desktop-ui"])
+    )
+  );
   return {
     ok: results.every((item) => item.status !== "fail"),
     results

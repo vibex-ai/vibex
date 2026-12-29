@@ -798,6 +798,7 @@ mod tests {
             "Packing the project on {machine}…",
             "Import Project from Another Machine",
             "Import Project from Another Machine…",
+            "Import to This Machine",
             "Import to This Machine…",
         ];
         let placeholders = [

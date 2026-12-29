@@ -26324,6 +26324,16 @@ pub static COPY_ROWS: &[CopyRow] = &[
         ru: "Импортировать настройки",
     },
     CopyRow {
+        en: "Import to This Machine",
+        ja: "このマシンにインポート",
+        ko: "이 기기로 가져오기",
+        de: "Auf diesen Rechner importieren",
+        fr: "Importer sur cette machine",
+        es: "Importar a esta máquina",
+        pt_br: "Importar para esta máquina",
+        ru: "Импортировать на этот компьютер",
+    },
+    CopyRow {
         en: "Import to This Machine…",
         ja: "このマシンにインポート…",
         ko: "이 기기로 가져오기…",
@@ -53442,6 +53452,16 @@ pub static COPY_ROWS: &[CopyRow] = &[
         es: "Buscar ayuda",
         pt_br: "Pesquisar ajuda",
         ru: "Поиск помощи",
+    },
+    CopyRow {
+        en: "Search in Folder",
+        ja: "フォルダ内を検索",
+        ko: "폴더에서 검색",
+        de: "In Ordner suchen",
+        fr: "Rechercher dans le dossier",
+        es: "Buscar en la carpeta",
+        pt_br: "Buscar na pasta",
+        ru: "Поиск в папке",
     },
     CopyRow {
         en: "Search in Folder...",

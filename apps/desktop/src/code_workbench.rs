@@ -29432,9 +29432,9 @@ impl CodeRightRail {
             )
             .item(
                 PopupMenuItem::new(locale::text(
-                    "Search in Folder...",
-                    "在文件夹中搜索...",
-                    "在資料夾中搜尋...",
+                    "Search in Folder",
+                    "在文件夹中搜索",
+                    "在資料夾中搜尋",
                 ))
                 .icon(IconName::Search)
                 .on_click(move |_, window, cx| {

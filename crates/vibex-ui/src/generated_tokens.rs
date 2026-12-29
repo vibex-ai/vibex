@@ -58,7 +58,7 @@ pub const TOKEN_SCHEMA_VERSION: &str = "vibex-design-tokens.v2";
 pub const TOKEN_PRODUCT_VISUAL_SOURCE: &str = "apps/desktop";
 pub const TOKEN_SOURCE_PATH: &str = "crates/vibex-ui/theme/tokens.json";
 pub const TOKEN_SOURCE_SHA256: &str =
-    "0c6b66342c4c97ca5b1db1460a00d7269eb250770ef8c9dad3dd14b4377ffc9b";
+    "0584757b9c81094ef43acae7c1cceb8daeea8db83e03f2cb8261871595aaa576";
 
 pub const INTERFACE_TYPOGRAPHY: GpuiTypographyToken = GpuiTypographyToken {
     family: "Inter Variable",
@@ -653,9 +653,9 @@ const THEME_CATPPUCCIN_LATTE_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "muted-foreground",
-        oklch: "0.529 0.033 278.8",
-        hex: "#676a7f",
-        rgb: 0x676a7f,
+        oklch: "0.5 0.033 278.8",
+        hex: "#5f6276",
+        rgb: 0x5f6276,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -877,9 +877,9 @@ const THEME_CATPPUCCIN_LATTE_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-added",
-        oklch: "0.625 0.177 140.4",
-        hex: "#40a02b",
-        rgb: 0x40a02b,
+        oklch: "0.599 0.177 140.4",
+        hex: "#379820",
+        rgb: 0x379820,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -1599,9 +1599,9 @@ const THEME_SOLARIZED_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "muted-foreground",
-        oklch: "0.523 0.028 219.1",
-        hex: "#586e75",
-        rgb: 0x586e75,
+        oklch: "0.514 0.028 219.1",
+        hex: "#566b72",
+        rgb: 0x566b72,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -1823,9 +1823,9 @@ const THEME_SOLARIZED_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-added",
-        oklch: "0.644 0.151 118.6",
-        hex: "#859900",
-        rgb: 0x859900,
+        oklch: "0.607 0.151 118.6",
+        hex: "#7a8d00",
+        rgb: 0x7a8d00,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -2734,9 +2734,9 @@ const THEME_ROSE_PINE_DAWN_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "sidebar-primary-foreground",
-        oklch: "1 0 89.9",
-        hex: "#ffffff",
-        rgb: 0xffffff,
+        oklch: "0.224 0 89.9",
+        hex: "#1b1b1b",
+        rgb: 0x1b1b1b,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -2769,9 +2769,9 @@ const THEME_ROSE_PINE_DAWN_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-added",
-        oklch: "0.625 0.15 145",
-        hex: "#429e4a",
-        rgb: 0x429e4a,
+        oklch: "0.615 0.15 145",
+        hex: "#3f9b47",
+        rgb: 0x3f9b47,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -3207,9 +3207,9 @@ const THEME_EVERFOREST_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "sidebar-primary-foreground",
-        oklch: "1 0 89.9",
-        hex: "#ffffff",
-        rgb: 0xffffff,
+        oklch: "0.266 0 89.9",
+        hex: "#252525",
+        rgb: 0x252525,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -3242,9 +3242,9 @@ const THEME_EVERFOREST_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-added",
-        oklch: "0.625 0.16 145",
-        hex: "#3aa044",
-        rgb: 0x3aa044,
+        oklch: "0.614 0.16 145",
+        hex: "#369c41",
+        rgb: 0x369c41,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -3256,9 +3256,9 @@ const THEME_EVERFOREST_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-untracked",
-        oklch: "0.671 0.2 25.205",
-        hex: "#f85552",
-        rgb: 0xf85552,
+        oklch: "0.655 0.2 25.205",
+        hex: "#f24f4d",
+        rgb: 0xf24f4d,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -3512,9 +3512,9 @@ const THEME_AYU_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "destructive",
-        oklch: "0.701 0.157 18.621",
-        hex: "#f07178",
-        rgb: 0xf07178,
+        oklch: "0.674 0.157 18.621",
+        hex: "#e76870",
+        rgb: 0xe76870,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -3680,9 +3680,9 @@ const THEME_AYU_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "sidebar-primary-foreground",
-        oklch: "1 0 89.9",
-        hex: "#ffffff",
-        rgb: 0xffffff,
+        oklch: "0.307 0 89.9",
+        hex: "#2f2f2f",
+        rgb: 0x2f2f2f,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -3715,9 +3715,9 @@ const THEME_AYU_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-added",
-        oklch: "0.625 0.18 145",
-        hex: "#26a238",
-        rgb: 0x26a238,
+        oklch: "0.616 0.18 145",
+        hex: "#219f35",
+        rgb: 0x219f35,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -3729,9 +3729,9 @@ const THEME_AYU_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-untracked",
-        oklch: "0.701 0.157 18.621",
-        hex: "#f07178",
-        rgb: 0xf07178,
+        oklch: "0.653 0.157 18.621",
+        hex: "#df626a",
+        rgb: 0xdf626a,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -4153,9 +4153,9 @@ const THEME_ONE_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "sidebar-primary-foreground",
-        oklch: "1 0 89.9",
-        hex: "#ffffff",
-        rgb: 0xffffff,
+        oklch: "0.193 0 89.9",
+        hex: "#141414",
+        rgb: 0x141414,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -4188,9 +4188,9 @@ const THEME_ONE_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-added",
-        oklch: "0.625 0.17 145",
-        hex: "#31a13e",
-        rgb: 0x31a13e,
+        oklch: "0.614 0.17 145",
+        hex: "#2d9d3b",
+        rgb: 0x2d9d3b,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -4661,9 +4661,9 @@ const THEME_KANAGAWA_LOTUS_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-added",
-        oklch: "0.625 0.15 145",
-        hex: "#429e4a",
-        rgb: 0x429e4a,
+        oklch: "0.577 0.15 145",
+        hex: "#328f3b",
+        rgb: 0x328f3b,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -5134,16 +5134,16 @@ const THEME_TOKYO_NIGHT_DAY_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-added",
-        oklch: "0.625 0.18 145",
-        hex: "#26a238",
-        rgb: 0x26a238,
+        oklch: "0.552 0.18 145",
+        hex: "#008b1e",
+        rgb: 0x008b1e,
         alpha: 1.0,
     },
     GpuiColorToken {
         name: "right-rail-status-modified",
-        oklch: "0.6 0.207 257.527",
-        hex: "#157af8",
-        rgb: 0x157af8,
+        oklch: "0.578 0.207 257.527",
+        hex: "#0673f0",
+        rgb: 0x0673f0,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -5607,9 +5607,9 @@ const THEME_NORD_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-added",
-        oklch: "0.625 0.148 145",
-        hex: "#449e4b",
-        rgb: 0x449e4b,
+        oklch: "0.6 0.148 145",
+        hex: "#3b9643",
+        rgb: 0x3b9643,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -6080,9 +6080,9 @@ const THEME_DRACULA_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-added",
-        oklch: "0.625 0.19 145",
-        hex: "#15a331",
-        rgb: 0x15a331,
+        oklch: "0.609 0.19 145",
+        hex: "#069e2b",
+        rgb: 0x069e2b,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -6553,9 +6553,9 @@ const THEME_FLEXOKI_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-added",
-        oklch: "0.625 0.155 145",
-        hex: "#3e9f47",
-        rgb: 0x3e9f47,
+        oklch: "0.616 0.155 145",
+        hex: "#3b9c44",
+        rgb: 0x3b9c44,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -7026,9 +7026,9 @@ const THEME_MONOKAI_PRO_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-added",
-        oklch: "0.625 0.185 145",
-        hex: "#1fa335",
-        rgb: 0x1fa335,
+        oklch: "0.598 0.185 145",
+        hex: "#0b9a2b",
+        rgb: 0x0b9a2b,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -7499,9 +7499,9 @@ const THEME_NIGHT_OWL_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-added",
-        oklch: "0.625 0.175 145",
-        hex: "#2ca23b",
-        rgb: 0x2ca23b,
+        oklch: "0.618 0.175 145",
+        hex: "#299f39",
+        rgb: 0x299f39,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -8445,9 +8445,9 @@ const THEME_VESPER_LIGHT_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "right-rail-status-added",
-        oklch: "0.625 0.145 145",
-        hex: "#469e4c",
-        rgb: 0x469e4c,
+        oklch: "0.617 0.145 145",
+        hex: "#439b4a",
+        rgb: 0x439b4a,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -10607,9 +10607,9 @@ const THEME_NORD_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "destructive",
-        oklch: "0.606 0.121 15.3",
-        hex: "#bf616a",
-        rgb: 0xbf616a,
+        oklch: "0.658 0.121 15.3",
+        hex: "#d17179",
+        rgb: 0xd17179,
         alpha: 1.0,
     },
     GpuiColorToken {
@@ -13445,9 +13445,9 @@ const THEME_SOLARIZED_DARK_TOKENS: &[GpuiColorToken] = &[
     },
     GpuiColorToken {
         name: "destructive",
-        oklch: "0.586 0.206 27.117",
-        hex: "#dc322f",
-        rgb: 0xdc322f,
+        oklch: "0.605 0.206 27.117",
+        hex: "#e33a35",
+        rgb: 0xe33a35,
         alpha: 1.0,
     },
     GpuiColorToken {

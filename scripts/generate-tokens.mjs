@@ -159,8 +159,104 @@ function convertOklch(value) {
   return {
     hex: `#${hex}`,
     rgb: `0x${hex}`,
+    srgb,
     alpha: alphaText ? parseAlpha(alphaText) : 1
   };
+}
+
+const SEMANTIC_CONTRAST_MATRIX = [
+  [
+    "foreground",
+    ["background", "composer-surface", "composer-queue", "right-rail-surface"],
+    4.5
+  ],
+  ["card-foreground", ["card"], 4.5],
+  ["popover-foreground", ["popover"], 4.5],
+  ["primary-foreground", ["primary"], 4.5],
+  ["secondary-foreground", ["secondary"], 4.5],
+  ["accent-foreground", ["accent"], 4.5],
+  ["sidebar-foreground", ["sidebar"], 4.5],
+  ["sidebar-primary-foreground", ["sidebar-primary"], 4.5],
+  ["sidebar-accent-foreground", ["sidebar-accent"], 4.5],
+  ["warning-foreground", ["warning"], 4.5],
+  [
+    "muted-foreground",
+    ["background", "sidebar", "muted", "right-rail-surface", "card", "popover"],
+    4.5
+  ],
+  ["right-rail-status-added", ["right-rail-surface", "sidebar"], 3.0],
+  ["right-rail-status-modified", ["right-rail-surface", "sidebar"], 3.0],
+  ["right-rail-status-untracked", ["right-rail-surface", "sidebar"], 3.0],
+  ["destructive", ["background", "card", "popover"], 3.0]
+];
+
+function parseHexRgba(hexValue) {
+  const clean = hexValue.replace(/^#/, "");
+  const r = Number.parseInt(clean.slice(0, 2), 16);
+  const g = Number.parseInt(clean.slice(2, 4), 16);
+  const b = Number.parseInt(clean.slice(4, 6), 16);
+  const alpha = clean.length === 8 ? Number.parseInt(clean.slice(6, 8), 16) / 255 : 1;
+  return { srgb: [r, g, b], alpha };
+}
+
+function compositeOver(over, underSrgb) {
+  if (over.alpha >= 1) return over.srgb;
+  const a = over.alpha;
+  return [
+    over.srgb[0] * a + underSrgb[0] * (1 - a),
+    over.srgb[1] * a + underSrgb[1] * (1 - a),
+    over.srgb[2] * a + underSrgb[2] * (1 - a)
+  ];
+}
+
+function relativeLuminance(srgb) {
+  const linear = srgb.map((channel) => {
+    const v = channel / 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+}
+
+function wcagContrastRatio(fg, bg, pageSrgb) {
+  const effectiveBg = compositeOver(bg, pageSrgb);
+  const effectiveFg = compositeOver(fg, effectiveBg);
+  const l1 = relativeLuminance(effectiveFg);
+  const l2 = relativeLuminance(effectiveBg);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function validateThemeContrast(themeId, semanticColors, syntaxHighlight) {
+  const byName = new Map(semanticColors.map((token) => [token.name, token]));
+  const page = byName.get("background");
+  if (!page || page.alpha < 1) {
+    fail(`themes.${themeId}.semanticColors.background must be opaque`);
+  }
+  const failures = [];
+  for (const [fgName, bgNames, minRatio] of SEMANTIC_CONTRAST_MATRIX) {
+    const fg = byName.get(fgName);
+    if (!fg) continue;
+    for (const bgName of bgNames) {
+      const bg = byName.get(bgName);
+      if (!bg) continue;
+      const ratio = wcagContrastRatio(fg, bg, page.srgb);
+      if (ratio < minRatio) {
+        failures.push(
+          `themes.${themeId}: ${fgName} on ${bgName} has WCAG contrast ${ratio.toFixed(2)}:1 (< ${minRatio}:1)`
+        );
+      }
+    }
+  }
+  const editorBg = parseHexRgba(syntaxHighlight["editor.background"]);
+  const editorFg = parseHexRgba(syntaxHighlight["editor.foreground"]);
+  const editorRatio = wcagContrastRatio(editorFg, editorBg, editorBg.srgb);
+  if (editorRatio < 4.5) {
+    failures.push(
+      `themes.${themeId}.syntaxHighlight: editor.foreground on editor.background has WCAG contrast ${editorRatio.toFixed(2)}:1 (< 4.5:1)`
+    );
+  }
+  if (failures.length > 0) {
+    fail(`theme WCAG contrast check failed:\n  - ${failures.join("\n  - ")}`);
+  }
 }
 
 function semanticTokens(value, label) {
@@ -250,15 +346,18 @@ function parseThemes(value) {
       fail(`themes.${id} semantic color names or order differ from themes.${ids[0]}`);
     }
 
+    const syntaxHighlight = validateSyntaxHighlight(
+      entry.syntaxHighlight,
+      `themes.${id}.syntaxHighlight`
+    );
+    validateThemeContrast(id, semanticColors, syntaxHighlight);
+
     themes[id] = {
       id,
       name: entry.name.trim(),
       mode: entry.mode,
       semanticColors,
-      syntaxHighlight: validateSyntaxHighlight(
-        entry.syntaxHighlight,
-        `themes.${id}.syntaxHighlight`
-      )
+      syntaxHighlight
     };
   }
 
@@ -550,7 +649,20 @@ function selfTest(raw) {
       const colors = copy.themes.nord.semanticColors;
       const reordered = Object.fromEntries(Object.entries(colors).reverse());
       copy.themes.nord.semanticColors = reordered;
-    }]
+    }],
+    [
+      "low muted-foreground contrast",
+      (copy) => (copy.themes["vibex-light"].semanticColors["muted-foreground"] = "0.82 0.01 285.9")
+    ],
+    [
+      "low status contrast",
+      (copy) =>
+        (copy.themes["vibex-light"].semanticColors["right-rail-status-added"] = "0.85 0.14 150.1")
+    ],
+    [
+      "low syntax editor contrast",
+      (copy) => (copy.themes["vibex-dark"].syntaxHighlight["editor.foreground"] = "#333333")
+    ]
   ];
   for (const [label, mutate] of mutations) {
     const copy = JSON.parse(raw);
