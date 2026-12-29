@@ -372,6 +372,11 @@ pub(crate) enum ManagementEvent {
         plugin_id: String,
         view_id: String,
     },
+    /// User clicked "Connect account" on a Cloud Assistant connector plugin in
+    /// Config Center and wants to jump straight to Bot Space's Connect dialog.
+    OpenConnectCloudAssistant {
+        connector_id: vibex_core::CloudAssistantConnectorId,
+    },
     /// Installed plugins or their permissions/lifecycle changed and the
     /// desktop `PluginSlotManager` should synchronize active slots & watchers.
     PluginsCatalogChanged,

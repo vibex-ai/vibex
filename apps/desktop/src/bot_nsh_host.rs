@@ -2746,17 +2746,36 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::OpenCloudAssistantDialog {
                 reconnect_account_id,
+                connector_id,
             } => {
                 self.bot_shell.cloud_assistant_dialog.open = true;
                 self.bot_shell.cloud_assistant_dialog.reconnect_account_id = reconnect_account_id;
+                self.bot_shell.cloud_assistant_dialog.selected_connector_id = connector_id;
                 self.bot_shell.cloud_assistant_dialog.busy = false;
                 self.bot_shell.cloud_assistant_dialog.error = None;
                 self.refresh_cloud_assistant_catalog(cx);
                 cx.notify();
             }
+            BotSpaceCommand::SelectCloudAssistantConnector(connector_id) => {
+                self.bot_shell.cloud_assistant_dialog.selected_connector_id = Some(connector_id);
+                self.bot_shell.cloud_assistant_dialog.error = None;
+                cx.notify();
+            }
+            BotSpaceCommand::OpenPluginsConnectors { plugin_id } => {
+                self.open_management(cx);
+                self.management_view.update(cx, |mgmt, cx| {
+                    mgmt.open_plugin_connectors(plugin_id, cx);
+                });
+            }
+            BotSpaceCommand::StartPluginOAuthForConnector { plugin_id } => {
+                self.management_view.update(cx, |mgmt, cx| {
+                    mgmt.start_plugin_oauth_for_connector(plugin_id, cx);
+                });
+            }
             BotSpaceCommand::CloseCloudAssistantDialog => {
                 self.bot_shell.cloud_assistant_dialog.open = false;
                 self.bot_shell.cloud_assistant_dialog.reconnect_account_id = None;
+                self.bot_shell.cloud_assistant_dialog.selected_connector_id = None;
                 self.bot_shell.cloud_assistant_dialog.busy = false;
                 self.bot_shell.cloud_assistant_dialog.error = None;
                 cx.notify();

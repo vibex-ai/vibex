@@ -3252,11 +3252,15 @@ impl VibexWorkbench {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                let accounts_for_mgmt = accounts.clone();
                 this.bot_shell.cloud_assistant_connectors = connectors;
                 this.bot_shell.cloud_assistant_accounts = accounts;
                 this.bot_shell.cloud_assistant_conversations = conversations;
                 this.bot_shell.cloud_assistant_handoffs = handoffs;
                 this.bot_shell.cloud_assistant_grants = grants;
+                this.management_view.update(cx, |mgmt, cx| {
+                    mgmt.set_cloud_assistant_accounts(accounts_for_mgmt, cx);
+                });
                 cx.notify();
             });
         })

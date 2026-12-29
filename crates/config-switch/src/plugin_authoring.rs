@@ -850,6 +850,14 @@ fn write_starter_template(
         PluginStarterTemplate::Connector => {
             write_connector_starter(dir, plugin_id, slug, publisher, display_name, description)
         }
+        PluginStarterTemplate::CloudAssistant => write_cloud_assistant_starter(
+            dir,
+            plugin_id,
+            slug,
+            publisher,
+            display_name,
+            description,
+        ),
         PluginStarterTemplate::McpBundle => {
             write_mcp_bundle_starter(dir, plugin_id, slug, publisher, display_name, description)
         }
@@ -921,6 +929,11 @@ impl PluginConfigService {
                 PluginStarterTemplate::Connector => {
                     format!(
                         "External service connector with API sync, webhooks, and scheduled polling for {display_name}"
+                    )
+                }
+                PluginStarterTemplate::CloudAssistant => {
+                    format!(
+                        "Cloud Assistant connector bridging {display_name} into Vibex Bot Space"
                     )
                 }
                 PluginStarterTemplate::McpBundle => {
@@ -1042,6 +1055,68 @@ impl PluginConfigService {
             }
         }
         Ok(out)
+    }
+
+    /// Resolves a single canonical plugin tool declared by an enabled plugin's
+    /// `contributes.cloudAssistants[]` entry, regardless of `expose_tools_to_agents`,
+    /// so internal Cloud Assistant connector tools continue working even when
+    /// hidden from coding Agents.
+    pub fn resolve_cloud_assistant_plugin_tool(
+        &self,
+        canonical_name: &str,
+    ) -> VibexResult<Option<ExposedPluginAgentTool>> {
+        let conn = self.open_migrated_db()?;
+        let plugins = PluginRepository::list_plugins(&conn)?;
+        for plugin in plugins {
+            if plugin.lifecycle_state != PluginLifecycleState::Enabled
+                || plugin.manifest.contributes.cloud_assistants.is_empty()
+            {
+                continue;
+            }
+            let bridge_path = format!("/mcp/vibex/plugins/{}", plugin.slug);
+            for contrib in &plugin.manifest.contributes.cloud_assistants {
+                let exec = &contrib.execution;
+                let candidates = [
+                    Some(exec.verify_account_tool.as_str()),
+                    exec.list_conversations_tool.as_deref(),
+                    Some(exec.read_conversation_tool.as_str()),
+                    Some(exec.send_message_tool.as_str()),
+                    exec.cancel_turn_tool.as_deref(),
+                    exec.resolve_approval_tool.as_deref(),
+                    exec.check_asleep_tool.as_deref(),
+                    exec.download_attachment_tool.as_deref(),
+                ];
+                for raw in candidates.into_iter().flatten() {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let full = canonical_plugin_tool_name(&plugin.slug, trimmed);
+                    if full == canonical_name {
+                        let declared = plugin
+                            .manifest
+                            .contributes
+                            .agent_tools
+                            .iter()
+                            .find(|t| t.name == trimmed);
+                        return Ok(Some(ExposedPluginAgentTool {
+                            plugin_id: plugin.plugin_id.clone(),
+                            plugin_slug: plugin.slug.clone(),
+                            bridge_path,
+                            tool_name: full,
+                            raw_tool_name: trimmed.to_owned(),
+                            description: declared.map(|t| t.description.clone()).unwrap_or_else(
+                                || format!("Cloud Assistant connector tool `{trimmed}`"),
+                            ),
+                            input_schema: declared
+                                .map(|t| t.input_schema.clone())
+                                .unwrap_or_else(|| json!({ "type": "object" })),
+                        }));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Idempotently seeds (or refreshes the body of) the built-in
@@ -1624,6 +1699,302 @@ host.on("schedule.tick", (tick) => {{
     Ok(())
 }
 
+fn write_cloud_assistant_starter(
+    dir: &Path,
+    plugin_id: &PluginId,
+    slug: &str,
+    publisher: &str,
+    name: &str,
+    description: &str,
+) -> VibexResult<()> {
+    fs::create_dir_all(dir.join("ui"))
+        .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+    fs::create_dir_all(dir.join("assets"))
+        .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+    fs::create_dir_all(dir.join("types"))
+        .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+
+    let manifest = json!({
+        "schemaVersion": PLUGIN_MANIFEST_SCHEMA_VERSION,
+        "apiVersion": "1",
+        "id": plugin_id.as_str(),
+        "slug": slug,
+        "name": name,
+        "version": "0.1.0",
+        "minVibexVersion": "0.2.0",
+        "publisher": publisher,
+        "license": "MIT",
+        "description": description,
+        "category": "connector",
+        "icon": "assets/icon.svg",
+        "contributes": {
+            "backgroundEntry": "ui/bundle.js",
+            "cloudAssistants": [{
+                "id": slug,
+                "displayName": name,
+                "description": description,
+                "icon": "assets/icon.svg",
+                "auth": {
+                    "kind": "api_key",
+                    "accountHelpUrl": "https://api.example.com/settings/api-keys",
+                    "serviceHomeUrl": "https://api.example.com"
+                },
+                "capabilities": {
+                    "listConversations": true,
+                    "createConversation": false,
+                    "imageInput": false,
+                    "attachmentDownload": false,
+                    "approvals": false,
+                    "cancelTurn": true,
+                    "subtasks": false,
+                    "asleepCheck": false,
+                    "liveStatusStream": false
+                },
+                "pollProfile": {
+                    "turnPollMs": 2000,
+                    "idlePollMs": 45000,
+                    "longTurnThresholdMs": 180000
+                },
+                "execution": {
+                    "runtime": "plugin_tool",
+                    "verifyAccountTool": "verify_account",
+                    "listConversationsTool": "list_conversations",
+                    "readConversationTool": "read_conversation",
+                    "sendMessageTool": "send_message",
+                    "cancelTurnTool": "cancel_turn"
+                }
+            }],
+            "agentTools": [
+                {
+                    "name": "verify_account",
+                    "description": format!("Verify account credentials for {name}"),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "apiKey": { "type": "string" }
+                        }
+                    }
+                },
+                {
+                    "name": "list_conversations",
+                    "description": format!("List hosted conversations for {name}"),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "apiKey": { "type": "string" }
+                        }
+                    }
+                },
+                {
+                    "name": "read_conversation",
+                    "description": format!("Read messages and turn status from {name}"),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "conversationId": { "type": "string" },
+                            "limit": { "type": "integer" }
+                        }
+                    }
+                },
+                {
+                    "name": "send_message",
+                    "description": format!("Send a message to {name}"),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "conversationId": { "type": "string" },
+                            "text": { "type": "string" },
+                            "clientRef": { "type": "string" }
+                        }
+                    }
+                },
+                {
+                    "name": "cancel_turn",
+                    "description": format!("Cancel an in-flight turn in {name}"),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "conversationId": { "type": "string" }
+                        }
+                    }
+                }
+            ]
+        },
+        "capabilities": {
+            "network": {
+                "http": [{
+                    "host": "api.example.com",
+                    "methods": ["GET", "POST"],
+                    "pathPrefixes": ["/v1/"]
+                }]
+            }
+        }
+    });
+    fs::write(
+        dir.join("vibex-plugin.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+
+    let bundle_js = format!(
+        r#"/// <reference path="../types/vibex-api.d.ts" />
+import {{ host, vibex }} from "@vibex/api";
+
+// Starter Cloud Assistant connector for {name}.
+// Replace `https://api.example.com/v1` below (and `capabilities.network.http` in
+// `vibex-plugin.json`) with your hosted assistant's HTTPS API endpoints.
+
+const API_BASE = "https://api.example.com/v1";
+
+function authHeaders(args) {{
+  const key = args && typeof args.apiKey === "string" ? args.apiKey.trim() : "";
+  if (!key) {{
+    throw new Error("401 Unauthorized: API key is required");
+  }}
+  return {{
+    Authorization: `Bearer ${{key}}`,
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  }};
+}}
+
+async function verifyAccount(args) {{
+  const res = await vibex.http.request({{
+    url: `${{API_BASE}}/me`,
+    method: "GET",
+    headers: authHeaders(args),
+  }});
+  if (!res.ok) {{
+    throw new Error(`${{res.status}} Failed to verify {name} credentials`);
+  }}
+  const data = res.json || {{}};
+  return {{
+    remoteAccountId: String(data.id || "default"),
+    displayName: data.name || "{name}",
+    email: data.email || null,
+  }};
+}}
+
+async function listConversations(args) {{
+  const res = await vibex.http.request({{
+    url: `${{API_BASE}}/conversations`,
+    method: "GET",
+    headers: authHeaders(args),
+  }});
+  if (!res.ok) {{
+    throw new Error(`${{res.status}} Failed to list conversations`);
+  }}
+  const items = Array.isArray(res.json && res.json.items) ? res.json.items : [];
+  return {{
+    conversations: items.map((c) => ({{
+      remoteConversationId: String(c.id),
+      title: String(c.title || c.id),
+      updatedAtMs: typeof c.updatedAtMs === "number" ? c.updatedAtMs : null,
+    }})),
+  }};
+}}
+
+async function readConversation(args) {{
+  const convId = encodeURIComponent(String((args && args.conversationId) || "main"));
+  const limit = Number(args && args.limit) > 0 ? Math.min(Number(args.limit), 200) : 50;
+  const res = await vibex.http.request({{
+    url: `${{API_BASE}}/conversations/${{convId}}/messages?limit=${{limit}}`,
+    method: "GET",
+    headers: authHeaders(args),
+  }});
+  if (!res.ok) {{
+    throw new Error(`${{res.status}} Failed to read conversation`);
+  }}
+  const data = res.json || {{}};
+  return {{
+    working: Boolean(data.working),
+    messages: Array.isArray(data.messages) ? data.messages : [],
+    approvals: Array.isArray(data.approvals) ? data.approvals : [],
+  }};
+}}
+
+async function sendMessage(args) {{
+  const convId = String((args && args.conversationId) || "main");
+  const res = await vibex.http.request({{
+    url: `${{API_BASE}}/conversations/${{encodeURIComponent(convId)}}/messages`,
+    method: "POST",
+    headers: authHeaders(args),
+    body: JSON.stringify({{
+      text: String((args && args.text) || ""),
+      clientRef: (args && args.clientRef) || null,
+    }}),
+  }});
+  if (!res.ok) {{
+    throw new Error(`${{res.status}} Failed to send message`);
+  }}
+  const data = res.json || {{}};
+  return {{
+    remoteConversationId: String(data.conversationId || convId),
+    remoteMessageId: data.messageId ? String(data.messageId) : null,
+    clientRef: (args && args.clientRef) || null,
+  }};
+}}
+
+async function cancelTurn(args) {{
+  const convId = encodeURIComponent(String((args && args.conversationId) || "main"));
+  const res = await vibex.http.request({{
+    url: `${{API_BASE}}/conversations/${{convId}}/cancel`,
+    method: "POST",
+    headers: authHeaders(args),
+  }});
+  if (!res.ok) {{
+    throw new Error(`${{res.status}} Failed to cancel turn`);
+  }}
+  return {{ ok: true }};
+}}
+
+host.on("agent.tool.invoke", async (req) => {{
+  try {{
+    const args = req.arguments || {{}};
+    let result;
+    if (req.toolName === "verify_account") {{
+      result = await verifyAccount(args);
+    }} else if (req.toolName === "list_conversations") {{
+      result = await listConversations(args);
+    }} else if (req.toolName === "read_conversation") {{
+      result = await readConversation(args);
+    }} else if (req.toolName === "send_message") {{
+      result = await sendMessage(args);
+    }} else if (req.toolName === "cancel_turn") {{
+      result = await cancelTurn(args);
+    }} else {{
+      throw new Error(`Unsupported Cloud Assistant tool: ${{req.toolName}}`);
+    }}
+    await vibex.agent.respondTool({{ callId: req.callId, ok: true, result }});
+  }} catch (err) {{
+    await vibex.agent.respondTool({{
+      callId: req.callId,
+      ok: false,
+      error: err && err.message ? String(err.message) : String(err),
+    }});
+  }}
+}});
+"#
+    );
+    fs::write(dir.join("ui/bundle.js"), bundle_js)
+        .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+    fs::write(dir.join("types/vibex-api.d.ts"), VIBEX_PLUGIN_API_DTS)
+        .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+
+    let icon_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>"#;
+    fs::write(dir.join("assets/icon.svg"), icon_svg)
+        .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+
+    fs::write(
+        dir.join("README.md"),
+        format!(
+            "# {name}\n\n{description}\n\n## Cloud Assistant Connector\n\n- **No local workspace access**: Declares only outbound HTTPS access (`capabilities.network.http`) with zero filesystem, Git, or terminal permissions.\n- **Bot Space integration**: Appears automatically in Bot Space → Connect Cloud Assistant once enabled.\n- **Tool contract**: Implements `verify_account`, `list_conversations`, `read_conversation`, `send_message`, and `cancel_turn`.\n\n## Next Steps\n\n1. Update `capabilities.network.http` and `API_BASE` in `ui/bundle.js` for your cloud assistant service.\n2. Switch `auth.kind` to `oauth_pkce` or `oauth_device` + add `contributes.oauth` if your service uses OAuth 2.0.\n3. Run `plugin_check` and connect an account from Bot Space.\n"
+        ),
+    )
+    .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+    Ok(())
+}
+
 fn write_mcp_bundle_starter(
     dir: &Path,
     plugin_id: &PluginId,
@@ -1731,6 +2102,11 @@ mod tests {
                 "linear-sync",
                 "Linear Sync",
             ),
+            (
+                PluginStarterTemplate::CloudAssistant,
+                "acme-cloud-agent",
+                "Acme Cloud Agent",
+            ),
             (PluginStarterTemplate::McpBundle, "ops-kit", "Ops Kit"),
         ] {
             let res = service
@@ -1754,6 +2130,7 @@ mod tests {
                 template,
                 PluginStarterTemplate::NativeUi
                     | PluginStarterTemplate::Connector
+                    | PluginStarterTemplate::CloudAssistant
                     | PluginStarterTemplate::McpBundle
             ) {
                 let dts_path = Path::new(&res.directory).join("types/vibex-api.d.ts");

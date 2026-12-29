@@ -1519,17 +1519,20 @@ impl VibexWorkbench {
                     enabled,
                 } => this.set_agent_tool_enabled(agent_id.clone(), *tool, *enabled, cx),
                 ManagementEvent::OpenComputerSettings => {}
-                ManagementEvent::OpenPluginView { .. } => {}
+                ManagementEvent::OpenPluginView { .. }
+                | ManagementEvent::OpenConnectCloudAssistant { .. } => {}
                 ManagementEvent::PluginsCatalogChanged => {
                     if this.management_matches_active_authority() {
                         this.refresh_plugin_slots(cx);
                     }
+                    this.refresh_cloud_assistant_catalog(cx);
                 }
                 ManagementEvent::PluginSettingsChanged { plugin_id } => {
                     if this.management_matches_active_authority() {
                         this.plugin_slots
                             .notify_plugin_settings_changed(plugin_id, cx);
                     }
+                    this.refresh_cloud_assistant_catalog(cx);
                 }
                 ManagementEvent::ThemeAppearanceChanged
                 | ManagementEvent::ApplyPluginTheme { .. }
@@ -1591,6 +1594,17 @@ impl VibexWorkbench {
                 }
                 ManagementEvent::OpenPluginView { plugin_id, view_id } => {
                     this.open_plugin_view_by_id(plugin_id, view_id, window, cx);
+                }
+                ManagementEvent::OpenConnectCloudAssistant { connector_id } => {
+                    this.enter_bot_mode(cx);
+                    this.bot_shell.cloud_assistant_dialog.open = true;
+                    this.bot_shell.cloud_assistant_dialog.reconnect_account_id = None;
+                    this.bot_shell.cloud_assistant_dialog.selected_connector_id =
+                        Some(connector_id.clone());
+                    this.bot_shell.cloud_assistant_dialog.busy = false;
+                    this.bot_shell.cloud_assistant_dialog.error = None;
+                    this.refresh_cloud_assistant_catalog(cx);
+                    cx.notify();
                 }
                 ManagementEvent::PluginSettingsChanged { .. } => {}
                 ManagementEvent::PluginsCatalogChanged

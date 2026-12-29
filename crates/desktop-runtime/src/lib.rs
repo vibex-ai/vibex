@@ -6005,6 +6005,15 @@ impl DesktopRuntime {
         let peer_pool = PeerPoolHandle::new(db_path.clone());
         let cloud_assistants =
             CloudAssistantHandle::new(config.home_dir.clone(), db_path.clone(), manager.clone());
+        cloud_assistants.attach_vibex_use(&vibex_use);
+        if let Err(error) = cloud_assistants.sync_plugin_connectors() {
+            tracing::warn!(
+                target: "vibex_cloud_assistant",
+                error_code = %error.code,
+                "Initial plugin Cloud Assistant connector sync failed: {}",
+                error.message
+            );
+        }
         bots.attach_forge(forge.clone());
         bots.attach_peer_pool(peer_pool.clone());
         bots.attach_cloud_assistants(cloud_assistants.clone());
@@ -6033,7 +6042,9 @@ impl DesktopRuntime {
         )>::new());
         {
             let sink = Arc::clone(&plugin_change_cell);
+            let cloud_assistants_for_plugins = cloud_assistants.clone();
             vibex_use.attach_plugin_change_observer(Arc::new(move |event| {
+                let _ = cloud_assistants_for_plugins.sync_plugin_connectors();
                 if let Some((events, gateway)) = sink.get() {
                     let _ = events.send(DesktopEvent::PluginsChanged(event.clone()));
                     let _ = gateway.publish_plugin_invalidation(&event);
@@ -6042,9 +6053,11 @@ impl DesktopRuntime {
         }
         struct DesktopRemotePluginChangeObserver {
             sink: Arc<std::sync::OnceLock<(broadcast::Sender<DesktopEvent>, RemoteGateway)>>,
+            cloud_assistants: CloudAssistantHandle,
         }
         impl vibex_remote::RemotePluginChangeObserver for DesktopRemotePluginChangeObserver {
             fn on_plugin_changed(&self, event: vibex_core::RemotePluginChangedEvent) {
+                let _ = self.cloud_assistants.sync_plugin_connectors();
                 if let Some((events, gateway)) = self.sink.get() {
                     let _ = events.send(DesktopEvent::PluginsChanged(event.clone()));
                     let _ = gateway.publish_plugin_invalidation(&event);
@@ -6150,6 +6163,7 @@ impl DesktopRuntime {
             .with_plugin_home_dir(config.home_dir.clone())
             .with_plugin_change_observer(Arc::new(DesktopRemotePluginChangeObserver {
                 sink: Arc::clone(&plugin_change_cell),
+                cloud_assistants: cloud_assistants.clone(),
             }))
             .with_timeline_display_settings_source(timeline_display_settings.clone())
             .with_composer_draft_source(composer_drafts.clone());
@@ -8840,6 +8854,14 @@ impl DesktopRuntime {
     /// Broadcasts an authoritative plugin change event to connected Remote v2
     /// clients without duplicating local Desktop UI refresh work.
     pub fn publish_remote_plugin_changed(&self, event: &vibex_core::RemotePluginChangedEvent) {
+        if let Err(error) = self.cloud_assistants.sync_plugin_connectors() {
+            tracing::warn!(
+                target: "vibex_cloud_assistant",
+                error_code = %error.code,
+                "Plugin Cloud Assistant connector sync after plugin change failed: {}",
+                error.message
+            );
+        }
         if let Err(error) = self.remote.gateway.publish_plugin_invalidation(event) {
             tracing::warn!(
                 target: "vibex_plugins",

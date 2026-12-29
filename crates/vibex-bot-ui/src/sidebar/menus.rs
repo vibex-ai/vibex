@@ -273,6 +273,7 @@ pub(crate) fn render_create_menu_overlay(
                 signals.create_menu_open.set(false);
                 b_cloud.send(BotSpaceCommand::OpenCloudAssistantDialog {
                     reconnect_account_id: None,
+                    connector_id: None,
                 });
             },
         ));

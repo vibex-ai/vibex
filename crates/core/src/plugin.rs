@@ -1134,6 +1134,91 @@ pub struct PluginImChannelContribution {
     pub supports_threads: bool,
 }
 
+/// Authentication configuration declared by a plugin-contributed Cloud Assistant
+/// (`contributes.cloudAssistants[].auth`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCloudAssistantAuthConfig {
+    pub kind: crate::CloudAssistantAuthKind,
+    /// Optional OAuth reference matching the plugin's `contributes.oauth` entry
+    /// (default `"default"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_ref: Option<String>,
+    /// Optional HTTP header name used when injecting an API key on allowlisted hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_header: Option<String>,
+    /// Optional public `https://` URL explaining where the user obtains an API key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_help_url: Option<String>,
+    /// Optional public `https://` home URL for the third-party cloud service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_home_url: Option<String>,
+}
+
+/// Execution tier backing a plugin-contributed Cloud Assistant connector.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginCloudAssistantExecutionKind {
+    /// Layer 2 headless QuickJS `agentTools` executed inside Vibex's plugin sandbox.
+    #[default]
+    PluginTool,
+    /// Layer 3 sandboxed out-of-process MCP server declared in `contributes.mcpServers`.
+    McpServer,
+}
+
+/// Tool dispatch table mapping `CloudAssistantConnector` operations to plugin
+/// `agentTools` or `mcpServers` tool names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCloudAssistantExecution {
+    #[serde(default)]
+    pub runtime: PluginCloudAssistantExecutionKind,
+    /// Required when `runtime == McpServer`: must match `contributes.mcpServers[].id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server_id: Option<String>,
+    pub verify_account_tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_conversations_tool: Option<String>,
+    pub read_conversation_tool: String,
+    pub send_message_tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_turn_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolve_approval_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_asleep_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_attachment_tool: Option<String>,
+}
+
+/// Declares a third-party Cloud Assistant connector contributed by a Vibex plugin
+/// (`contributes.cloudAssistants[]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCloudAssistantContribution {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    pub auth: PluginCloudAssistantAuthConfig,
+    #[serde(default)]
+    pub capabilities: crate::CloudAssistantCapabilities,
+    #[serde(default)]
+    pub poll_profile: crate::CloudAssistantPollProfile,
+    pub execution: PluginCloudAssistantExecution,
+}
+
+impl PluginCloudAssistantContribution {
+    pub fn connector_id(
+        &self,
+        plugin_id: &PluginId,
+    ) -> VibexResult<crate::CloudAssistantConnectorId> {
+        crate::CloudAssistantConnectorId::plugin(plugin_id.as_str(), &self.id)
+    }
+}
+
 /// Non-secret OAuth connection summary exposed to Config Center and
 /// `vibex.auth.status` (never contains plaintext access or refresh tokens).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1280,6 +1365,8 @@ pub struct PluginContributes {
     pub schedules: Vec<PluginScheduleContribution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub im_channels: Vec<PluginImChannelContribution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloud_assistants: Vec<PluginCloudAssistantContribution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gateway_filters: Vec<PluginGatewayFilterContribution>,
     #[serde(default)]
@@ -2041,6 +2128,158 @@ impl PluginManifest {
                 ));
             }
         }
+        let declared_mcp_ids: BTreeSet<&str> = self
+            .contributes
+            .mcp_servers
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        let declared_agent_tools: BTreeSet<&str> = self
+            .contributes
+            .agent_tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        let mut seen_cloud_assistant_ids = BTreeSet::new();
+        for ca in &self.contributes.cloud_assistants {
+            if !is_plugin_segment(&ca.id, 48) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_cloud_assistant_invalid",
+                    Some("contributes.cloudAssistants"),
+                    format!(
+                        "cloudAssistant id `{}` must be lowercase kebab-case (<=48 chars)",
+                        ca.id
+                    ),
+                ));
+            } else if !seen_cloud_assistant_ids.insert(ca.id.as_str()) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_cloud_assistant_duplicate",
+                    Some("contributes.cloudAssistants"),
+                    format!("duplicate cloudAssistant id `{}`", ca.id),
+                ));
+            }
+            if ca.display_name.trim().is_empty() {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_cloud_assistant_invalid",
+                    Some("contributes.cloudAssistants"),
+                    format!(
+                        "cloudAssistant `{}` requires a non-empty displayName",
+                        ca.id
+                    ),
+                ));
+            }
+            if let Some(icon) = ca.icon.as_deref()
+                && !is_safe_plugin_relative_path(icon)
+            {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_cloud_assistant_icon_invalid",
+                    Some("contributes.cloudAssistants"),
+                    format!(
+                        "cloudAssistant `{}` icon `{icon}` must be a safe relative path",
+                        ca.id
+                    ),
+                ));
+            }
+            if let Some(help_url) = ca.auth.account_help_url.as_deref()
+                && !is_valid_plugin_public_https_url(help_url)
+            {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_cloud_assistant_url_invalid",
+                    Some("contributes.cloudAssistants"),
+                    format!(
+                        "cloudAssistant `{}` accountHelpUrl must be a public https:// URL",
+                        ca.id
+                    ),
+                ));
+            }
+            if let Some(home_url) = ca.auth.service_home_url.as_deref()
+                && !is_valid_plugin_public_https_url(home_url)
+            {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_cloud_assistant_url_invalid",
+                    Some("contributes.cloudAssistants"),
+                    format!(
+                        "cloudAssistant `{}` serviceHomeUrl must be a public https:// URL",
+                        ca.id
+                    ),
+                ));
+            }
+            if matches!(
+                ca.auth.kind,
+                crate::CloudAssistantAuthKind::OAuthPkce
+                    | crate::CloudAssistantAuthKind::OAuthDevice
+            ) && self.contributes.oauth.is_none()
+            {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_cloud_assistant_oauth_missing",
+                    Some("contributes.cloudAssistants"),
+                    format!(
+                        "cloudAssistant `{}` uses OAuth authentication but manifest does not declare `contributes.oauth`",
+                        ca.id
+                    ),
+                ));
+            }
+            if ca.execution.verify_account_tool.trim().is_empty()
+                || ca.execution.read_conversation_tool.trim().is_empty()
+                || ca.execution.send_message_tool.trim().is_empty()
+            {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_cloud_assistant_tools_missing",
+                    Some("contributes.cloudAssistants"),
+                    format!(
+                        "cloudAssistant `{}` requires verifyAccountTool, readConversationTool, and sendMessageTool",
+                        ca.id
+                    ),
+                ));
+            }
+            match ca.execution.runtime {
+                PluginCloudAssistantExecutionKind::McpServer => {
+                    match ca.execution.mcp_server_id.as_deref().map(str::trim) {
+                        Some(sid) if !sid.is_empty() && declared_mcp_ids.contains(sid) => {}
+                        _ => {
+                            findings.push(PluginCheckFinding::error(
+                                "plugin_manifest_cloud_assistant_mcp_missing",
+                                Some("contributes.cloudAssistants"),
+                                format!(
+                                    "cloudAssistant `{}` with runtime=mcp_server requires mcpServerId matching contributes.mcpServers",
+                                    ca.id
+                                ),
+                            ));
+                        }
+                    }
+                }
+                PluginCloudAssistantExecutionKind::PluginTool => {
+                    for required_tool in [
+                        ca.execution.verify_account_tool.as_str(),
+                        ca.execution.read_conversation_tool.as_str(),
+                        ca.execution.send_message_tool.as_str(),
+                    ] {
+                        if !required_tool.trim().is_empty()
+                            && !declared_agent_tools.contains(required_tool)
+                        {
+                            findings.push(PluginCheckFinding::warning(
+                                "plugin_manifest_cloud_assistant_tool_undeclared",
+                                Some("contributes.cloudAssistants"),
+                                format!(
+                                    "cloudAssistant `{}` references tool `{required_tool}` not declared in contributes.agentTools",
+                                    ca.id
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            if ca.poll_profile.turn_poll_ms < 250 || ca.poll_profile.idle_poll_ms < 5_000 {
+                findings.push(PluginCheckFinding::warning(
+                    "plugin_manifest_cloud_assistant_poll_aggressive",
+                    Some("contributes.cloudAssistants"),
+                    format!(
+                        "cloudAssistant `{}` pollProfile values will be clamped to safe minimums at runtime",
+                        ca.id
+                    ),
+                ));
+            }
+        }
         for tool in &self.contributes.agent_tools {
             let valid_tool_name = !tool.name.is_empty()
                 && tool.name.len() <= PLUGIN_MAX_AGENT_TOOL_NAME_CHARS
@@ -2220,6 +2459,10 @@ pub struct PluginUpdateDelta {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_im_channels: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_cloud_assistants: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_cloud_assistants: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added_gateway_filters: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_gateway_filters: Vec<String>,
@@ -2332,6 +2575,23 @@ pub fn compute_plugin_update_delta(
     let (added_im_channels, removed_im_channels) =
         diff_sets(&im_channel_set(current), &im_channel_set(candidate));
 
+    let cloud_assistant_set = |m: &PluginManifest| -> BTreeSet<String> {
+        m.contributes
+            .cloud_assistants
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}:{:?}:{}",
+                    c.id, c.execution.runtime, c.execution.send_message_tool
+                )
+            })
+            .collect()
+    };
+    let (added_cloud_assistants, removed_cloud_assistants) = diff_sets(
+        &cloud_assistant_set(current),
+        &cloud_assistant_set(candidate),
+    );
+
     let gateway_filter_set = |m: &PluginManifest| -> BTreeSet<String> {
         m.contributes
             .gateway_filters
@@ -2351,6 +2611,7 @@ pub fn compute_plugin_update_delta(
         || !added_webhooks.is_empty()
         || !added_schedules.is_empty()
         || !added_im_channels.is_empty()
+        || !added_cloud_assistants.is_empty()
         || !added_gateway_filters.is_empty()
         || added_background_entry;
 
@@ -2377,6 +2638,8 @@ pub fn compute_plugin_update_delta(
         removed_schedules,
         added_im_channels,
         removed_im_channels,
+        added_cloud_assistants,
+        removed_cloud_assistants,
         added_gateway_filters,
         removed_gateway_filters,
         has_escalated_permissions,
@@ -3655,6 +3918,8 @@ pub enum PluginStarterTemplate {
     Theme,
     #[serde(alias = "connectors")]
     Connector,
+    #[serde(alias = "cloud-assistant")]
+    CloudAssistant,
     #[serde(alias = "mcp-bundle")]
     McpBundle,
 }
@@ -4824,5 +5089,86 @@ mod tests {
         let raw = serde_json::to_string(&manifest).expect("serialize");
         let parsed = parse_plugin_manifest_compat(&raw).expect("compat parse");
         assert_eq!(parsed.id, manifest.id);
+    }
+
+    #[test]
+    fn cloud_assistant_contribution_validates_and_triggers_permission_delta() {
+        let mut manifest = sample_manifest();
+        manifest.contributes.agent_tools.extend([
+            PluginAgentToolContribution {
+                name: "ca_verify".to_owned(),
+                description: "Verify account".to_owned(),
+                input_schema: json!({}),
+            },
+            PluginAgentToolContribution {
+                name: "ca_read".to_owned(),
+                description: "Read conversation".to_owned(),
+                input_schema: json!({}),
+            },
+            PluginAgentToolContribution {
+                name: "ca_send".to_owned(),
+                description: "Send message".to_owned(),
+                input_schema: json!({}),
+            },
+        ]);
+        manifest
+            .contributes
+            .cloud_assistants
+            .push(PluginCloudAssistantContribution {
+                id: "acme-assistant".to_owned(),
+                display_name: "Acme Cloud".to_owned(),
+                description: "Acme hosted assistant".to_owned(),
+                icon: Some("assets/acme.svg".to_owned()),
+                auth: PluginCloudAssistantAuthConfig {
+                    kind: crate::CloudAssistantAuthKind::ApiKey,
+                    oauth_ref: None,
+                    key_header: Some("x-acme-key".to_owned()),
+                    account_help_url: Some("https://acme.example.com/keys".to_owned()),
+                    service_home_url: Some("https://acme.example.com/app".to_owned()),
+                },
+                capabilities: crate::CloudAssistantCapabilities {
+                    list_conversations: true,
+                    approvals: true,
+                    ..Default::default()
+                },
+                poll_profile: crate::CloudAssistantPollProfile::default(),
+                execution: PluginCloudAssistantExecution {
+                    runtime: PluginCloudAssistantExecutionKind::PluginTool,
+                    mcp_server_id: None,
+                    verify_account_tool: "ca_verify".to_owned(),
+                    list_conversations_tool: None,
+                    read_conversation_tool: "ca_read".to_owned(),
+                    send_message_tool: "ca_send".to_owned(),
+                    cancel_turn_tool: None,
+                    resolve_approval_tool: None,
+                    check_asleep_tool: None,
+                    download_attachment_tool: None,
+                },
+            });
+
+        assert!(manifest.validate_strict().is_ok());
+        let cid = manifest.contributes.cloud_assistants[0]
+            .connector_id(&manifest.id)
+            .expect("connector id");
+        assert_eq!(
+            cid.plugin_parts(),
+            Some((manifest.id.as_str(), "acme-assistant"))
+        );
+
+        let base = sample_manifest();
+        let delta = compute_plugin_update_delta(&base, &manifest);
+        assert!(delta.has_escalated_permissions);
+        assert_eq!(delta.added_cloud_assistants.len(), 1);
+
+        // OAuth connector without contributes.oauth fails strict validation.
+        manifest.contributes.cloud_assistants[0].auth.kind =
+            crate::CloudAssistantAuthKind::OAuthPkce;
+        assert!(manifest.validate_strict().is_err());
+
+        // MCP runtime without matching mcp_server_id fails strict validation.
+        manifest.contributes.cloud_assistants[0].auth.kind = crate::CloudAssistantAuthKind::ApiKey;
+        manifest.contributes.cloud_assistants[0].execution.runtime =
+            PluginCloudAssistantExecutionKind::McpServer;
+        assert!(manifest.validate_strict().is_err());
     }
 }

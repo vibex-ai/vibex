@@ -421,6 +421,9 @@ impl CloudAssistantConnector for ManusConnector {
             account_help_url: Some(MANUS_API_KEY_HELP_URL.to_string()),
             service_home_url: Some(MANUS_HOME_URL.to_string()),
             is_builtin: true,
+            plugin_id: None,
+            allowed_hosts: vec!["api.manus.ai".to_string()],
+            oauth_connected: false,
         }
     }
 

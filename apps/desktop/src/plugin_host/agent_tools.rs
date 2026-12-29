@@ -485,8 +485,12 @@ impl PluginAgentToolBridge {
             return Ok(None);
         };
         let exposed = svc.collect_exposed_plugin_agent_tools()?;
-        let Some(target) = exposed.into_iter().find(|t| t.tool_name == full_name) else {
-            return Ok(None);
+        let target = match exposed.into_iter().find(|t| t.tool_name == full_name) {
+            Some(found) => found,
+            None => match svc.resolve_cloud_assistant_plugin_tool(&full_name)? {
+                Some(found) => found,
+                None => return Ok(None),
+            },
         };
 
         let call_id = format!("ptool_{}", Uuid::new_v4().simple());

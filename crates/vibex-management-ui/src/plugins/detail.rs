@@ -832,6 +832,22 @@ fn render_overview_tab(
             .into_element(),
         );
     }
+    if !c.cloud_assistants.is_empty() {
+        asset_pills.push(
+            status_pill(
+                locale.tr_fmt(
+                    "{count} Cloud Assistants",
+                    "{count} 个云端助手连接器",
+                    "{count} 個雲端助手連接器",
+                    &[("count", c.cloud_assistants.len().to_string())],
+                ),
+                theme.info,
+                false,
+                theme,
+            )
+            .into_element(),
+        );
+    }
     if !asset_pills.is_empty() {
         let mut strip = view().flex_row().flex_wrap().gap(px(6.0));
         for pill in asset_pills {
@@ -842,6 +858,204 @@ fn render_overview_tab(
             None,
             None,
             vec![view().p(px(12.0)).child(strip).into_element()],
+            theme,
+        ));
+    }
+
+    if !c.cloud_assistants.is_empty() {
+        let mut allowed_hosts: Vec<String> = manifest
+            .capabilities
+            .network
+            .http
+            .iter()
+            .map(|rule| rule.host.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        for server in &c.mcp_servers {
+            if let Some(url) = server.url.as_deref()
+                && let Some(host) = url
+                    .strip_prefix("https://")
+                    .or_else(|| url.strip_prefix("http://"))
+                    .and_then(|rest| rest.split('/').next())
+                    .and_then(|hp| hp.split(':').next())
+                    .filter(|h| !h.is_empty())
+            {
+                allowed_hosts.push(host.to_ascii_lowercase());
+            }
+        }
+        allowed_hosts.sort();
+        allowed_hosts.dedup();
+
+        let has_local_workspace_cap = !manifest.capabilities.workspace.is_empty()
+            || !manifest.capabilities.git.is_empty()
+            || !manifest.capabilities.forge.is_empty();
+        let hosts_summary = if allowed_hosts.is_empty() {
+            locale
+                .tr(
+                    "Outbound hosts: none declared",
+                    "出站域名：未声明",
+                    "出站網域：未宣告",
+                )
+                .to_owned()
+        } else {
+            locale.tr_fmt(
+                "Allowed HTTPS hosts: {hosts}",
+                "允许的出站域名：{hosts}",
+                "允許的出站網域：{hosts}",
+                &[("hosts", allowed_hosts.join(", "))],
+            )
+        };
+        let boundary_note = if has_local_workspace_cap {
+            locale.tr(
+                "Note: this plugin also requests local repository capabilities in Permissions",
+                "提示：此插件还在权限列表中申请了本地工作区能力",
+                "提示：此外掛也在權限清單中申請了本機工作區能力",
+            )
+        } else {
+            locale.tr(
+                "No local workspace, Git, or terminal access",
+                "无本地工作区、Git 或终端访问权限",
+                "無本機工作區、Git 或終端機存取權限",
+            )
+        };
+
+        let mut ca_rows: Vec<AnyElement> = Vec::new();
+        ca_rows.push(
+            view()
+                .w_full()
+                .px(px(14.0))
+                .py(px(10.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(status_pill(
+                    boundary_note,
+                    if has_local_workspace_cap {
+                        theme.warning
+                    } else {
+                        theme.success
+                    },
+                    false,
+                    theme,
+                ))
+                .child(muted_pill(hosts_summary, true, theme))
+                .into_element(),
+        );
+
+        let lifecycle = installed_detail.map(|d| d.plugin.lifecycle_state);
+        for contrib in &c.cloud_assistants {
+            let connector_id = contrib.connector_id(&manifest.id).ok();
+            let connected_count = connector_id
+                .as_ref()
+                .map(|cid| {
+                    plugins
+                        .cloud_assistant_accounts
+                        .iter()
+                        .filter(|acc| &acc.connector_id == cid)
+                        .count()
+                })
+                .unwrap_or(0);
+            let auth_label = match contrib.auth.kind {
+                vibex_core::CloudAssistantAuthKind::ApiKey => {
+                    locale.tr("API Key", "API Key 凭据", "API Key 憑證")
+                }
+                vibex_core::CloudAssistantAuthKind::OAuthPkce => "OAuth 2.0 (PKCE)",
+                vibex_core::CloudAssistantAuthKind::OAuthDevice => "OAuth 2.0 (Device)",
+                vibex_core::CloudAssistantAuthKind::PluginGuided => {
+                    locale.tr("Plugin managed", "插件托管登录", "外掛託管登入")
+                }
+            };
+            let connected_note = if connected_count > 0 {
+                locale.tr_fmt(
+                    "{auth} · {count} connected account(s) in Bot Space",
+                    "{auth} · Bot 空间已连接 {count} 个账号",
+                    "{auth} · Bot 空間已連線 {count} 個帳號",
+                    &[
+                        ("auth", auth_label.to_owned()),
+                        ("count", connected_count.to_string()),
+                    ],
+                )
+            } else {
+                locale.tr_fmt(
+                    "{auth} · {desc}",
+                    "{auth} · {desc}",
+                    "{auth} · {desc}",
+                    &[
+                        ("auth", auth_label.to_owned()),
+                        ("desc", contrib.description.clone()),
+                    ],
+                )
+            };
+
+            let trailing: AnyElement = match (lifecycle, connector_id) {
+                (Some(PluginLifecycleState::Enabled), Some(cid)) => {
+                    let b = bridge.clone();
+                    accent_cta_btn(
+                        locale.tr("Connect account", "连接账号", "連線帳號"),
+                        Some(icons::bot()),
+                        false,
+                        26.0,
+                        theme,
+                        move || {
+                            b.send(ManagementCommand::OpenConnectCloudAssistant {
+                                connector_id: cid.clone(),
+                            })
+                        },
+                    )
+                }
+                (Some(PluginLifecycleState::DisabledByAdvisory), _) => status_pill(
+                    locale.tr(
+                        "Blocked by security advisory",
+                        "已因安全通告停用",
+                        "已因安全通告停用",
+                    ),
+                    theme.danger,
+                    true,
+                    theme,
+                )
+                .into_element(),
+                (Some(_), _) => muted_pill(
+                    locale.tr(
+                        "Enable plugin to connect",
+                        "启用插件后可连接",
+                        "啟用外掛後可連線",
+                    ),
+                    false,
+                    theme,
+                )
+                .into_element(),
+                (None, _) => muted_pill(
+                    locale.tr(
+                        "Install plugin to connect",
+                        "安装插件后可连接",
+                        "安裝外掛後可連線",
+                    ),
+                    false,
+                    theme,
+                )
+                .into_element(),
+            };
+
+            ca_rows.push(setting_row(
+                contrib.display_name.clone(),
+                Some(connected_note),
+                trailing,
+                false,
+                false,
+                theme,
+            ));
+        }
+
+        col = col.child(section_card(
+            Some(locale.tr(
+                "Cloud Assistant connectors",
+                "云端助手连接器",
+                "雲端助手連接器",
+            )),
+            None,
+            None,
+            ca_rows,
             theme,
         ));
     }

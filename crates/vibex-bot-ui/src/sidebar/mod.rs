@@ -2106,6 +2106,7 @@ fn render_cloud_assistants_section(
                         .on_press(move || {
                             b_add.send(BotSpaceCommand::OpenCloudAssistantDialog {
                                 reconnect_account_id: None,
+                                connector_id: None,
                             });
                         })
                         .size(px(22.0))

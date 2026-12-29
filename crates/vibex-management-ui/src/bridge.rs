@@ -355,6 +355,7 @@ pub enum PluginCreateStarterTemplate {
     NativeUi,
     Theme,
     Connector,
+    CloudAssistant,
     McpBundle,
 }
 
@@ -467,6 +468,9 @@ pub struct PluginsSlice {
     pub create_ai_conflict: Option<PluginCreateConflictView>,
     pub device_auth: Option<PluginDeviceAuthView>,
     pub publish_modal: Option<PluginPublishModalState>,
+    /// Connected Cloud Assistant accounts used to display live connected-Bot
+    /// counts on connector plugin detail pages.
+    pub cloud_assistant_accounts: Vec<vibex_core::CloudAssistantAccountView>,
 }
 
 impl Default for PluginsSlice {
@@ -527,6 +531,7 @@ impl Default for PluginsSlice {
             create_ai_conflict: None,
             device_auth: None,
             publish_modal: None,
+            cloud_assistant_accounts: Vec::new(),
         }
     }
 }
@@ -2629,6 +2634,11 @@ pub enum ManagementCommand {
     OpenPluginView {
         plugin_id: String,
         view_id: String,
+    },
+    /// Navigates to Bot Space and opens the 1-step Connect Cloud Assistant
+    /// dialog pre-selected to `connector_id`.
+    OpenConnectCloudAssistant {
+        connector_id: vibex_core::CloudAssistantConnectorId,
     },
     StartCreatePluginWithAi,
     CloseCreatePluginWithAi,

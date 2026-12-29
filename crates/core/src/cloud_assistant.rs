@@ -111,8 +111,18 @@ impl CloudAssistantConnectorId {
         Self(CLOUD_ASSISTANT_CONNECTOR_MANUS.to_string())
     }
 
+    pub fn plugin(plugin_id: &str, slug: &str) -> VibexResult<Self> {
+        Self::parse(format!("plugin:{plugin_id}:{slug}"))
+    }
+
     pub fn is_builtin(&self) -> bool {
         self.0.starts_with("builtin:")
+    }
+
+    /// Returns `(plugin_id, connector_slug)` when this connector is plugin-contributed.
+    pub fn plugin_parts(&self) -> Option<(&str, &str)> {
+        let rest = self.0.strip_prefix("plugin:")?;
+        rest.split_once(':')
     }
 
     pub fn as_str(&self) -> &str {
@@ -288,6 +298,15 @@ pub struct CloudAssistantConnectorSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_home_url: Option<String>,
     pub is_builtin: bool,
+    /// Owning plugin ID when `is_builtin == false` (e.g. `acme.research-cloud`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+    /// Allowlisted outbound HTTPS host rules declared by the owning plugin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
+    /// Whether the plugin's OAuth connection is currently active (for OAuth connectors).
+    #[serde(default)]
+    pub oauth_connected: bool,
 }
 
 /// Origin provenance of a message mirrored in a Cloud Assistant conversation.
@@ -592,6 +611,12 @@ pub struct CloudAssistantAccountRecord {
     pub last_synced_at_ms: Option<i64>,
     #[serde(default)]
     pub connector_meta_json: String,
+    /// Owning plugin ID for plugin-contributed connectors (migration v116).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+    /// Installed plugin version bound to this account at connect/upgrade time (migration v116).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_version: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -624,6 +649,12 @@ pub struct CloudAssistantAccountView {
     pub active_handoff_count: u32,
     #[serde(default)]
     pub pending_approval_count: u32,
+    /// Owning plugin ID for plugin-contributed connectors (Phase 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+    /// Installed plugin version last observed for this account (Phase 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_version: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }

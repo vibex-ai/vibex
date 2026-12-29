@@ -241,6 +241,80 @@ pub(crate) fn apply_cloud_assistants(
     Ok(())
 }
 
+pub(crate) fn apply_cloud_assistants_phase2(
+    conn: &mut Connection,
+    applied: &mut Vec<String>,
+) -> VibexResult<()> {
+    const VERSION: i64 = 116;
+    const NAME: &str = "cloud_assistants_phase2";
+
+    let has_plugin_id = table_has_column(conn, "cloud_assistant_accounts", "plugin_id")?;
+    let has_plugin_version = table_has_column(conn, "cloud_assistant_accounts", "plugin_version")?;
+    if migration_applied(conn, VERSION)? && has_plugin_id && has_plugin_version {
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_cloud_assistant_accounts_plugin
+                ON cloud_assistant_accounts(plugin_id, connection_state)",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to ensure cloud assistant plugin index",
+        ))?;
+        return Ok(());
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_err(
+            "migration_transaction_failed",
+            "failed to start cloud assistants phase 2 migration transaction",
+        ))?;
+
+    if !has_plugin_id {
+        tx.execute(
+            "ALTER TABLE cloud_assistant_accounts ADD COLUMN plugin_id TEXT NULL",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add plugin_id column to cloud_assistant_accounts",
+        ))?;
+    }
+    if !has_plugin_version {
+        tx.execute(
+            "ALTER TABLE cloud_assistant_accounts ADD COLUMN plugin_version TEXT NULL",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add plugin_version column to cloud_assistant_accounts",
+        ))?;
+    }
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_cloud_assistant_accounts_plugin
+            ON cloud_assistant_accounts(plugin_id, connection_state)",
+        [],
+    )
+    .map_err(storage_err(
+        "migration_apply_failed",
+        "failed to create cloud assistant plugin index",
+    ))?;
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record cloud assistants phase 2 migration",
+    ))?;
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit cloud assistants phase 2 migration",
+    ))?;
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
+}
+
 /// Seen remote message row for deterministic deduplication & streaming diffing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloudAssistantSeenMessageRecord {
@@ -294,6 +368,8 @@ fn map_account_row(row: &Row<'_>) -> rusqlite::Result<CloudAssistantAccountRecor
     Ok(CloudAssistantAccountRecord {
         account_id: parse_id_sql(row.get("account_id")?, CloudAssistantAccountId::parse)?,
         connector_id: parse_id_sql(row.get("connector_id")?, CloudAssistantConnectorId::parse)?,
+        plugin_id: row.get("plugin_id")?,
+        plugin_version: row.get("plugin_version")?,
         bot_id: parse_id_sql(row.get("bot_id")?, BotId::parse)?,
         remote_account_id: row.get("remote_account_id")?,
         display_name: row.get("display_name")?,
@@ -444,19 +520,21 @@ impl CloudAssistantRepository {
             ))?;
         tx.execute(
             "INSERT INTO cloud_assistant_accounts (
-                account_id, connector_id, bot_id, remote_account_id, display_name,
-                account_email, accent_color, secret_ref, connection_state, state_detail,
-                receive_proactive, last_synced_at_ms, connector_meta_json,
+                account_id, connector_id, plugin_id, plugin_version, bot_id, remote_account_id,
+                display_name, account_email, accent_color, secret_ref, connection_state,
+                state_detail, receive_proactive, last_synced_at_ms, connector_meta_json,
                 created_at_ms, updated_at_ms
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13,
-                ?14, ?15
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15,
+                ?16, ?17
             )",
             params![
                 record.account_id.as_str(),
                 record.connector_id.as_str(),
+                record.plugin_id,
+                record.plugin_version,
                 record.bot_id.as_str(),
                 record.remote_account_id,
                 record.display_name,
@@ -553,6 +631,157 @@ impl CloudAssistantRepository {
         Ok(out)
     }
 
+    pub fn list_accounts_by_plugin(
+        conn: &Connection,
+        plugin_id: &str,
+    ) -> VibexResult<Vec<CloudAssistantAccountRecord>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT * FROM cloud_assistant_accounts
+                 WHERE plugin_id = ?1
+                 ORDER BY created_at_ms ASC",
+            )
+            .map_err(storage_err(
+                "cloud_assistant_account_list_by_plugin_failed",
+                "failed to prepare cloud assistant account list by plugin",
+            ))?;
+        let rows = stmt
+            .query_map(params![plugin_id], map_account_row)
+            .map_err(storage_err(
+                "cloud_assistant_account_list_by_plugin_failed",
+                "failed to query cloud assistant accounts by plugin",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "cloud_assistant_account_decode_failed",
+                "failed to decode cloud assistant account",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_plugin_accounts(
+        conn: &Connection,
+    ) -> VibexResult<Vec<CloudAssistantAccountRecord>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT * FROM cloud_assistant_accounts
+                 WHERE plugin_id IS NOT NULL
+                 ORDER BY created_at_ms ASC",
+            )
+            .map_err(storage_err(
+                "cloud_assistant_plugin_account_list_failed",
+                "failed to prepare plugin cloud assistant account list",
+            ))?;
+        let rows = stmt.query_map([], map_account_row).map_err(storage_err(
+            "cloud_assistant_plugin_account_list_failed",
+            "failed to query plugin cloud assistant accounts",
+        ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "cloud_assistant_account_decode_failed",
+                "failed to decode cloud assistant account",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically transitions all Cloud Assistant accounts owned by `plugin_id`
+    /// whose current state matches `from_states` (or all accounts when `None`)
+    /// into `next_state`. Returns only the accounts that actually changed.
+    pub fn transition_plugin_accounts_state(
+        conn: &mut Connection,
+        plugin_id: &str,
+        from_states: Option<&[CloudAssistantConnectionState]>,
+        next_state: CloudAssistantConnectionState,
+        detail: Option<&str>,
+        plugin_version: Option<&str>,
+    ) -> VibexResult<Vec<CloudAssistantAccountRecord>> {
+        let now = unix_timestamp_ms();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err(
+                "cloud_assistant_tx_failed",
+                "failed to start plugin cloud assistant state transition transaction",
+            ))?;
+        let existing = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT * FROM cloud_assistant_accounts
+                     WHERE plugin_id = ?1
+                     ORDER BY created_at_ms ASC",
+                )
+                .map_err(storage_err(
+                    "cloud_assistant_plugin_transition_failed",
+                    "failed to query plugin cloud assistant accounts in transition",
+                ))?;
+            let rows = stmt
+                .query_map(params![plugin_id], map_account_row)
+                .map_err(storage_err(
+                    "cloud_assistant_plugin_transition_failed",
+                    "failed to map plugin cloud assistant accounts in transition",
+                ))?;
+            let mut records = Vec::new();
+            for row in rows {
+                records.push(row.map_err(storage_err(
+                    "cloud_assistant_account_decode_failed",
+                    "failed to decode cloud assistant account",
+                ))?);
+            }
+            records
+        };
+
+        let mut updated_records = Vec::new();
+        for mut record in existing {
+            if let Some(allowed) = from_states
+                && !allowed.contains(&record.connection_state)
+            {
+                continue;
+            }
+            let version_changed = plugin_version
+                .is_some_and(|version| record.plugin_version.as_deref() != Some(version));
+            let state_changed = record.connection_state != next_state;
+            let detail_changed = record.state_detail.as_deref() != detail;
+            if !state_changed && !detail_changed && !version_changed {
+                continue;
+            }
+            tx.execute(
+                "UPDATE cloud_assistant_accounts SET
+                    connection_state = ?2,
+                    state_detail = ?3,
+                    plugin_version = COALESCE(?4, plugin_version),
+                    updated_at_ms = ?5
+                 WHERE account_id = ?1",
+                params![
+                    record.account_id.as_str(),
+                    next_state.as_db_str(),
+                    detail,
+                    plugin_version,
+                    now,
+                ],
+            )
+            .map_err(storage_err(
+                "cloud_assistant_plugin_transition_failed",
+                "failed to update plugin cloud assistant account state",
+            ))?;
+            record.connection_state = next_state;
+            record.state_detail = detail.map(ToOwned::to_owned);
+            if let Some(version) = plugin_version {
+                record.plugin_version = Some(version.to_string());
+            }
+            record.updated_at_ms = now;
+            updated_records.push(record);
+        }
+
+        tx.commit().map_err(storage_err(
+            "cloud_assistant_tx_commit_failed",
+            "failed to commit plugin cloud assistant state transition",
+        ))?;
+        Ok(updated_records)
+    }
+
     pub fn update_account(
         conn: &mut Connection,
         record: &CloudAssistantAccountRecord,
@@ -566,19 +795,23 @@ impl CloudAssistantRepository {
         let changed = tx
             .execute(
                 "UPDATE cloud_assistant_accounts SET
-                    display_name = ?2,
-                    account_email = ?3,
-                    accent_color = ?4,
-                    secret_ref = ?5,
-                    connection_state = ?6,
-                    state_detail = ?7,
-                    receive_proactive = ?8,
-                    last_synced_at_ms = ?9,
-                    connector_meta_json = ?10,
-                    updated_at_ms = ?11
+                    plugin_id = ?2,
+                    plugin_version = ?3,
+                    display_name = ?4,
+                    account_email = ?5,
+                    accent_color = ?6,
+                    secret_ref = ?7,
+                    connection_state = ?8,
+                    state_detail = ?9,
+                    receive_proactive = ?10,
+                    last_synced_at_ms = ?11,
+                    connector_meta_json = ?12,
+                    updated_at_ms = ?13
                  WHERE account_id = ?1",
                 params![
                     record.account_id.as_str(),
+                    record.plugin_id,
+                    record.plugin_version,
                     record.display_name,
                     record.account_email,
                     record.accent_color,
@@ -2214,6 +2447,8 @@ mod tests {
         let account = CloudAssistantAccountRecord {
             account_id: account_id.clone(),
             connector_id: CloudAssistantConnectorId::builtin_manus(),
+            plugin_id: None,
+            plugin_version: None,
             bot_id: cloud_bot.id.clone(),
             remote_account_id: "usr_manus_42".to_string(),
             display_name: Some("Manus".to_string()),
@@ -2390,6 +2625,120 @@ mod tests {
             CloudAssistantRepository::get_account(&conn, &account_id)
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn migration_v116_tracks_plugin_bindings_and_transitions_atomically() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let first = apply_migrations(&mut conn).unwrap();
+        assert!(first.iter().any(|m| m == "116:cloud_assistants_phase2"));
+        assert!(apply_migrations(&mut conn).unwrap().is_empty());
+
+        let plugin_id = "acme.research-connector";
+        let account_id = CloudAssistantAccountId::new();
+        let (cloud_bot, _) = seed_bot_and_session(
+            &mut conn,
+            BotBackingKind::CloudAssistant,
+            Some(account_id.clone()),
+        );
+        let now = unix_timestamp_ms();
+        let account = CloudAssistantAccountRecord {
+            account_id: account_id.clone(),
+            connector_id: CloudAssistantConnectorId::plugin(plugin_id, "research-agent").unwrap(),
+            plugin_id: Some(plugin_id.to_string()),
+            plugin_version: Some("1.0.0".to_string()),
+            bot_id: cloud_bot.id.clone(),
+            remote_account_id: "usr_plugin_7".to_string(),
+            display_name: Some("Research Agent".to_string()),
+            account_email: Some("team@acme.example".to_string()),
+            accent_color: Some("cobalt".to_string()),
+            secret_ref: None,
+            connection_state: CloudAssistantConnectionState::Ready,
+            state_detail: None,
+            receive_proactive: true,
+            last_synced_at_ms: Some(now),
+            connector_meta_json: "{}".to_string(),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        CloudAssistantRepository::insert_account(&mut conn, &account).unwrap();
+
+        let by_plugin =
+            CloudAssistantRepository::list_accounts_by_plugin(&conn, plugin_id).unwrap();
+        assert_eq!(by_plugin.len(), 1);
+        assert_eq!(by_plugin[0].plugin_version.as_deref(), Some("1.0.0"));
+
+        // Disable plugin -> Ready transitions to Paused.
+        let paused = CloudAssistantRepository::transition_plugin_accounts_state(
+            &mut conn,
+            plugin_id,
+            Some(&[
+                CloudAssistantConnectionState::Ready,
+                CloudAssistantConnectionState::Unreachable,
+            ]),
+            CloudAssistantConnectionState::Paused,
+            Some("Plugin disabled"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(paused.len(), 1);
+        assert_eq!(
+            paused[0].connection_state,
+            CloudAssistantConnectionState::Paused
+        );
+
+        // Advisory revocation overrides Paused/Ready -> DisabledByAdvisory.
+        let revoked = CloudAssistantRepository::transition_plugin_accounts_state(
+            &mut conn,
+            plugin_id,
+            None,
+            CloudAssistantConnectionState::DisabledByAdvisory,
+            Some("Disabled by security advisory"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(
+            revoked[0].connection_state,
+            CloudAssistantConnectionState::DisabledByAdvisory
+        );
+
+        // Upgrade + re-enable restores Ready and bumps plugin_version.
+        let restored = CloudAssistantRepository::transition_plugin_accounts_state(
+            &mut conn,
+            plugin_id,
+            Some(&[
+                CloudAssistantConnectionState::Paused,
+                CloudAssistantConnectionState::DisabledByAdvisory,
+            ]),
+            CloudAssistantConnectionState::Ready,
+            None,
+            Some("1.0.1"),
+        )
+        .unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(
+            restored[0].connection_state,
+            CloudAssistantConnectionState::Ready
+        );
+        assert_eq!(restored[0].plugin_version.as_deref(), Some("1.0.1"));
+
+        // Uninstall transitions to SignedOut while keeping the account row intact.
+        let signed_out = CloudAssistantRepository::transition_plugin_accounts_state(
+            &mut conn,
+            plugin_id,
+            None,
+            CloudAssistantConnectionState::SignedOut,
+            Some("Connector plugin uninstalled"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(signed_out.len(), 1);
+        assert_eq!(
+            signed_out[0].connection_state,
+            CloudAssistantConnectionState::SignedOut
         );
     }
 }

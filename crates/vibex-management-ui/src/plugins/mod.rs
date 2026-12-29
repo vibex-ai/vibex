@@ -1883,6 +1883,14 @@ fn render_installed_row(
             false,
             theme,
         ));
+    if !plugin.manifest.contributes.cloud_assistants.is_empty() {
+        badges = badges.child(status_pill(
+            locale.tr("Cloud Assistant", "云端助手连接器", "雲端助手連接器"),
+            theme.info,
+            false,
+            theme,
+        ));
+    }
     if plugin.pinned_version.is_some() {
         badges = badges.child(status_pill(
             locale.tr("Pinned", "已锁定版本", "已鎖定版本"),

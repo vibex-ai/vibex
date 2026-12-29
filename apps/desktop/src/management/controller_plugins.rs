@@ -111,6 +111,7 @@ pub(super) struct PluginCenterHostState {
     pub market_task: Option<Task<()>>,
     pub detail_task: Option<Task<()>>,
     pub action_task: Option<Task<()>>,
+    pub cloud_assistant_accounts: Vec<vibex_core::CloudAssistantAccountView>,
 }
 
 impl PluginCenterHostState {
@@ -162,6 +163,46 @@ impl ManagementCenter {
         self.open_plugin_detail(plugin_id.as_str().to_owned(), false, cx);
     }
 
+    pub(crate) fn open_plugin_connectors(
+        &mut self,
+        plugin_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_section(vibex_desktop_model::ManagementSection::Plugins, false, cx);
+        if let Some(pid) = plugin_id.filter(|s| !s.trim().is_empty()) {
+            self.plugins.sub_view = PluginsSubView::Installed;
+            self.open_plugin_detail(pid, false, cx);
+            self.run_check_plugin_updates(cx);
+        } else {
+            self.plugins.sub_view = PluginsSubView::Discover;
+            self.plugins.selected_detail_id = None;
+            self.plugins.installed_detail = None;
+            self.plugins.market_detail = None;
+            self.plugins.market_category = Some(PluginCategory::Connector);
+            self.search_plugin_market(false, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn start_plugin_oauth_for_connector(
+        &mut self,
+        plugin_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_connect_plugin_oauth(plugin_id, cx);
+    }
+
+    pub(crate) fn set_cloud_assistant_accounts(
+        &mut self,
+        accounts: Vec<vibex_core::CloudAssistantAccountView>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugins.cloud_assistant_accounts != accounts {
+            self.plugins.cloud_assistant_accounts = accounts;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn reopen_create_plugin_with_ai(
         &mut self,
         draft: &PluginAuthoringDraft,
@@ -175,6 +216,9 @@ impl ManagementCenter {
             vibex_core::PluginStarterTemplate::NativeUi => PluginCreateStarterTemplate::NativeUi,
             vibex_core::PluginStarterTemplate::Theme => PluginCreateStarterTemplate::Theme,
             vibex_core::PluginStarterTemplate::Connector => PluginCreateStarterTemplate::Connector,
+            vibex_core::PluginStarterTemplate::CloudAssistant => {
+                PluginCreateStarterTemplate::CloudAssistant
+            }
             vibex_core::PluginStarterTemplate::McpBundle => PluginCreateStarterTemplate::McpBundle,
         };
         self.plugins.create_ai_slug_seed = draft.slug.clone();
@@ -411,6 +455,7 @@ impl ManagementCenter {
             create_ai_conflict: p.create_ai_conflict.clone(),
             device_auth: p.device_auth.clone(),
             publish_modal: p.publish_modal.clone(),
+            cloud_assistant_accounts: p.cloud_assistant_accounts.clone(),
         }
     }
 
@@ -690,6 +735,10 @@ impl ManagementCenter {
             }
             ManagementCommand::OpenPluginView { plugin_id, view_id } => {
                 cx.emit(ManagementEvent::OpenPluginView { plugin_id, view_id });
+                None
+            }
+            ManagementCommand::OpenConnectCloudAssistant { connector_id } => {
+                cx.emit(ManagementEvent::OpenConnectCloudAssistant { connector_id });
                 None
             }
             ManagementCommand::StartCreatePluginWithAi => {
@@ -3242,6 +3291,9 @@ impl ManagementCenter {
             PluginCreateStarterTemplate::NativeUi => vibex_core::PluginStarterTemplate::NativeUi,
             PluginCreateStarterTemplate::Theme => vibex_core::PluginStarterTemplate::Theme,
             PluginCreateStarterTemplate::Connector => vibex_core::PluginStarterTemplate::Connector,
+            PluginCreateStarterTemplate::CloudAssistant => {
+                vibex_core::PluginStarterTemplate::CloudAssistant
+            }
             PluginCreateStarterTemplate::McpBundle => vibex_core::PluginStarterTemplate::McpBundle,
         };
         let is_local = self.runtime.is_some();

@@ -621,6 +621,20 @@ pub fn render_create_with_ai_modal(
                 ),
             ),
             (
+                PluginCreateStarterTemplate::CloudAssistant,
+                icons::bot(),
+                locale.tr(
+                    "Cloud Assistant Connector",
+                    "云端助手连接器",
+                    "雲端助手連接器",
+                ),
+                locale.tr(
+                    "Connect a hosted AI assistant into Bot Space with zero local workspace access.",
+                    "把外部云端 AI 助手接入 Bot 空间，零本地工作区访问权限。",
+                    "將外部雲端 AI 助手接入 Bot 空間，零本機工作區存取權限。",
+                ),
+            ),
+            (
                 PluginCreateStarterTemplate::McpBundle,
                 icons::layers(),
                 locale.tr("AI Workflow Bundle", "AI 工作流能力包", "AI 工作流能力包"),
@@ -687,6 +701,7 @@ pub fn render_create_with_ai_modal(
         PluginCreateStarterTemplate::NativeUi => ("my-awesome-plugin", "My Awesome Plugin"),
         PluginCreateStarterTemplate::Theme => ("my-custom-theme", "My Custom Theme"),
         PluginCreateStarterTemplate::Connector => ("my-service-connector", "My Service Connector"),
+        PluginCreateStarterTemplate::CloudAssistant => ("my-cloud-assistant", "My Cloud Assistant"),
         PluginCreateStarterTemplate::McpBundle => ("my-workflow-kit", "My Workflow Kit"),
     };
 
@@ -754,6 +769,7 @@ pub fn render_create_with_ai_modal(
                 PluginCreateStarterTemplate::NativeUi => "my-awesome-plugin",
                 PluginCreateStarterTemplate::Theme => "my-custom-theme",
                 PluginCreateStarterTemplate::Connector => "my-service-connector",
+                PluginCreateStarterTemplate::CloudAssistant => "my-cloud-assistant",
                 PluginCreateStarterTemplate::McpBundle => "my-workflow-kit",
             };
             let slug_trimmed = local.create_slug.get().trim().to_ascii_lowercase();

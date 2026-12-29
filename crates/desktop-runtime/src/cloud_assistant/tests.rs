@@ -627,6 +627,9 @@ async fn asleep_connector_skips_background_idle_polling_when_no_turn_in_flight()
                 account_help_url: None,
                 service_home_url: None,
                 is_builtin: true,
+                plugin_id: None,
+                allowed_hosts: Vec::new(),
+                oauth_connected: false,
             }
         }
         fn capabilities(&self) -> CloudAssistantCapabilities {
@@ -751,4 +754,630 @@ async fn manus_attachment_fetcher_blocks_ssrf_targets() {
         .await
         .unwrap_err();
     assert!(matches!(err2, CloudConnectorError::SsrfBlocked(_)));
+}
+
+#[tokio::test]
+async fn plugin_cloud_assistant_lifecycle_sync_enable_disable_advisory_and_uninstall() {
+    use vibex_config_switch::ProviderConfigService;
+    use vibex_core::{
+        InstalledPlugin, PluginAutoUpdatePolicy, PluginCapabilities, PluginCategory,
+        PluginCloudAssistantAuthConfig, PluginCloudAssistantContribution,
+        PluginCloudAssistantExecution, PluginCloudAssistantExecutionKind, PluginContributes,
+        PluginHttpRule, PluginId, PluginLifecycleState, PluginManifest, PluginNetworkCapabilities,
+        PluginSourceKind, PluginTrustTier, VibexError, VibexUseDynamicToolFuture,
+        VibexUseToolDefinition,
+    };
+    use vibex_db::PluginRepository;
+
+    use crate::catalog::RuntimeOptionCatalogService;
+    use crate::vibex_use::{PluginAgentToolRuntime, VibexUseService};
+    use crate::{SessionGroupPresentationBridge, SidebarOrganizationBridge};
+
+    struct MockPluginToolRuntime {
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+        messages: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl PluginAgentToolRuntime for MockPluginToolRuntime {
+        fn list_exposed_tools(&self) -> Vec<VibexUseToolDefinition> {
+            Vec::new()
+        }
+
+        fn invoke_tool<'a>(
+            &'a self,
+            tool_name: &'a str,
+            arguments: Value,
+        ) -> VibexUseDynamicToolFuture<'a> {
+            let tool = tool_name.to_string();
+            let calls = Arc::clone(&self.calls);
+            let messages = Arc::clone(&self.messages);
+            Box::pin(async move {
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((tool.clone(), arguments.clone()));
+                if tool.ends_with("_verify_account") {
+                    if arguments.get("apiKey").and_then(Value::as_str) != Some("plug-secret-ok") {
+                        return Err(VibexError::permission(
+                            "unauthorized",
+                            "401 invalid API key",
+                        ));
+                    }
+                    return Ok(Some(json!({
+                        "remoteAccountId": "plug_user_99",
+                        "displayName": "Acme Research",
+                        "email": "ops@acme.example"
+                    })));
+                }
+                if tool.ends_with("_list_conversations") {
+                    return Ok(Some(json!({
+                        "conversations": [
+                            { "remoteConversationId": "main", "title": "Main Desk" }
+                        ]
+                    })));
+                }
+                if tool.ends_with("_send_message") {
+                    let text = arguments
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let client_ref = arguments.get("clientRef").cloned().unwrap_or(Value::Null);
+                    let mut guard = messages.lock().unwrap();
+                    guard.push(json!({
+                        "remoteMessageId": "m_user_1",
+                        "kind": "user",
+                        "text": text,
+                        "clientRef": client_ref
+                    }));
+                    guard.push(json!({
+                        "remoteMessageId": "m_asst_1",
+                        "kind": "assistant",
+                        "text": "Plugin cloud research complete."
+                    }));
+                    return Ok(Some(json!({
+                        "remoteConversationId": "main",
+                        "remoteMessageId": "m_user_1",
+                        "clientRef": client_ref
+                    })));
+                }
+                if tool.ends_with("_read_conversation") {
+                    let guard = messages.lock().unwrap().clone();
+                    return Ok(Some(json!({
+                        "working": false,
+                        "messages": guard,
+                        "approvals": []
+                    })));
+                }
+                Err(VibexError::validation(
+                    "unknown_tool",
+                    format!("unexpected tool {tool}"),
+                ))
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let home_dir = dir.path().join("home");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    let db_path = dir.path().join("plugin-cloud.sqlite");
+    {
+        let mut conn = open_database(&db_path).unwrap();
+        apply_migrations(&mut conn).unwrap();
+    }
+    let manager = Arc::new(AgentManager::new(&db_path).unwrap());
+    let catalog = Arc::new(RuntimeOptionCatalogService::new(
+        manager.clone(),
+        ProviderConfigService::new(&db_path),
+    ));
+    let vibex_use = VibexUseService::new(
+        &db_path,
+        "plugin-cloud-test",
+        manager.clone(),
+        catalog,
+        SessionGroupPresentationBridge::new(),
+        SidebarOrganizationBridge::new(),
+        1,
+    );
+    vibex_use.set_home_dir(home_dir.clone());
+    let tool_calls = Arc::new(Mutex::new(Vec::new()));
+    let tool_messages = Arc::new(Mutex::new(Vec::new()));
+    vibex_use.attach_plugin_tools(Arc::new(MockPluginToolRuntime {
+        calls: Arc::clone(&tool_calls),
+        messages: Arc::clone(&tool_messages),
+    }));
+
+    let handle = CloudAssistantHandle::new(home_dir.clone(), db_path.clone(), manager.clone());
+    handle.attach_vibex_use(&vibex_use);
+
+    let plugin_id = PluginId::parse("acme.research-connector").unwrap();
+    let now = unix_timestamp_ms();
+    let manifest = PluginManifest {
+        schema_version: vibex_core::PLUGIN_MANIFEST_SCHEMA_VERSION.to_string(),
+        api_version: Some("1".to_string()),
+        id: plugin_id.clone(),
+        slug: "research-connector".to_string(),
+        name: "Acme Research Connector".to_string(),
+        name_locales: Default::default(),
+        version: "1.0.0".to_string(),
+        min_vibex_version: "0.2.0".to_string(),
+        nsh_runtime_version: None,
+        publisher: "acme".to_string(),
+        license: "MIT".to_string(),
+        description: "Cloud assistant connector plugin".to_string(),
+        description_locales: Default::default(),
+        readme_locales: Default::default(),
+        screenshots: Vec::new(),
+        category: PluginCategory::Connector,
+        tags: vec!["cloud-assistant".to_string()],
+        icon: None,
+        icon_light: None,
+        icon_dark: None,
+        homepage: None,
+        repository: None,
+        capabilities: PluginCapabilities {
+            network: PluginNetworkCapabilities {
+                http: vec![PluginHttpRule {
+                    host: "api.acme-research.example".to_string(),
+                    methods: vec!["GET".to_string(), "POST".to_string()],
+                    path_prefixes: vec!["/v1/".to_string()],
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        contributes: PluginContributes {
+            cloud_assistants: vec![PluginCloudAssistantContribution {
+                id: "research-desk".to_string(),
+                display_name: "Acme Research".to_string(),
+                description: "Hosted research assistant".to_string(),
+                icon: None,
+                auth: PluginCloudAssistantAuthConfig {
+                    kind: CloudAssistantAuthKind::ApiKey,
+                    oauth_ref: None,
+                    key_header: None,
+                    account_help_url: Some("https://acme-research.example/keys".to_string()),
+                    service_home_url: Some("https://acme-research.example".to_string()),
+                },
+                capabilities: CloudAssistantCapabilities {
+                    list_conversations: true,
+                    ..Default::default()
+                },
+                poll_profile: CloudAssistantPollProfile::default(),
+                execution: PluginCloudAssistantExecution {
+                    runtime: PluginCloudAssistantExecutionKind::PluginTool,
+                    mcp_server_id: None,
+                    verify_account_tool: "verify_account".to_string(),
+                    list_conversations_tool: Some("list_conversations".to_string()),
+                    read_conversation_tool: "read_conversation".to_string(),
+                    send_message_tool: "send_message".to_string(),
+                    cancel_turn_tool: None,
+                    resolve_approval_tool: None,
+                    check_asleep_tool: None,
+                    download_attachment_tool: None,
+                },
+            }],
+            ..Default::default()
+        },
+    };
+    let installed_plugin = InstalledPlugin {
+        plugin_id: plugin_id.clone(),
+        slug: "acme-research-connector".to_string(),
+        display_name: "Acme Research Connector".to_string(),
+        source_kind: PluginSourceKind::LocalDirectory,
+        trust_tier: PluginTrustTier::Community,
+        category: PluginCategory::Connector,
+        lifecycle_state: PluginLifecycleState::Enabled,
+        installed_version: "1.0.0".to_string(),
+        pinned_version: None,
+        auto_update_policy: PluginAutoUpdatePolicy::Default,
+        expose_tools_to_agents: false,
+        idle_keep_forever: false,
+        source_uri: None,
+        created_by_session_id: None,
+        active_content_sha256: "abc123".to_string(),
+        manifest,
+        last_used_at_ms: None,
+        last_error_code: None,
+        last_error_message: None,
+        installed_at_ms: now,
+        updated_at_ms: now,
+    };
+    {
+        let conn = open_database(&db_path).unwrap();
+        PluginRepository::upsert_plugin(&conn, &installed_plugin).unwrap();
+    }
+
+    // 1. Sync registers the plugin connector alongside built-in Manus.
+    let report = handle.sync_plugin_connectors().unwrap();
+    assert_eq!(report.registered_connectors, 1);
+    let connector_id =
+        CloudAssistantConnectorId::plugin("acme.research-connector", "research-desk").unwrap();
+    let summaries = handle.list_connectors();
+    let plugin_summary = summaries
+        .iter()
+        .find(|s| s.connector_id == connector_id)
+        .expect("plugin connector registered");
+    assert!(!plugin_summary.is_builtin);
+    assert_eq!(
+        plugin_summary.plugin_id.as_deref(),
+        Some("acme.research-connector")
+    );
+    assert_eq!(
+        plugin_summary.allowed_hosts,
+        vec!["api.acme-research.example".to_string()]
+    );
+
+    // 2. Connect account, send a direct message, and sync mirrored reply.
+    let connected = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id: connector_id.clone(),
+            api_key: Some("plug-secret-ok".to_string()),
+            display_name: None,
+            accent_color: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        connected.account.plugin_id.as_deref(),
+        Some("acme.research-connector")
+    );
+    assert_eq!(connected.account.plugin_version.as_deref(), Some("1.0.0"));
+
+    handle
+        .send_direct_message(
+            &connected.bot.id,
+            connected.bot.home_session_id.clone(),
+            "Summarize competitor pricing".to_string(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    handle
+        .sync_conversation_once(
+            &connected.account.account_id,
+            CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+            true,
+        )
+        .await
+        .unwrap();
+
+    let home_sid = connected.bot.home_session_id.clone().unwrap();
+    let conn = open_database(&db_path).unwrap();
+    let page = TimelineRepository::fetch_before(&conn, &home_sid, None, 20).unwrap();
+    assert!(page.items.iter().any(|item| matches!(
+        &item.payload,
+        TimelinePayload::AgentMessage(msg) if msg.text.contains("Plugin cloud research complete.")
+    )));
+    drop(conn);
+
+    // 3. Disable plugin -> account transitions to Paused and connector unregistered.
+    {
+        let conn = open_database(&db_path).unwrap();
+        PluginRepository::set_lifecycle_state(
+            &conn,
+            &plugin_id,
+            PluginLifecycleState::Disabled,
+            None,
+            None,
+            unix_timestamp_ms(),
+        )
+        .unwrap();
+    }
+    let disabled_sync = handle.sync_plugin_connectors().unwrap();
+    assert_eq!(disabled_sync.registered_connectors, 0);
+    assert_eq!(disabled_sync.transitioned_accounts, 1);
+    let acc = handle
+        .list_accounts()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.account_id == connected.account.account_id)
+        .unwrap();
+    assert_eq!(acc.connection_state, CloudAssistantConnectionState::Paused);
+
+    // 4. Security advisory revocation -> account transitions to DisabledByAdvisory & dispatch blocked.
+    {
+        let conn = open_database(&db_path).unwrap();
+        PluginRepository::set_lifecycle_state(
+            &conn,
+            &plugin_id,
+            PluginLifecycleState::DisabledByAdvisory,
+            Some("security_advisory"),
+            Some("CVE-2026-0001: upgrade to 1.0.1"),
+            unix_timestamp_ms(),
+        )
+        .unwrap();
+    }
+    handle.sync_plugin_connectors().unwrap();
+    let acc = handle
+        .list_accounts()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.account_id == connected.account.account_id)
+        .unwrap();
+    assert_eq!(
+        acc.connection_state,
+        CloudAssistantConnectionState::DisabledByAdvisory
+    );
+    let blocked_err = handle
+        .send_direct_message(
+            &connected.bot.id,
+            Some(home_sid.clone()),
+            "Should be blocked".to_string(),
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(blocked_err.code, "cloud_assistant_advisory_disabled");
+
+    // 5. Re-enable plugin -> account restores to Ready automatically.
+    {
+        let conn = open_database(&db_path).unwrap();
+        PluginRepository::set_lifecycle_state(
+            &conn,
+            &plugin_id,
+            PluginLifecycleState::Enabled,
+            None,
+            None,
+            unix_timestamp_ms(),
+        )
+        .unwrap();
+    }
+    handle.sync_plugin_connectors().unwrap();
+    let acc = handle
+        .list_accounts()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.account_id == connected.account.account_id)
+        .unwrap();
+    assert_eq!(acc.connection_state, CloudAssistantConnectionState::Ready);
+
+    // 6. Uninstall plugin -> account transitions to SignedOut while local timeline remains readable.
+    {
+        let conn = open_database(&db_path).unwrap();
+        PluginRepository::soft_delete_plugin(&conn, &plugin_id, unix_timestamp_ms()).unwrap();
+    }
+    handle.sync_plugin_connectors().unwrap();
+    let acc = handle
+        .list_accounts()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.account_id == connected.account.account_id)
+        .unwrap();
+    assert_eq!(
+        acc.connection_state,
+        CloudAssistantConnectionState::SignedOut
+    );
+    let conn = open_database(&db_path).unwrap();
+    let preserved = TimelineRepository::fetch_before(&conn, &home_sid, None, 20).unwrap();
+    assert!(preserved.items.iter().any(|item| matches!(
+        &item.payload,
+        TimelinePayload::AgentMessage(msg) if msg.text.contains("Plugin cloud research complete.")
+    )));
+}
+
+#[tokio::test]
+async fn plugin_cloud_assistant_mcp_http_bridge_calls_jsonrpc_tools_and_filters_unsafe_urls() {
+    use vibex_core::{
+        InstalledPlugin, PluginAutoUpdatePolicy, PluginCapabilities, PluginCategory,
+        PluginCloudAssistantAuthConfig, PluginCloudAssistantContribution,
+        PluginCloudAssistantExecution, PluginCloudAssistantExecutionKind, PluginContributes,
+        PluginId, PluginLifecycleState, PluginManifest, PluginMcpServerContribution,
+        PluginSourceKind, PluginTrustTier,
+    };
+    use vibex_db::PluginRepository;
+
+    async fn mcp_handler(Json(body): Json<Value>) -> Json<Value> {
+        let id = body.get("id").cloned().unwrap_or(json!(1));
+        let tool_name = body
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let result = match tool_name {
+            "ca_verify" => json!({
+                "structuredContent": {
+                    "remoteAccountId": "mcp_acct_1",
+                    "displayName": "Hosted MCP Desk",
+                    "email": "desk@mcp.example"
+                }
+            }),
+            "ca_list" => json!({
+                "content": [{
+                    "type": "text",
+                    "text": "{\"conversations\":[{\"id\":\"main\",\"title\":\"MCP Main\"}]}"
+                }]
+            }),
+            "ca_send" => json!({
+                "structuredContent": {
+                    "remoteConversationId": "main",
+                    "remoteMessageId": "mcp_msg_u1"
+                }
+            }),
+            "ca_read" => json!({
+                "structuredContent": {
+                    "working": false,
+                    "messages": [
+                        {
+                            "remoteMessageId": "mcp_msg_a1",
+                            "kind": "assistant",
+                            "text": "MCP JSON-RPC reply received."
+                        }
+                    ],
+                    "approvals": [
+                        {
+                            "remoteAskId": "ask_mcp_1",
+                            "remoteAskKind": "tool",
+                            "title": "Approve external webhook",
+                            "detail": "Send summary to webhook",
+                            "options": [
+                                { "optionId": "allow", "label": "Allow", "isDestructive": false }
+                            ],
+                            "externalUrl": "http://127.0.0.1:9999/internal"
+                        }
+                    ]
+                }
+            }),
+            _ => {
+                json!({ "isError": true, "content": [{ "type": "text", "text": "unknown tool" }] })
+            }
+        };
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result
+        }))
+    }
+
+    let app = Router::new().route("/mcp", post(mcp_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let mcp_url = format!("http://{addr}/mcp");
+
+    let (_dir, db_path, handle, _events, _wakes) = setup_test_service(None);
+    let plugin_id = PluginId::parse("acme.mcp-desk").unwrap();
+    let now = unix_timestamp_ms();
+    let manifest = PluginManifest {
+        schema_version: vibex_core::PLUGIN_MANIFEST_SCHEMA_VERSION.to_string(),
+        api_version: Some("1".to_string()),
+        id: plugin_id.clone(),
+        slug: "mcp-desk".to_string(),
+        name: "Acme MCP Desk".to_string(),
+        name_locales: Default::default(),
+        version: "0.3.0".to_string(),
+        min_vibex_version: "0.2.0".to_string(),
+        nsh_runtime_version: None,
+        publisher: "acme".to_string(),
+        license: "MIT".to_string(),
+        description: "MCP Cloud Assistant".to_string(),
+        description_locales: Default::default(),
+        readme_locales: Default::default(),
+        screenshots: Vec::new(),
+        category: PluginCategory::Connector,
+        tags: Vec::new(),
+        icon: None,
+        icon_light: None,
+        icon_dark: None,
+        homepage: None,
+        repository: None,
+        capabilities: PluginCapabilities::default(),
+        contributes: PluginContributes {
+            mcp_servers: vec![PluginMcpServerContribution {
+                id: "desk-mcp".to_string(),
+                display_name: "Desk MCP".to_string(),
+                transport: "http".to_string(),
+                command: None,
+                args: Vec::new(),
+                url: Some(mcp_url),
+                env: Default::default(),
+                headers: Default::default(),
+                expose_to_agents_by_default: false,
+            }],
+            cloud_assistants: vec![PluginCloudAssistantContribution {
+                id: "desk".to_string(),
+                display_name: "Hosted MCP Desk".to_string(),
+                description: "Layer 3 MCP connector".to_string(),
+                icon: None,
+                auth: PluginCloudAssistantAuthConfig {
+                    kind: CloudAssistantAuthKind::PluginGuided,
+                    oauth_ref: None,
+                    key_header: None,
+                    account_help_url: None,
+                    service_home_url: Some("https://desk.acme.example".to_string()),
+                },
+                capabilities: CloudAssistantCapabilities {
+                    list_conversations: true,
+                    approvals: true,
+                    ..Default::default()
+                },
+                poll_profile: CloudAssistantPollProfile::default(),
+                execution: PluginCloudAssistantExecution {
+                    runtime: PluginCloudAssistantExecutionKind::McpServer,
+                    mcp_server_id: Some("desk-mcp".to_string()),
+                    verify_account_tool: "ca_verify".to_string(),
+                    list_conversations_tool: Some("ca_list".to_string()),
+                    read_conversation_tool: "ca_read".to_string(),
+                    send_message_tool: "ca_send".to_string(),
+                    cancel_turn_tool: None,
+                    resolve_approval_tool: Some("ca_approve".to_string()),
+                    check_asleep_tool: None,
+                    download_attachment_tool: None,
+                },
+            }],
+            ..Default::default()
+        },
+    };
+    let installed_plugin = InstalledPlugin {
+        plugin_id: plugin_id.clone(),
+        slug: "acme-mcp-desk".to_string(),
+        display_name: "Acme MCP Desk".to_string(),
+        source_kind: PluginSourceKind::LocalDirectory,
+        trust_tier: PluginTrustTier::Community,
+        category: PluginCategory::Connector,
+        lifecycle_state: PluginLifecycleState::Enabled,
+        installed_version: "0.3.0".to_string(),
+        pinned_version: None,
+        auto_update_policy: PluginAutoUpdatePolicy::Default,
+        expose_tools_to_agents: false,
+        idle_keep_forever: false,
+        source_uri: None,
+        created_by_session_id: None,
+        active_content_sha256: "def456".to_string(),
+        manifest,
+        last_used_at_ms: None,
+        last_error_code: None,
+        last_error_message: None,
+        installed_at_ms: now,
+        updated_at_ms: now,
+    };
+    {
+        let conn = open_database(&db_path).unwrap();
+        PluginRepository::upsert_plugin(&conn, &installed_plugin).unwrap();
+    }
+
+    handle.sync_plugin_connectors().unwrap();
+    let connector_id = CloudAssistantConnectorId::plugin("acme.mcp-desk", "desk").unwrap();
+
+    // PluginGuided connects without requiring an API key.
+    let connected = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id,
+            api_key: None,
+            display_name: None,
+            accent_color: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(connected.account.remote_account_id, "mcp_acct_1");
+
+    handle
+        .send_direct_message(
+            &connected.bot.id,
+            connected.bot.home_session_id.clone(),
+            "Run remote MCP job".to_string(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    handle
+        .sync_conversation_once(
+            &connected.account.account_id,
+            CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+            true,
+        )
+        .await
+        .unwrap();
+
+    let conn = open_database(&db_path).unwrap();
+    let approvals = CloudAssistantRepository::list_pending_approval_tickets(
+        &conn,
+        Some(&connected.account.account_id),
+    )
+    .unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].title, "Approve external webhook");
+    // Unsafe loopback externalUrl from plugin MUST be stripped!
+    assert_eq!(approvals[0].external_url, None);
 }

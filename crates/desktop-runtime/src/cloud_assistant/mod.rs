@@ -5,13 +5,14 @@
 //! workspaces, Git repos, terminals, local MCP servers, or Model Provider keys.
 
 pub mod manus;
+pub mod plugin_bridge;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -24,6 +25,7 @@ use vibex_bot::{
     format_cloud_handoff_return_wake_prompt, narrow_cloud_approval_options,
     normalize_cloud_echo_text_sha256, truncate_utf8_bytes, validate_public_https_url,
 };
+use vibex_config_switch::PluginConfigService;
 #[cfg(not(test))]
 use vibex_config_switch::secrets::{
     delete_cloud_assistant_secret, resolve_cloud_assistant_secret, store_cloud_assistant_secret,
@@ -39,18 +41,19 @@ use vibex_core::{
     CLOUD_ASSISTANT_MAX_HANDOFF_SUMMARY_BYTES, CLOUD_ASSISTANT_PENDING_ECHO_TTL_MS,
     CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID, CloudAssistantAccountId, CloudAssistantAccountRecord,
     CloudAssistantAccountUpdateRequest, CloudAssistantAccountView, CloudAssistantApprovalOption,
-    CloudAssistantApprovalTicket, CloudAssistantApprovalTicketStatus, CloudAssistantCapabilities,
-    CloudAssistantConnectRequest, CloudAssistantConnectResult, CloudAssistantConnectionState,
-    CloudAssistantConnectorId, CloudAssistantConnectorSummary, CloudAssistantConversationRecord,
-    CloudAssistantConversationView, CloudAssistantHandoffConsentDecision,
-    CloudAssistantHandoffConversationMode, CloudAssistantHandoffGrant,
-    CloudAssistantHandoffGrantRequest, CloudAssistantHandoffOrigin, CloudAssistantHandoffPhase,
-    CloudAssistantHandoffRecord, CloudAssistantMessageOrigin, CloudAssistantNeedsYouKind,
-    CloudAssistantNeedsYouPayload, CloudAssistantOpenConversationRequest,
-    CloudAssistantOpenConversationResult, CloudAssistantPollProfile,
-    CloudAssistantReconnectRequest, CloudAssistantResolveApprovalRequest,
-    CloudAssistantResolveHandoffConsentRequest, CloudAssistantSubtask, CloudAssistantSubtaskStatus,
-    ErrorCategory, MessageAttachment, MessageProvenance, ReasoningPayload, SessionToolSettings,
+    CloudAssistantApprovalTicket, CloudAssistantApprovalTicketStatus, CloudAssistantAuthKind,
+    CloudAssistantCapabilities, CloudAssistantConnectRequest, CloudAssistantConnectResult,
+    CloudAssistantConnectionState, CloudAssistantConnectorId, CloudAssistantConnectorSummary,
+    CloudAssistantConversationRecord, CloudAssistantConversationView,
+    CloudAssistantHandoffConsentDecision, CloudAssistantHandoffConversationMode,
+    CloudAssistantHandoffGrant, CloudAssistantHandoffGrantRequest, CloudAssistantHandoffOrigin,
+    CloudAssistantHandoffPhase, CloudAssistantHandoffRecord, CloudAssistantMessageOrigin,
+    CloudAssistantNeedsYouKind, CloudAssistantNeedsYouPayload,
+    CloudAssistantOpenConversationRequest, CloudAssistantOpenConversationResult,
+    CloudAssistantPollProfile, CloudAssistantReconnectRequest,
+    CloudAssistantResolveApprovalRequest, CloudAssistantResolveHandoffConsentRequest,
+    CloudAssistantSubtask, CloudAssistantSubtaskStatus, ErrorCategory, MessageAttachment,
+    MessageProvenance, PluginId, PluginLifecycleState, ReasoningPayload, SessionToolSettings,
     SystemNoticeLevel, SystemNoticePayload, TimelineErrorPayload, TimelineItem, TimelineItemId,
     TimelinePayload, TimelineRedactionState, TimelineSource, ToolCallPayload, ToolCallStatus,
     UserMessageDelivery, UserMessagePayload, VibexError, VibexResult, VibexSessionId,
@@ -180,6 +183,7 @@ pub struct CloudApprovalDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudConnectorError {
     SignedOut(String),
+    DisabledByAdvisory(String),
     Unreachable(String),
     RateLimited(String),
     UnknownOutcome(String),
@@ -193,6 +197,9 @@ impl CloudConnectorError {
     pub fn into_vibex_error(self) -> VibexError {
         match self {
             Self::SignedOut(msg) => VibexError::permission("cloud_assistant_signed_out", msg),
+            Self::DisabledByAdvisory(msg) => {
+                VibexError::permission("cloud_assistant_advisory_disabled", msg)
+            }
             Self::Unreachable(msg) => {
                 VibexError::new(ErrorCategory::Remote, "cloud_assistant_unreachable", msg)
             }
@@ -299,15 +306,24 @@ struct AccountSyncBackoff {
     next_allowed_at_ms: i64,
 }
 
+/// Summary of a plugin Cloud Assistant connector synchronization pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginConnectorSyncReport {
+    pub registered_connectors: usize,
+    pub transitioned_accounts: usize,
+}
+
 #[derive(Clone)]
 pub struct CloudAssistantHandle {
     service: Arc<CloudAssistantService>,
 }
 
 struct CloudAssistantService {
+    home_dir: PathBuf,
     home_fs: BotHomeFs,
     db_path: PathBuf,
     manager: Arc<AgentManager>,
+    vibex_use: RwLock<Option<Weak<crate::vibex_use::VibexUseService>>>,
     connectors: RwLock<HashMap<CloudAssistantConnectorId, Arc<dyn CloudAssistantConnector>>>,
     callbacks: RwLock<Option<CloudAssistantCallbacks>>,
     backoff: Mutex<HashMap<CloudAssistantAccountId, AccountSyncBackoff>>,
@@ -328,9 +344,11 @@ impl CloudAssistantHandle {
 
         Self {
             service: Arc::new(CloudAssistantService {
-                home_fs: BotHomeFs::new(home_dir),
+                home_fs: BotHomeFs::new(home_dir.clone()),
+                home_dir,
                 db_path,
                 manager,
+                vibex_use: RwLock::new(None),
                 connectors: RwLock::new(connectors),
                 callbacks: RwLock::new(None),
                 backoff: Mutex::new(HashMap::new()),
@@ -342,6 +360,22 @@ impl CloudAssistantHandle {
                 shutdown_notify: Notify::new(),
             }),
         }
+    }
+
+    pub fn attach_vibex_use(&self, vibex_use: &Arc<crate::vibex_use::VibexUseService>) {
+        let mut guard = self
+            .service
+            .vibex_use
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = Some(Arc::downgrade(vibex_use));
+    }
+
+    /// Reconciles all plugin-contributed Cloud Assistant connectors and
+    /// atomically transitions connected accounts when plugins are enabled,
+    /// disabled, revoked by security advisory, upgraded, or uninstalled.
+    pub fn sync_plugin_connectors(&self) -> VibexResult<PluginConnectorSyncReport> {
+        self.service.sync_plugin_connectors()
     }
 
     pub fn attach_callbacks(&self, callbacks: CloudAssistantCallbacks) {
@@ -642,8 +676,253 @@ impl CloudAssistantService {
             .values()
             .map(|c| c.summary())
             .collect();
-        out.sort_by(|a, b| a.connector_id.cmp(&b.connector_id));
+        out.sort_by(|a, b| {
+            b.is_builtin
+                .cmp(&a.is_builtin)
+                .then_with(|| a.display_name.cmp(&b.display_name))
+                .then_with(|| a.connector_id.cmp(&b.connector_id))
+        });
         out
+    }
+
+    fn sync_plugin_connectors(&self) -> VibexResult<PluginConnectorSyncReport> {
+        let plugin_svc = PluginConfigService::new(self.home_dir.clone(), self.db_path.clone());
+        let installed = plugin_svc.list_installed_plugins()?;
+        let vibex_use_weak = self
+            .vibex_use
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or_default();
+
+        let mut advisory_reasons: HashMap<String, String> = HashMap::new();
+        for adv in &installed.advisories {
+            if !adv.reason.trim().is_empty() {
+                advisory_reasons
+                    .entry(adv.plugin_id.as_str().to_string())
+                    .or_insert_with(|| adv.reason.trim().to_string());
+            }
+        }
+
+        let mut plugins_by_id = HashMap::with_capacity(installed.plugins.len());
+        let mut next_plugin_connectors: HashMap<
+            CloudAssistantConnectorId,
+            Arc<dyn CloudAssistantConnector>,
+        > = HashMap::new();
+
+        for plugin in installed.plugins {
+            if plugin.lifecycle_state == PluginLifecycleState::Enabled {
+                for contrib in &plugin.manifest.contributes.cloud_assistants {
+                    match plugin_bridge::PluginCloudAssistantBridge::new(
+                        self.home_dir.clone(),
+                        self.db_path.clone(),
+                        &plugin,
+                        contrib.clone(),
+                        vibex_use_weak.clone(),
+                    ) {
+                        Ok(bridge) => {
+                            let id = bridge.summary().connector_id;
+                            next_plugin_connectors.insert(id, Arc::new(bridge));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "vibex_cloud_assistant",
+                                plugin_id = %plugin.plugin_id,
+                                contribution_id = %contrib.id,
+                                error_code = %err.code,
+                                "Skipping invalid plugin Cloud Assistant contribution: {}",
+                                err.message
+                            );
+                        }
+                    }
+                }
+            }
+            plugins_by_id.insert(plugin.plugin_id.as_str().to_string(), plugin);
+        }
+
+        let registered_connectors = next_plugin_connectors.len();
+        {
+            let mut guard = self.connectors.write().unwrap_or_else(|p| p.into_inner());
+            guard.retain(|id, _| id.plugin_parts().is_none());
+            guard.extend(next_plugin_connectors);
+        }
+
+        // Reconcile persisted accounts bound to plugins.
+        let mut conn = self.open()?;
+        let plugin_accounts = CloudAssistantRepository::list_plugin_accounts(&conn)?;
+        let mut seen_plugins: HashSet<String> = HashSet::new();
+        let mut changed_views: Vec<CloudAssistantAccountView> = Vec::new();
+        let mut stop_polling_accounts: Vec<CloudAssistantAccountId> = Vec::new();
+
+        for account in &plugin_accounts {
+            let Some(plugin_id) = account.plugin_id.as_deref() else {
+                continue;
+            };
+            if !seen_plugins.insert(plugin_id.to_string()) {
+                continue;
+            }
+
+            match plugins_by_id.get(plugin_id) {
+                Some(plugin)
+                    if plugin.lifecycle_state == PluginLifecycleState::DisabledByAdvisory =>
+                {
+                    let reason = advisory_reasons
+                        .get(plugin_id)
+                        .cloned()
+                        .or_else(|| plugin.last_error_message.clone())
+                        .unwrap_or_else(|| {
+                            "Connector plugin was disabled by a security advisory".to_string()
+                        });
+                    let updated = CloudAssistantRepository::transition_plugin_accounts_state(
+                        &mut conn,
+                        plugin_id,
+                        None,
+                        CloudAssistantConnectionState::DisabledByAdvisory,
+                        Some(&reason),
+                        None,
+                    )?;
+                    for rec in updated {
+                        stop_polling_accounts.push(rec.account_id.clone());
+                        changed_views.push(self.build_account_view(&conn, &rec));
+                    }
+                }
+                Some(plugin) if plugin.lifecycle_state != PluginLifecycleState::Enabled => {
+                    let detail = match plugin.lifecycle_state {
+                        PluginLifecycleState::Disabled => {
+                            "Connector plugin is disabled".to_string()
+                        }
+                        PluginLifecycleState::PendingApproval => {
+                            "Connector plugin is awaiting permission approval".to_string()
+                        }
+                        PluginLifecycleState::Incompatible | PluginLifecycleState::Error => plugin
+                            .last_error_message
+                            .clone()
+                            .unwrap_or_else(|| "Connector plugin is unavailable".to_string()),
+                        PluginLifecycleState::Enabled
+                        | PluginLifecycleState::DisabledByAdvisory => unreachable!(),
+                    };
+                    let updated = CloudAssistantRepository::transition_plugin_accounts_state(
+                        &mut conn,
+                        plugin_id,
+                        Some(&[
+                            CloudAssistantConnectionState::Ready,
+                            CloudAssistantConnectionState::Unreachable,
+                        ]),
+                        CloudAssistantConnectionState::Paused,
+                        Some(&detail),
+                        None,
+                    )?;
+                    for rec in updated {
+                        stop_polling_accounts.push(rec.account_id.clone());
+                        changed_views.push(self.build_account_view(&conn, &rec));
+                    }
+                }
+                Some(plugin) => {
+                    // Plugin is Enabled: restore accounts that were suspended by
+                    // plugin disable / advisory (preserving user-initiated pause),
+                    // or mark SignedOut if the upgraded plugin removed the slug.
+                    let accounts_for_plugin =
+                        CloudAssistantRepository::list_accounts_by_plugin(&conn, plugin_id)?;
+                    let valid_ids: HashSet<CloudAssistantConnectorId> = plugin
+                        .manifest
+                        .contributes
+                        .cloud_assistants
+                        .iter()
+                        .filter_map(|c| c.connector_id(&plugin.plugin_id).ok())
+                        .collect();
+                    let now = unix_timestamp_ms();
+                    for mut rec in accounts_for_plugin {
+                        if !valid_ids.contains(&rec.connector_id) {
+                            if rec.connection_state != CloudAssistantConnectionState::SignedOut {
+                                rec.connection_state = CloudAssistantConnectionState::SignedOut;
+                                rec.state_detail = Some(
+                                    "Connector was removed in the updated plugin version"
+                                        .to_string(),
+                                );
+                                rec.plugin_version = Some(plugin.installed_version.clone());
+                                rec.updated_at_ms = now;
+                                CloudAssistantRepository::update_account(&mut conn, &rec)?;
+                                stop_polling_accounts.push(rec.account_id.clone());
+                                changed_views.push(self.build_account_view(&conn, &rec));
+                            }
+                            continue;
+                        }
+
+                        let user_paused =
+                            BotRepository::get(&conn, &rec.bot_id)?.is_some_and(|bot| bot.paused);
+                        let should_restore = match rec.connection_state {
+                            CloudAssistantConnectionState::DisabledByAdvisory => true,
+                            CloudAssistantConnectionState::Paused => !user_paused,
+                            _ => false,
+                        };
+                        let version_stale = rec.plugin_version.as_deref()
+                            != Some(plugin.installed_version.as_str());
+
+                        if should_restore || version_stale {
+                            if should_restore {
+                                rec.connection_state = CloudAssistantConnectionState::Ready;
+                                rec.state_detail = None;
+                            }
+                            rec.plugin_version = Some(plugin.installed_version.clone());
+                            rec.updated_at_ms = now;
+                            CloudAssistantRepository::update_account(&mut conn, &rec)?;
+                            changed_views.push(self.build_account_view(&conn, &rec));
+                        }
+                    }
+                }
+                None => {
+                    // Plugin was uninstalled: mark accounts SignedOut while keeping
+                    // mirrored conversations readable in Bot Space.
+                    let updated = CloudAssistantRepository::transition_plugin_accounts_state(
+                        &mut conn,
+                        plugin_id,
+                        None,
+                        CloudAssistantConnectionState::SignedOut,
+                        Some("Connector plugin was uninstalled"),
+                        None,
+                    )?;
+                    for rec in updated {
+                        stop_polling_accounts.push(rec.account_id.clone());
+                        changed_views.push(self.build_account_view(&conn, &rec));
+                    }
+                }
+            }
+        }
+        drop(conn);
+
+        if !stop_polling_accounts.is_empty() {
+            let stop_set: HashSet<CloudAssistantAccountId> =
+                stop_polling_accounts.into_iter().collect();
+            self.active_turn_pollers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|(acc, _)| !stop_set.contains(acc));
+            self.backoff
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|acc, _| !stop_set.contains(acc));
+        }
+
+        let transitioned_accounts = changed_views.len();
+        for view in changed_views {
+            self.emit(BotEvent::CloudAssistantAccountUpdated {
+                account: Box::new(view),
+            });
+        }
+
+        Ok(PluginConnectorSyncReport {
+            registered_connectors,
+            transitioned_accounts,
+        })
+    }
+
+    fn resolve_plugin_version_for_connector(&self, plugin_id: Option<&str>) -> Option<String> {
+        let raw_id = plugin_id?;
+        let parsed = PluginId::parse(raw_id).ok()?;
+        PluginConfigService::new(self.home_dir.clone(), self.db_path.clone())
+            .get_plugin_detail(&parsed)
+            .ok()
+            .map(|detail| detail.plugin.installed_version)
     }
 
     fn build_account_view(
@@ -670,6 +949,8 @@ impl CloudAssistantService {
                 .as_ref()
                 .map(|s| s.display_name.clone())
                 .unwrap_or_else(|| record.connector_id.to_string()),
+            plugin_id: record.plugin_id.clone(),
+            plugin_version: record.plugin_version.clone(),
             bot_id: record.bot_id.clone(),
             remote_account_id: record.remote_account_id.clone(),
             display_name: record.display_name.clone(),
@@ -886,23 +1167,39 @@ impl CloudAssistantService {
     ) -> VibexResult<CloudAssistantConnectResult> {
         let connector = self.get_connector(&request.connector_id)?;
         let summary = connector.summary();
+        let requires_api_key = summary.auth_kind == CloudAssistantAuthKind::ApiKey;
         let api_key = request
             .api_key
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .ok_or_else(|| {
-                VibexError::validation(
-                    "cloud_assistant_api_key_required",
-                    format!("Please enter your {} API key", summary.display_name),
-                )
-            })?;
+            .map(ToString::to_string);
+        if requires_api_key && api_key.is_none() {
+            return Err(VibexError::validation(
+                "cloud_assistant_api_key_required",
+                format!("Please enter your {} API key", summary.display_name),
+            ));
+        }
+        if matches!(
+            summary.auth_kind,
+            CloudAssistantAuthKind::OAuthPkce | CloudAssistantAuthKind::OAuthDevice
+        ) && !summary.oauth_connected
+        {
+            return Err(VibexError::permission(
+                "cloud_assistant_oauth_required",
+                format!(
+                    "Please sign in with {} in your browser before connecting",
+                    summary.display_name
+                ),
+            ));
+        }
+        let plugin_id = summary.plugin_id.clone();
+        let plugin_version = self.resolve_plugin_version_for_connector(plugin_id.as_deref());
 
         let probe_id = CloudAssistantAccountId::new();
         let verify_ctx = CloudConnectorContext {
             account_id: probe_id.clone(),
-            api_key: Some(api_key.clone()),
+            api_key: api_key.clone(),
             meta_json: "{}".to_string(),
         };
         let remote_info = connector
@@ -920,12 +1217,16 @@ impl CloudAssistantService {
             )?
         };
         if let Some(mut account) = existing {
-            let secret_ref = account
-                .secret_ref
-                .clone()
-                .unwrap_or_else(|| account.account_id.as_str().to_string());
-            self.store_secret(&secret_ref, &api_key)?;
-            account.secret_ref = Some(secret_ref);
+            if let Some(ref key) = api_key {
+                let secret_ref = account
+                    .secret_ref
+                    .clone()
+                    .unwrap_or_else(|| account.account_id.as_str().to_string());
+                self.store_secret(&secret_ref, key)?;
+                account.secret_ref = Some(secret_ref);
+            }
+            account.plugin_id = plugin_id;
+            account.plugin_version = plugin_version;
             account.connection_state = CloudAssistantConnectionState::Ready;
             account.state_detail = None;
             if let Some(name) = request
@@ -981,8 +1282,13 @@ impl CloudAssistantService {
         // New Cloud Assistant account + dedicated Bot Space entry.
         let now = unix_timestamp_ms();
         let account_id = probe_id;
-        let secret_ref = account_id.as_str().to_string();
-        self.store_secret(&secret_ref, &api_key)?;
+        let stored_secret_ref = if let Some(ref key) = api_key {
+            let secret_ref = account_id.as_str().to_string();
+            self.store_secret(&secret_ref, key)?;
+            Some(secret_ref)
+        } else {
+            None
+        };
 
         let display_name = request
             .display_name
@@ -1052,12 +1358,14 @@ impl CloudAssistantService {
             let account = CloudAssistantAccountRecord {
                 account_id: account_id.clone(),
                 connector_id: request.connector_id,
+                plugin_id,
+                plugin_version,
                 bot_id: bot.id.clone(),
                 remote_account_id: remote_info.remote_account_id,
                 display_name: Some(display_name.clone()),
                 account_email: remote_info.email,
                 accent_color,
-                secret_ref: Some(secret_ref.clone()),
+                secret_ref: stored_secret_ref.clone(),
                 connection_state: CloudAssistantConnectionState::Ready,
                 state_detail: None,
                 receive_proactive: true,
@@ -1067,7 +1375,9 @@ impl CloudAssistantService {
                 updated_at_ms: now,
             };
             if let Err(err) = CloudAssistantRepository::insert_account(&mut conn, &account) {
-                self.delete_secret(&secret_ref);
+                if let Some(ref secret_ref) = stored_secret_ref {
+                    self.delete_secret(secret_ref);
+                }
                 let _ = BotRepository::delete(&conn, &bot.id);
                 return Err(err);
             }
@@ -1124,22 +1434,24 @@ impl CloudAssistantService {
             })?
         };
         let connector = self.get_connector(&account.connector_id)?;
+        let summary = connector.summary();
+        let requires_api_key = summary.auth_kind == CloudAssistantAuthKind::ApiKey;
         let api_key = request
             .api_key
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .ok_or_else(|| {
-                VibexError::validation(
-                    "cloud_assistant_api_key_required",
-                    "Please enter an API key to reconnect",
-                )
-            })?;
+            .map(ToString::to_string);
+        if requires_api_key && api_key.is_none() {
+            return Err(VibexError::validation(
+                "cloud_assistant_api_key_required",
+                "Please enter an API key to reconnect",
+            ));
+        }
 
         let verify_ctx = CloudConnectorContext {
             account_id: account.account_id.clone(),
-            api_key: Some(api_key.clone()),
+            api_key: api_key.clone(),
             meta_json: account.connector_meta_json.clone(),
         };
         let info = connector
@@ -1150,16 +1462,23 @@ impl CloudAssistantService {
         if info.remote_account_id != account.remote_account_id {
             return Err(VibexError::conflict(
                 "cloud_assistant_account_mismatch",
-                "This API key belongs to a different remote account. Connect it as a new Cloud Assistant instead.",
+                "This credential belongs to a different remote account. Connect it as a new Cloud Assistant instead.",
             ));
         }
 
-        let secret_ref = account
-            .secret_ref
-            .clone()
-            .unwrap_or_else(|| account.account_id.as_str().to_string());
-        self.store_secret(&secret_ref, &api_key)?;
-        account.secret_ref = Some(secret_ref);
+        if let Some(ref key) = api_key {
+            let secret_ref = account
+                .secret_ref
+                .clone()
+                .unwrap_or_else(|| account.account_id.as_str().to_string());
+            self.store_secret(&secret_ref, key)?;
+            account.secret_ref = Some(secret_ref);
+        }
+        if let Some(version) =
+            self.resolve_plugin_version_for_connector(account.plugin_id.as_deref())
+        {
+            account.plugin_version = Some(version);
+        }
         account.connection_state = CloudAssistantConnectionState::Ready;
         account.state_detail = None;
         if info.email.is_some() {
@@ -1645,7 +1964,7 @@ impl CloudAssistantService {
                         CloudAssistantConnectionState::SignedOut => "cloud_assistant_signed_out",
                         CloudAssistantConnectionState::Paused => "cloud_assistant_paused",
                         CloudAssistantConnectionState::DisabledByAdvisory => {
-                            "cloud_assistant_disabled"
+                            "cloud_assistant_advisory_disabled"
                         }
                         _ => "cloud_assistant_unreachable",
                     },
@@ -3815,6 +4134,16 @@ impl CloudAssistantService {
         let next_state = match err {
             CloudConnectorError::SignedOut(msg) => {
                 Some((CloudAssistantConnectionState::SignedOut, msg.as_str()))
+            }
+            CloudConnectorError::DisabledByAdvisory(msg) => {
+                self.active_turn_pollers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|(acc, _)| acc != &account.account_id);
+                Some((
+                    CloudAssistantConnectionState::DisabledByAdvisory,
+                    msg.as_str(),
+                ))
             }
             CloudConnectorError::Unreachable(msg) | CloudConnectorError::RateLimited(msg) => {
                 let mut guard = self.backoff.lock().unwrap_or_else(|p| p.into_inner());

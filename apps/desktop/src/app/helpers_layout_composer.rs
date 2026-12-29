@@ -6973,6 +6973,9 @@ pub(in crate::app) fn plugin_authoring_template_label(
         vibex_core::PluginStarterTemplate::Connector => {
             locale::text("Connector", "连接器", "連接器")
         }
+        vibex_core::PluginStarterTemplate::CloudAssistant => {
+            locale::text("Cloud Assistant", "云端助手连接器", "雲端助手連接器")
+        }
         vibex_core::PluginStarterTemplate::McpBundle => {
             locale::text("AI workflow", "AI 工作流", "AI 工作流")
         }
@@ -6997,6 +7000,11 @@ pub(in crate::app) fn plugin_authoring_input_placeholder(
             "Describe the external service, APIs, webhooks, or sync workflow to connect",
             "描述要对接的外部服务、API 能力、Webhook 或定时同步流程",
             "描述要對接的外部服務、API 能力、Webhook 或排程同步流程",
+        ),
+        vibex_core::PluginStarterTemplate::CloudAssistant => locale::text(
+            "Describe the hosted cloud assistant API, authentication flow, and message sync behavior",
+            "描述要接入的云端助手 API、鉴权方式以及会话同步能力",
+            "描述要接入的雲端助手 API、驗證方式以及對話同步能力",
         ),
         vibex_core::PluginStarterTemplate::McpBundle => locale::text(
             "Describe the skills, prompts, and tools you want to bundle for Agents",

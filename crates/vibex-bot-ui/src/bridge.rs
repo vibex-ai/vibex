@@ -993,6 +993,9 @@ pub struct BotCloudAssistantDialogState {
     /// When `Some`, the dialog refreshes credentials for this existing account
     /// instead of creating a new Cloud Assistant Bot.
     pub reconnect_account_id: Option<vibex_core::CloudAssistantAccountId>,
+    /// Currently selected connector in the multi-connector picker (`None`
+    /// defaults to built-in Manus or the first registered connector).
+    pub selected_connector_id: Option<vibex_core::CloudAssistantConnectorId>,
     pub busy: bool,
     pub error: Option<String>,
 }
@@ -1987,6 +1990,19 @@ pub enum BotSpaceCommand {
     /// Opens the 1-step Connect (or Reconnect) Cloud Assistant dialog.
     OpenCloudAssistantDialog {
         reconnect_account_id: Option<vibex_core::CloudAssistantAccountId>,
+        connector_id: Option<vibex_core::CloudAssistantConnectorId>,
+    },
+    /// Switches the active connector inside the open Connect dialog.
+    SelectCloudAssistantConnector(vibex_core::CloudAssistantConnectorId),
+    /// Jumps from Bot Space to Config Center → Plugins (either Connector
+    /// Marketplace discovery or a specific installed connector plugin detail).
+    OpenPluginsConnectors {
+        plugin_id: Option<String>,
+    },
+    /// Launches host-managed OAuth sign-in for a plugin-contributed Cloud
+    /// Assistant connector directly from the Connect dialog.
+    StartPluginOAuthForConnector {
+        plugin_id: String,
     },
     /// Closes the Connect / Reconnect Cloud Assistant dialog.
     CloseCloudAssistantDialog,
