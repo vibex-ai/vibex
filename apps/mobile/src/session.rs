@@ -3091,15 +3091,7 @@ impl SessionService {
                             .or_else(|| service.files_workspace.borrow().clone())
                             .or_else(|| {
                                 service.workspace_records.with_untracked(|workspaces| {
-                                    workspaces
-                                        .iter()
-                                        .find(|w| {
-                                            !vibex_core::is_bot_home_root_path(
-                                                &w.workspace.root_path,
-                                                None,
-                                            )
-                                        })
-                                        .map(|w| w.workspace.id.clone())
+                                    resolve_fallback_mobile_forge_workspace(workspaces)
                                 })
                             })
                     })
@@ -3108,19 +3100,7 @@ impl SessionService {
                     let service = self.clone();
                     Rc::new(move || {
                         service.workspace_records.with_untracked(|workspaces| {
-                            workspaces
-                                .iter()
-                                .filter(|w| {
-                                    !vibex_core::is_bot_home_root_path(&w.workspace.root_path, None)
-                                })
-                                .map(|w| {
-                                    vibex_mobile_ui::screens::forge::ForgeWorkspaceOptionView {
-                                        id: w.workspace.id.as_str().to_string(),
-                                        label: w.project.name.clone(),
-                                        detail: w.git_branch.clone().unwrap_or_default(),
-                                    }
-                                })
-                                .collect()
+                            project_mobile_forge_workspaces(workspaces)
                         })
                     })
                 },
@@ -21264,6 +21244,50 @@ struct PendingTurn {
 enum TerminalCommand {
     Input(String),
     Resize(u16, u16),
+}
+
+pub(crate) fn project_mobile_forge_workspaces(
+    workspaces: &[WorkspaceSummary],
+) -> crate::forge::ForgeWorkspaceProjection {
+    let canonical = vibex_ui::select_canonical_project_workspaces(workspaces);
+    let options = canonical
+        .workspaces
+        .into_iter()
+        .map(
+            |w| vibex_mobile_ui::screens::forge::ForgeWorkspaceOptionView {
+                id: w.workspace.id.as_str().to_string(),
+                label: w.project.name,
+                detail: w.git_branch.unwrap_or_default(),
+            },
+        )
+        .collect();
+    crate::forge::ForgeWorkspaceProjection {
+        options,
+        canonical_by_workspace_id: canonical.canonical_by_workspace_id,
+    }
+}
+
+pub(crate) fn resolve_fallback_mobile_forge_workspace(
+    workspaces: &[WorkspaceSummary],
+) -> Option<WorkspaceId> {
+    let canonical = vibex_ui::select_canonical_project_workspaces(workspaces);
+    canonical
+        .workspaces
+        .iter()
+        .find(|w| {
+            w.workspace.mode == vibex_core::WorkspaceMode::CurrentCheckout
+                && w.git_branch
+                    .as_deref()
+                    .is_some_and(|branch| !branch.trim().is_empty())
+        })
+        .or_else(|| {
+            canonical
+                .workspaces
+                .iter()
+                .find(|w| w.workspace.mode == vibex_core::WorkspaceMode::CurrentCheckout)
+        })
+        .or_else(|| canonical.workspaces.first())
+        .map(|w| w.workspace.id.clone())
 }
 
 /// Runs `task` under an owner of its own, not the caller's.

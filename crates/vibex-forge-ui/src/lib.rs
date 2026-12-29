@@ -1171,6 +1171,46 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_selected_workspace_option_id_maps_active_worktree_to_canonical_option() {
+        let canonical_ws = vibex_core::WorkspaceId::parse("workspace_canonical").unwrap();
+        let worktree_ws = vibex_core::WorkspaceId::parse("workspace_worktree").unwrap();
+
+        let direct_snap = ForgeHubSnapshot {
+            workspace_id: Some(canonical_ws.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            direct_snap.selected_workspace_option_id(),
+            Some(&canonical_ws)
+        );
+
+        let worktree_snap = ForgeHubSnapshot {
+            workspace_id: Some(worktree_ws.clone()),
+            active_workspace_option_id: Some(canonical_ws.clone()),
+            available_workspaces: vec![ForgeHubWorkspaceOption {
+                workspace_id: canonical_ws.clone(),
+                project_name: "vibex".to_string(),
+                display_path: "~/code/vibex".to_string(),
+                repo_full_name: Some("vibex-ai/vibex".to_string()),
+                git_branch: Some("main".to_string()),
+                is_worktree: false,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(worktree_snap.workspace_id.as_ref(), Some(&worktree_ws));
+        assert_eq!(
+            worktree_snap.selected_workspace_option_id(),
+            Some(&canonical_ws)
+        );
+        assert!(
+            worktree_snap
+                .available_workspaces
+                .iter()
+                .any(|opt| Some(&opt.workspace_id) == worktree_snap.selected_workspace_option_id())
+        );
+    }
+
+    #[test]
     fn github_app_modal_does_not_remount_inputs_when_typing_deleting_or_refreshing() {
         use nsh_base::button;
         use nsh_core::{

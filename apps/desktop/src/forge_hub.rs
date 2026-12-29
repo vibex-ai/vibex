@@ -21,7 +21,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
-use vibex_backend::{BackendFacade, DisconnectedBackend, MutationRequest};
+use vibex_backend::{BackendFacade, DisconnectedBackend, MutationRequest, WorkspaceSummary};
 use vibex_core::{
     AddProjectDraftIssueInput, AutomationRuleMode, BindRepoStewardInput, BotId, BotTemplateId,
     BranchForgeLifecycle, BranchForgeStatus, CancelCiRunInput, ChangeRequestDetail,
@@ -54,7 +54,7 @@ use vibex_ui::{
     BranchForgeCardAction, BranchForgeCardModel, ForgeStatusTone, RepoHubTab, StewardPendingOffer,
     build_address_review_prompt, build_fix_ci_prompt, build_resolve_conflicts_prompt,
     build_work_on_issue_prompt, extract_repo_steward_pending_offers, project_branch_forge_card,
-    repo_hub_title,
+    repo_hub_title, select_canonical_project_workspaces,
 };
 
 use crate::locale;
@@ -183,6 +183,9 @@ pub(crate) struct ForgeHubView {
     backend: Arc<BackendFacade>,
     workspace_id: Option<WorkspaceId>,
     available_workspaces: Vec<ForgeHubWorkspaceOption>,
+    /// Maps every eligible workspace ID (including worktree workspaces) to its
+    /// project's canonical entry ID in `available_workspaces`.
+    workspace_canonical_map: HashMap<WorkspaceId, WorkspaceId>,
     all_projects_scope: bool,
     readiness: Option<ForgeReadiness>,
     capabilities: ForgeCapabilities,
@@ -333,6 +336,7 @@ impl ForgeHubView {
             backend: Arc::new(DisconnectedBackend::facade()),
             workspace_id: None,
             available_workspaces: Vec::new(),
+            workspace_canonical_map: HashMap::new(),
             all_projects_scope: false,
             readiness: None,
             capabilities: ForgeCapabilities::github(),
@@ -464,11 +468,31 @@ impl ForgeHubView {
         self.workspace_id.clone()
     }
 
+    fn resolve_workspace_option_id<'a>(
+        &'a self,
+        ws_id: &'a WorkspaceId,
+    ) -> Option<&'a WorkspaceId> {
+        self.workspace_canonical_map.get(ws_id).or_else(|| {
+            self.available_workspaces
+                .iter()
+                .find(|opt| &opt.workspace_id == ws_id)
+                .map(|opt| &opt.workspace_id)
+        })
+    }
+
+    fn active_workspace_option_id(&self) -> Option<WorkspaceId> {
+        let ws_id = self.workspace_id.as_ref()?;
+        self.resolve_workspace_option_id(ws_id)
+            .cloned()
+            .or_else(|| Some(ws_id.clone()))
+    }
+
     pub(crate) fn set_backend(&mut self, backend: Arc<BackendFacade>, cx: &mut Context<Self>) {
         self.backend = backend;
         self.clear_all_caches();
         self.clear_displayed_workspace_state();
         self.available_workspaces.clear();
+        self.workspace_canonical_map.clear();
         self.loading = self.workspace_id.is_some();
         self.refreshing = false;
         self.detail_loading = false;
@@ -509,84 +533,38 @@ impl ForgeHubView {
                     return;
                 };
 
-                let mut options: Vec<ForgeHubWorkspaceOption> = summaries
-                    .into_iter()
-                    .filter(|summary| {
-                        !summary.project.is_temporary()
-                            && !vibex_core::is_bot_home_root_path(
-                                &summary.workspace.root_path,
-                                None,
-                            )
-                            && !vibex_core::is_bot_home_root_path(&summary.project.root_path, None)
-                    })
-                    .map(|summary| {
-                        let repo_full_name =
-                            if view.workspace_id.as_ref() == Some(&summary.workspace.id) {
-                                view.repo.as_ref().map(ForgeRepoRef::full_name)
-                            } else {
-                                None
-                            }
-                            .or_else(|| {
-                                view.workspace_meta_cache
-                                    .get(&summary.workspace.id)
-                                    .and_then(|meta| meta.repo.as_ref())
-                                    .map(ForgeRepoRef::full_name)
-                            });
-                        ForgeHubWorkspaceOption {
-                            workspace_id: summary.workspace.id,
-                            project_name: summary.project.name,
-                            display_path: compact_workspace_display_path(
-                                &summary.workspace.root_path,
-                            ),
-                            repo_full_name,
-                            git_branch: summary.git_branch,
-                            is_worktree: summary.workspace.mode != WorkspaceMode::CurrentCheckout,
-                        }
-                    })
-                    .collect();
-
-                options.sort_by(|a, b| {
-                    a.project_name
-                        .to_ascii_lowercase()
-                        .cmp(&b.project_name.to_ascii_lowercase())
-                        .then_with(|| a.is_worktree.cmp(&b.is_worktree))
-                        .then_with(|| a.display_path.cmp(&b.display_path))
-                });
+                let (options, canonical_map) = build_available_workspace_options(
+                    &summaries,
+                    view.workspace_id.as_ref(),
+                    view.repo.as_ref(),
+                    &view.workspace_meta_cache,
+                );
 
                 view.available_workspaces = options;
+                view.workspace_canonical_map = canonical_map;
 
                 if auto_select_fallback {
-                    let current_valid = view.workspace_id.as_ref().is_some_and(|ws_id| {
-                        view.available_workspaces
-                            .iter()
-                            .any(|opt| &opt.workspace_id == ws_id)
-                    });
-                    if current_valid {
-                        if let Some(ws) = view.workspace_id.clone() {
+                    match resolve_fallback_workspace_selection(
+                        view.workspace_id.as_ref(),
+                        &view.available_workspaces,
+                        &view.workspace_canonical_map,
+                    ) {
+                        FallbackWorkspaceDecision::KeepCurrent(ws) => {
                             view.activate(Some(ws), None, false, cx);
                         }
-                    } else if let Some(fallback) = view
-                        .available_workspaces
-                        .iter()
-                        .find(|opt| !opt.is_worktree && opt.git_branch.is_some())
-                        .or_else(|| {
-                            view.available_workspaces
-                                .iter()
-                                .find(|opt| !opt.is_worktree)
-                        })
-                        .or_else(|| view.available_workspaces.first())
-                        .map(|opt| opt.workspace_id.clone())
-                    {
-                        view.all_projects_scope = false;
-                        view.activate(Some(fallback.clone()), None, false, cx);
-                        cx.emit(ForgeHubEvent::WorkspaceSelected {
-                            workspace_id: fallback,
-                        });
-                    } else {
-                        view.workspace_id = None;
-                        view.clear_displayed_workspace_state();
-                        view.loading = false;
-                        view.refreshing = false;
+                        FallbackWorkspaceDecision::SelectFallback(fallback) => {
+                            view.all_projects_scope = false;
+                            view.activate(Some(fallback.clone()), None, false, cx);
+                            cx.emit(ForgeHubEvent::WorkspaceSelected {
+                                workspace_id: fallback,
+                            });
+                        }
+                        FallbackWorkspaceDecision::Clear => {
+                            view.workspace_id = None;
+                            view.clear_displayed_workspace_state();
+                            view.loading = false;
+                            view.refreshing = false;
+                        }
                     }
                 }
                 cx.notify();
@@ -599,6 +577,7 @@ impl ForgeHubView {
         self.clear_all_caches();
         self.clear_displayed_workspace_state();
         self.available_workspaces.clear();
+        self.workspace_canonical_map.clear();
         self.workspaces_seq = self.workspaces_seq.saturating_add(1);
         self.git_seq = self.git_seq.saturating_add(1);
         self.commit_detail_seq = self.commit_detail_seq.saturating_add(1);
@@ -1058,7 +1037,14 @@ impl ForgeHubView {
             self.active_tab = self.default_tab;
         }
 
-        if self.available_workspaces.is_empty() || workspace_id.is_none() {
+        let unknown_workspace = workspace_id.as_ref().is_some_and(|ws_id| {
+            !self.workspace_canonical_map.contains_key(ws_id)
+                && !self
+                    .available_workspaces
+                    .iter()
+                    .any(|opt| &opt.workspace_id == ws_id)
+        });
+        if self.available_workspaces.is_empty() || workspace_id.is_none() || unknown_workspace {
             self.refresh_available_workspaces(workspace_id.is_none(), cx);
         }
 
@@ -1356,30 +1342,7 @@ impl ForgeHubView {
                 match active_tab {
                     RepoHubTab::ChangeRequests => {
                         if all_projects_scope {
-                            let workspaces = backend
-                                .workspace()
-                                .list_workspaces()
-                                .await
-                                .unwrap_or_default();
-                            let probed = future::join_all(workspaces.into_iter().map(|ws| {
-                                let backend = backend.clone();
-                                async move {
-                                    let id = ws.workspace.id;
-                                    let res = backend.forge().probe_readiness(id.clone()).await;
-                                    (id, res)
-                                }
-                            }))
-                            .await;
-                            let mut seen_repos = std::collections::HashSet::new();
-                            let mut targets = Vec::new();
-                            for (target_ws, res) in probed {
-                                if let Ok((r, _, Some(ws_repo))) = res
-                                    && r.is_ready()
-                                    && seen_repos.insert(ws_repo.repo_key())
-                                {
-                                    targets.push((target_ws, ws_repo));
-                                }
-                            }
+                            let targets = probe_all_project_repos(&backend).await;
                             let pages = future::join_all(targets.into_iter().map(
                                 |(target_ws, ws_repo)| {
                                     let backend = backend.clone();
@@ -1447,30 +1410,7 @@ impl ForgeHubView {
                     }
                     RepoHubTab::Issues => {
                         if all_projects_scope {
-                            let workspaces = backend
-                                .workspace()
-                                .list_workspaces()
-                                .await
-                                .unwrap_or_default();
-                            let probed = future::join_all(workspaces.into_iter().map(|ws| {
-                                let backend = backend.clone();
-                                async move {
-                                    let id = ws.workspace.id;
-                                    let res = backend.forge().probe_readiness(id.clone()).await;
-                                    (id, res)
-                                }
-                            }))
-                            .await;
-                            let mut seen_repos = std::collections::HashSet::new();
-                            let mut targets = Vec::new();
-                            for (target_ws, res) in probed {
-                                if let Ok((r, _, Some(ws_repo))) = res
-                                    && r.is_ready()
-                                    && seen_repos.insert(ws_repo.repo_key())
-                                {
-                                    targets.push((target_ws, ws_repo));
-                                }
-                            }
+                            let targets = probe_all_project_repos(&backend).await;
                             let pages = future::join_all(targets.into_iter().map(
                                 |(target_ws, ws_repo)| {
                                     let backend = backend.clone();
@@ -1616,13 +1556,18 @@ impl ForgeHubView {
                 view.repo = repo.clone();
                 view.error_message = fetch_error.clone();
 
-                if let Some(resolved_repo) = repo.as_ref()
-                    && let Some(opt) = view
+                if let Some(resolved_repo) = repo.as_ref() {
+                    let target_option_id = view
+                        .resolve_workspace_option_id(&ws_id)
+                        .unwrap_or(&ws_id)
+                        .clone();
+                    if let Some(opt) = view
                         .available_workspaces
                         .iter_mut()
-                        .find(|opt| opt.workspace_id == ws_id)
-                {
-                    opt.repo_full_name = Some(resolved_repo.full_name());
+                        .find(|opt| opt.workspace_id == target_option_id)
+                    {
+                        opt.repo_full_name = Some(resolved_repo.full_name());
+                    }
                 }
 
                 if probed_fresh {
@@ -1895,6 +1840,7 @@ impl ForgeHubView {
             },
             now_ms: self.snapshot_now_ms,
             workspace_id: self.workspace_id.clone(),
+            active_workspace_option_id: self.active_workspace_option_id(),
             available_workspaces: self.available_workspaces.clone(),
             all_projects_scope: self.all_projects_scope,
             readiness: self.readiness.clone(),
@@ -7039,6 +6985,139 @@ impl nsh_core::image::loader::Transport for ReqwestNshImageTransport {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FallbackWorkspaceDecision {
+    KeepCurrent(WorkspaceId),
+    SelectFallback(WorkspaceId),
+    Clear,
+}
+
+fn build_available_workspace_options(
+    summaries: &[WorkspaceSummary],
+    active_workspace_id: Option<&WorkspaceId>,
+    active_repo: Option<&ForgeRepoRef>,
+    workspace_meta_cache: &HashMap<WorkspaceId, CachedWorkspaceMeta>,
+) -> (
+    Vec<ForgeHubWorkspaceOption>,
+    HashMap<WorkspaceId, WorkspaceId>,
+) {
+    let vibex_ui::CanonicalProjectWorkspaces {
+        workspaces,
+        canonical_by_workspace_id,
+    } = select_canonical_project_workspaces(summaries);
+    let options: Vec<ForgeHubWorkspaceOption> = workspaces
+        .into_iter()
+        .map(|summary| {
+            let matches_active = active_workspace_id.is_some_and(|active_ws| {
+                active_ws == &summary.workspace.id
+                    || canonical_by_workspace_id.get(active_ws) == Some(&summary.workspace.id)
+            });
+            let repo_full_name = if matches_active {
+                active_repo.map(ForgeRepoRef::full_name)
+            } else {
+                None
+            }
+            .or_else(|| {
+                workspace_meta_cache
+                    .get(&summary.workspace.id)
+                    .and_then(|meta| meta.repo.as_ref())
+                    .map(ForgeRepoRef::full_name)
+            })
+            .or_else(|| {
+                if matches_active {
+                    active_workspace_id
+                        .and_then(|active_ws| workspace_meta_cache.get(active_ws))
+                        .and_then(|meta| meta.repo.as_ref())
+                        .map(ForgeRepoRef::full_name)
+                } else {
+                    None
+                }
+            });
+            ForgeHubWorkspaceOption {
+                workspace_id: summary.workspace.id,
+                project_name: summary.project.name,
+                display_path: compact_workspace_display_path(&summary.workspace.root_path),
+                repo_full_name,
+                git_branch: summary.git_branch,
+                is_worktree: summary.workspace.mode != WorkspaceMode::CurrentCheckout,
+            }
+        })
+        .collect();
+    (options, canonical_by_workspace_id)
+}
+
+fn resolve_fallback_workspace_selection(
+    current_workspace_id: Option<&WorkspaceId>,
+    available_workspaces: &[ForgeHubWorkspaceOption],
+    canonical_map: &HashMap<WorkspaceId, WorkspaceId>,
+) -> FallbackWorkspaceDecision {
+    let current_valid = current_workspace_id.is_some_and(|ws_id| {
+        canonical_map.contains_key(ws_id)
+            || available_workspaces
+                .iter()
+                .any(|opt| &opt.workspace_id == ws_id)
+    });
+    if current_valid && let Some(ws) = current_workspace_id {
+        return FallbackWorkspaceDecision::KeepCurrent(ws.clone());
+    }
+    if let Some(fallback) = available_workspaces
+        .iter()
+        .find(|opt| !opt.is_worktree && opt.git_branch.is_some())
+        .or_else(|| available_workspaces.iter().find(|opt| !opt.is_worktree))
+        .or_else(|| available_workspaces.first())
+        .map(|opt| opt.workspace_id.clone())
+    {
+        FallbackWorkspaceDecision::SelectFallback(fallback)
+    } else {
+        FallbackWorkspaceDecision::Clear
+    }
+}
+
+async fn probe_all_project_repos_with<F, Fut>(
+    workspaces: &[WorkspaceSummary],
+    probe: F,
+) -> Vec<(WorkspaceId, ForgeRepoRef)>
+where
+    F: Fn(WorkspaceId) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<
+                (ForgeReadiness, ForgeCapabilities, Option<ForgeRepoRef>),
+                vibex_backend::BackendError,
+            >,
+        >,
+{
+    let canonical = select_canonical_project_workspaces(workspaces);
+    let probed = future::join_all(canonical.workspaces.into_iter().map(|ws| {
+        let id = ws.workspace.id;
+        let fut = probe(id.clone());
+        async move { (id, fut.await) }
+    }))
+    .await;
+    let mut seen_repos = std::collections::HashSet::new();
+    let mut targets = Vec::new();
+    for (target_ws, res) in probed {
+        if let Ok((r, _, Some(ws_repo))) = res
+            && r.is_ready()
+            && seen_repos.insert(ws_repo.repo_key())
+        {
+            targets.push((target_ws, ws_repo));
+        }
+    }
+    targets
+}
+
+async fn probe_all_project_repos(backend: &BackendFacade) -> Vec<(WorkspaceId, ForgeRepoRef)> {
+    let workspaces = backend
+        .workspace()
+        .list_workspaces()
+        .await
+        .unwrap_or_default();
+    probe_all_project_repos_with(&workspaces, |id| async move {
+        backend.forge().probe_readiness(id).await
+    })
+    .await
+}
+
 fn compact_workspace_display_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -7306,5 +7385,248 @@ mod tests {
             cross_final_headers.get("user-agent").map(String::as_str),
             Some("VibexRedirectTest/1.0")
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_test_workspace_summary(
+        project_id: &str,
+        project_name: &str,
+        project_root: &str,
+        workspace_id: &str,
+        workspace_root: &str,
+        mode: WorkspaceMode,
+        updated_at_ms: i64,
+        git_branch: Option<&str>,
+    ) -> WorkspaceSummary {
+        let pid = vibex_core::ProjectId::parse(project_id).expect("project id");
+        let wid = WorkspaceId::parse(workspace_id).expect("workspace id");
+        WorkspaceSummary {
+            project: vibex_core::ProjectRecord {
+                id: pid.clone(),
+                name: project_name.to_string(),
+                root_path: project_root.to_string(),
+                created_at_ms: 100,
+                updated_at_ms,
+            },
+            workspace: vibex_core::WorkspaceRecord {
+                id: wid,
+                project_id: pid,
+                root_path: workspace_root.to_string(),
+                mode,
+                created_at_ms: 100,
+                updated_at_ms,
+            },
+            git_branch: git_branch.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn available_workspace_options_deduplicate_projects_and_map_active_worktree() {
+        let ws_main = WorkspaceId::parse("workspace_vibex_main").unwrap();
+        let ws_wt = WorkspaceId::parse("workspace_vibex_wt").unwrap();
+        let summaries = vec![
+            make_test_workspace_summary(
+                "project_vibex",
+                "vibex",
+                "/code/vibex",
+                "workspace_vibex_wt",
+                "/home/u/.vibex/worktrees/project_vibex/bot-1",
+                WorkspaceMode::VibexWorktree,
+                9_000,
+                Some("fix/forge-hub"),
+            ),
+            make_test_workspace_summary(
+                "project_vibex",
+                "vibex",
+                "/code/vibex",
+                "workspace_vibex_main",
+                "/code/vibex",
+                WorkspaceMode::CurrentCheckout,
+                1_000,
+                Some("main"),
+            ),
+            make_test_workspace_summary(
+                "project_temp",
+                "sessions",
+                "/tmp/vibex/sessions",
+                "workspace_temp",
+                "/tmp/vibex/sessions",
+                WorkspaceMode::CurrentCheckout,
+                5_000,
+                None,
+            ),
+            make_test_workspace_summary(
+                "project_bot",
+                "steward",
+                "/home/u/.vibex/bots/steward/home",
+                "workspace_bot",
+                "/home/u/.vibex/bots/steward/home",
+                WorkspaceMode::CurrentCheckout,
+                5_000,
+                Some("main"),
+            ),
+        ];
+
+        let active_repo = ForgeRepoRef {
+            kind: vibex_core::ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "vibex-ai".to_string(),
+            name: "vibex".to_string(),
+            remote_name: "origin".to_string(),
+        };
+        let meta_cache = HashMap::new();
+
+        let (options, canonical_map) = build_available_workspace_options(
+            &summaries,
+            Some(&ws_wt),
+            Some(&active_repo),
+            &meta_cache,
+        );
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].workspace_id, ws_main);
+        assert!(!options[0].is_worktree);
+        assert_eq!(options[0].repo_full_name.as_deref(), Some("vibex-ai/vibex"));
+        assert_eq!(canonical_map.get(&ws_wt), Some(&ws_main));
+
+        // Active worktree session is preserved by auto_select_fallback instead of overwritten.
+        assert_eq!(
+            resolve_fallback_workspace_selection(Some(&ws_wt), &options, &canonical_map),
+            FallbackWorkspaceDecision::KeepCurrent(ws_wt.clone())
+        );
+
+        // Unknown / deleted workspace falls back cleanly to the canonical checkout.
+        let unknown_ws = WorkspaceId::parse("workspace_deleted").unwrap();
+        assert_eq!(
+            resolve_fallback_workspace_selection(Some(&unknown_ws), &options, &canonical_map),
+            FallbackWorkspaceDecision::SelectFallback(ws_main.clone())
+        );
+        assert_eq!(
+            resolve_fallback_workspace_selection(None, &[], &HashMap::new()),
+            FallbackWorkspaceDecision::Clear
+        );
+
+        // Also backfills repo_full_name from cached metadata keyed by the active worktree id.
+        let mut wt_meta_cache = HashMap::new();
+        wt_meta_cache.insert(
+            ws_wt.clone(),
+            CachedWorkspaceMeta {
+                readiness: None,
+                capabilities: ForgeCapabilities::github(),
+                repo: Some(active_repo),
+                conventions: None,
+                fetched_at_ms: 1_000,
+            },
+        );
+        let (options_from_cache, _) =
+            build_available_workspace_options(&summaries, Some(&ws_wt), None, &wt_meta_cache);
+        assert_eq!(
+            options_from_cache[0].repo_full_name.as_deref(),
+            Some("vibex-ai/vibex")
+        );
+    }
+
+    #[test]
+    fn all_projects_probe_only_probes_canonical_workspace_per_project() {
+        let summaries = vec![
+            make_test_workspace_summary(
+                "project_a",
+                "alpha",
+                "/code/alpha",
+                "workspace_a_main",
+                "/code/alpha",
+                WorkspaceMode::CurrentCheckout,
+                1_000,
+                Some("main"),
+            ),
+            make_test_workspace_summary(
+                "project_a",
+                "alpha",
+                "/code/alpha",
+                "workspace_a_wt1",
+                "/home/u/.vibex/worktrees/project_a/wt1",
+                WorkspaceMode::VibexWorktree,
+                9_000,
+                Some("feat/one"),
+            ),
+            make_test_workspace_summary(
+                "project_a",
+                "alpha",
+                "/code/alpha",
+                "workspace_a_wt2",
+                "/home/u/.vibex/worktrees/project_a/wt2",
+                WorkspaceMode::VibexWorktree,
+                8_000,
+                Some("feat/two"),
+            ),
+            make_test_workspace_summary(
+                "project_b",
+                "beta",
+                "/code/beta",
+                "workspace_b_wt",
+                "/home/u/.vibex/worktrees/project_b/wt1",
+                WorkspaceMode::VibexWorktree,
+                4_000,
+                Some("main"),
+            ),
+            make_test_workspace_summary(
+                "project_temp",
+                "sessions",
+                "/tmp/vibex/sessions",
+                "workspace_temp",
+                "/tmp/vibex/sessions",
+                WorkspaceMode::CurrentCheckout,
+                5_000,
+                None,
+            ),
+        ];
+
+        let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let probed_clone = probed.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let targets = rt.block_on(probe_all_project_repos_with(&summaries, move |ws_id| {
+            let probed_clone = probed_clone.clone();
+            async move {
+                probed_clone
+                    .lock()
+                    .unwrap()
+                    .push(ws_id.as_str().to_string());
+                let repo_name = if ws_id.as_str() == "workspace_a_main" {
+                    "alpha"
+                } else {
+                    "beta"
+                };
+                Ok((
+                    ForgeReadiness {
+                        kind: vibex_core::ForgeKind::GitHub,
+                        host: "github.com".to_string(),
+                        binary_present: true,
+                        cli_version: Some("2.0.0".to_string()),
+                        version_supported: true,
+                        authenticated: true,
+                        active_login: Some("octocat".to_string()),
+                        missing_scopes: Vec::new(),
+                        rate_limit_reset_at_ms: None,
+                        diagnostic: None,
+                    },
+                    ForgeCapabilities::github(),
+                    Some(ForgeRepoRef {
+                        kind: vibex_core::ForgeKind::GitHub,
+                        host: "github.com".to_string(),
+                        owner: "org".to_string(),
+                        name: repo_name.to_string(),
+                        remote_name: "origin".to_string(),
+                    }),
+                ))
+            }
+        }));
+
+        let probed_ids = probed.lock().unwrap().clone();
+        assert_eq!(probed_ids, vec!["workspace_a_main", "workspace_b_wt"]);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].0.as_str(), "workspace_a_main");
+        assert_eq!(targets[1].0.as_str(), "workspace_b_wt");
     }
 }

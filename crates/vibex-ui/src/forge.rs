@@ -4,15 +4,163 @@
 //! Compiled without GPUI (`default-features = false`) so Desktop and Native Mobile
 //! share one authoritative projection layer.
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use vibex_backend::WorkspaceSummary;
 use vibex_core::{
     AutomationRuleMode, BotId, BotOfferCard, BranchForgeLifecycle, BranchForgeStatus,
     ChangeRequestState, ChangeRequestSummary, CheckRollupState, ForgeAutomationPolicyDecision,
     ForgeAutomationRun, ForgeAutomationRunStatus, ForgeCapabilities, ForgeEntityKind,
     ForgeIssueSummary, ForgeRepoRef, ForgeReviewThread, ForgeStewardWorkflow,
-    ForgeUsageAttribution, GitRefDecoration, GitRefKind, RedactedLogTail, RepoAutomationPolicy,
-    RepoStewardBinding, ReviewStrictness, StewardWatchScope, StewardWorkflowStage,
+    ForgeUsageAttribution, GitRefDecoration, GitRefKind, ProjectId, RedactedLogTail,
+    RepoAutomationPolicy, RepoStewardBinding, ReviewStrictness, StewardWatchScope,
+    StewardWorkflowStage, WorkspaceId, WorkspaceMode,
 };
 use vibex_locale::locale::Locale;
+
+/// Canonical per-project workspace projection for Repo Hub dropdowns, pickers,
+/// and all-projects aggregation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CanonicalProjectWorkspaces {
+    /// One canonical workspace per eligible project, sorted deterministically
+    /// by project name (case-insensitive), primary checkout preference, root
+    /// path, and workspace id.
+    pub workspaces: Vec<WorkspaceSummary>,
+    /// Maps every eligible workspace id (including non-canonical worktrees of a
+    /// project) to its project's canonical workspace id.
+    pub canonical_by_workspace_id: HashMap<WorkspaceId, WorkspaceId>,
+}
+
+impl CanonicalProjectWorkspaces {
+    /// Resolves any eligible workspace id (including a worktree session's
+    /// workspace id) to its project's canonical workspace id.
+    pub fn resolve_canonical_id(&self, workspace_id: &WorkspaceId) -> Option<&WorkspaceId> {
+        self.canonical_by_workspace_id.get(workspace_id)
+    }
+
+    /// Returns `true` when `workspace_id` belongs to one of the eligible
+    /// projects represented in [`Self::workspaces`].
+    pub fn contains_workspace(&self, workspace_id: &WorkspaceId) -> bool {
+        self.canonical_by_workspace_id.contains_key(workspace_id)
+    }
+}
+
+/// Returns whether a workspace summary is eligible to appear in Repo Hub
+/// project lists and all-projects probes (excluding temporary session roots
+/// and internal Bot home directories).
+pub fn is_eligible_repo_hub_workspace(summary: &WorkspaceSummary) -> bool {
+    !summary.project.is_temporary()
+        && !vibex_core::is_bot_home_root_path(&summary.workspace.root_path, None)
+        && !vibex_core::is_bot_home_root_path(&summary.project.root_path, None)
+}
+
+fn normalize_path_for_comparison(raw: &str) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return trimmed;
+    }
+    if trimmed == "/" {
+        return trimmed;
+    }
+    let without_trailing = trimmed.trim_end_matches('/');
+    if without_trailing.is_empty() {
+        "/".to_string()
+    } else if without_trailing.len() == 2
+        && without_trailing.as_bytes()[0].is_ascii_alphabetic()
+        && without_trailing.as_bytes()[1] == b':'
+    {
+        format!("{without_trailing}/")
+    } else {
+        without_trailing.to_string()
+    }
+}
+
+fn paths_match_normalized(a: &str, b: &str) -> bool {
+    let norm_a = normalize_path_for_comparison(a);
+    let norm_b = normalize_path_for_comparison(b);
+    !norm_a.is_empty() && norm_a == norm_b
+}
+
+fn has_non_empty_git_branch(summary: &WorkspaceSummary) -> bool {
+    summary
+        .git_branch
+        .as_deref()
+        .is_some_and(|branch| !branch.trim().is_empty())
+}
+
+fn compare_canonical_preference(a: &WorkspaceSummary, b: &WorkspaceSummary) -> Ordering {
+    let a_primary = a.workspace.mode == WorkspaceMode::CurrentCheckout;
+    let b_primary = b.workspace.mode == WorkspaceMode::CurrentCheckout;
+    a_primary
+        .cmp(&b_primary)
+        .then_with(|| {
+            let a_matches_root =
+                paths_match_normalized(&a.workspace.root_path, &a.project.root_path);
+            let b_matches_root =
+                paths_match_normalized(&b.workspace.root_path, &b.project.root_path);
+            a_matches_root.cmp(&b_matches_root)
+        })
+        .then_with(|| has_non_empty_git_branch(a).cmp(&has_non_empty_git_branch(b)))
+        .then_with(|| a.workspace.updated_at_ms.cmp(&b.workspace.updated_at_ms))
+        .then_with(|| b.workspace.id.as_str().cmp(a.workspace.id.as_str()))
+        .then_with(|| b.workspace.root_path.cmp(&a.workspace.root_path))
+}
+
+/// Deduplicates workspace summaries by `project.id`, picking one canonical
+/// workspace per eligible project (strongly preferring
+/// [`WorkspaceMode::CurrentCheckout`] over worktrees) and building a reverse
+/// mapping from every eligible workspace id to its project's canonical id.
+pub fn select_canonical_project_workspaces(
+    summaries: &[WorkspaceSummary],
+) -> CanonicalProjectWorkspaces {
+    let mut best_by_project: HashMap<ProjectId, &WorkspaceSummary> = HashMap::new();
+    let mut eligible: Vec<&WorkspaceSummary> = Vec::new();
+
+    for summary in summaries {
+        if !is_eligible_repo_hub_workspace(summary) {
+            continue;
+        }
+        eligible.push(summary);
+        best_by_project
+            .entry(summary.project.id.clone())
+            .and_modify(|current| {
+                if compare_canonical_preference(summary, current) == Ordering::Greater {
+                    *current = summary;
+                }
+            })
+            .or_insert(summary);
+    }
+
+    let mut canonical_by_workspace_id = HashMap::with_capacity(eligible.len());
+    for summary in eligible {
+        if let Some(best) = best_by_project.get(&summary.project.id) {
+            canonical_by_workspace_id
+                .insert(summary.workspace.id.clone(), best.workspace.id.clone());
+        }
+    }
+
+    let mut workspaces: Vec<WorkspaceSummary> = best_by_project.into_values().cloned().collect();
+    workspaces.sort_by(|a, b| {
+        a.project
+            .name
+            .to_ascii_lowercase()
+            .cmp(&b.project.name.to_ascii_lowercase())
+            .then_with(|| a.project.name.cmp(&b.project.name))
+            .then_with(|| {
+                let a_is_worktree = a.workspace.mode != WorkspaceMode::CurrentCheckout;
+                let b_is_worktree = b.workspace.mode != WorkspaceMode::CurrentCheckout;
+                a_is_worktree.cmp(&b_is_worktree)
+            })
+            .then_with(|| a.workspace.root_path.cmp(&b.workspace.root_path))
+            .then_with(|| a.workspace.id.as_str().cmp(b.workspace.id.as_str()))
+    });
+
+    CanonicalProjectWorkspaces {
+        workspaces,
+        canonical_by_workspace_id,
+    }
+}
 
 /// Top-level Repo Hub workspace tabs (filtered dynamically by `ForgeCapabilities`
 /// and local Git repository availability).
@@ -2766,5 +2914,327 @@ mod tests {
             visible_repo_hub_tabs_for_workspace(&ForgeCapabilities::github(), false, true, false);
         assert_eq!(local_tabs.len(), 1);
         assert_eq!(local_tabs[0].tab, RepoHubTab::Branches);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_workspace_summary(
+        project_id: &str,
+        project_name: &str,
+        project_root: &str,
+        workspace_id: &str,
+        workspace_root: &str,
+        mode: WorkspaceMode,
+        updated_at_ms: i64,
+        git_branch: Option<&str>,
+    ) -> WorkspaceSummary {
+        let pid = ProjectId::parse(project_id).expect("valid project id");
+        let wid = WorkspaceId::parse(workspace_id).expect("valid workspace id");
+        WorkspaceSummary {
+            project: vibex_core::ProjectRecord {
+                id: pid.clone(),
+                name: project_name.to_string(),
+                root_path: project_root.to_string(),
+                created_at_ms: 100,
+                updated_at_ms,
+            },
+            workspace: vibex_core::WorkspaceRecord {
+                id: wid,
+                project_id: pid,
+                root_path: workspace_root.to_string(),
+                mode,
+                created_at_ms: 100,
+                updated_at_ms,
+            },
+            git_branch: git_branch.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn canonical_project_workspaces_prefers_current_checkout_and_maps_worktrees() {
+        let main_ws = make_workspace_summary(
+            "project_vibex",
+            "vibex",
+            "/code/vibex",
+            "workspace_main",
+            "/code/vibex",
+            WorkspaceMode::CurrentCheckout,
+            1_000,
+            Some("main"),
+        );
+        let wt_newer = make_workspace_summary(
+            "project_vibex",
+            "vibex",
+            "/code/vibex",
+            "workspace_wt_1",
+            "/home/user/.vibex/worktrees/project_vibex/wt-1",
+            WorkspaceMode::VibexWorktree,
+            9_000,
+            Some("feat/new"),
+        );
+        let wt_stale = make_workspace_summary(
+            "project_vibex",
+            "vibex",
+            "/code/vibex",
+            "workspace_wt_2",
+            "/home/user/.vibex/worktrees/project_vibex/wt-2",
+            WorkspaceMode::VibexWorktree,
+            5_000,
+            None,
+        );
+
+        let result = select_canonical_project_workspaces(&[wt_newer, wt_stale, main_ws]);
+        assert_eq!(result.workspaces.len(), 1);
+        assert_eq!(result.workspaces[0].workspace.id.as_str(), "workspace_main");
+        assert_eq!(
+            result
+                .resolve_canonical_id(&WorkspaceId::parse("workspace_wt_1").unwrap())
+                .map(WorkspaceId::as_str),
+            Some("workspace_main")
+        );
+        assert_eq!(
+            result
+                .resolve_canonical_id(&WorkspaceId::parse("workspace_wt_2").unwrap())
+                .map(WorkspaceId::as_str),
+            Some("workspace_main")
+        );
+        assert!(result.contains_workspace(&WorkspaceId::parse("workspace_wt_1").unwrap()));
+        assert!(!result.contains_workspace(&WorkspaceId::parse("workspace_missing").unwrap()));
+    }
+
+    #[test]
+    fn canonical_project_workspaces_filters_temporary_and_bot_home_paths() {
+        let valid = make_workspace_summary(
+            "project_ok",
+            "alpha",
+            "/work/alpha",
+            "workspace_ok",
+            "/work/alpha",
+            WorkspaceMode::CurrentCheckout,
+            1_000,
+            Some("main"),
+        );
+        let temp_unix = make_workspace_summary(
+            "project_temp_1",
+            "sessions",
+            "/tmp/vibex/sessions",
+            "workspace_temp_1",
+            "/tmp/vibex/sessions",
+            WorkspaceMode::CurrentCheckout,
+            5_000,
+            None,
+        );
+        let temp_remote = make_workspace_summary(
+            "project_temp_2",
+            "sessions",
+            "/var/lib/vibex/tmp/vibex/sessions",
+            "workspace_temp_2",
+            "/var/lib/vibex/tmp/vibex/sessions",
+            WorkspaceMode::CurrentCheckout,
+            5_000,
+            None,
+        );
+        let bot_home_ws = make_workspace_summary(
+            "project_bot_1",
+            "steward",
+            "/work/steward",
+            "workspace_bot_1",
+            "/home/user/.vibex/bots/steward/home",
+            WorkspaceMode::CurrentCheckout,
+            5_000,
+            Some("main"),
+        );
+        let bot_home_proj = make_workspace_summary(
+            "project_bot_2",
+            "helper",
+            r"C:\Users\alice\.vibex\desktop-stable\bots\helper\home",
+            "workspace_bot_2",
+            r"C:\Users\alice\.vibex\desktop-stable\worktrees\project_bot_2\wt",
+            WorkspaceMode::VibexWorktree,
+            5_000,
+            Some("main"),
+        );
+
+        let result = select_canonical_project_workspaces(&[
+            temp_unix,
+            temp_remote,
+            bot_home_ws,
+            bot_home_proj,
+            valid,
+        ]);
+        assert_eq!(result.workspaces.len(), 1);
+        assert_eq!(result.workspaces[0].workspace.id.as_str(), "workspace_ok");
+        assert!(!result.contains_workspace(&WorkspaceId::parse("workspace_temp_1").unwrap()));
+        assert!(!result.contains_workspace(&WorkspaceId::parse("workspace_bot_1").unwrap()));
+        assert!(!result.contains_workspace(&WorkspaceId::parse("workspace_bot_2").unwrap()));
+    }
+
+    #[test]
+    fn canonical_project_workspaces_falls_back_cleanly_for_worktree_only_projects_and_tie_breaks() {
+        // Worktree-only project: prefers branch + recent update, then deterministic id.
+        let wt_no_branch = make_workspace_summary(
+            "project_wt_only",
+            "worktree-only",
+            "/repos/wt-only",
+            "workspace_wt_a",
+            "/home/u/.vibex/worktrees/project_wt_only/a",
+            WorkspaceMode::VibexWorktree,
+            9_000,
+            None,
+        );
+        let wt_older_branch = make_workspace_summary(
+            "project_wt_only",
+            "worktree-only",
+            "/repos/wt-only",
+            "workspace_wt_b",
+            "/home/u/.vibex/worktrees/project_wt_only/b",
+            WorkspaceMode::VibexWorktree,
+            2_000,
+            Some("feat/old"),
+        );
+        let wt_newer_branch_z = make_workspace_summary(
+            "project_wt_only",
+            "worktree-only",
+            "/repos/wt-only",
+            "workspace_wt_z",
+            "/home/u/.vibex/worktrees/project_wt_only/z",
+            WorkspaceMode::VibexWorktree,
+            4_000,
+            Some("feat/new"),
+        );
+        let wt_newer_branch_c = make_workspace_summary(
+            "project_wt_only",
+            "worktree-only",
+            "/repos/wt-only",
+            "workspace_wt_c",
+            "/home/u/.vibex/worktrees/project_wt_only/c",
+            WorkspaceMode::VibexWorktree,
+            4_000,
+            Some("feat/new"),
+        );
+
+        // Two CurrentCheckout rows: normalized root_path matching project.root_path wins
+        // even when updated_at_ms is older.
+        let primary_mismatch = make_workspace_summary(
+            "project_root_tie",
+            "root-tie",
+            r"C:\code\repo",
+            "workspace_root_other",
+            r"C:\code\repo-copy",
+            WorkspaceMode::CurrentCheckout,
+            9_999,
+            Some("main"),
+        );
+        let primary_normalized_match = make_workspace_summary(
+            "project_root_tie",
+            "root-tie",
+            r"C:\code\repo",
+            "workspace_root_exact",
+            "C:/code/repo/",
+            WorkspaceMode::CurrentCheckout,
+            1_000,
+            None,
+        );
+
+        let result_a = select_canonical_project_workspaces(&[
+            wt_no_branch.clone(),
+            wt_older_branch.clone(),
+            wt_newer_branch_z.clone(),
+            wt_newer_branch_c.clone(),
+            primary_mismatch.clone(),
+            primary_normalized_match.clone(),
+        ]);
+        let result_b = select_canonical_project_workspaces(&[
+            primary_normalized_match,
+            primary_mismatch,
+            wt_newer_branch_c,
+            wt_newer_branch_z,
+            wt_older_branch,
+            wt_no_branch,
+        ]);
+
+        // Input order must never change selection or ordering.
+        assert_eq!(result_a, result_b);
+        assert_eq!(result_a.workspaces.len(), 2);
+        assert_eq!(result_a.workspaces[0].project.name, "root-tie");
+        assert_eq!(
+            result_a.workspaces[0].workspace.id.as_str(),
+            "workspace_root_exact"
+        );
+        assert_eq!(result_a.workspaces[1].project.name, "worktree-only");
+        assert_eq!(
+            result_a.workspaces[1].workspace.id.as_str(),
+            "workspace_wt_c"
+        );
+        assert_eq!(
+            result_a
+                .resolve_canonical_id(&WorkspaceId::parse("workspace_wt_a").unwrap())
+                .map(WorkspaceId::as_str),
+            Some("workspace_wt_c")
+        );
+    }
+
+    #[test]
+    fn canonical_project_workspaces_sorts_case_insensitively_and_deterministically() {
+        let proj_zeta = make_workspace_summary(
+            "project_zeta",
+            "Zeta",
+            "/code/zeta",
+            "workspace_zeta",
+            "/code/zeta",
+            WorkspaceMode::CurrentCheckout,
+            1_000,
+            Some("main"),
+        );
+        let proj_alpha = make_workspace_summary(
+            "project_alpha",
+            "alpha",
+            "/code/alpha",
+            "workspace_alpha",
+            "/code/alpha",
+            WorkspaceMode::CurrentCheckout,
+            1_000,
+            Some("main"),
+        );
+        let proj_beta_wt = make_workspace_summary(
+            "project_beta_wt",
+            "Beta",
+            "/code/beta-wt",
+            "workspace_beta_wt",
+            "/home/u/.vibex/worktrees/project_beta_wt/1",
+            WorkspaceMode::VibexWorktree,
+            1_000,
+            Some("feat/x"),
+        );
+        let proj_beta_main = make_workspace_summary(
+            "project_beta_main",
+            "Beta",
+            "/code/beta-main",
+            "workspace_beta_main",
+            "/code/beta-main",
+            WorkspaceMode::CurrentCheckout,
+            1_000,
+            Some("main"),
+        );
+
+        let result = select_canonical_project_workspaces(&[
+            proj_zeta,
+            proj_beta_wt,
+            proj_alpha,
+            proj_beta_main,
+        ]);
+        let ordered_ids: Vec<&str> = result
+            .workspaces
+            .iter()
+            .map(|w| w.workspace.id.as_str())
+            .collect();
+        assert_eq!(
+            ordered_ids,
+            vec![
+                "workspace_alpha",
+                "workspace_beta_main",
+                "workspace_beta_wt",
+                "workspace_zeta"
+            ]
+        );
     }
 }

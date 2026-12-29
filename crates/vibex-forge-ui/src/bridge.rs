@@ -272,6 +272,11 @@ pub struct ForgeHubSnapshot {
     pub now_ms: i64,
 
     pub workspace_id: Option<WorkspaceId>,
+    /// Canonical dropdown option ID corresponding to [`Self::workspace_id`].
+    /// When Repo Hub is opened from a worktree session, `workspace_id` keeps
+    /// the worktree ID for branch-aware actions while `active_workspace_option_id`
+    /// points to that project's canonical entry in `available_workspaces`.
+    pub active_workspace_option_id: Option<WorkspaceId>,
     pub available_workspaces: Vec<ForgeHubWorkspaceOption>,
     pub all_projects_scope: bool,
     pub readiness: Option<ForgeReadiness>,
@@ -378,6 +383,7 @@ impl Default for ForgeHubSnapshot {
             appearance: ForgeHubAppearance::default(),
             now_ms: 0,
             workspace_id: None,
+            active_workspace_option_id: None,
             available_workspaces: Vec::new(),
             all_projects_scope: false,
             readiness: None,
@@ -462,6 +468,17 @@ impl Default for ForgeHubSnapshot {
             pending_merge: None,
             pending_fork_preview: None,
         }
+    }
+}
+
+impl ForgeHubSnapshot {
+    /// Returns the workspace ID that should match against
+    /// [`Self::available_workspaces`] for header labels and dropdown selection
+    /// highlights.
+    pub fn selected_workspace_option_id(&self) -> Option<&WorkspaceId> {
+        self.active_workspace_option_id
+            .as_ref()
+            .or(self.workspace_id.as_ref())
     }
 }
 
