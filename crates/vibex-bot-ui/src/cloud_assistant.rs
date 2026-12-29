@@ -22,8 +22,11 @@ use vibex_core::{
 };
 
 use crate::bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot};
-use crate::controls::{badge_pill, format_short_relative_time, pill_button, toggle_switch};
+use crate::controls::{
+    badge_pill, format_short_relative_time, icon_btn, pill_button, toggle_switch,
+};
 use crate::icons;
+use crate::inspector::primitives::{card_box, card_section_static_header, info_row};
 use crate::theme::{SpaceTheme, with_alpha};
 
 /// Local ephemeral state for the 1-step Connect / Reconnect Cloud Assistant dialog.
@@ -1776,97 +1779,20 @@ pub fn render_cloud_handoff_timeline_card(
         ))
 }
 
-/// Renders the dedicated Cloud Assistant Inspector panel (hiding local-only
-/// `SOUL.md`, `MEMORY.md`, Workspace, ACP Runtime, and `Bot Link` settings).
-pub fn render_cloud_assistant_inspector(
+/// Renders the Cloud Assistant `Activity` work tab inside the unified Bot
+/// Inspector shell (using the same warm `card_box` primitives as local Bots).
+pub(crate) fn render_cloud_bot_activity_tab(
     snap: &BotSpaceSnapshot,
     status: &BotStatusSnapshot,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
 ) -> impl IntoElement {
     let locale = snap.locale;
-    let confirm_disconnect = signal(false);
     let account = account_for_bot(snap, &status.bot.id);
+    let active_session_id = snap.active_session_id_for(&status.bot.id);
+    let now_ms = unix_timestamp_ms();
 
-    let mut content = view().w_full().p(px(14.0)).gap(px(12.0));
-
-    // Hero card
-    let (state_label, state_color) = account
-        .map(|acc| connection_state_badge(acc.connection_state, locale, theme))
-        .unwrap_or_else(|| {
-            (
-                locale.tr("Disconnected", "未连接", "未連線"),
-                theme.fg_muted,
-            )
-        });
-
-    let mut hero = view()
-        .w_full()
-        .p(px(12.0))
-        .rounded(px(11.0))
-        .bg(theme.surface_card)
-        .border_1()
-        .border_color(theme.border_subtle)
-        .gap(px(8.0))
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .min_w(px(0.0))
-                        .child(svg(icons::cloud()).size(px(18.0)).text_color(theme.primary))
-                        .child(
-                            text(status.bot.name.clone())
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg)
-                                .truncate(),
-                        ),
-                )
-                .child(badge_pill(
-                    state_label,
-                    with_alpha(state_color, 0.14),
-                    state_color,
-                )),
-        );
-
-    if let Some(acc) = account {
-        let meta = match acc.account_email.as_deref() {
-            Some(email) => format!("{} · {email}", acc.connector_display_name),
-            None => acc.connector_display_name.clone(),
-        };
-        hero = hero.child(text(meta).text_size(px(11.5)).text_color(theme.fg_muted));
-        if let Some(ref pid) = acc.plugin_id {
-            let plugin_label = match acc.plugin_version.as_deref() {
-                Some(ver) => format!("{pid} · v{ver}"),
-                None => pid.clone(),
-            };
-            hero = hero.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(badge_pill(
-                        locale.tr_fmt(
-                            "Plugin: {plugin}",
-                            "插件：{plugin}",
-                            "外掛：{plugin}",
-                            &[("plugin", plugin_label)],
-                        ),
-                        with_alpha(theme.fg_muted, 0.12),
-                        theme.fg_secondary,
-                    )),
-            );
-        }
-    }
-    content = content.child(hero);
+    let mut sections: Vec<AnyElement> = Vec::new();
 
     if let Some(acc) = account
         && acc.connection_state == CloudAssistantConnectionState::DisabledByAdvisory
@@ -1884,11 +1810,11 @@ pub fn render_cloud_assistant_inspector(
         let b_upd = bridge.clone();
         let acc_disc = acc.account_id.clone();
         let b_disc = bridge.clone();
-        content = content.child(
+        sections.push(
             view()
                 .w_full()
-                .p(px(12.0))
-                .rounded(px(11.0))
+                .p(px(13.0))
+                .rounded(px(14.0))
                 .bg(with_alpha(theme.danger, 0.10))
                 .border_1()
                 .border_color(with_alpha(theme.danger, 0.30))
@@ -1936,7 +1862,8 @@ pub fn render_cloud_assistant_inspector(
                                 });
                             },
                         )),
-                ),
+                )
+                .into_element(),
         );
     }
 
@@ -1947,15 +1874,15 @@ pub fn render_cloud_assistant_inspector(
         .filter(|e| e.cloud_action.is_some())
         .collect();
     if !cloud_needs.is_empty() {
-        let mut ny_col = view().w_full().gap(px(8.0)).child(
-            text(locale.tr("Needs you", "待你确认", "待你確認"))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg_secondary),
-        );
+        let mut ny_card = card_box(theme).child(card_section_static_header(
+            locale.tr("Needs you", "待你确认", "待你確認"),
+            Some(cloud_needs.len().to_string()),
+            None,
+            theme,
+        ));
         for entry in cloud_needs {
             if let Some(ref payload) = entry.cloud_action {
-                ny_col = ny_col.child(render_cloud_needs_you_card(
+                ny_card = ny_card.child(render_cloud_needs_you_card(
                     entry,
                     payload,
                     locale,
@@ -1964,185 +1891,304 @@ pub fn render_cloud_assistant_inspector(
                 ));
             }
         }
-        content = content.child(ny_col);
+        sections.push(ny_card.into_element());
+    } else if account.is_some_and(|a| a.connection_state == CloudAssistantConnectionState::Ready) {
+        sections.push(
+            card_box(theme)
+                .gap(px(5.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            svg(icons::list_checks())
+                                .size(px(14.0))
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "All clear",
+                                "当前暂无待处理事项",
+                                "目前暫無待處理事項",
+                            ))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg),
+                        ),
+                )
+                .child(
+                    text(locale.tr(
+                        "External approval requests and cloud handoff updates will appear here.",
+                        "来自云端助手的外部操作确认与委派动态会实时显示在这里。",
+                        "來自雲端助手的外部操作確認與委派動態會即時顯示在這裡。",
+                    ))
+                    .text_size(px(11.0))
+                    .text_color(theme.fg_muted),
+                )
+                .into_element(),
+        );
     }
 
     if let Some(acc) = account {
-        // Account & Sync card
-        let acc_sync = acc.account_id.clone();
-        let b_sync = bridge.clone();
-        let acc_rec = acc.account_id.clone();
-        let b_rec = bridge.clone();
-        let acc_proactive = acc.account_id.clone();
-        let b_proactive = bridge.clone();
-        let receive_proactive = acc.receive_proactive;
-        let acc_pause = acc.account_id.clone();
-        let b_pause = bridge.clone();
-        let is_paused = acc.connection_state == CloudAssistantConnectionState::Paused;
+        // Remote conversations list (when supported by connector)
+        if acc.capabilities.list_conversations {
+            let convs = snap
+                .cloud_assistant_conversations
+                .get(&acc.account_id)
+                .cloned()
+                .unwrap_or_default();
+            if !convs.is_empty() {
+                let acc_ref = acc.account_id.clone();
+                let b_ref = bridge.clone();
+                let refresh_btn = icon_btn(
+                    icons::refresh_cw(),
+                    22.0,
+                    11.5,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    None,
+                    move || {
+                        b_ref.send(BotSpaceCommand::RefreshCloudAssistantConversations {
+                            account_id: acc_ref.clone(),
+                        });
+                    },
+                )
+                .into_element();
+                let mut conv_card = card_box(theme).child(card_section_static_header(
+                    locale.tr("Conversations", "云端对话", "雲端對話"),
+                    Some(convs.len().to_string()),
+                    Some(refresh_btn),
+                    theme,
+                ));
+                let mut list = view().w_full().gap(px(4.0));
+                for conv in convs.iter().take(10) {
+                    let is_active = active_session_id.is_some()
+                        && conv.session_id.as_ref() == active_session_id.as_ref();
+                    let label = if conv.title.trim().is_empty() {
+                        conv.remote_conversation_id.clone()
+                    } else {
+                        conv.title.clone()
+                    };
+                    let ts = conv
+                        .updated_at_ms
+                        .map(|ms| format_short_relative_time(ms, now_ms, locale));
+                    let req = CloudAssistantOpenConversationRequest {
+                        account_id: acc.account_id.clone(),
+                        remote_conversation_id: Some(conv.remote_conversation_id.clone()),
+                        title: Some(label.clone()),
+                    };
+                    let b_open = bridge.clone();
+                    let mut row = button()
+                        .on_press(move || {
+                            b_open
+                                .send(BotSpaceCommand::OpenCloudAssistantConversation(req.clone()));
+                        })
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(6.5))
+                        .rounded(px(9.0))
+                        .bg(if is_active {
+                            with_alpha(theme.primary, 0.12)
+                        } else {
+                            theme.surface_subtle
+                        })
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(if is_active {
+                                with_alpha(theme.primary, 0.16)
+                            } else {
+                                theme.surface_hover
+                            })
+                        })
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    svg(icons::message_circle())
+                                        .size(px(12.0))
+                                        .flex_shrink_0()
+                                        .text_color(if is_active {
+                                            theme.primary
+                                        } else {
+                                            theme.fg_muted
+                                        }),
+                                )
+                                .child(
+                                    text(label)
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(12.0))
+                                        .font_weight(if is_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if is_active {
+                                            theme.primary
+                                        } else {
+                                            theme.fg
+                                        })
+                                        .truncate(),
+                                ),
+                        );
+                    if let Some(rel) = ts {
+                        row = row.child(
+                            text(rel)
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .text_color(theme.fg_muted),
+                        );
+                    }
+                    list = list.child(row);
+                }
+                conv_card = conv_card.child(list);
+                sections.push(conv_card.into_element());
+            }
+        }
 
+        // Connection & Sync summary card
         let last_sync_text = acc
             .last_synced_at_ms
-            .map(|ts| format_short_relative_time(ts, unix_timestamp_ms(), locale))
+            .map(|ts| format_short_relative_time(ts, now_ms, locale))
             .unwrap_or_else(|| {
                 locale
                     .tr("Not yet synced", "尚未同步", "尚未同步")
                     .to_string()
             });
+        let receive_proactive = acc.receive_proactive;
+        let acc_proactive = acc.account_id.clone();
+        let b_proactive = bridge;
 
-        let is_advisory_disabled =
-            acc.connection_state == CloudAssistantConnectionState::DisabledByAdvisory;
-        let mut sync_actions = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-        if !is_advisory_disabled {
-            let cid_rec = acc.connector_id.clone();
-            sync_actions = sync_actions
-                .child(pill_button(
-                    locale.tr("Sync now", "立即同步", "立即同步"),
-                    Some(icons::refresh_cw()),
-                    theme.surface_elevated,
-                    theme.border,
-                    theme.fg,
-                    None,
+        let mut conn_card = card_box(theme)
+            .child(card_section_static_header(
+                locale.tr("Connection", "连接状态", "連線狀態"),
+                None,
+                None,
+                theme,
+            ))
+            .child(info_row(
+                locale.tr("Service", "服务", "服務"),
+                acc.connector_display_name.clone(),
+                theme,
+            ));
+
+        if let Some(email) = acc
+            .account_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            conn_card = conn_card.child(info_row(
+                locale.tr("Account", "账号", "帳號"),
+                email.to_string(),
+                theme,
+            ));
+        }
+
+        conn_card = conn_card.child(info_row(
+            locale.tr("Last synced", "上次同步", "上次同步"),
+            last_sync_text,
+            theme,
+        ));
+
+        if let Some(ref pid) = acc.plugin_id {
+            let plugin_val = match acc.plugin_version.as_deref() {
+                Some(ver) => format!("{pid} · v{ver}"),
+                None => pid.clone(),
+            };
+            conn_card = conn_card.child(info_row(
+                locale.tr("Plugin", "插件", "外掛"),
+                plugin_val,
+                theme,
+            ));
+        }
+
+        conn_card = conn_card.child(
+            view()
+                .w_full()
+                .pt(px(4.0))
+                .border_t_1()
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(locale.tr(
+                        "Receive proactive updates",
+                        "接收主动消息提醒",
+                        "接收主動訊息提醒",
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(theme.fg),
+                )
+                .child(toggle_switch(
+                    receive_proactive,
+                    theme.primary,
+                    theme,
                     move || {
-                        b_sync.send(BotSpaceCommand::RetryCloudAssistantSync {
-                            account_id: acc_sync.clone(),
-                        });
-                    },
-                ))
-                .child(pill_button(
-                    locale.tr("Reconnect", "重新登录", "重新登入"),
-                    None,
-                    theme.surface_elevated,
-                    theme.border,
-                    theme.fg,
-                    None,
-                    move || {
-                        b_rec.send(BotSpaceCommand::OpenCloudAssistantDialog {
-                            reconnect_account_id: Some(acc_rec.clone()),
-                            connector_id: Some(cid_rec.clone()),
-                        });
-                    },
-                ))
-                .child(pill_button(
-                    if is_paused {
-                        locale.tr("Resume sync", "恢复同步", "恢復同步")
-                    } else {
-                        locale.tr("Pause sync", "暂停同步", "暫停同步")
-                    },
-                    Some(if is_paused {
-                        icons::play()
-                    } else {
-                        icons::pause()
-                    }),
-                    theme.surface_elevated,
-                    theme.border,
-                    theme.fg_secondary,
-                    None,
-                    move || {
-                        b_pause.send(BotSpaceCommand::UpdateCloudAssistantAccount(
+                        b_proactive.send(BotSpaceCommand::UpdateCloudAssistantAccount(
                             CloudAssistantAccountUpdateRequest {
-                                account_id: acc_pause.clone(),
+                                account_id: acc_proactive.clone(),
                                 display_name: None,
                                 accent_color: None,
-                                receive_proactive: None,
-                                paused: Some(!is_paused),
+                                receive_proactive: Some(!receive_proactive),
+                                paused: None,
                             },
                         ));
                     },
-                ));
-        }
+                )),
+        );
+        sections.push(conn_card.into_element());
+    }
 
-        let sync_card = view()
-            .w_full()
-            .p(px(12.0))
-            .rounded(px(11.0))
-            .bg(theme.surface_card)
-            .border_1()
-            .border_color(theme.border_subtle)
-            .gap(px(10.0))
-            .child(
-                text(locale.tr("Account & Sync", "账号与同步", "帳號與同步"))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.fg),
-            )
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        text(locale.tr("Last synced", "上次同步", "上次同步"))
-                            .text_size(px(12.0))
-                            .text_color(theme.fg_muted),
-                    )
-                    .child(
-                        text(last_sync_text)
-                            .text_size(px(12.0))
-                            .text_color(theme.fg_secondary),
-                    ),
-            )
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        text(locale.tr(
-                            "Receive proactive updates",
-                            "接收主动消息提醒",
-                            "接收主動訊息提醒",
-                        ))
-                        .text_size(px(12.0))
-                        .text_color(theme.fg),
-                    )
-                    .child(toggle_switch(
-                        receive_proactive,
-                        theme.primary,
-                        theme,
-                        move || {
-                            b_proactive.send(BotSpaceCommand::UpdateCloudAssistantAccount(
-                                CloudAssistantAccountUpdateRequest {
-                                    account_id: acc_proactive.clone(),
-                                    display_name: None,
-                                    accent_color: None,
-                                    receive_proactive: Some(!receive_proactive),
-                                    paused: None,
-                                },
-                            ));
-                        },
-                    )),
-            )
-            .child(sync_actions);
-        content = content.child(sync_card);
+    let mut col = view().w_full().p(px(14.0)).gap(px(12.0));
+    for sec in sections {
+        col = col.child(sec);
+    }
+    col
+}
 
-        // Local Bot Delegation Grants card (includes Phase 3 scheduled routine quota controls)
+/// Renders the Cloud Assistant `Delegation` work tab inside the unified Bot
+/// Inspector shell (Local Bot handoff grants, active/recent cloud handoffs, and
+/// the local-isolation boundary summary).
+pub(crate) fn render_cloud_bot_delegation_tab(
+    snap: &BotSpaceSnapshot,
+    status: &BotStatusSnapshot,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let account = account_for_bot(snap, &status.bot.id);
+    let mut sections: Vec<AnyElement> = Vec::new();
+
+    if let Some(acc) = account {
         let local_bots: Vec<&BotStatusSnapshot> = snap
             .statuses
             .iter()
             .filter(|s| s.bot.backing_kind != vibex_core::BotBackingKind::CloudAssistant)
             .collect();
         let since_24h_ms = unix_timestamp_ms().saturating_sub(24 * 60 * 60 * 1000);
-        let mut grants_card = view()
-            .w_full()
-            .p(px(12.0))
-            .rounded(px(11.0))
-            .bg(theme.surface_card)
-            .border_1()
-            .border_color(theme.border_subtle)
-            .gap(px(10.0))
-            .child(
-                text(locale.tr(
-                    "Local Bot delegation grants",
-                    "本地 Bot 委派授权",
-                    "本地 Bot 委派授權",
-                ))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg),
-            );
+
+        let mut grants_card = card_box(theme).child(card_section_static_header(
+            locale.tr(
+                "Local Bot delegation grants",
+                "本地 Bot 委派授权",
+                "本地 Bot 委派授權",
+            ),
+            (!local_bots.is_empty()).then(|| local_bots.len().to_string()),
+            None,
+            theme,
+        ));
         if local_bots.is_empty() {
             grants_card = grants_card.child(
                 text(locale.tr(
@@ -2191,11 +2237,9 @@ pub fn render_cloud_assistant_inspector(
 
                 let mut bot_block = view()
                     .w_full()
-                    .p(px(9.0))
-                    .rounded(px(9.0))
-                    .bg(theme.surface_elevated)
-                    .border_1()
-                    .border_color(theme.border_subtle)
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(theme.surface_subtle)
                     .gap(px(7.0))
                     .child(
                         text(local_st.bot.name.clone())
@@ -2348,91 +2392,150 @@ pub fn render_cloud_assistant_inspector(
                 grants_card = grants_card.child(bot_block);
             }
         }
-        content = content.child(grants_card);
+        sections.push(grants_card.into_element());
 
-        // Danger Zone: Disconnect account (local only)
-        let acc_disc = acc.account_id.clone();
-        let b_disc = bridge.clone();
-        let danger_card = view()
-            .w_full()
-            .p(px(12.0))
-            .rounded(px(11.0))
-            .bg(with_alpha(theme.danger, if theme.dark { 0.08 } else { 0.05 }))
-            .border_1()
-            .border_color(with_alpha(theme.danger, 0.25))
-            .gap(px(8.0))
-            .child(
-                text(locale.tr("Disconnect account", "断开账号", "中斷帳號"))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.danger),
-            )
-            .child(
-                text(locale.tr(
-                    "Removes this Cloud Assistant and its saved credential from Vibex. Your remote conversation history stays untouched.",
-                    "仅移除 Vibex 本地的连接与凭证，不会删除你在外部云端服务中的任何历史会话。",
-                    "僅移除 Vibex 本地的連線與憑證，不會刪除你在外部雲端服務中的任何歷史對話。",
-                ))
-                .text_size(px(11.5))
-                .text_color(theme.fg_secondary),
-            )
-            .child(
-                view().w_full().flex_row().gap(px(6.0)).child(when(
-                    move || !confirm_disconnect.get(),
-                    move || {
-                        pill_button(
-                            locale.tr("Disconnect account", "断开账号", "中斷帳號"),
-                            Some(icons::trash()),
-                            theme.surface_elevated,
-                            with_alpha(theme.danger, 0.40),
-                            theme.danger,
-                            None,
-                            move || confirm_disconnect.set(true),
-                        )
-                    },
-                ))
-                .child(when(
-                    move || confirm_disconnect.get(),
-                    move || {
-                        let acc_c = acc_disc.clone();
-                        let b_c = b_disc.clone();
+        // Recent delegated handoffs targeting this Cloud Assistant
+        let mut recent_handoffs: Vec<&vibex_core::CloudAssistantHandoffRecord> = snap
+            .cloud_assistant_handoffs
+            .iter()
+            .filter(|h| h.target_account_id == acc.account_id)
+            .collect();
+        recent_handoffs.sort_by_key(|h| std::cmp::Reverse(h.updated_at_ms));
+        if !recent_handoffs.is_empty() {
+            let mut h_card = card_box(theme).child(card_section_static_header(
+                locale.tr("Recent handoffs", "最近委派", "最近委派"),
+                Some(recent_handoffs.len().to_string()),
+                None,
+                theme,
+            ));
+            for h in recent_handoffs.into_iter().take(6) {
+                let (phase_label, phase_color) = match h.phase {
+                    CloudAssistantHandoffPhase::AwaitingConsent => (
+                        locale.tr("Awaiting confirmation", "等待确认", "等待確認"),
+                        theme.warning,
+                    ),
+                    CloudAssistantHandoffPhase::Dispatching
+                    | CloudAssistantHandoffPhase::Running => {
+                        (locale.tr("Running", "执行中", "執行中"), theme.primary)
+                    }
+                    CloudAssistantHandoffPhase::AwaitingApproval => (
+                        locale.tr("Needs approval", "待确认", "待確認"),
+                        theme.warning,
+                    ),
+                    CloudAssistantHandoffPhase::Completed => {
+                        (locale.tr("Completed", "已完成", "已完成"), theme.success)
+                    }
+                    CloudAssistantHandoffPhase::Declined => {
+                        (locale.tr("Declined", "已拒绝", "已拒絕"), theme.fg_muted)
+                    }
+                    CloudAssistantHandoffPhase::Canceled => {
+                        (locale.tr("Canceled", "已取消", "已取消"), theme.fg_muted)
+                    }
+                    CloudAssistantHandoffPhase::Expired => {
+                        (locale.tr("Expired", "已超时", "已逾時"), theme.danger)
+                    }
+                    CloudAssistantHandoffPhase::Failed => {
+                        (locale.tr("Failed", "失败", "失敗"), theme.danger)
+                    }
+                };
+                let mut item = view()
+                    .w_full()
+                    .p(px(9.0))
+                    .rounded(px(9.0))
+                    .bg(theme.surface_subtle)
+                    .gap(px(5.0))
+                    .child(
                         view()
+                            .w_full()
                             .flex_row()
+                            .items_center()
+                            .justify_between()
                             .gap(px(6.0))
-                            .child(pill_button(
-                                locale.tr("Confirm disconnect", "确认断开", "確認中斷"),
-                                Some(icons::trash()),
-                                theme.danger,
-                                theme.danger,
-                                theme.primary_fg,
-                                None,
-                                move || {
-                                    b_c.send(BotSpaceCommand::DisconnectCloudAssistant {
-                                        account_id: acc_c.clone(),
-                                    });
-                                },
-                            ))
-                            .child(pill_button(
-                                locale.tr("Cancel", "取消", "取消"),
-                                None,
-                                theme.surface_elevated,
-                                theme.border,
-                                theme.fg_muted,
-                                None,
-                                move || confirm_disconnect.set(false),
-                            ))
-                    },
-                )),
-            );
-        content = content.child(danger_card);
+                            .child(
+                                text(h.title.clone())
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            )
+                            .child(badge_pill(
+                                phase_label,
+                                with_alpha(phase_color, 0.14),
+                                phase_color,
+                            )),
+                    );
+                if !h.phase.is_terminal() {
+                    let hid = h.handoff_id.clone();
+                    let b_cancel = bridge.clone();
+                    item = item.child(view().w_full().flex_row().justify_end().child(pill_button(
+                        locale.tr("Cancel", "取消", "取消"),
+                        Some(icons::x_mark()),
+                        theme.surface_card,
+                        theme.border,
+                        theme.fg_muted,
+                        None,
+                        move || {
+                            b_cancel.send(BotSpaceCommand::CancelCloudAssistantHandoff {
+                                handoff_id: hid.clone(),
+                            });
+                        },
+                    )));
+                }
+                h_card = h_card.child(item);
+            }
+            sections.push(h_card.into_element());
+        }
     }
 
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .h_full()
-        .bg(theme.inspector_bg)
-        .border_l_1()
-        .border_color(theme.border_subtle)
-        .child(scroll().flex_1().min_h(px(0.0)).child(content))
+    // Calm local-isolation boundary card
+    sections.push(
+        card_box(theme)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(8.0))
+                    .child(
+                        svg(icons::shield_alert())
+                            .size(px(14.0))
+                            .flex_shrink_0()
+                            .text_color(theme.primary),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(3.0))
+                            .child(
+                                text(locale.tr(
+                                    "Local isolation boundary",
+                                    "本地安全隔离",
+                                    "本機安全隔離",
+                                ))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg),
+                            )
+                            .child(
+                                text(locale.tr(
+                                    "Only messages you send or explicitly approve for handoff reach this Cloud Assistant. Local projects, Git repos, terminal, and model credentials remain strictly on your device.",
+                                    "仅你主动发送或确认委派的消息会发往云端助手；本地项目目录、Git 仓库、终端与模型密钥绝不会暴露给外部服务。",
+                                    "僅你主動發送或確認委派的訊息會傳往雲端助手；本機專案目錄、Git 倉庫、終端與模型金鑰絕不會暴露給外部服務。",
+                                ))
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted),
+                            ),
+                    ),
+            )
+            .into_element(),
+    );
+
+    let mut col = view().w_full().p(px(14.0)).gap(px(12.0));
+    for sec in sections {
+        col = col.child(sec);
+    }
+    col
 }

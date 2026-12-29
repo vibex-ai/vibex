@@ -3642,6 +3642,18 @@ impl VibexWorkbench {
             if self.view_session_id.as_ref() == Some(&sid) {
                 self.agent_turn_pending = false;
             }
+            if let Some(account_id) = self
+                .bot_shell
+                .bots
+                .iter()
+                .find(|b| {
+                    b.id == bot_id && b.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+                })
+                .and_then(|b| b.cloud_assistant_account_id.clone())
+            {
+                self.cancel_cloud_assistant_turn_from_nsh(account_id, Some(sid), cx);
+                return;
+            }
             let bid = bot_id.clone();
             let runner = gpui_tokio::Tokio::spawn(cx, async move {
                 backend
@@ -5096,7 +5108,12 @@ impl VibexWorkbench {
             tile_color,
             revision,
         };
-        let execution_policy = if delegate_code_work {
+        let is_cloud_assistant = current_bot
+            .as_ref()
+            .is_some_and(|b| b.backing_kind == vibex_core::BotBackingKind::CloudAssistant);
+        let execution_policy = if is_cloud_assistant {
+            None
+        } else if delegate_code_work {
             Some(BotExecutionPolicy::DelegateCodeWork)
         } else {
             current_bot
@@ -5112,10 +5129,10 @@ impl VibexWorkbench {
             name: Some(trimmed_name),
             description: Some(description.trim().to_string()),
             avatar: Some(avatar),
-            reply_style: Some(reply_style),
+            reply_style: (!is_cloud_assistant).then_some(reply_style),
             soul: None,
             default_runtime: None,
-            autonomy_preset: Some(autonomy_preset),
+            autonomy_preset: (!is_cloud_assistant).then_some(autonomy_preset),
             execution_policy,
             allowed_project_ids: None,
             skill_project_ids: None,
@@ -9115,6 +9132,9 @@ impl VibexWorkbench {
         let Some(bot) = self.bot_shell.bots.iter().find(|b| b.id == bot_id).cloned() else {
             return;
         };
+        if bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant {
+            return;
+        }
 
         // Already active on this Bot: reveal or reopen the floating Companion Pill.
         if let Some(active) = self.bot_shell.active_live_copilot.clone() {

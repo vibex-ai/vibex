@@ -56,10 +56,10 @@ use crate::{
         ComposerHistoryState, ComposerPopoverMode, INLINE_ATTACHMENT_MAX_PILL_WIDTH,
         INLINE_ATTACHMENT_MIN_PILL_WIDTH, INLINE_ATTACHMENT_OVERLAY_BLEED_X,
         apply_mention_insertion, composer_attachment_key, detect_composer_popover,
-        filter_mention_candidates, filter_slash_commands, layout_inline_composer_attachments,
-        render_composer_action_buttons, render_composer_queue_tray,
-        render_inline_composer_attachments_overlay, render_mention_popover_card,
-        render_slash_popover_card,
+        filter_cloud_slash_commands, filter_mention_candidates, filter_slash_commands,
+        layout_inline_composer_attachments, render_composer_action_buttons,
+        render_composer_queue_tray, render_inline_composer_attachments_overlay,
+        render_mention_popover_card, render_slash_popover_card,
     },
     controls::{
         badge_pill, direct_topic_display_title, format_message_count, format_session_timestamp,
@@ -3775,6 +3775,7 @@ fn derive_direct_avatar_behavior_with_session_state(
 #[derive(Clone, PartialEq)]
 struct DirectHeaderMemo {
     bot_id: BotId,
+    is_cloud_assistant: bool,
     name: String,
     avatar: BotAvatar,
     expression: BotExpressionState,
@@ -3797,6 +3798,13 @@ struct DirectHeaderMemo {
     live_active_other_bot: Option<String>,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
+}
+
+#[derive(Clone, PartialEq)]
+struct CloudComposerMeta {
+    service_name: String,
+    image_input: bool,
+    cancel_turn: bool,
 }
 
 fn is_btw_command(trimmed: &str) -> bool {
@@ -4104,10 +4112,12 @@ fn direct_banners_memo(
     let status = snap.statuses.iter().find(|s| s.bot.id == *bot_id)?;
     let bot = &status.bot;
     let active_session_id = snap.active_session_id_for(bot_id);
-    let has_soul_drift = snap
-        .direct_memory
-        .as_ref()
-        .is_some_and(|m| m.soul_drift.is_some());
+    let is_cloud_assistant = bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
+    let has_soul_drift = !is_cloud_assistant
+        && snap
+            .direct_memory
+            .as_ref()
+            .is_some_and(|m| m.soul_drift.is_some());
 
     let fresh_chat_undo = snap
         .direct_undo_previous_home_session_id
@@ -7630,51 +7640,80 @@ pub fn render_direct_chat_stage(
         let exec_slash = execute_direct_slash.clone();
         Rc::new(move |raw_text: &str, use_quote: bool| {
             let raw_trimmed = raw_text.trim();
-            let (scope_key, active_session_id, staged_attachments, active_topic_archived) =
-                snapshot.with_untracked(|snap| {
-                    let sk = snap.direct_scope_key_for(&bot_id);
-                    let sid = snap.active_session_id_for(&bot_id);
-                    let atts = snap.staged_attachments_for(&sk).to_vec();
-                    let archived = sid.as_ref().is_some_and(|active_sid| {
-                        snap.topics_for_bot(&bot_id)
-                            .iter()
-                            .find(|t| &t.session_id == active_sid)
-                            .is_some_and(|t| t.archived_at_ms.is_some())
-                    });
-                    (sk, sid, atts, archived)
+            let (
+                scope_key,
+                active_session_id,
+                staged_attachments,
+                active_topic_archived,
+                is_cloud_bot,
+                cloud_can_cancel,
+            ) = snapshot.with_untracked(|snap| {
+                let sk = snap.direct_scope_key_for(&bot_id);
+                let sid = snap.active_session_id_for(&bot_id);
+                let atts = snap.staged_attachments_for(&sk).to_vec();
+                let archived = sid.as_ref().is_some_and(|active_sid| {
+                    snap.topics_for_bot(&bot_id)
+                        .iter()
+                        .find(|t| &t.session_id == active_sid)
+                        .is_some_and(|t| t.archived_at_ms.is_some())
                 });
+                let is_cloud = snap
+                    .statuses
+                    .iter()
+                    .find(|s| s.bot.id == bot_id)
+                    .is_some_and(|s| {
+                        s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+                    });
+                let can_cancel = crate::cloud_assistant::account_for_bot(snap, &bot_id)
+                    .is_some_and(|acc| acc.capabilities.cancel_turn);
+                (sk, sid, atts, archived, is_cloud, can_cancel)
+            });
             if raw_trimmed.is_empty() && staged_attachments.is_empty() {
                 return;
             }
             if staged_attachments.is_empty() {
-                if raw_trimmed.eq_ignore_ascii_case("/reset") {
-                    if !active_topic_archived {
-                        exec_slash(BotSlashCommandKind::Reset);
+                if is_cloud_bot {
+                    match raw_trimmed {
+                        "/pause" | "/resume" => {
+                            exec_slash(BotSlashCommandKind::TogglePause);
+                            return;
+                        }
+                        "/stop" if cloud_can_cancel => {
+                            exec_slash(BotSlashCommandKind::Stop);
+                            return;
+                        }
+                        _ => {}
                     }
-                    return;
-                }
-                match raw_trimmed {
-                    "/new" => {
-                        exec_slash(BotSlashCommandKind::NewChat);
+                } else {
+                    if raw_trimmed.eq_ignore_ascii_case("/reset") {
+                        if !active_topic_archived {
+                            exec_slash(BotSlashCommandKind::Reset);
+                        }
                         return;
                     }
-                    "/soul" => {
-                        exec_slash(BotSlashCommandKind::Soul);
-                        return;
+                    match raw_trimmed {
+                        "/new" => {
+                            exec_slash(BotSlashCommandKind::NewChat);
+                            return;
+                        }
+                        "/soul" => {
+                            exec_slash(BotSlashCommandKind::Soul);
+                            return;
+                        }
+                        "/memory" => {
+                            exec_slash(BotSlashCommandKind::Memory);
+                            return;
+                        }
+                        "/pause" | "/resume" => {
+                            exec_slash(BotSlashCommandKind::TogglePause);
+                            return;
+                        }
+                        "/stop" => {
+                            exec_slash(BotSlashCommandKind::Stop);
+                            return;
+                        }
+                        _ => {}
                     }
-                    "/memory" => {
-                        exec_slash(BotSlashCommandKind::Memory);
-                        return;
-                    }
-                    "/pause" | "/resume" => {
-                        exec_slash(BotSlashCommandKind::TogglePause);
-                        return;
-                    }
-                    "/stop" => {
-                        exec_slash(BotSlashCommandKind::Stop);
-                        return;
-                    }
-                    _ => {}
                 }
             }
             if active_topic_archived {
@@ -7696,7 +7735,7 @@ pub fn render_direct_chat_stage(
             } else {
                 None
             };
-            let is_btw = is_btw_command(trimmed) && active_quote.is_none();
+            let is_btw = !is_cloud_bot && is_btw_command(trimmed) && active_quote.is_none();
             let full_text =
                 compose_with_quote_and_attachments(&clean_text, active_quote, &mut attachments);
             let (
@@ -7829,14 +7868,17 @@ pub fn render_direct_chat_stage(
                     .filter(|t| !is_default_bot_home_title(t, &status.bot.name))
                     .unwrap_or("")
                     .to_string();
+                let is_cloud_assistant =
+                    status.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
                 let is_sending_active = active_session_id
                     .as_ref()
                     .is_some_and(|sid| snap.is_sending_session(sid))
                     || (active_session_id.is_none() && snap.is_sending_bot(&bot_id));
-                let has_soul_drift = snap
-                    .direct_memory
-                    .as_ref()
-                    .is_some_and(|m| m.soul_drift.is_some());
+                let has_soul_drift = !is_cloud_assistant
+                    && snap
+                        .direct_memory
+                        .as_ref()
+                        .is_some_and(|m| m.soul_drift.is_some());
                 let (_, has_active_streaming) = collect_direct_chat_entries_with_state(
                     &snap.direct_timeline,
                     is_direct_timeline_settled(snap, &bot_id),
@@ -7890,6 +7932,7 @@ pub fn render_direct_chat_stage(
                     .and_then(|live| (live.bot_id != status.bot.id).then(|| live.bot_name.clone()));
                 Some(DirectHeaderMemo {
                     bot_id: status.bot.id.clone(),
+                    is_cloud_assistant,
                     name: status.bot.name.clone(),
                     avatar: status.bot.avatar.clone(),
                     expression: status.expression,
@@ -8428,7 +8471,10 @@ pub fn render_direct_chat_stage(
                 let pal = bot_palette(hdr.avatar.tile_color, theme.dark);
                 let is_renaming = renaming_topic.get();
 
-                if is_renaming && let Some(active_sid) = hdr.active_session_id.clone() {
+                if !hdr.is_cloud_assistant
+                    && is_renaming
+                    && let Some(active_sid) = hdr.active_session_id.clone()
+                {
                     let b_submit = bridge_topic.clone();
                     let bid_submit = hdr.bot_id.clone();
                     let sid_submit = active_sid.clone();
@@ -8557,7 +8603,7 @@ pub fn render_direct_chat_stage(
                     ));
                 }
 
-                if hdr.active_session_id.is_some() {
+                if !hdr.is_cloud_assistant && hdr.active_session_id.is_some() {
                     let initial_draft = hdr.active_topic_raw_title.clone();
                     pill = pill.child(icon_btn(
                         icons::edit_pencil(),
@@ -8687,128 +8733,132 @@ pub fn render_direct_chat_stage(
                     );
                 }
 
-                let bridge_live = bridge_top_right.clone();
-                let bid_live = bid_top_right.clone();
-                let live_here = hdr.live_active_here;
-                let live_other = hdr.live_active_other_bot.is_some();
-                let live_pill_bg = if live_here {
-                    with_alpha(theme.success, 0.14)
-                } else {
-                    with_alpha(theme.surface_elevated, 0.94)
-                };
-                let live_pill_border = if live_here {
-                    with_alpha(theme.success, 0.34)
-                } else {
-                    theme.border_subtle
-                };
-                let live_pill_fg = if live_here {
-                    theme.success
-                } else {
-                    theme.fg_secondary
-                };
-                let live_label = if live_here {
-                    hdr.locale.tr("SayGo Live", "SayGo 中", "SayGo 中")
-                } else if live_other {
-                    hdr.locale.tr("Switch SayGo", "切换 SayGo", "切換 SayGo")
-                } else {
-                    hdr.locale.tr("Start SayGo", "开启 SayGo", "開啟 SayGo")
-                };
-                let mut live_btn = button()
-                    .pointer_events(PointerEvents::Auto)
-                    .on_press(move || {
-                        history_menu_open.set(false);
-                        quick_menu_open.set(false);
-                        runtime_menu_open.set(false);
-                        bridge_live.send(BotSpaceCommand::OpenLiveCoPilot {
-                            bot_id: bid_live.clone(),
-                        });
-                    })
-                    .h(px(28.0))
-                    .px(px(if compact_top { 8.0 } else { 10.0 }))
-                    .rounded_full()
-                    .bg(live_pill_bg)
-                    .border_1()
-                    .border_color(live_pill_border)
-                    .shadow_sm()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(5.0))
-                    .cursor_pointer()
-                    .transition_all()
-                    .duration(130.0)
-                    .hover(move |s| {
-                        s.bg(if live_here {
-                            with_alpha(theme.success, 0.20)
-                        } else {
-                            theme.surface_hover
+                if !hdr.is_cloud_assistant {
+                    let bridge_live = bridge_top_right.clone();
+                    let bid_live = bid_top_right.clone();
+                    let live_here = hdr.live_active_here;
+                    let live_other = hdr.live_active_other_bot.is_some();
+                    let live_pill_bg = if live_here {
+                        with_alpha(theme.success, 0.14)
+                    } else {
+                        with_alpha(theme.surface_elevated, 0.94)
+                    };
+                    let live_pill_border = if live_here {
+                        with_alpha(theme.success, 0.34)
+                    } else {
+                        theme.border_subtle
+                    };
+                    let live_pill_fg = if live_here {
+                        theme.success
+                    } else {
+                        theme.fg_secondary
+                    };
+                    let live_label = if live_here {
+                        hdr.locale.tr("SayGo Live", "SayGo 中", "SayGo 中")
+                    } else if live_other {
+                        hdr.locale.tr("Switch SayGo", "切换 SayGo", "切換 SayGo")
+                    } else {
+                        hdr.locale.tr("Start SayGo", "开启 SayGo", "開啟 SayGo")
+                    };
+                    let mut live_btn = button()
+                        .pointer_events(PointerEvents::Auto)
+                        .on_press(move || {
+                            history_menu_open.set(false);
+                            quick_menu_open.set(false);
+                            runtime_menu_open.set(false);
+                            bridge_live.send(BotSpaceCommand::OpenLiveCoPilot {
+                                bot_id: bid_live.clone(),
+                            });
                         })
-                    })
-                    .active(|s| s.scale(0.97));
-                if live_here {
-                    let mut live_dot = view().size(px(6.0)).rounded_full().bg(theme.success);
-                    if !crate::effective_reduce_motion() {
-                        live_dot = live_dot.animate_pulse();
+                        .h(px(28.0))
+                        .px(px(if compact_top { 8.0 } else { 10.0 }))
+                        .rounded_full()
+                        .bg(live_pill_bg)
+                        .border_1()
+                        .border_color(live_pill_border)
+                        .shadow_sm()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .cursor_pointer()
+                        .transition_all()
+                        .duration(130.0)
+                        .hover(move |s| {
+                            s.bg(if live_here {
+                                with_alpha(theme.success, 0.20)
+                            } else {
+                                theme.surface_hover
+                            })
+                        })
+                        .active(|s| s.scale(0.97));
+                    if live_here {
+                        let mut live_dot = view().size(px(6.0)).rounded_full().bg(theme.success);
+                        if !crate::effective_reduce_motion() {
+                            live_dot = live_dot.animate_pulse();
+                        }
+                        live_btn = live_btn.child(live_dot);
                     }
-                    live_btn = live_btn.child(live_dot);
-                }
-                live_btn =
-                    live_btn.child(svg(icons::mic()).size(px(12.0)).text_color(live_pill_fg));
-                if !compact_top {
-                    live_btn = live_btn.child(
-                        text(live_label)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(live_pill_fg),
-                    );
-                }
-                row = row.child(live_btn);
+                    live_btn =
+                        live_btn.child(svg(icons::mic()).size(px(12.0)).text_color(live_pill_fg));
+                    if !compact_top {
+                        live_btn = live_btn.child(
+                            text(live_label)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(live_pill_fg),
+                        );
+                    }
+                    row = row.child(live_btn);
 
-                let bridge_new_topic = bridge_top_right.clone();
-                let bid_new_topic = bid_top_right.clone();
-                let mut new_topic_btn = button()
-                    .pointer_events(PointerEvents::Auto)
-                    .on_press(move || {
-                        history_menu_open.set(false);
-                        quick_menu_open.set(false);
-                        runtime_menu_open.set(false);
-                        bridge_new_topic.send(BotSpaceCommand::CreateDirectTopic {
-                            bot_id: bid_new_topic.clone(),
-                            title: None,
-                        });
-                    })
-                    .h(px(28.0))
-                    .px(px(if compact_top { 8.0 } else { 10.0 }))
-                    .rounded_full()
-                    .bg(with_alpha(theme.surface_elevated, 0.94))
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .shadow_sm()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(4.5))
-                    .cursor_pointer()
-                    .transition_all()
-                    .duration(130.0)
-                    .hover(move |s| s.bg(theme.surface_hover))
-                    .active(|s| s.scale(0.97))
-                    .child(
-                        svg(icons::plus())
-                            .size(px(12.0))
-                            .text_color(theme.fg_secondary),
-                    );
-                if !compact_top {
-                    new_topic_btn = new_topic_btn.child(
-                        text(hdr.locale.tr("New topic", "新话题", "新話題"))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg_secondary),
-                    );
+                    let bridge_new_topic = bridge_top_right.clone();
+                    let bid_new_topic = bid_top_right.clone();
+                    let mut new_topic_btn = button()
+                        .pointer_events(PointerEvents::Auto)
+                        .on_press(move || {
+                            history_menu_open.set(false);
+                            quick_menu_open.set(false);
+                            runtime_menu_open.set(false);
+                            bridge_new_topic.send(BotSpaceCommand::CreateDirectTopic {
+                                bot_id: bid_new_topic.clone(),
+                                title: None,
+                            });
+                        })
+                        .h(px(28.0))
+                        .px(px(if compact_top { 8.0 } else { 10.0 }))
+                        .rounded_full()
+                        .bg(with_alpha(theme.surface_elevated, 0.94))
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .shadow_sm()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.5))
+                        .cursor_pointer()
+                        .transition_all()
+                        .duration(130.0)
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .active(|s| s.scale(0.97))
+                        .child(
+                            svg(icons::plus())
+                                .size(px(12.0))
+                                .text_color(theme.fg_secondary),
+                        );
+                    if !compact_top {
+                        new_topic_btn = new_topic_btn.child(
+                            text(hdr.locale.tr("New topic", "新话题", "新話題"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        );
+                    }
+                    row = row.child(new_topic_btn);
                 }
-                row = row.child(new_topic_btn);
 
-                if !hdr.left_sidebar_visible {
+                if !hdr.left_sidebar_visible
+                    && (!hdr.is_cloud_assistant || hdr.home_session_count > 1)
+                {
                     let is_history_open = history_menu_open.get();
                     let history_bg = if is_history_open {
                         pal.soft_tint
@@ -8965,9 +9015,10 @@ pub fn render_direct_chat_stage(
             let active_session_id = snap.active_session_id_for(&bot.id);
             let home_sessions = snap.topics_for_bot(&bot.id);
 
+            let is_cloud_bot = bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
             let b_new = bridge.clone();
             let bid_new = bot.id.clone();
-            let header = view()
+            let mut header = view()
                 .w_full()
                 .px(px(12.0))
                 .py(px(10.0))
@@ -9002,8 +9053,9 @@ pub fn render_direct_chat_stage(
                             theme.surface_subtle,
                             theme.fg_muted,
                         )),
-                )
-                .child(pill_button(
+                );
+            if !is_cloud_bot {
+                header = header.child(pill_button(
                     locale.tr("New topic", "新建话题", "新建話題"),
                     Some(icons::message_plus()),
                     pal.soft_tint,
@@ -9018,6 +9070,7 @@ pub fn render_direct_chat_stage(
                         });
                     },
                 ));
+            }
 
             let mut list = view().w_full().p(px(6.0)).gap(px(3.0));
             if home_sessions.is_empty() {
@@ -12988,18 +13041,34 @@ pub fn render_direct_chat_stage(
             }
             let mode = detect_composer_popover(&text)?;
             let generating = is_generating_memo.get();
-            let has_items = snapshot.with(|snap| match &mode {
-                ComposerPopoverMode::Mention { query, .. } => {
-                    !filter_mention_candidates(snap, None, query).is_empty()
-                }
-                ComposerPopoverMode::Slash { query } => {
-                    let paused = snap
-                        .statuses
-                        .iter()
-                        .find(|s| s.bot.id == bot_id)
-                        .is_some_and(|s| s.bot.paused);
-                    let slash_busy = is_direct_slash_busy(snap, &bot_id, generating);
-                    !filter_slash_commands(true, paused, slash_busy, query, snap.locale).is_empty()
+            let has_items = snapshot.with(|snap| {
+                let bot_status = snap.statuses.iter().find(|s| s.bot.id == bot_id);
+                let is_cloud = bot_status.is_some_and(|s| {
+                    s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+                });
+                match &mode {
+                    ComposerPopoverMode::Mention { query, .. } => {
+                        !is_cloud && !filter_mention_candidates(snap, None, query).is_empty()
+                    }
+                    ComposerPopoverMode::Slash { query } => {
+                        let paused = bot_status.is_some_and(|s| s.bot.paused);
+                        let slash_busy = is_direct_slash_busy(snap, &bot_id, generating);
+                        if is_cloud {
+                            let can_cancel = crate::cloud_assistant::account_for_bot(snap, &bot_id)
+                                .is_some_and(|acc| acc.capabilities.cancel_turn);
+                            !filter_cloud_slash_commands(
+                                paused,
+                                slash_busy,
+                                can_cancel,
+                                query,
+                                snap.locale,
+                            )
+                            .is_empty()
+                        } else {
+                            !filter_slash_commands(true, paused, slash_busy, query, snap.locale)
+                                .is_empty()
+                        }
+                    }
                 }
             });
             has_items.then_some(mode)
@@ -13237,14 +13306,25 @@ pub fn render_direct_chat_stage(
                 ComposerPopoverMode::Slash { query } => {
                     let generating = is_generating_memo.get_untracked();
                     let picked = snapshot.with_untracked(|snap| {
-                        let paused = snap
-                            .statuses
-                            .iter()
-                            .find(|s| s.bot.id == bot_id)
-                            .is_some_and(|s| s.bot.paused);
+                        let bot_status = snap.statuses.iter().find(|s| s.bot.id == bot_id);
+                        let is_cloud = bot_status.is_some_and(|s| {
+                            s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+                        });
+                        let paused = bot_status.is_some_and(|s| s.bot.paused);
                         let slash_busy = is_direct_slash_busy(snap, &bot_id, generating);
-                        let list =
-                            filter_slash_commands(true, paused, slash_busy, &query, snap.locale);
+                        let list = if is_cloud {
+                            let can_cancel = crate::cloud_assistant::account_for_bot(snap, &bot_id)
+                                .is_some_and(|acc| acc.capabilities.cancel_turn);
+                            filter_cloud_slash_commands(
+                                paused,
+                                slash_busy,
+                                can_cancel,
+                                &query,
+                                snap.locale,
+                            )
+                        } else {
+                            filter_slash_commands(true, paused, slash_busy, &query, snap.locale)
+                        };
                         list.get(idx)
                             .or_else(|| list.first())
                             .map(|i| i.kind.clone())
@@ -13330,26 +13410,40 @@ pub fn render_direct_chat_stage(
         })
     };
 
-    let is_cloud_bot_memo = {
+    let cloud_composer_memo = {
         let bid = bot_id.clone();
         computed(move || {
             snapshot.with(|snap| {
-                snap.statuses
+                let is_cloud = snap
+                    .statuses
                     .iter()
                     .find(|s| s.bot.id == bid)
                     .is_some_and(|s| {
                         s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
-                    })
+                    });
+                if !is_cloud {
+                    return None;
+                }
+                let account = crate::cloud_assistant::account_for_bot(snap, &bid);
+                let service_name = account
+                    .map(|a| a.connector_display_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Cloud".to_string());
+                Some(CloudComposerMeta {
+                    service_name,
+                    image_input: account.is_some_and(|a| a.capabilities.image_input),
+                    cancel_turn: account.is_some_and(|a| a.capabilities.cancel_turn),
+                })
             })
         })
     };
 
     let build_runtime_chip = move |style: &DirectComposerStyleMemo, compact_max_w: f32| {
         let theme = style.theme;
-        if is_cloud_bot_memo.get() {
-            let service_chip = button()
+        if let Some(cloud) = cloud_composer_memo.get() {
+            let service_chip = view()
                 .h(px(28.0))
-                .px(px(8.0))
+                .px(px(9.0))
                 .rounded(px(8.0))
                 .bg(with_alpha(theme.primary, 0.10))
                 .flex_row()
@@ -13357,11 +13451,12 @@ pub fn render_direct_chat_stage(
                 .gap(px(5.0))
                 .child(svg(icons::cloud()).size(px(13.0)).text_color(theme.primary))
                 .child(
-                    text("Cloud")
+                    text(cloud.service_name)
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.primary),
-                );
+                )
+                .into_element();
             return (service_chip, None);
         }
         let rt_open = runtime_menu_open.get();
@@ -13436,7 +13531,7 @@ pub fn render_direct_chat_stage(
                 .text_color(theme.fg_muted),
         );
 
-        (rt_chip, runtime_status)
+        (rt_chip.into_element(), runtime_status)
     };
 
     // Permanently mounted inline attachment overlay painted directly over
@@ -13527,7 +13622,7 @@ pub fn render_direct_chat_stage(
     // Permanently mounted at tree position [0, 0] so `input()` stays fixed at [0, 1, 0]
     // across Slim <-> Full auto-grow transitions without dropping focus.
     let top_leading_slot = dynamic(move || {
-        if !is_slim_memo.get() {
+        if !is_slim_memo.get() || cloud_composer_memo.with(Option::is_some) {
             return view().into_element();
         }
         let theme = theme_memo.get();
@@ -13700,12 +13795,15 @@ pub fn render_direct_chat_stage(
                 .into_element()
             };
 
-            let media_actions = view()
+            let cloud_meta = cloud_composer_memo.get();
+            let allow_attachments = cloud_meta.as_ref().is_none_or(|c| c.image_input);
+            let mut media_actions = view()
                 .flex_shrink_0()
                 .flex_row()
                 .items_center()
-                .gap(px(2.0))
-                .child(icon_btn(
+                .gap(px(2.0));
+            if allow_attachments {
+                media_actions = media_actions.child(icon_btn(
                     icons::paperclip(),
                     28.0,
                     14.5,
@@ -13717,8 +13815,9 @@ pub fn render_direct_chat_stage(
                             scope_key: sk_attach.clone(),
                         });
                     },
-                ))
-                .child(mic_control);
+                ));
+            }
+            media_actions = media_actions.child(mic_control);
 
             let mut row = view()
                 .flex_shrink_0()
@@ -13942,6 +14041,58 @@ pub fn render_direct_chat_stage(
                 .into_element()
             };
 
+            let cloud_meta = cloud_composer_memo.get();
+            let is_cloud = cloud_meta.is_some();
+            let allow_attachments = cloud_meta.as_ref().is_none_or(|c| c.image_input);
+            let mut left_cluster = view().flex_row().items_center().gap(px(2.0));
+            if !is_cloud {
+                left_cluster = left_cluster.child(icon_btn(
+                    if menu_open {
+                        icons::x_mark()
+                    } else {
+                        icons::plus()
+                    },
+                    30.0,
+                    15.0,
+                    if menu_open {
+                        theme.fg
+                    } else {
+                        theme.fg_secondary
+                    },
+                    hover_bg,
+                    if menu_open {
+                        Some(theme.surface_active)
+                    } else {
+                        None
+                    },
+                    move || {
+                        let next = !quick_menu_open.get();
+                        if next {
+                            runtime_menu_open.set(false);
+                            tool_drawer_open.set(false);
+                            activity_hover_open.set(false);
+                        }
+                        quick_menu_open.set(next);
+                    },
+                ));
+            }
+            if allow_attachments {
+                left_cluster = left_cluster.child(icon_btn(
+                    icons::paperclip(),
+                    30.0,
+                    15.0,
+                    theme.fg_secondary,
+                    hover_bg,
+                    None,
+                    move || {
+                        b_attach.send(BotSpaceCommand::PickComposerAttachments {
+                            scope_key: sk_attach.clone(),
+                        });
+                    },
+                ));
+            }
+            left_cluster = left_cluster.child(mic_control);
+
             view()
                 .w_full()
                 .min_w(px(0.0))
@@ -13950,55 +14101,7 @@ pub fn render_direct_chat_stage(
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(icon_btn(
-                            if menu_open {
-                                icons::x_mark()
-                            } else {
-                                icons::plus()
-                            },
-                            30.0,
-                            15.0,
-                            if menu_open {
-                                theme.fg
-                            } else {
-                                theme.fg_secondary
-                            },
-                            hover_bg,
-                            if menu_open {
-                                Some(theme.surface_active)
-                            } else {
-                                None
-                            },
-                            move || {
-                                let next = !quick_menu_open.get();
-                                if next {
-                                    runtime_menu_open.set(false);
-                                    tool_drawer_open.set(false);
-                                    activity_hover_open.set(false);
-                                }
-                                quick_menu_open.set(next);
-                            },
-                        ))
-                        .child(icon_btn(
-                            icons::paperclip(),
-                            30.0,
-                            15.0,
-                            theme.fg_secondary,
-                            hover_bg,
-                            None,
-                            move || {
-                                b_attach.send(BotSpaceCommand::PickComposerAttachments {
-                                    scope_key: sk_attach.clone(),
-                                });
-                            },
-                        ))
-                        .child(mic_control),
-                )
+                .child(left_cluster)
                 .child(right_cluster)
                 .into_element()
         })
@@ -14244,12 +14347,22 @@ pub fn render_direct_chat_stage(
                                         };
                                     }
                                     let st = composer_style_memo.get();
-                                    let full = st.locale.tr_fmt(
-                                        "Message {name}… (/ commands, @ mention)",
-                                        "给 {name} 发消息…（/ 命令、@ 引用）",
-                                        "傳訊息給 {name}…（/ 指令、@ 引用）",
-                                        &[("name", st.bot_name.clone())],
-                                    );
+                                    let is_cloud = cloud_composer_memo.with(Option::is_some);
+                                    let full = if is_cloud {
+                                        st.locale.tr_fmt(
+                                            "Message {name}…",
+                                            "给 {name} 发消息…",
+                                            "傳訊息給 {name}…",
+                                            &[("name", st.bot_name.clone())],
+                                        )
+                                    } else {
+                                        st.locale.tr_fmt(
+                                            "Message {name}… (/ commands, @ mention)",
+                                            "给 {name} 发消息…（/ 命令、@ 引用）",
+                                            "傳訊息給 {name}…（/ 指令、@ 引用）",
+                                            &[("name", st.bot_name.clone())],
+                                        )
+                                    };
                                     let Some(max_w) = slim_wrap_width else {
                                         return full;
                                     };
@@ -14617,26 +14730,52 @@ pub fn render_direct_chat_stage(
                                     return;
                                 };
                                 let generating = is_generating_memo.get_untracked();
-                                let len = snapshot.with_untracked(|snap| match &mode {
-                                    ComposerPopoverMode::Mention { query, .. } => {
-                                        filter_mention_candidates(snap, None, query).len()
-                                    }
-                                    ComposerPopoverMode::Slash { query } => {
-                                        let paused = snap
-                                            .statuses
-                                            .iter()
-                                            .find(|s| s.bot.id == bid_up)
-                                            .is_some_and(|s| s.bot.paused);
-                                        let slash_busy =
-                                            is_direct_slash_busy(snap, &bid_up, generating);
-                                        filter_slash_commands(
-                                            true,
-                                            paused,
-                                            slash_busy,
-                                            query,
-                                            snap.locale,
-                                        )
-                                        .len()
+                                let len = snapshot.with_untracked(|snap| {
+                                    let bot_status =
+                                        snap.statuses.iter().find(|s| s.bot.id == bid_up);
+                                    let is_cloud = bot_status.is_some_and(|s| {
+                                        s.bot.backing_kind
+                                            == vibex_core::BotBackingKind::CloudAssistant
+                                    });
+                                    match &mode {
+                                        ComposerPopoverMode::Mention { query, .. } => {
+                                            if is_cloud {
+                                                0
+                                            } else {
+                                                filter_mention_candidates(snap, None, query).len()
+                                            }
+                                        }
+                                        ComposerPopoverMode::Slash { query } => {
+                                            let paused = bot_status.is_some_and(|s| s.bot.paused);
+                                            let slash_busy =
+                                                is_direct_slash_busy(snap, &bid_up, generating);
+                                            if is_cloud {
+                                                let can_cancel =
+                                                    crate::cloud_assistant::account_for_bot(
+                                                        snap, &bid_up,
+                                                    )
+                                                    .is_some_and(|acc| {
+                                                        acc.capabilities.cancel_turn
+                                                    });
+                                                filter_cloud_slash_commands(
+                                                    paused,
+                                                    slash_busy,
+                                                    can_cancel,
+                                                    query,
+                                                    snap.locale,
+                                                )
+                                                .len()
+                                            } else {
+                                                filter_slash_commands(
+                                                    true,
+                                                    paused,
+                                                    slash_busy,
+                                                    query,
+                                                    snap.locale,
+                                                )
+                                                .len()
+                                            }
+                                        }
                                     }
                                 });
                                 if len > 0 {
@@ -14662,26 +14801,52 @@ pub fn render_direct_chat_stage(
                                     return;
                                 };
                                 let generating = is_generating_memo.get_untracked();
-                                let len = snapshot.with_untracked(|snap| match &mode {
-                                    ComposerPopoverMode::Mention { query, .. } => {
-                                        filter_mention_candidates(snap, None, query).len()
-                                    }
-                                    ComposerPopoverMode::Slash { query } => {
-                                        let paused = snap
-                                            .statuses
-                                            .iter()
-                                            .find(|s| s.bot.id == bid_dn)
-                                            .is_some_and(|s| s.bot.paused);
-                                        let slash_busy =
-                                            is_direct_slash_busy(snap, &bid_dn, generating);
-                                        filter_slash_commands(
-                                            true,
-                                            paused,
-                                            slash_busy,
-                                            query,
-                                            snap.locale,
-                                        )
-                                        .len()
+                                let len = snapshot.with_untracked(|snap| {
+                                    let bot_status =
+                                        snap.statuses.iter().find(|s| s.bot.id == bid_dn);
+                                    let is_cloud = bot_status.is_some_and(|s| {
+                                        s.bot.backing_kind
+                                            == vibex_core::BotBackingKind::CloudAssistant
+                                    });
+                                    match &mode {
+                                        ComposerPopoverMode::Mention { query, .. } => {
+                                            if is_cloud {
+                                                0
+                                            } else {
+                                                filter_mention_candidates(snap, None, query).len()
+                                            }
+                                        }
+                                        ComposerPopoverMode::Slash { query } => {
+                                            let paused = bot_status.is_some_and(|s| s.bot.paused);
+                                            let slash_busy =
+                                                is_direct_slash_busy(snap, &bid_dn, generating);
+                                            if is_cloud {
+                                                let can_cancel =
+                                                    crate::cloud_assistant::account_for_bot(
+                                                        snap, &bid_dn,
+                                                    )
+                                                    .is_some_and(|acc| {
+                                                        acc.capabilities.cancel_turn
+                                                    });
+                                                filter_cloud_slash_commands(
+                                                    paused,
+                                                    slash_busy,
+                                                    can_cancel,
+                                                    query,
+                                                    snap.locale,
+                                                )
+                                                .len()
+                                            } else {
+                                                filter_slash_commands(
+                                                    true,
+                                                    paused,
+                                                    slash_busy,
+                                                    query,
+                                                    snap.locale,
+                                                )
+                                                .len()
+                                            }
+                                        }
                                     }
                                 });
                                 if len > 0 {
@@ -14735,7 +14900,8 @@ pub fn render_direct_chat_stage(
                     let locale = snap.locale;
                     let content_max_w = content_max_w_length(&snap.appearance);
                     let bot = &status.bot;
-                    let menu_open = quick_menu_open.get();
+                    let is_cloud = bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
+                    let menu_open = !is_cloud && quick_menu_open.get();
 
                     if menu_open {
                         let routine_seed = locale
@@ -14985,39 +15151,50 @@ pub fn render_direct_chat_stage(
                                 trigger_start,
                                 query,
                             } => {
-                                let cands = filter_mention_candidates(&snap, None, &query);
-                                if !cands.is_empty() {
-                                    return view()
-                                        .w_full()
-                                        .pointer_events(PointerEvents::Auto)
-                                        .items_center()
-                                        .child(render_mention_popover_card(
-                                            &cands,
-                                            popover_selected_idx,
-                                            content_max_w,
-                                            locale,
-                                            theme,
-                                            move |cand: BotMentionCandidate| {
-                                                let cur = composer_text.get_untracked();
-                                                let next = apply_mention_insertion(
-                                                    &cur,
-                                                    trigger_start,
-                                                    &cand,
-                                                );
-                                                composer_text.set(next);
-                                                popover_selected_idx.set(0);
-                                                popover_dismissed_text.set(None);
-                                            },
-                                        ))
-                                        .into_element();
+                                if !is_cloud {
+                                    let cands = filter_mention_candidates(&snap, None, &query);
+                                    if !cands.is_empty() {
+                                        return view()
+                                            .w_full()
+                                            .pointer_events(PointerEvents::Auto)
+                                            .items_center()
+                                            .child(render_mention_popover_card(
+                                                &cands,
+                                                popover_selected_idx,
+                                                content_max_w,
+                                                locale,
+                                                theme,
+                                                move |cand: BotMentionCandidate| {
+                                                    let cur = composer_text.get_untracked();
+                                                    let next = apply_mention_insertion(
+                                                        &cur,
+                                                        trigger_start,
+                                                        &cand,
+                                                    );
+                                                    composer_text.set(next);
+                                                    popover_selected_idx.set(0);
+                                                    popover_dismissed_text.set(None);
+                                                },
+                                            ))
+                                            .into_element();
+                                    }
                                 }
                             }
                             ComposerPopoverMode::Slash { query } => {
                                 let generating = is_generating_memo.get();
                                 let slash_busy = is_direct_slash_busy(&snap, &bot.id, generating);
-                                let items = filter_slash_commands(
-                                    true, bot.paused, slash_busy, &query, locale,
-                                );
+                                let items = if is_cloud {
+                                    let can_cancel =
+                                        crate::cloud_assistant::account_for_bot(&snap, &bot.id)
+                                            .is_some_and(|acc| acc.capabilities.cancel_turn);
+                                    filter_cloud_slash_commands(
+                                        bot.paused, slash_busy, can_cancel, &query, locale,
+                                    )
+                                } else {
+                                    filter_slash_commands(
+                                        true, bot.paused, slash_busy, &query, locale,
+                                    )
+                                };
                                 if !items.is_empty() {
                                     let exec_fn = exec_slash.clone();
                                     return view()

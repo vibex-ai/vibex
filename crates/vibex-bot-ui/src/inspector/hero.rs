@@ -12,8 +12,8 @@ use std::sync::Arc;
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
-    BotAvatar, BotAvatarKind, BotExecutionPolicy, BotExpressionState, BotItemStatus,
-    BotStatusSnapshot,
+    BotAvatar, BotAvatarKind, BotBackingKind, BotExecutionPolicy, BotExpressionState,
+    BotItemStatus, BotStatusSnapshot, CloudAssistantConnectionState,
 };
 
 use crate::{
@@ -70,6 +70,63 @@ pub(crate) fn build_hero_status_badge(
         .max(status.needs_you.len());
     let is_working = matches!(status.expression, BotExpressionState::Working)
         || !status.active_workers.is_empty();
+
+    if bot.backing_kind == BotBackingKind::CloudAssistant {
+        let account = crate::cloud_assistant::account_for_bot(snap, &bot.id);
+        let conn_state = account.map(|a| a.connection_state);
+        if let Some(state) = conn_state
+            && state != CloudAssistantConnectionState::Ready
+        {
+            let (label, color) =
+                crate::cloud_assistant::connection_state_badge(state, locale, theme);
+            return BotHeroStatusBadge {
+                label: label.to_string(),
+                bg: with_alpha(color, 0.14),
+                fg: color,
+                dot_color: color,
+                pulse: false,
+            };
+        }
+        if bot.paused {
+            return BotHeroStatusBadge {
+                label: locale.tr("Paused", "已暂停", "已暫停").to_string(),
+                bg: with_alpha(theme.warning, 0.14),
+                fg: theme.warning,
+                dot_color: theme.warning,
+                pulse: false,
+            };
+        }
+        if needs_you_count > 0 {
+            return BotHeroStatusBadge {
+                label: locale.tr_fmt(
+                    "{count} need you",
+                    "{count} 待确认",
+                    "{count} 待確認",
+                    &[("count", needs_you_count.to_string())],
+                ),
+                bg: with_alpha(theme.warning, 0.15),
+                fg: theme.warning,
+                dot_color: theme.warning,
+                pulse: false,
+            };
+        }
+        if is_working {
+            return BotHeroStatusBadge {
+                label: locale.tr("Working", "处理中", "處理中").to_string(),
+                bg: theme.surface_subtle,
+                fg: theme.fg_secondary,
+                dot_color: theme.success,
+                pulse: true,
+            };
+        }
+        return BotHeroStatusBadge {
+            label: locale.tr("Ready", "已连接", "已連線").to_string(),
+            bg: with_alpha(theme.success, 0.13),
+            fg: theme.success,
+            dot_color: theme.success,
+            pulse: false,
+        };
+    }
 
     if bot.paused {
         BotHeroStatusBadge {
@@ -129,28 +186,38 @@ pub(crate) fn resolve_hero_avatar(
     }
 }
 
-/// Renders the upgraded 3-tab work-mode segmented switcher (`Activity | Library | Access`).
+/// Renders the work-mode segmented switcher (`Activity | Library | Access` for
+/// local Bots, or `Activity | Delegation` for Cloud Assistants).
 pub(crate) fn render_work_segmented_tabs(
     active_tab: usize,
+    is_cloud: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     sig: BotInspectorSignals,
     scroll_ref: ElementRef,
 ) -> AnyElement {
-    let tabs = [
-        (locale.tr("Activity", "动态", "動態"), 0),
-        (locale.tr("Library", "知识库", "知識庫"), 1),
-        (locale.tr("Access", "设备与权限", "裝置與權限"), 2),
-    ];
-    segmented_tabs(&tabs, active_tab, theme, move |idx| {
+    let on_select = move |idx: usize| {
         if sig.tab.get_untracked() != idx {
             sig.tab.set(idx);
             sig.compact_header.set(false);
             sig.work_scroll_y.set(0.0);
             scroll_ref.scroll_to(Point::new(px(0.0), px(0.0)), false);
         }
-    })
-    .into_element()
+    };
+    if is_cloud {
+        let tabs = [
+            (locale.tr("Activity", "动态", "動態"), 0),
+            (locale.tr("Delegation", "委派授权", "委派授權"), 1),
+        ];
+        segmented_tabs(&tabs, active_tab, theme, on_select).into_element()
+    } else {
+        let tabs = [
+            (locale.tr("Activity", "动态", "動態"), 0),
+            (locale.tr("Library", "知识库", "知識庫"), 1),
+            (locale.tr("Access", "设备与权限", "裝置與權限"), 2),
+        ];
+        segmented_tabs(&tabs, active_tab, theme, on_select).into_element()
+    }
 }
 
 /// Scrollable classic Contact-Sheet Hero:
@@ -171,12 +238,17 @@ pub(crate) fn render_scrollable_bot_hero(
 ) -> impl IntoElement {
     let locale = snap.locale;
     let bot = &status.bot;
+    let is_cloud = bot.backing_kind == BotBackingKind::CloudAssistant;
+    let cloud_account = is_cloud
+        .then(|| crate::cloud_assistant::account_for_bot(snap, &bot.id))
+        .flatten();
     let is_narrow = sig.is_narrow();
     let is_paused = bot.paused;
-    let has_soul_drift = snap
-        .direct_memory
-        .as_ref()
-        .is_some_and(|m| m.soul_drift.is_some());
+    let has_soul_drift = !is_cloud
+        && snap
+            .direct_memory
+            .as_ref()
+            .is_some_and(|m| m.soul_drift.is_some());
     let current_tag = snap
         .bot_tags
         .get(&bot.id)
@@ -343,7 +415,46 @@ pub(crate) fn render_scrollable_bot_hero(
         );
     }
 
-    if !resolved_desc.trim().is_empty() {
+    if let Some(acc) = cloud_account {
+        let meta = match acc.account_email.as_deref() {
+            Some(email) if !email.trim().is_empty() => {
+                format!("{} · {email}", acc.connector_display_name)
+            }
+            _ => acc.connector_display_name.clone(),
+        };
+        identity_block = identity_block.child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .px(px(10.0))
+                .child(
+                    svg(icons::cloud())
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(theme.primary),
+                )
+                .child(
+                    text(meta)
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted)
+                        .truncate(),
+                ),
+        );
+        if !bot.description.trim().is_empty()
+            && !vibex_ui::bot_avatar::is_generic_bot_description(&bot.description)
+        {
+            identity_block = identity_block.child(
+                text(bot.description.trim().to_string())
+                    .w_full()
+                    .px(px(10.0))
+                    .text_center()
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted),
+            );
+        }
+    } else if !resolved_desc.trim().is_empty() {
         identity_block = identity_block.child(
             text(resolved_desc)
                 .w_full()
@@ -354,78 +465,187 @@ pub(crate) fn render_scrollable_bot_hero(
         );
     }
 
-    let b_pause = bridge.clone();
-    let bid_pause = bot.id.clone();
-    let b_fresh = bridge.clone();
-    let bid_fresh = bot.id.clone();
-    let b_soul = bridge.clone();
-    let bid_soul = bot.id.clone();
-    let b_export = bridge;
-    let bid_export = bot.id.clone();
+    let action_tiles = if is_cloud {
+        let mut tiles = view().w_full().flex_row().items_center().gap(px(6.0));
+        if let Some(acc) = cloud_account {
+            let is_advisory_disabled =
+                acc.connection_state == CloudAssistantConnectionState::DisabledByAdvisory;
+            let is_signed_out = acc.connection_state == CloudAssistantConnectionState::SignedOut;
+            if is_advisory_disabled {
+                let b_upd = bridge.clone();
+                let pid = acc.plugin_id.clone();
+                tiles = tiles.child(contact_action_tile(
+                    icons::refresh_cw(),
+                    locale.tr("Update", "检查更新", "檢查更新"),
+                    theme.danger,
+                    Some(with_alpha(theme.danger, 0.12)),
+                    None,
+                    theme,
+                    move || {
+                        b_upd.send(BotSpaceCommand::OpenPluginsConnectors {
+                            plugin_id: pid.clone(),
+                        });
+                    },
+                ));
+            } else {
+                let b_pause = bridge.clone();
+                let bid_pause = bot.id.clone();
+                let b_sync = bridge.clone();
+                let acc_sync = acc.account_id.clone();
+                let b_rec = bridge.clone();
+                let acc_rec = acc.account_id.clone();
+                let cid_rec = acc.connector_id.clone();
 
-    let action_tiles = view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(contact_action_tile(
-            if is_paused {
-                icons::play()
-            } else {
-                icons::pause()
-            },
-            if is_paused {
-                locale.tr("Resume", "恢复", "恢復")
-            } else {
-                locale.tr("Pause", "暂停", "暫停")
-            },
-            if is_paused {
-                theme.success
-            } else {
-                theme.fg_secondary
-            },
-            is_paused.then_some(with_alpha(theme.success, 0.12)),
-            None,
-            theme,
-            move || {
-                b_pause.send(BotSpaceCommand::SetBotPaused {
-                    bot_id: bid_pause.clone(),
-                    paused: !is_paused,
-                })
-            },
-        ))
-        .child(contact_action_tile(
-            icons::message_plus(),
-            locale.tr("New topic", "新对话", "新對話"),
-            theme.fg_secondary,
-            None,
-            None,
-            theme,
-            move || {
-                b_fresh.send(BotSpaceCommand::CreateDirectTopic {
-                    bot_id: bid_fresh.clone(),
-                    title: None,
-                })
-            },
-        ))
-        .child(contact_action_tile(
-            icons::sparkles(),
-            "SOUL",
-            theme.fg_secondary,
-            None,
-            has_soul_drift.then_some(theme.warning),
-            theme,
-            move || b_soul.send(BotSpaceCommand::OpenSoulDoc(bid_soul.clone())),
-        ))
-        .child(contact_action_tile(
-            icons::share_export(),
-            locale.tr("Export", "导出", "匯出"),
-            theme.fg_secondary,
-            None,
-            None,
-            theme,
-            move || b_export.send(BotSpaceCommand::ExportBundle(bid_export.clone())),
-        ));
+                tiles = tiles
+                    .child(contact_action_tile(
+                        if is_paused {
+                            icons::play()
+                        } else {
+                            icons::pause()
+                        },
+                        if is_paused {
+                            locale.tr("Resume", "恢复", "恢復")
+                        } else {
+                            locale.tr("Pause", "暂停", "暫停")
+                        },
+                        if is_paused {
+                            theme.success
+                        } else {
+                            theme.fg_secondary
+                        },
+                        is_paused.then_some(with_alpha(theme.success, 0.12)),
+                        None,
+                        theme,
+                        move || {
+                            b_pause.send(BotSpaceCommand::SetBotPaused {
+                                bot_id: bid_pause.clone(),
+                                paused: !is_paused,
+                            })
+                        },
+                    ))
+                    .child(contact_action_tile(
+                        icons::refresh_cw(),
+                        locale.tr("Sync", "同步", "同步"),
+                        theme.fg_secondary,
+                        None,
+                        None,
+                        theme,
+                        move || {
+                            b_sync.send(BotSpaceCommand::RetryCloudAssistantSync {
+                                account_id: acc_sync.clone(),
+                            });
+                        },
+                    ))
+                    .child(contact_action_tile(
+                        icons::cloud(),
+                        locale.tr("Reconnect", "重新登录", "重新登入"),
+                        if is_signed_out {
+                            theme.warning
+                        } else {
+                            theme.fg_secondary
+                        },
+                        is_signed_out.then_some(with_alpha(theme.warning, 0.12)),
+                        is_signed_out.then_some(theme.warning),
+                        theme,
+                        move || {
+                            b_rec.send(BotSpaceCommand::OpenCloudAssistantDialog {
+                                reconnect_account_id: Some(acc_rec.clone()),
+                                connector_id: Some(cid_rec.clone()),
+                            });
+                        },
+                    ));
+            }
+            if let Some(ref home_url) = acc.service_home_url {
+                let b_open = bridge;
+                let url_open = home_url.clone();
+                tiles = tiles.child(contact_action_tile(
+                    icons::external_link(),
+                    locale.tr("Open", "打开", "開啟"),
+                    theme.fg_secondary,
+                    None,
+                    None,
+                    theme,
+                    move || {
+                        b_open.send(BotSpaceCommand::OpenExternalUrl(url_open.clone()));
+                    },
+                ));
+            }
+        }
+        tiles
+    } else {
+        let b_pause = bridge.clone();
+        let bid_pause = bot.id.clone();
+        let b_fresh = bridge.clone();
+        let bid_fresh = bot.id.clone();
+        let b_soul = bridge.clone();
+        let bid_soul = bot.id.clone();
+        let b_export = bridge;
+        let bid_export = bot.id.clone();
+
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(contact_action_tile(
+                if is_paused {
+                    icons::play()
+                } else {
+                    icons::pause()
+                },
+                if is_paused {
+                    locale.tr("Resume", "恢复", "恢復")
+                } else {
+                    locale.tr("Pause", "暂停", "暫停")
+                },
+                if is_paused {
+                    theme.success
+                } else {
+                    theme.fg_secondary
+                },
+                is_paused.then_some(with_alpha(theme.success, 0.12)),
+                None,
+                theme,
+                move || {
+                    b_pause.send(BotSpaceCommand::SetBotPaused {
+                        bot_id: bid_pause.clone(),
+                        paused: !is_paused,
+                    })
+                },
+            ))
+            .child(contact_action_tile(
+                icons::message_plus(),
+                locale.tr("New topic", "新对话", "新對話"),
+                theme.fg_secondary,
+                None,
+                None,
+                theme,
+                move || {
+                    b_fresh.send(BotSpaceCommand::CreateDirectTopic {
+                        bot_id: bid_fresh.clone(),
+                        title: None,
+                    })
+                },
+            ))
+            .child(contact_action_tile(
+                icons::sparkles(),
+                "SOUL",
+                theme.fg_secondary,
+                None,
+                has_soul_drift.then_some(theme.warning),
+                theme,
+                move || b_soul.send(BotSpaceCommand::OpenSoulDoc(bid_soul.clone())),
+            ))
+            .child(contact_action_tile(
+                icons::share_export(),
+                locale.tr("Export", "导出", "匯出"),
+                theme.fg_secondary,
+                None,
+                None,
+                theme,
+                move || b_export.send(BotSpaceCommand::ExportBundle(bid_export.clone())),
+            ))
+    };
 
     let avatar_size = if is_narrow { 72.0 } else { 82.0 };
 
@@ -457,7 +677,7 @@ pub(crate) fn render_scrollable_bot_hero(
         .child(identity_block)
         .child(action_tiles)
         .child(render_work_segmented_tabs(
-            active_tab, locale, theme, sig, scroll_ref,
+            active_tab, is_cloud, locale, theme, sig, scroll_ref,
         ))
 }
 
@@ -475,6 +695,7 @@ pub(crate) fn render_sticky_compact_header(
     scroll_ref: ElementRef,
 ) -> impl IntoElement {
     let locale = snap.locale;
+    let is_cloud = status.bot.backing_kind == BotBackingKind::CloudAssistant;
     let bot_name = status.bot.name.clone();
     let av = hero_avatar.clone();
     let expr = status.expression;
@@ -565,7 +786,7 @@ pub(crate) fn render_sticky_compact_header(
                         .px(px(14.0))
                         .pb(px(9.0))
                         .child(render_work_segmented_tabs(
-                            active_tab, locale, theme, sig, scroll_ref,
+                            active_tab, is_cloud, locale, theme, sig, scroll_ref,
                         )),
                 )
         },

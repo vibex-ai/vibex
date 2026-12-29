@@ -118,8 +118,9 @@ fn read_bounded_file(
 
 use vibex_core::{
     BOT_MEMORY_MAX_BYTES, BOT_MEMORY_MAX_LINES, BOT_THREAD_MEMORY_MAX_BYTES,
-    BOT_THREAD_MEMORY_MAX_LINES, BotId, BotMemoryJournalEntry, BotMemoryScope, BotMemorySnapshot,
-    BotMemoryTopicSummary, BotRecord, VibexError, VibexResult, VibexSessionId, unix_timestamp_ms,
+    BOT_THREAD_MEMORY_MAX_LINES, BotBackingKind, BotId, BotMemoryJournalEntry, BotMemoryScope,
+    BotMemorySnapshot, BotMemoryTopicSummary, BotRecord, VibexError, VibexResult, VibexSessionId,
+    unix_timestamp_ms,
 };
 
 use crate::home_fs::{BotHomeFs, BotHomePaths, atomic_write, is_reserved_memory_topic};
@@ -507,7 +508,11 @@ impl BotMemoryService {
         thread_session_id: Option<&VibexSessionId>,
     ) -> VibexResult<BotMemorySnapshot> {
         let paths = self.home_fs.paths_for_slug(&bot.slug);
-        let soul_drift = self.home_fs.detect_soul_drift(&paths, &bot.soul_sha256)?;
+        let soul_drift = if bot.backing_kind == BotBackingKind::CloudAssistant {
+            None
+        } else {
+            self.home_fs.detect_soul_drift(&paths, &bot.soul_sha256)?
+        };
         let global_markdown = read_optional_file(&paths.memory_md_path)?;
         let global_lines = global_markdown.lines().count();
         let global_bytes = global_markdown.len();

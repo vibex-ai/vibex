@@ -24,7 +24,7 @@ use vibex_agent::AgentManager;
 use vibex_bot::{
     BotHomeFs, build_cloud_handoff_timeline_event, evaluate_cloud_handoff_redaction,
     format_cloud_handoff_return_wake_prompt, narrow_cloud_approval_options,
-    normalize_cloud_echo_text_sha256, truncate_utf8_bytes, validate_public_https_url,
+    normalize_cloud_echo_text_sha256, sha256_hex, truncate_utf8_bytes, validate_public_https_url,
 };
 use vibex_config_switch::PluginConfigService;
 #[cfg(not(test))]
@@ -34,10 +34,10 @@ use vibex_config_switch::secrets::{
 use vibex_core::{
     AgentId, AgentMessagePayload, AgentSession, AgentSessionSafety, AgentSessionState,
     BOT_TIMELINE_EVENT_CORRELATION_PREFIX, BotAutonomyPreset, BotAvatar, BotAvatarColor,
-    BotAvatarKind, BotBackingKind, BotEvent, BotExecutionPolicy, BotId, BotInboxMarkState,
-    BotLookAroundConfig, BotMemoryConfig, BotNeedsYouEntry, BotPeerLinkPreset, BotRecord,
-    BotReplyStyle, BotSessionKind, BotSessionLink, BotWait, BotWaitId, BotWaitKind, BotWaitStatus,
-    CLOUD_ASSISTANT_DEFAULT_HANDOFF_TTL_MS, CLOUD_ASSISTANT_MAX_ATTACHMENT_BYTES,
+    BotAvatarKind, BotBackingKind, BotEvent, BotExecutionPolicy, BotExpressionState, BotId,
+    BotInboxMarkState, BotLookAroundConfig, BotMemoryConfig, BotNeedsYouEntry, BotPeerLinkPreset,
+    BotRecord, BotReplyStyle, BotSessionKind, BotSessionLink, BotWait, BotWaitId, BotWaitKind,
+    BotWaitStatus, CLOUD_ASSISTANT_DEFAULT_HANDOFF_TTL_MS, CLOUD_ASSISTANT_MAX_ATTACHMENT_BYTES,
     CLOUD_ASSISTANT_MAX_HANDOFF_PROMPT_BYTES, CLOUD_ASSISTANT_MAX_HANDOFF_RESULT_BYTES,
     CLOUD_ASSISTANT_MAX_HANDOFF_SUMMARY_BYTES, CLOUD_ASSISTANT_PENDING_ECHO_TTL_MS,
     CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID, CloudAssistantAccountId, CloudAssistantAccountRecord,
@@ -163,6 +163,7 @@ pub struct CloudConversationRead {
 pub struct CloudOutboundImage {
     pub mime_type: String,
     pub bytes: Vec<u8>,
+    pub filename: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1351,7 +1352,7 @@ impl CloudAssistantService {
                 },
                 reply_style: BotReplyStyle::Concise,
                 soul: String::new(),
-                soul_sha256: String::new(),
+                soul_sha256: sha256_hex(b""),
                 paused: false,
                 first_look_completed: true,
                 default_runtime: None,
@@ -1949,6 +1950,8 @@ impl CloudAssistantService {
             None,
             None,
         )?;
+        drop(conn);
+        self.set_mirror_session_state(&account.bot_id, &conv.session_id, AgentSessionState::Idle);
         Ok(())
     }
 
@@ -2216,6 +2219,14 @@ impl CloudAssistantService {
         let _ = self
             .manager
             .publish_external_timeline_item(user_item.clone());
+        // Mark the mirrored session Running immediately so desktop/mobile/TUI
+        // keep the AI typing indicator continuous after send_message returns
+        // until streaming chunks arrive or the remote turn settles.
+        self.set_mirror_session_state(
+            &account.bot_id,
+            &conv.session_id,
+            AgentSessionState::Running,
+        );
 
         let ctx = self.load_connector_context(&account)?;
         let send_res = connector
@@ -2282,6 +2293,11 @@ impl CloudAssistantService {
                         None,
                     );
                 }
+                self.set_mirror_session_state(
+                    &account.bot_id,
+                    &conv.session_id,
+                    AgentSessionState::Idle,
+                );
                 Err(err.into_vibex_error())
             }
         }
@@ -2342,6 +2358,7 @@ impl CloudAssistantService {
         };
 
         let started = tokio::time::Instant::now();
+        let mut settled = false;
         while !self.shutting_down.load(Ordering::Acquire)
             && started.elapsed() < MAX_TURN_FOLLOW_DURATION
         {
@@ -2349,7 +2366,7 @@ impl CloudAssistantService {
             {
                 LONG_TURN_POLL_MS.max(profile.turn_poll_ms)
             } else {
-                profile.turn_poll_ms.max(250)
+                profile.turn_poll_ms.max(150)
             };
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
@@ -2361,6 +2378,7 @@ impl CloudAssistantService {
             {
                 Ok(still_working) => {
                     if !still_working {
+                        settled = true;
                         break;
                     }
                 }
@@ -2369,6 +2387,18 @@ impl CloudAssistantService {
                     break;
                 }
             }
+        }
+        if !settled
+            && let Ok(conn) = self.open()
+            && let Ok(Some(acc)) = CloudAssistantRepository::get_account(&conn, &account_id)
+            && let Ok(Some(conv)) = CloudAssistantRepository::get_conversation(
+                &conn,
+                &account_id,
+                &remote_conversation_id,
+            )
+        {
+            drop(conn);
+            self.set_mirror_session_state(&acc.bot_id, &conv.session_id, AgentSessionState::Idle);
         }
     }
 
@@ -2982,6 +3012,15 @@ impl CloudAssistantService {
                 Some(now),
             )?;
         }
+        self.set_mirror_session_state(
+            &account.bot_id,
+            &conv.session_id,
+            if still_working {
+                AgentSessionState::Running
+            } else {
+                AgentSessionState::Idle
+            },
+        );
         self.mark_account_ready_at(account_id, now);
 
         // Settle active delegated handoff if present.
@@ -4418,6 +4457,62 @@ impl CloudAssistantService {
         }
     }
 
+    fn set_mirror_session_state(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+        next_state: AgentSessionState,
+    ) {
+        let Ok(conn) = self.open() else {
+            return;
+        };
+        let Ok(Some(current)) = SessionRepository::get(&conn, session_id) else {
+            return;
+        };
+        if current.state == next_state {
+            return;
+        }
+        if SessionRepository::update_state(&conn, session_id, next_state).is_err() {
+            return;
+        }
+        if let Ok(Some(updated)) = SessionRepository::get(&conn, session_id) {
+            self.manager.announce_created_session(&updated);
+        }
+        let expression = if next_state == AgentSessionState::Running {
+            BotExpressionState::Working
+        } else {
+            let is_paused = BotRepository::get(&conn, bot_id)
+                .ok()
+                .flatten()
+                .is_some_and(|b| b.paused);
+            if is_paused {
+                BotExpressionState::Paused
+            } else {
+                let pending_approvals =
+                    CloudAssistantRepository::get_account_by_bot_id(&conn, bot_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|acc| {
+                            CloudAssistantRepository::count_pending_approvals_for_account(
+                                &conn,
+                                &acc.account_id,
+                            )
+                            .ok()
+                        })
+                        .unwrap_or(0);
+                if pending_approvals > 0 {
+                    BotExpressionState::NeedsYou
+                } else {
+                    BotExpressionState::Idle
+                }
+            }
+        };
+        self.emit(BotEvent::BotExpressionChanged {
+            bot_id: bot_id.clone(),
+            expression,
+        });
+    }
+
     fn reset_backoff(&self, account_id: &CloudAssistantAccountId) {
         self.backoff
             .lock()
@@ -4480,6 +4575,75 @@ fn format_assistant_text_with_attachments(text: &str, attachments: &[CloudAttach
     out
 }
 
+fn infer_image_mime_from_path_or_label(path_or_label: &str) -> Option<&'static str> {
+    let ext = std::path::Path::new(path_or_label)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.trim().to_ascii_lowercase())?;
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" | "jfif" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "avif" => Some("image/avif"),
+        "heic" => Some("image/heic"),
+        "heif" => Some("image/heif"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn resolve_local_attachment_path(uri: &str) -> PathBuf {
+    let trimmed = uri.trim();
+    if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file:"))
+    {
+        let rest = trimmed
+            .strip_prefix("file://localhost")
+            .or_else(|| trimmed.strip_prefix("file://"))
+            .unwrap_or(trimmed);
+        // Desktop attachment pickers construct `file://<path>` without percent-encoding,
+        // so check the literal path first to preserve filenames containing `#`, `?`, or `%`.
+        let raw_path = PathBuf::from(rest);
+        if raw_path.exists() {
+            return raw_path;
+        }
+        if let Ok(parsed) = url::Url::parse(trimmed)
+            && let Ok(path) = parsed.to_file_path()
+        {
+            return path;
+        }
+        return PathBuf::from(percent_decode_path(rest));
+    }
+    PathBuf::from(trimmed)
+}
+
 fn decode_outbound_images(
     attachments: &[MessageAttachment],
     image_input_supported: bool,
@@ -4495,44 +4659,83 @@ fn decode_outbound_images(
     }
     let mut out = Vec::new();
     for att in attachments {
-        let mime = att
-            .mime_type
-            .as_deref()
-            .unwrap_or("image/png")
-            .trim()
-            .to_ascii_lowercase();
-        if !mime.starts_with("image/") {
-            return Err(VibexError::validation(
-                "cloud_assistant_unsupported_attachment",
-                format!("Only image attachments are supported (got '{mime}')"),
-            ));
-        }
         let Some(uri) = att.uri.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let bytes = if let Some(rest) = uri.strip_prefix("data:") {
-            let Some((_, b64)) = rest.split_once(";base64,") else {
+        let (mime, bytes, filename) = if let Some(rest) = uri.strip_prefix("data:") {
+            let Some((meta, b64)) = rest.split_once(";base64,") else {
                 return Err(VibexError::validation(
                     "cloud_assistant_invalid_attachment",
                     "Image data URI must be base64 encoded",
                 ));
             };
-            base64::engine::general_purpose::STANDARD
+            let uri_mime = meta.trim().to_ascii_lowercase();
+            let resolved_mime = att
+                .mime_type
+                .as_deref()
+                .map(|m| m.trim().to_ascii_lowercase())
+                .filter(|m| !m.is_empty())
+                .or_else(|| (!uri_mime.is_empty()).then_some(uri_mime))
+                .unwrap_or_else(|| "image/png".to_string());
+            if !resolved_mime.starts_with("image/") {
+                return Err(VibexError::validation(
+                    "cloud_assistant_unsupported_attachment",
+                    format!("Only image attachments are supported (got '{resolved_mime}')"),
+                ));
+            }
+            let decoded = base64::engine::general_purpose::STANDARD
                 .decode(b64)
                 .map_err(|_| {
                     VibexError::validation(
                         "cloud_assistant_invalid_attachment",
                         "Failed to decode base64 image attachment",
                     )
-                })?
+                })?;
+            let fname = (!att.label.trim().is_empty()).then(|| att.label.trim().to_string());
+            (resolved_mime, decoded, fname)
         } else {
-            let path = uri.strip_prefix("file://").unwrap_or(uri);
-            std::fs::read(path).map_err(|err| {
+            let path = resolve_local_attachment_path(uri);
+            let resolved_mime = att
+                .mime_type
+                .as_deref()
+                .map(|m| m.trim().to_ascii_lowercase())
+                .filter(|m| !m.is_empty())
+                .or_else(|| {
+                    infer_image_mime_from_path_or_label(&path.to_string_lossy())
+                        .or_else(|| infer_image_mime_from_path_or_label(&att.label))
+                        .map(ToString::to_string)
+                })
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        "cloud_assistant_unsupported_attachment",
+                        format!(
+                            "Only image attachments are supported (cannot send '{}')",
+                            att.label
+                        ),
+                    )
+                })?;
+            if !resolved_mime.starts_with("image/") {
+                return Err(VibexError::validation(
+                    "cloud_assistant_unsupported_attachment",
+                    format!("Only image attachments are supported (got '{resolved_mime}')"),
+                ));
+            }
+            let raw = std::fs::read(&path).map_err(|err| {
                 VibexError::storage(
                     "cloud_assistant_attachment_read_failed",
-                    format!("Failed to read image attachment: {err}"),
+                    format!(
+                        "Failed to read image attachment '{}': {err}",
+                        path.display()
+                    ),
                 )
-            })?
+            })?;
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!att.label.trim().is_empty()).then(|| att.label.trim().to_string()));
+            (resolved_mime, raw, fname)
         };
         if bytes.len() > CLOUD_ASSISTANT_MAX_ATTACHMENT_BYTES {
             return Err(VibexError::validation(
@@ -4543,6 +4746,7 @@ fn decode_outbound_images(
         out.push(CloudOutboundImage {
             mime_type: mime,
             bytes,
+            filename,
         });
     }
     Ok(out)

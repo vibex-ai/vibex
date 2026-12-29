@@ -1740,3 +1740,71 @@ rl.on("line", (line) => {
         "warm stdio MCP process should preserve in-process counter and isolated dir: {agent_texts:?}"
     );
 }
+
+#[test]
+fn decode_outbound_images_infers_mime_and_resolves_file_uri_with_special_chars() {
+    let dir = TempDir::new().unwrap();
+    let img_path = dir.path().join("shot #1 (test).png");
+    std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake-png").unwrap();
+
+    let att = vibex_core::MessageAttachment {
+        label: "shot #1 (test).png".to_string(),
+        mime_type: None,
+        uri: Some(format!("file://{}", img_path.display())),
+        inline_text_offset: None,
+    };
+    let decoded = super::decode_outbound_images(&[att], true).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].mime_type, "image/png");
+    assert_eq!(decoded[0].filename.as_deref(), Some("shot #1 (test).png"));
+    assert_eq!(decoded[0].bytes, b"\x89PNG\r\n\x1a\nfake-png");
+}
+
+#[tokio::test]
+async fn cloud_bot_sets_empty_soul_sha_and_tracks_running_session_state() {
+    let state = Arc::new(Mutex::new(MockManusState {
+        expected_key: "valid-key".to_string(),
+        user_id: "usr_state_1".to_string(),
+        ..Default::default()
+    }));
+    let url = spawn_mock_manus(Arc::clone(&state)).await;
+    let (_dir, db_path, handle, _events, _wakes) = setup_test_service(Some(&url));
+
+    let connected = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id: CloudAssistantConnectorId::builtin_manus(),
+            api_key: Some("valid-key".to_string()),
+            display_name: Some("Cloud State Bot".to_string()),
+            accent_color: None,
+        })
+        .await
+        .unwrap();
+
+    // Non-empty sha256 of empty content prevents false SOUL.md drift (! exclamation mark).
+    assert_eq!(connected.bot.soul_sha256, vibex_bot::sha256_hex(b""));
+    let home_sid = connected.bot.home_session_id.clone().unwrap();
+
+    handle
+        .send_direct_message(
+            &connected.bot.id,
+            Some(home_sid.clone()),
+            "hello stream".to_string(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    let conn = open_database(&db_path).unwrap();
+    let running_sess = SessionRepository::get(&conn, &home_sid).unwrap().unwrap();
+    assert_eq!(running_sess.state, AgentSessionState::Running);
+    drop(conn);
+
+    // Canceling the turn returns the mirrored session to Idle immediately.
+    handle
+        .cancel_turn(&connected.account.account_id, Some(&home_sid))
+        .await
+        .unwrap();
+    let conn = open_database(&db_path).unwrap();
+    let idle_sess = SessionRepository::get(&conn, &home_sid).unwrap().unwrap();
+    assert_eq!(idle_sess.state, AgentSessionState::Idle);
+}

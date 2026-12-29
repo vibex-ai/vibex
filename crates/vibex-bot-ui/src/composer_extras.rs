@@ -453,6 +453,63 @@ pub fn filter_slash_commands(
         .collect()
 }
 
+/// Filters built-in slash commands applicable to a connected Cloud Assistant
+/// direct chat (`/pause`/`/resume`, plus `/stop` when a turn is in flight and
+/// the connector supports cancellation). Excludes local-only `/btw`, `/new`,
+/// `/reset`, `/soul`, and `/memory`.
+pub fn filter_cloud_slash_commands(
+    is_paused: bool,
+    is_generating: bool,
+    can_cancel: bool,
+    query: &str,
+    locale: BotSpaceLocale,
+) -> Vec<BotSlashCommandItem> {
+    let needle = query.trim().to_lowercase();
+    let mut items = vec![BotSlashCommandItem {
+        kind: BotSlashCommandKind::TogglePause,
+        command: if is_paused { "/resume" } else { "/pause" },
+        label: if is_paused {
+            locale.tr("Resume sync", "恢复同步", "恢復同步")
+        } else {
+            locale.tr("Pause sync", "暂停同步", "暫停同步")
+        },
+        description: if is_paused {
+            locale.tr(
+                "Resume syncing and messaging with this Cloud Assistant",
+                "恢复该云端助手的同步与对话",
+                "恢復該雲端助手的同步與對話",
+            )
+        } else {
+            locale.tr(
+                "Temporarily pause syncing with this Cloud Assistant",
+                "暂时暂停该云端助手的同步",
+                "暫時暫停該雲端助手的同步",
+            )
+        },
+    }];
+    if is_generating && can_cancel {
+        items.push(BotSlashCommandItem {
+            kind: BotSlashCommandKind::Stop,
+            command: "/stop",
+            label: locale.tr("Stop generation", "终止当前回复", "終止目前回覆"),
+            description: locale.tr(
+                "Cancel the active cloud turn immediately",
+                "立即中止云端正在生成中的回复",
+                "立即中止雲端正在生成中的回覆",
+            ),
+        });
+    }
+
+    items
+        .into_iter()
+        .filter(|item| {
+            needle.is_empty()
+                || item.command.trim_start_matches('/').contains(&needle)
+                || item.label.to_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
 fn matches_query(needle: &str, haystacks: &[&str]) -> bool {
     if needle.is_empty() {
         return true;
@@ -3902,5 +3959,29 @@ mod tests {
             Some((1, 1)),
             "poisoned image dimension cache must recover and serve cached entries"
         );
+    }
+
+    #[test]
+    fn cloud_slash_commands_only_include_supported_controls() {
+        let idle = filter_cloud_slash_commands(false, false, true, "", BotSpaceLocale::En);
+        let cmds: Vec<&str> = idle.iter().map(|i| i.command).collect();
+        assert_eq!(cmds, vec!["/pause"]);
+
+        let paused_busy = filter_cloud_slash_commands(true, true, true, "", BotSpaceLocale::ZhCn);
+        let cmds_busy: Vec<&str> = paused_busy.iter().map(|i| i.command).collect();
+        assert_eq!(cmds_busy, vec!["/resume", "/stop"]);
+
+        let no_cancel = filter_cloud_slash_commands(false, true, false, "", BotSpaceLocale::En);
+        let cmds_no_cancel: Vec<&str> = no_cancel.iter().map(|i| i.command).collect();
+        assert_eq!(cmds_no_cancel, vec!["/pause"]);
+
+        // Local-only slash commands never match for Cloud Assistants.
+        for unsupported in ["btw", "new", "reset", "soul", "memory"] {
+            assert!(
+                filter_cloud_slash_commands(false, true, true, unsupported, BotSpaceLocale::En)
+                    .is_empty(),
+                "cloud slash picker must exclude /{unsupported}"
+            );
+        }
     }
 }

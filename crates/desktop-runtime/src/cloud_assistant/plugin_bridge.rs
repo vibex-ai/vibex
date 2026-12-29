@@ -56,7 +56,7 @@ const PLUGIN_SLOW_CALL_TIMEOUT: Duration = Duration::from_secs(90);
 const ATTACHMENT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ATTACHMENT_REDIRECTS: usize = 5;
 const MAX_MCP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-const MIN_TURN_POLL_MS: u64 = 250;
+const MIN_TURN_POLL_MS: u64 = 150;
 const MIN_IDLE_POLL_MS: u64 = 5_000;
 const MIN_LONG_TURN_THRESHOLD_MS: u64 = 10_000;
 
@@ -991,10 +991,16 @@ impl CloudAssistantConnector for PluginCloudAssistantBridge {
             .images
             .iter()
             .map(|img| {
-                json!({
-                    "mimeType": img.mime_type,
-                    "dataBase64": base64::engine::general_purpose::STANDARD.encode(&img.bytes),
-                })
+                let mut obj = serde_json::Map::new();
+                obj.insert("mimeType".to_string(), Value::String(img.mime_type.clone()));
+                obj.insert(
+                    "dataBase64".to_string(),
+                    Value::String(base64::engine::general_purpose::STANDARD.encode(&img.bytes)),
+                );
+                if let Some(ref name) = img.filename {
+                    obj.insert("filename".to_string(), Value::String(name.clone()));
+                }
+                Value::Object(obj)
             })
             .collect();
         let val = self
