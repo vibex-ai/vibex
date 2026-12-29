@@ -240,57 +240,65 @@ impl VibexUseCancellationRepository {
         ambiguous_retry_interval_ms: i64,
     ) -> VibexResult<Vec<AgentDelegation>> {
         let retry_cutoff_ms = now_ms.saturating_sub(ambiguous_retry_interval_ms.max(0));
+        // Union the two indexed candidate sets (`idx_agent_delegations_phase`
+        // and `idx_vibex_use_executions_open`) instead of `OR EXISTS(...)`:
+        // the disjunctive predicate forced SQLite into a full table scan of
+        // `agent_delegations` on every 1-second deadline tick.
         let mut statement = conn
-            .prepare(
-                "SELECT d.delegation_id FROM agent_delegations d
-             WHERE (
-                d.task_phase = 'cancelling' OR EXISTS (
-                    SELECT 1 FROM vibex_use_cancellation_executions c
-                    JOIN vibex_use_executions e ON e.execution_id = c.execution_id
-                    WHERE c.task_id = d.delegation_id AND e.outcome IN ('queued', 'running')
-                )
-             )
-             AND NOT (
-                ?1 > 0
-                AND d.cancellation_last_attempt_at_ms IS NOT NULL
-                AND d.cancellation_last_attempt_at_ms > ?2
-                AND NOT EXISTS (
-                    SELECT 1 FROM vibex_use_executions e
+            .prepare_cached(
+                "WITH candidates(delegation_id) AS (
+                    SELECT delegation_id FROM agent_delegations WHERE task_phase = 'cancelling'
+                    UNION
+                    SELECT c.task_id
+                    FROM vibex_use_executions e
+                    JOIN vibex_use_cancellation_executions c ON c.execution_id = e.execution_id
                     WHERE e.outcome IN ('queued', 'running')
-                      AND (
-                          e.task_id = d.delegation_id
-                          OR e.execution_id IN (
-                              SELECT c.execution_id FROM vibex_use_cancellation_executions c
-                              WHERE c.task_id = d.delegation_id
-                          )
-                      )
                 )
-                AND EXISTS (
-                    SELECT 1 FROM vibex_use_executions e
-                    WHERE e.outcome = 'ambiguous'
-                      AND (
-                          e.task_id = d.delegation_id
-                          OR e.execution_id IN (
-                              SELECT c.execution_id FROM vibex_use_cancellation_executions c
-                              WHERE c.task_id = d.delegation_id
+                SELECT d.delegation_id
+                FROM candidates cand
+                JOIN agent_delegations d ON d.delegation_id = cand.delegation_id
+                WHERE NOT (
+                    ?1 > 0
+                    AND d.cancellation_last_attempt_at_ms IS NOT NULL
+                    AND d.cancellation_last_attempt_at_ms > ?2
+                    AND NOT EXISTS (
+                        SELECT 1 FROM vibex_use_executions e
+                        WHERE e.outcome IN ('queued', 'running')
+                          AND (
+                              e.task_id = d.delegation_id
+                              OR e.execution_id IN (
+                                  SELECT c.execution_id FROM vibex_use_cancellation_executions c
+                                  WHERE c.task_id = d.delegation_id
+                              )
                           )
-                      )
-                )
-                AND (
-                    d.child_session_id IS NULL
-                    OR (
-                        NOT EXISTS (
-                            SELECT 1 FROM permission_requests p
-                            WHERE p.session_id = d.child_session_id AND p.status = 'pending'
-                        )
-                        AND NOT EXISTS (
-                            SELECT 1 FROM elicitation_requests el
-                            WHERE el.session_id = d.child_session_id AND el.status = 'pending'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM vibex_use_executions e
+                        WHERE e.outcome = 'ambiguous'
+                          AND (
+                              e.task_id = d.delegation_id
+                              OR e.execution_id IN (
+                                  SELECT c.execution_id FROM vibex_use_cancellation_executions c
+                                  WHERE c.task_id = d.delegation_id
+                              )
+                          )
+                    )
+                    AND (
+                        d.child_session_id IS NULL
+                        OR (
+                            NOT EXISTS (
+                                SELECT 1 FROM permission_requests p
+                                WHERE p.session_id = d.child_session_id AND p.status = 'pending'
+                            )
+                            AND NOT EXISTS (
+                                SELECT 1 FROM elicitation_requests el
+                                WHERE el.session_id = d.child_session_id AND el.status = 'pending'
+                            )
                         )
                     )
                 )
-             )
-             ORDER BY COALESCE(d.cancellation_last_attempt_at_ms, 0), d.updated_at_ms, d.delegation_id LIMIT 64",
+                ORDER BY COALESCE(d.cancellation_last_attempt_at_ms, 0), d.updated_at_ms, d.delegation_id
+                LIMIT 64",
             )
             .map_err(storage_err(
                 "vibex_use_cancellation_read_failed",

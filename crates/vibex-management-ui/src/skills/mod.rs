@@ -20,9 +20,10 @@ use vibex_nsh_ui::{
 
 use crate::{
     bridge::{
-        ManagementBridge, ManagementCommand, ManagementSnapshot, format_epoch_ms_date,
-        format_skill_content_summary, resource_market_icon_url, skill_installed_repo_url,
-        skill_market_icon_url_for_source_uri, skill_market_search_query, user_facing_tags,
+        ManagementBridge, ManagementCommand, ManagementSnapshot, SkillEditorDraftInit,
+        format_epoch_ms_date, format_skill_content_summary, resource_market_icon_url,
+        skill_draft_differs_from, skill_installed_repo_url, skill_market_icon_url_for_source_uri,
+        skill_market_search_query, user_facing_tags,
     },
     i18n,
     overlays::ConfirmModalState,
@@ -53,11 +54,17 @@ pub struct SkillsLocalState {
     pub installed_search: Signal<String>,
     pub detail_id: Signal<Option<String>>,
     pub editor_nonce: Signal<u64>,
+    pub draft_baseline: Signal<SkillEditorDraftInit>,
     pub draft_editing_id: Signal<Option<String>>,
     pub draft_name: Signal<String>,
     pub draft_description: Signal<String>,
     pub draft_body: Signal<String>,
     pub draft_error: Signal<Option<String>>,
+    pub dirty: Signal<bool>,
+    /// Authoritative host dirty flag mirrored from `SkillsSlice::dirty`.
+    pub host_dirty: Signal<bool>,
+    /// Last processed `SkillsSlice::pending_discard_nonce`.
+    pub pending_discard_nonce: Signal<u64>,
     pub market_query_nonce: Signal<u64>,
     pub market_query: Signal<String>,
     pub install_nonce: Signal<u64>,
@@ -71,16 +78,73 @@ impl SkillsLocalState {
             installed_search: signal(String::new()),
             detail_id: signal(None),
             editor_nonce: signal(0),
+            draft_baseline: signal(SkillEditorDraftInit::default()),
             draft_editing_id: signal(None),
             draft_name: signal(String::new()),
             draft_description: signal(String::new()),
             draft_body: signal(String::new()),
             draft_error: signal(None),
+            dirty: signal(false),
+            host_dirty: signal(false),
+            pending_discard_nonce: signal(0),
             market_query_nonce: signal(0),
             market_query: signal(String::new()),
             install_nonce: signal(0),
             install_agents: signal(BTreeSet::new()),
         }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.route_mode.get() == SkillsRouteMode::Editor
+            && (self.dirty.get() || self.host_dirty.get())
+    }
+
+    pub fn is_dirty_untracked(&self) -> bool {
+        self.route_mode.get_untracked() == SkillsRouteMode::Editor
+            && (self.dirty.get_untracked() || self.host_dirty.get_untracked())
+    }
+
+    pub fn current_draft(&self) -> SkillEditorDraftInit {
+        SkillEditorDraftInit {
+            editing_id: self.draft_editing_id.get_untracked(),
+            name: self.draft_name.get_untracked(),
+            description: self.draft_description.get_untracked(),
+            body: self.draft_body.get_untracked(),
+        }
+    }
+
+    pub fn sync_dirty(&self, bridge: &Arc<ManagementBridge>) {
+        let baseline = self.draft_baseline.get_untracked();
+        let current = self.current_draft();
+        let next = skill_draft_differs_from(&baseline, &current);
+        if self.dirty.get_untracked() != next || self.host_dirty.get_untracked() != next {
+            self.dirty.set(next);
+            self.host_dirty.set(next);
+            bridge.send(ManagementCommand::SetSkillDirty { dirty: next });
+        }
+    }
+
+    pub fn discard_draft(&self) {
+        self.dirty.set(false);
+        self.host_dirty.set(false);
+    }
+
+    pub fn active_editor_name(&self, snap: &ManagementSnapshot) -> Option<String> {
+        let editing_id = self.draft_editing_id.get_untracked();
+        let saved_name = editing_id.as_deref().and_then(|id| {
+            snap.skills
+                .skills
+                .iter()
+                .find(|s| s.id.as_str() == id)
+                .map(|s| s.display_name.trim().to_string())
+                .filter(|name| !name.is_empty())
+        });
+        let draft_name = {
+            let current = self.draft_name.get_untracked();
+            let trimmed = current.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        saved_name.or(draft_name)
     }
 
     pub fn sync_from_snapshot(&self, snap: &ManagementSnapshot) {
@@ -99,8 +163,19 @@ impl SkillsLocalState {
         if self.route_mode.get_untracked() != next_mode {
             self.route_mode.set(next_mode);
         }
+        if !skills.editor_open {
+            if self.dirty.get_untracked() {
+                self.dirty.set(false);
+            }
+            if self.host_dirty.get_untracked() {
+                self.host_dirty.set(false);
+            }
+        } else if self.host_dirty.get_untracked() != skills.dirty {
+            self.host_dirty.set(skills.dirty);
+        }
         if self.editor_nonce.get_untracked() != skills.editor_nonce {
             self.editor_nonce.set(skills.editor_nonce);
+            self.draft_baseline.set(skills.editor_init.clone());
             self.draft_editing_id
                 .set(skills.editor_init.editing_id.clone());
             self.draft_name.set(skills.editor_init.name.clone());
@@ -108,6 +183,7 @@ impl SkillsLocalState {
                 .set(skills.editor_init.description.clone());
             self.draft_body.set(skills.editor_init.body.clone());
             self.draft_error.set(None);
+            self.dirty.set(false);
         }
 
         if self.market_query_nonce.get_untracked() != skills.market_query_nonce {
@@ -167,7 +243,21 @@ pub fn render_skills_workbench_live(
         let detail_id = local.detail_id.get();
 
         match mode {
-            SkillsRouteMode::Editor | SkillsRouteMode::Import | SkillsRouteMode::InstallReview => {
+            SkillsRouteMode::Editor => {
+                return bind_card_grid_reveal_slot(
+                    view().size_full().child(editor::render_skill_editor_live(
+                        snap_sig,
+                        local,
+                        confirm_modal,
+                        locale,
+                        theme,
+                        bridge.clone(),
+                    )),
+                    0,
+                )
+                .into_element();
+            }
+            SkillsRouteMode::Import | SkillsRouteMode::InstallReview => {
                 let b = bridge.clone();
                 return bind_card_grid_reveal_slot(
                     view().size_full().child(dynamic(move || {
@@ -451,7 +541,7 @@ pub fn render_skills_workbench(
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     if snap.skills.editor_open {
-        return editor::render_skill_editor(&snap, local, theme, bridge);
+        return editor::render_skill_editor(&snap, local, confirm_modal, theme, bridge);
     }
     if snap.skills.import_open {
         return render_skills_import(&snap, theme, bridge);

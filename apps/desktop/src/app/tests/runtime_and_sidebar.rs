@@ -739,6 +739,172 @@ fn composer_queue_previews_clamp_message_text_to_three_lines_outside_edit_mode()
 }
 
 #[test]
+fn composer_queue_inline_document_keeps_attachments_and_tokens_in_one_flow() {
+    let prefix = "另外最近的 commit 我也优化了 Agent UI 的渲染，在普通项目会话中很好用，但在 Bot 会话中会出现：";
+    let suffix = "这种没渲染的情况，帮我支持下 Bot 会话的 Agent UI 优化渲染的适配";
+    let text = format!("{prefix} {suffix}");
+    let offset = prefix.encode_utf16().count() as u32;
+    let image = MessageAttachment {
+        label: "粘贴的图片.png".to_string(),
+        mime_type: Some("image/png".to_string()),
+        uri: Some("/tmp/pasted.png".to_string()),
+        inline_text_offset: Some(offset),
+    };
+
+    let source = super::timeline_surface_state::composer_queue_inline_document(
+        &text,
+        std::slice::from_ref(&image),
+        &[],
+        &[],
+        locale::ResolvedLocale::ZhCn,
+    );
+    assert!(
+        source.contains("会出现： [粘贴的图片\\.png](vibex-queue-attachment:0) 这种没渲染的情况"),
+        "inline image chip should stay in one continuous text flow: {source}"
+    );
+    assert!(!source.contains('\n'));
+
+    // Mentions and literal Markdown syntax stay faithful to the composer:
+    // `@file` and explicit mentions become `vibex-token://` links while `#`
+    // and `*` are escaped and read literally.
+    let mention = VibexUseMention::session(
+        &VibexSessionId::parse("session_lead").unwrap(),
+        Some("@Lead"),
+    );
+    let rich_source = super::timeline_surface_state::composer_queue_inline_document(
+        "Ask @Lead about @src/main.rs\n# keep *literal* `ticks`",
+        &[],
+        &[mention],
+        &[],
+        locale::ResolvedLocale::En,
+    );
+    assert!(
+        rich_source.contains("vibex-token://session"),
+        "mentions should annotate as inline tokens: {rich_source}"
+    );
+    assert!(
+        rich_source.contains("vibex-token://file"),
+        "file references should annotate as inline tokens: {rich_source}"
+    );
+    assert!(
+        rich_source.contains("  \n\\# keep \\*literal\\* \\`ticks\\`"),
+        "newlines stay hard breaks and literal Markdown punctuation stays escaped: {rich_source}"
+    );
+}
+
+#[gpui::test]
+fn composer_queue_inline_content_flows_chip_inline_without_clipping(cx: &mut TestAppContext) {
+    struct QueuePreviewProbe {
+        workbench: Entity<VibexWorkbench>,
+        width: f32,
+        text: String,
+        attachments: Vec<MessageAttachment>,
+        measured_height: Rc<Cell<f32>>,
+    }
+
+    impl Render for QueuePreviewProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let content = self.workbench.update(cx, |this, cx| {
+                this.render_composer_queue_inline_content(
+                    42,
+                    &self.text,
+                    &self.attachments,
+                    &[],
+                    cx,
+                )
+            });
+            let measured_height = self.measured_height.clone();
+            div()
+                .w(px(self.width))
+                .on_prepaint(move |bounds, _, _| {
+                    measured_height.set(f32::from(bounds.size.height));
+                })
+                .child(content)
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let measure = |cx: &mut TestAppContext,
+                   width: f32,
+                   text: String,
+                   attachments: Vec<MessageAttachment>|
+     -> f32 {
+        let measured = Rc::new(Cell::new(0.0));
+        let measured_for_view = measured.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let workbench = cx.new(|cx| {
+                VibexWorkbench::with_initial_state(
+                    None,
+                    DesktopUiStateV1::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            let probe = cx.new(|_| QueuePreviewProbe {
+                workbench,
+                width,
+                text,
+                attachments,
+                measured_height: measured_for_view,
+            });
+            gpui_component::Root::new(probe, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        measured.get()
+    };
+
+    // 1. A single line with an inline image chip stays strictly within one
+    //    21px line height (the old 24px flex-wrap chip inflated every line).
+    let single_prefix = "Look at";
+    let single_img = MessageAttachment {
+        label: "shot.png".to_string(),
+        mime_type: Some("image/png".to_string()),
+        uri: None,
+        inline_text_offset: Some(single_prefix.encode_utf16().count() as u32),
+    };
+    let single_height = measure(
+        cx,
+        520.0,
+        format!("{single_prefix} please"),
+        vec![single_img],
+    );
+    assert!(
+        (single_height - COMPOSER_QUEUE_PREVIEW_LINE_HEIGHT).abs() <= 1.0,
+        "single-line queue preview with inline chip should match one 21px line, got {single_height}"
+    );
+
+    // 2. When the prefix before a chip wraps onto line 2 with plenty of space
+    //    left on line 2, the chip flows inline on line 2 instead of being
+    //    pushed to line 3.
+    let wrapped_prefix =
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho:";
+    let wrapped_img = MessageAttachment {
+        label: "shot.png".to_string(),
+        mime_type: Some("image/png".to_string()),
+        uri: None,
+        inline_text_offset: Some(wrapped_prefix.encode_utf16().count() as u32),
+    };
+    let wrapped_height = measure(cx, 460.0, format!("{wrapped_prefix} ok"), vec![wrapped_img]);
+    assert!(
+        wrapped_height > COMPOSER_QUEUE_PREVIEW_LINE_HEIGHT + 1.0
+            && wrapped_height <= COMPOSER_QUEUE_PREVIEW_LINE_HEIGHT * 2.0 + 1.0,
+        "wrapped prefix + inline chip + short tail should fit on 2 lines (<= 43px), got {wrapped_height}"
+    );
+
+    // 3. Long drafts clamp cleanly to the 3-line (63px) scroll viewport.
+    let long_text = "line one\nline two\nline three\nline four\nline five".to_string();
+    let clamped_height = measure(cx, 460.0, long_text, Vec::new());
+    assert!(
+        (clamped_height - COMPOSER_QUEUE_PREVIEW_MAX_HEIGHT).abs() <= 1.0,
+        "long queue preview should clamp to 63px, got {clamped_height}"
+    );
+}
+
+#[test]
 fn expanded_composer_enter_inserts_a_newline_and_send_stays_button_driven() {
     let source = crate::app::app_source();
     let subscriptions = source

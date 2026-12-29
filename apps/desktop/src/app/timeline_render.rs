@@ -3519,6 +3519,12 @@ impl VibexWorkbench {
                 action: UserMessageAttachmentAction,
                 thumbnail_key: user_message_thumbnails::UserMessageThumbnailKey,
             },
+            PastedText {
+                index: usize,
+                attachment_index: usize,
+                label: SharedString,
+                action: UserMessageAttachmentAction,
+            },
             File {
                 index: usize,
                 label: SharedString,
@@ -3556,6 +3562,13 @@ impl VibexWorkbench {
                         quote,
                         action,
                     });
+                } else if vibex_core::is_pasted_text_attachment(attachment) {
+                    entries.push(StripEntry::PastedText {
+                        index,
+                        attachment_index,
+                        label: SharedString::from(attachment.display_label().to_string()),
+                        action,
+                    });
                 } else if message_attachment_is_image(attachment) {
                     let Some(thumbnail_key) = user_message_attachment_thumbnail_key(attachment)
                     else {
@@ -3584,7 +3597,7 @@ impl VibexWorkbench {
         }
         let entity = cx.weak_entity();
         let mut image_tiles = Vec::new();
-        let mut file_cards = Vec::new();
+        let mut file_cards: Vec<AnyElement> = Vec::new();
         for entry in entries {
             match entry {
                 StripEntry::UiQuote {
@@ -3592,11 +3605,45 @@ impl VibexWorkbench {
                     quote,
                     action,
                 } => {
-                    file_cards.push(render_user_message_ui_quote_card(
+                    file_cards.push(
+                        render_user_message_ui_quote_card(
+                            &row.id,
+                            index,
+                            &quote,
+                            action,
+                            entity.clone(),
+                            locale,
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                }
+                StripEntry::PastedText {
+                    index,
+                    attachment_index,
+                    label,
+                    action,
+                } => {
+                    let summary_line = self
+                        .resolve_user_message_attachment_at(&locator, attachment_index)
+                        .and_then(|attachment| {
+                            self.pasted_text_preview_cache
+                                .get_or_load_attachment(&attachment)
+                        })
+                        .map(|snippet| snippet.summary_line)
+                        .filter(|line| !line.is_empty())
+                        .unwrap_or_else(|| {
+                            locale::text_for(locale, "Pasted text", "粘贴文本", "貼上文字")
+                                .to_string()
+                        });
+                    file_cards.push(render_user_message_pasted_text_card(
                         &row.id,
                         index,
-                        &quote,
+                        attachment_index,
+                        label,
+                        SharedString::from(summary_line),
                         action,
+                        locator.clone(),
                         entity.clone(),
                         locale,
                         cx,
@@ -3634,16 +3681,19 @@ impl VibexWorkbench {
                     type_label,
                     action,
                 } => {
-                    file_cards.push(render_user_message_file_card(
-                        &row.id,
-                        index,
-                        label,
-                        type_label,
-                        action,
-                        entity.clone(),
-                        locale,
-                        cx,
-                    ));
+                    file_cards.push(
+                        render_user_message_file_card(
+                            &row.id,
+                            index,
+                            label,
+                            type_label,
+                            action,
+                            entity.clone(),
+                            locale,
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
                 }
             }
         }
@@ -8308,6 +8358,175 @@ impl VibexWorkbench {
         )
     }
 
+    fn render_user_message_artifact_pin_card(
+        &self,
+        row_id: &str,
+        batch: vibex_ui::ParsedArtifactPinBatch,
+        body_max_width: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rev_label = match batch.to_revision {
+            Some(next) => format!("v{} → v{next}", batch.from_revision),
+            None => format!("v{}", batch.from_revision),
+        };
+        let surface_id = batch.surface_id.clone();
+        let pin_count = batch.pins.len();
+
+        let mut pin_rows = v_flex().w_full().min_w_0().gap_1p5();
+        for (idx, pin) in batch.pins.iter().enumerate() {
+            pin_rows = pin_rows.child(
+                h_flex()
+                    .id(ElementId::Name(
+                        format!("user-msg-artifact-pin:{row_id}:{idx}").into(),
+                    ))
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.55))
+                    .bg(cx.theme().background.opacity(if cx.theme().is_dark() {
+                        0.45
+                    } else {
+                        0.78
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .mt(px(1.0))
+                            .size(px(18.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(cx.theme().primary)
+                            .text_color(cx.theme().primary_foreground)
+                            .text_size(px(10.5))
+                            .font_semibold()
+                            .child(pin.number.to_string()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .whitespace_normal()
+                            .text_sm()
+                            .line_height(relative(1.45))
+                            .text_color(cx.theme().foreground)
+                            .child(pin.comment.clone()),
+                    )
+                    .when(!pin.location.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .mt(px(2.0))
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(px(5.0))
+                                .bg(cx.theme().secondary.opacity(0.75))
+                                .text_size(px(10.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(pin.location.clone()),
+                        )
+                    }),
+            );
+        }
+
+        v_flex()
+            .id(ElementId::Name(
+                format!("user-msg-artifact-review-card:{row_id}").into(),
+            ))
+            .min_w(px(260.0))
+            .max_w_full()
+            .when_some(body_max_width, |this, width| this.max_w(px(width)))
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::default()
+                                    .path("icons/vibex/pin-filled.svg")
+                                    .size(px(14.0))
+                                    .flex_none()
+                                    .text_color(cx.theme().primary),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(batch.title),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(cx.theme().primary.opacity(0.14))
+                                    .text_size(px(10.5))
+                                    .font_medium()
+                                    .text_color(cx.theme().primary)
+                                    .child(rev_label),
+                            ),
+                    )
+                    .child(
+                        Button::new(format!("user-msg-artifact-jump:{row_id}"))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .px_1p5()
+                            .label(locale::text("View", "定位卡片", "定位卡片"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.reveal_ui_surface_in_timeline(&surface_id, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "{} · {pin_count}",
+                        locale::text(
+                            "Spatial review annotations",
+                            "画面图钉改稿批注",
+                            "畫面圖釘改稿批註",
+                        )
+                    )),
+            )
+            .child(pin_rows)
+            .when_some(batch.trailing_note, |this, note| {
+                this.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pt_1()
+                        .whitespace_normal()
+                        .text_sm()
+                        .line_height(relative(1.45))
+                        .text_color(cx.theme().foreground)
+                        .child(note),
+                )
+            })
+            .into_any_element()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn render_user_message_inline_content(
         &mut self,
@@ -8318,6 +8537,9 @@ impl VibexWorkbench {
         body_max_width: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(batch) = vibex_ui::parse_artifact_pin_batch_prompt(&text) {
+            return self.render_user_message_artifact_pin_card(&row.id, batch, body_max_width, cx);
+        }
         let id = format!("user-message-text:{}", row.id);
         let known = self.known_inline_entities();
         let has_inline_tokens = !mentions.is_empty()
@@ -8374,6 +8596,14 @@ impl VibexWorkbench {
                             this.open_message_attachment_preview(attachment, window, cx)
                         }
                     }
+                    UserMessageAttachmentAction::PreviewPastedText(attachment) => {
+                        if let Some(attachment) = this.resolve_user_message_image_preview_target(
+                            Some(&plugin_locator),
+                            attachment,
+                        ) {
+                            this.open_message_pasted_text_preview(attachment, Some(window), cx)
+                        }
+                    }
                     UserMessageAttachmentAction::OpenFile(path) => {
                         this.open_code_file(path, window, cx)
                     }
@@ -8382,12 +8612,93 @@ impl VibexWorkbench {
                     }
                 });
             });
-        let token_plugin = self.inline_token_markdown_plugin(
+        let has_pasted_text_attachment = attachment_actions
+            .values()
+            .any(|action| matches!(action, UserMessageAttachmentAction::PreviewPastedText(_)));
+        let mut token_plugin = self.inline_token_markdown_plugin(
             view.clone(),
             attachment_kinds,
             Some(on_attachment_activate),
             cx,
         );
+        if has_pasted_text_attachment {
+            let hover_view = view.clone();
+            let hover_actions = attachment_actions.clone();
+            let hover_locator = row_locator.clone();
+            let hover_locale = self.resolved_locale();
+            let hover_row_id = row.id.clone();
+            token_plugin = token_plugin.with_attachment_hover(Arc::new(
+                move |key, hover_state, _, cx| {
+                    let Some(UserMessageAttachmentAction::PreviewPastedText(target)) =
+                        hover_actions.get(&key).cloned()
+                    else {
+                        return None;
+                    };
+                    let (label, snippet) = hover_view
+                        .update(cx, |this, _| {
+                            let attachment = this.resolve_user_message_image_preview_target(
+                                Some(&hover_locator),
+                                target.clone(),
+                            )?;
+                            let label = attachment.display_label().to_string();
+                            let snippet = this
+                                .pasted_text_preview_cache
+                                .get_or_load_attachment(&attachment);
+                            Some((label, snippet))
+                        })
+                        .ok()
+                        .flatten()?;
+                    let copy_view = hover_view.clone();
+                    let copy_locator = hover_locator.clone();
+                    let copy_target = target.clone();
+                    let open_view = hover_view.clone();
+                    let open_locator = hover_locator.clone();
+                    let open_target = target;
+                    let card_id = format!("inline-paste:{hover_row_id}:{key}");
+                    Some(
+                        crate::pasted_text_preview::render_pasted_text_hover_card_content(
+                            &card_id,
+                            &label,
+                            snippet.as_ref(),
+                            hover_state,
+                            hover_locale,
+                            Arc::new(move |_, cx| {
+                                let _ = copy_view.update(cx, |this, cx| {
+                                    if let Some(attachment) = this
+                                        .resolve_user_message_image_preview_target(
+                                            Some(&copy_locator),
+                                            copy_target.clone(),
+                                        )
+                                    {
+                                        crate::pasted_text_preview::copy_pasted_text_attachment_to_clipboard(
+                                            &attachment,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }),
+                            Arc::new(move |window, cx| {
+                                let _ = open_view.update(cx, |this, cx| {
+                                    if let Some(attachment) = this
+                                        .resolve_user_message_image_preview_target(
+                                            Some(&open_locator),
+                                            open_target.clone(),
+                                        )
+                                    {
+                                        this.open_message_pasted_text_preview(
+                                            attachment,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }),
+                            cx,
+                        ),
+                    )
+                },
+            ));
+        }
         let parser_revision = token_plugin.parser_revision();
         let link_view = view;
         let underlines = self.render_surface_translation_underlines(&id, &state, cx);
@@ -8406,6 +8717,16 @@ impl VibexWorkbench {
                                 )
                             {
                                 this.open_message_attachment_preview(attachment, window, cx)
+                            }
+                        }
+                        UserMessageAttachmentAction::PreviewPastedText(attachment) => {
+                            if let Some(attachment) = this
+                                .resolve_user_message_image_preview_target(
+                                    Some(&row_locator),
+                                    attachment,
+                                )
+                            {
+                                this.open_message_pasted_text_preview(attachment, Some(window), cx)
                             }
                         }
                         UserMessageAttachmentAction::OpenFile(path) => {
@@ -9650,8 +9971,13 @@ impl VibexWorkbench {
         } else {
             locale::text("Manual send", "手动发送", "手動傳送")
         };
+        let queue_owner = cx.entity_id();
+        let queue_hover_track =
+            SharedString::from(format!("composer-queue-hover:{}", session_id.as_str()));
+        let queue_glide_color = crate::glide_fill::glide_popover_color(cx);
         let mut queue = v_flex()
             .id("composer-message-queue")
+            .relative()
             .w_full()
             .min_w_0()
             .overflow_hidden()
@@ -9661,6 +9987,15 @@ impl VibexWorkbench {
             .border_b_0()
             .border_color(cx.theme().border)
             .bg(composer_queue_surface_background(cx.theme().is_dark()))
+            .on_hover(crate::glide_fill::glide_container_listener(
+                queue_owner,
+                queue_hover_track.clone(),
+            ))
+            .child(crate::glide_fill::glide_backdrop(
+                queue_hover_track.clone(),
+                queue_glide_color,
+                editing_id.is_some(),
+            ))
             .child(
                 h_flex()
                     .id("composer-queue-header")
@@ -9768,8 +10103,12 @@ impl VibexWorkbench {
                                 "清空排队消息",
                                 "清空佇列訊息",
                             ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.clear_composer_queue(clear_session_id.clone(), cx)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.clear_composer_queue_with_undo(
+                                    clear_session_id.clone(),
+                                    window,
+                                    cx,
+                                )
                             })),
                         locale::text("Clear queued messages", "清空排队消息", "清空佇列訊息"),
                     )),
@@ -9905,11 +10244,12 @@ impl VibexWorkbench {
                             .min_w_0()
                             .flex_1()
                             .gap_1()
-                            .py_1()
+                            .py(px(6.0))
                             .child(self.render_composer_queue_inline_content(
                                 message_id,
                                 &message.text,
                                 &message.attachments,
+                                &message.mentions,
                                 cx,
                             ))
                             .when_some(message.scheduled_at_ms, |this, at_ms| {
@@ -10036,6 +10376,7 @@ impl VibexWorkbench {
                     ))
                     .into_any_element()
             };
+            let queue_row_key = SharedString::from(format!("queue-row-{message_id}"));
             queue = queue.child(
                 h_flex()
                     .id(format!("composer-queue-row-{message_id}"))
@@ -10044,6 +10385,18 @@ impl VibexWorkbench {
                     .w_full()
                     .min_w_0()
                     .min_h(px(COMPOSER_QUEUE_ROW_HEIGHT))
+                    .on_hover(crate::glide_fill::glide_row_listener(
+                        queue_owner,
+                        queue_hover_track.clone(),
+                        queue_row_key.clone(),
+                        editing,
+                    ))
+                    .on_prepaint(crate::glide_fill::glide_row_prepaint(
+                        queue_hover_track.clone(),
+                        queue_row_key,
+                        crate::glide_fill::GLIDE_ROW_RADIUS_SM,
+                        editing,
+                    ))
                     .when(editing, |this| {
                         this.min_h(px(COMPOSER_QUEUE_EDIT_ROW_HEIGHT))
                     })

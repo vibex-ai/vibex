@@ -46,6 +46,10 @@ pub struct PromptsLocalState {
     pub draft_name: Signal<String>,
     pub draft_body: Signal<String>,
     pub dirty: Signal<bool>,
+    /// Authoritative host dirty flag mirrored from `PromptsSlice::dirty`.
+    pub host_dirty: Signal<bool>,
+    /// Last processed `PromptsSlice::pending_discard_nonce`.
+    pub pending_discard_nonce: Signal<u64>,
 }
 
 impl PromptsLocalState {
@@ -59,11 +63,75 @@ impl PromptsLocalState {
             draft_name: signal(String::new()),
             draft_body: signal(String::new()),
             dirty: signal(false),
+            host_dirty: signal(false),
+            pending_discard_nonce: signal(0),
         }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.get() || self.host_dirty.get()
+    }
+
+    pub fn is_dirty_untracked(&self) -> bool {
+        self.dirty.get_untracked() || self.host_dirty.get_untracked()
+    }
+
+    pub fn open_prompt_draft(&self, prompt: &Prompt) {
+        self.draft_selected_id
+            .set(Some(prompt.id.as_str().to_string()));
+        self.draft_name.set(prompt.display_name.clone());
+        self.draft_body.set(prompt.body.clone());
+        self.dirty.set(false);
+        self.host_dirty.set(false);
+        self.editor_open.set(true);
+    }
+
+    pub fn open_new_prompt_draft(&self) {
+        self.draft_selected_id.set(None);
+        self.draft_name.set(String::new());
+        self.draft_body.set(String::new());
+        self.dirty.set(false);
+        self.host_dirty.set(false);
+        self.editor_open.set(true);
+    }
+
+    pub fn discard_draft(&self) {
+        self.dirty.set(false);
+        self.host_dirty.set(false);
+        self.editor_open.set(false);
+    }
+
+    /// Resolve the `(prompt_id, display_name)` of the prompt currently holding
+    /// an active or unsaved draft so confirmation dialogs can name it directly.
+    pub fn active_prompt_identity(
+        &self,
+        snap: &ManagementSnapshot,
+    ) -> (Option<String>, Option<String>) {
+        let selected_id = self
+            .draft_selected_id
+            .get_untracked()
+            .or_else(|| snap.prompts.selected_id.clone());
+        let saved_name = selected_id.as_deref().and_then(|id| {
+            snap.prompts
+                .prompts
+                .iter()
+                .find(|p| p.id.as_str() == id)
+                .map(|p| p.display_name.trim().to_string())
+                .filter(|name| !name.is_empty())
+        });
+        let draft_name = {
+            let current = self.draft_name.get_untracked();
+            let trimmed = current.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        (selected_id, saved_name.or(draft_name))
     }
 
     pub fn sync_from_snapshot(&self, snap: &ManagementSnapshot) {
         let prompts = &snap.prompts;
+        if self.host_dirty.get_untracked() != prompts.dirty {
+            self.host_dirty.set(prompts.dirty);
+        }
         if self.editor_nonce.get_untracked() != prompts.editor_nonce {
             self.editor_nonce.set(prompts.editor_nonce);
             self.draft_selected_id
@@ -113,32 +181,33 @@ pub fn filter_prompts<'a>(
         .collect()
 }
 
-/// Unified full-canvas Prompts workbench router (overview grid → writing studio).
-pub fn render_prompts_workbench(
-    snap: ManagementSnapshot,
+/// Live-snapshot full-canvas Prompts workbench router (overview grid → writing
+/// studio). Keeps the writing studio inputs stably mounted across host snapshot
+/// updates so typing, IME composition, and dirty transitions never lose focus.
+#[allow(clippy::too_many_arguments)]
+pub fn render_prompts_workbench_live(
+    snap_sig: Signal<ManagementSnapshot>,
     local: PromptsLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
-    workbench_width: f32,
+    root_width: Signal<f32>,
+    locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     dynamic(move || {
         if local.editor_open.get() {
             return render_prompts_detail(
-                snap.clone(),
+                snap_sig,
                 local,
                 confirm_modal,
+                locale,
                 theme,
                 bridge.clone(),
             );
         }
-        render_prompts_overview_with_width(
-            snap.clone(),
-            local,
-            workbench_width,
-            theme,
-            bridge.clone(),
-        )
+        let snap = snap_sig.get();
+        let workbench_width = root_width.get().max(0.0);
+        render_prompts_overview_with_width(snap, local, workbench_width, theme, bridge.clone())
     })
     .into_element()
 }
@@ -202,7 +271,7 @@ fn render_prompts_overview_with_width(
             30.0,
             theme,
             move || {
-                local.editor_open.set(true);
+                local.open_new_prompt_draft();
                 b_new.send(ManagementCommand::NewPrompt);
             },
         )],
@@ -298,7 +367,7 @@ fn render_prompts_overview_with_width(
                             30.0,
                             theme,
                             move || {
-                                local.editor_open.set(true);
+                                local.open_new_prompt_draft();
                                 b_create.send(ManagementCommand::NewPrompt);
                             },
                         )),
@@ -343,6 +412,15 @@ fn render_prompts_overview_with_width(
             );
         }
 
+        let unsaved_prompt_id = if local.is_dirty() {
+            local
+                .draft_selected_id
+                .get()
+                .or_else(|| snap_for_grid.prompts.selected_id.clone())
+        } else {
+            None
+        };
+
         let cards: Vec<AnyElement> = filtered
             .into_iter()
             .map(|prompt| {
@@ -375,6 +453,12 @@ fn render_prompts_overview_with_width(
                     })
                     .into_element();
 
+                let unsaved_badge =
+                    (unsaved_prompt_id.as_deref() == Some(id.as_str())).then(|| {
+                        status_badge(locale.tr("Unsaved", "未保存", "未儲存"), theme.warning)
+                            .into_element()
+                    });
+
                 let footer_meta = card_footer_meta_text(
                     format!(
                         "{} · {}",
@@ -402,6 +486,7 @@ fn render_prompts_overview_with_width(
 
                 let icon = resource_mark_slot(None, icons::file_text(), 36.0, theme).into_element();
                 let b_sel = bridge_for_grid.clone();
+                let prompt_for_open = prompt.clone();
                 let id_open = id;
 
                 catalog_card_frame(
@@ -409,16 +494,23 @@ fn render_prompts_overview_with_width(
                     prompt.display_name.clone(),
                     Some(status_dot),
                     None,
-                    None,
+                    unsaved_badge,
                     body,
                     footer_meta,
                     trailing_action,
                     theme,
                     move || {
-                        local.editor_open.set(true);
-                        b_sel.send(ManagementCommand::SelectPrompt {
-                            id: id_open.clone(),
-                        });
+                        let resuming_unsaved = local.is_dirty_untracked()
+                            && local.draft_selected_id.get_untracked().as_deref()
+                                == Some(id_open.as_str());
+                        if resuming_unsaved {
+                            local.editor_open.set(true);
+                        } else {
+                            local.open_prompt_draft(&prompt_for_open);
+                            b_sel.send(ManagementCommand::SelectPrompt {
+                                id: id_open.clone(),
+                            });
+                        }
                     },
                 )
             })
@@ -452,126 +544,138 @@ fn render_prompts_overview_with_width(
 /// Full-height centered Markdown Prompt writing workbench with sticky
 /// breadcrumb top toolbar.
 pub fn render_prompts_detail(
-    snap: ManagementSnapshot,
+    snap_sig: Signal<ManagementSnapshot>,
     local: PromptsLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
+    locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
-    let locale = snap.locale;
-    let busy = snap.prompts.busy_action.is_some();
-    let selected = snap
-        .prompts
-        .selected_id
-        .as_deref()
-        .and_then(|id| snap.prompts.prompts.iter().find(|p| p.id.as_str() == id))
-        .cloned();
-    let is_editing = selected.is_some();
-
-    let saved_for_name = selected.clone();
-    let saved_for_body = selected.clone();
     let b_dirty_name = bridge.clone();
     let b_dirty_body = bridge.clone();
+    let b_toolbar = bridge.clone();
+    let b_shortcut = bridge;
 
-    let update_dirty =
-        move |saved: Option<&Prompt>, name: &str, body: &str, b: &Arc<ManagementBridge>| {
-            let next = prompt_draft_differs_from(saved, name, body, locale);
-            if local.dirty.get_untracked() != next {
-                local.dirty.set(next);
-                b.send(ManagementCommand::SetPromptDirty { dirty: next });
-            }
-        };
-
-    let dirty_badge = dynamic(move || {
-        if local.dirty.get() {
-            status_badge(locale.tr("Unsaved", "未保存", "未儲存"), theme.warning).into_element()
-        } else {
-            view().size(px(0.0)).into_element()
+    let update_dirty = move |name: &str, body: &str, b: &Arc<ManagementBridge>| {
+        let selected_id = local.draft_selected_id.get_untracked();
+        let saved = snap_sig.with_untracked(|snap| {
+            selected_id
+                .as_deref()
+                .and_then(|id| snap.prompts.prompts.iter().find(|p| p.id.as_str() == id))
+                .cloned()
+        });
+        let next = prompt_draft_differs_from(saved.as_ref(), name, body, locale);
+        if local.dirty.get_untracked() != next || local.host_dirty.get_untracked() != next {
+            local.dirty.set(next);
+            local.host_dirty.set(next);
+            b.send(ManagementCommand::SetPromptDirty { dirty: next });
         }
-    });
+    };
 
-    let current_title = selected
-        .as_ref()
-        .map(|p| p.display_name.clone())
-        .unwrap_or_else(|| {
-            locale
-                .tr("New prompt", "新建提示词", "新增提示詞")
-                .to_string()
+    let toolbar = view().w_full().flex_shrink_0().child(dynamic(move || {
+        let snap = snap_sig.get();
+        let busy = snap.prompts.busy_action.is_some();
+        let active_id = local
+            .draft_selected_id
+            .get()
+            .or_else(|| snap.prompts.selected_id.clone());
+        let selected = active_id
+            .as_deref()
+            .and_then(|id| snap.prompts.prompts.iter().find(|p| p.id.as_str() == id))
+            .cloned();
+        let is_editing = selected.is_some();
+
+        let dirty_badge = dynamic(move || {
+            if local.is_dirty() {
+                status_badge(locale.tr("Unsaved", "未保存", "未儲存"), theme.warning).into_element()
+            } else {
+                view().size(px(0.0)).into_element()
+            }
         });
 
-    let b_save = bridge.clone();
-    let b_shortcut = bridge.clone();
+        let current_title = selected
+            .as_ref()
+            .map(|p| p.display_name.clone())
+            .unwrap_or_else(|| {
+                locale
+                    .tr("New prompt", "新建提示词", "新增提示詞")
+                    .to_string()
+            });
 
-    let mut toolbar_actions: Vec<AnyElement> = Vec::new();
-    if let Some(prompt) = &selected {
-        let next_status = if prompt.status == PromptStatus::Enabled {
-            PromptStatus::Disabled
-        } else {
-            PromptStatus::Enabled
-        };
-        let toggle_label = if prompt.status == PromptStatus::Enabled {
-            locale.tr("Disable", "停用", "停用")
-        } else {
-            locale.tr("Enable", "启用", "啟用")
-        };
-        let id_status = prompt.id.as_str().to_string();
-        let b_status = bridge.clone();
-        let id_del = prompt.id.as_str().to_string();
-        let name_del = prompt.display_name.clone();
+        let mut toolbar_actions: Vec<AnyElement> = Vec::new();
+        if let Some(prompt) = &selected {
+            let next_status = if prompt.status == PromptStatus::Enabled {
+                PromptStatus::Disabled
+            } else {
+                PromptStatus::Enabled
+            };
+            let toggle_label = if prompt.status == PromptStatus::Enabled {
+                locale.tr("Disable", "停用", "停用")
+            } else {
+                locale.tr("Enable", "启用", "啟用")
+            };
+            let id_status = prompt.id.as_str().to_string();
+            let b_status = b_toolbar.clone();
+            let id_del = prompt.id.as_str().to_string();
+            let name_del = prompt.display_name.clone();
 
-        toolbar_actions.push(secondary_btn(
-            toggle_label,
+            toolbar_actions.push(secondary_btn(
+                toggle_label,
+                None,
+                busy,
+                false,
+                28.0,
+                theme,
+                move || {
+                    b_status.send(ManagementCommand::SetPromptStatus {
+                        id: id_status.clone(),
+                        status: next_status,
+                    });
+                },
+            ));
+            toolbar_actions.push(danger_btn(
+                locale.tr("Delete", "删除", "刪除"),
+                None,
+                false,
+                busy,
+                28.0,
+                theme,
+                move || {
+                    confirm_modal.set(Some(ConfirmModalState::DeletePrompt {
+                        id: id_del.clone(),
+                        name: name_del.clone(),
+                    }));
+                },
+            ));
+        }
+
+        let b_save = b_toolbar.clone();
+        toolbar_actions.push(accent_cta_btn(
+            if is_editing {
+                locale.tr("Save", "保存", "儲存")
+            } else {
+                locale.tr("Create", "创建", "建立")
+            },
             None,
             busy,
-            false,
             28.0,
             theme,
             move || {
-                b_status.send(ManagementCommand::SetPromptStatus {
-                    id: id_status.clone(),
-                    status: next_status,
+                b_save.send(ManagementCommand::SavePrompt {
+                    selected_id: local.draft_selected_id.get_untracked(),
+                    name: local.draft_name.get_untracked(),
+                    body: local.draft_body.get_untracked(),
                 });
             },
         ));
-        toolbar_actions.push(danger_btn(
-            locale.tr("Delete", "删除", "刪除"),
-            None,
-            false,
-            busy,
-            28.0,
-            theme,
-            move || {
-                confirm_modal.set(Some(ConfirmModalState::DeletePrompt {
-                    id: id_del.clone(),
-                    name: name_del.clone(),
-                }));
-            },
-        ));
-    }
 
-    toolbar_actions.push(accent_cta_btn(
-        if is_editing {
-            locale.tr("Save", "保存", "儲存")
-        } else {
-            locale.tr("Create", "创建", "建立")
-        },
-        None,
-        busy,
-        28.0,
-        theme,
-        move || {
-            b_save.send(ManagementCommand::SavePrompt {
-                selected_id: local.draft_selected_id.get_untracked(),
-                name: local.draft_name.get_untracked(),
-                body: local.draft_body.get_untracked(),
-            });
-        },
-    ));
+        let b_back = b_toolbar.clone();
+        let prompt_name_back = selected
+            .as_ref()
+            .map(|p| p.display_name.trim().to_string())
+            .filter(|name| !name.is_empty());
 
-    let toolbar = view()
-        .w_full()
-        .flex_shrink_0()
-        .child(workbench_breadcrumb_bar(
+        workbench_breadcrumb_bar(
             locale.tr("Prompts", "提示词", "提示詞"),
             current_title,
             Some(dirty_badge.into_element()),
@@ -580,59 +684,80 @@ pub fn render_prompts_detail(
             STAGE_HORIZONTAL_PADDING,
             theme,
             move || {
-                if local.dirty.get_untracked() {
-                    confirm_modal.set(Some(ConfirmModalState::DiscardPromptBackToList));
+                if local.is_dirty_untracked() {
+                    let prompt_name = prompt_name_back.clone().or_else(|| {
+                        let current = local.draft_name.get_untracked();
+                        let trimmed = current.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    });
+                    confirm_modal.set(Some(ConfirmModalState::DiscardPromptBackToList {
+                        prompt_name,
+                    }));
                 } else {
-                    local.editor_open.set(false);
+                    local.discard_draft();
+                    b_back.send(ManagementCommand::SetPromptDirty { dirty: false });
                 }
             },
-        ));
+        )
+    }));
 
-    let mut meta_row = view()
-        .w_full()
-        .flex_shrink_0()
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(6.0));
-    if let Some(prompt) = &selected {
-        let tone = match prompt.status {
-            PromptStatus::Enabled => theme.success,
-            PromptStatus::Disabled | PromptStatus::Archived => theme.fg_muted,
-        };
-        meta_row = meta_row
-            .child(status_pill(
-                i18n::prompt_status_label(prompt.status, locale),
-                tone,
-                true,
-                theme,
-            ))
-            .child(muted_pill(
-                i18n::prompt_kind_label(prompt.kind, locale),
-                false,
-                theme,
-            ))
-            .child(muted_pill(
-                i18n::prompt_scope_label(prompt.scope_kind, locale),
+    let meta_row = view().w_full().flex_shrink_0().child(dynamic(move || {
+        let snap = snap_sig.get();
+        let active_id = local
+            .draft_selected_id
+            .get()
+            .or_else(|| snap.prompts.selected_id.clone());
+        let selected = active_id
+            .as_deref()
+            .and_then(|id| snap.prompts.prompts.iter().find(|p| p.id.as_str() == id))
+            .cloned();
+
+        let mut row = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.0));
+        if let Some(prompt) = &selected {
+            let tone = match prompt.status {
+                PromptStatus::Enabled => theme.success,
+                PromptStatus::Disabled | PromptStatus::Archived => theme.fg_muted,
+            };
+            row = row
+                .child(status_pill(
+                    i18n::prompt_status_label(prompt.status, locale),
+                    tone,
+                    true,
+                    theme,
+                ))
+                .child(muted_pill(
+                    i18n::prompt_kind_label(prompt.kind, locale),
+                    false,
+                    theme,
+                ))
+                .child(muted_pill(
+                    i18n::prompt_scope_label(prompt.scope_kind, locale),
+                    false,
+                    theme,
+                ));
+        } else {
+            row = row.child(muted_pill(
+                locale.tr("New draft", "新建草稿", "新增草稿"),
                 false,
                 theme,
             ));
-    } else {
-        meta_row = meta_row.child(muted_pill(
-            locale.tr("New draft", "新建草稿", "新增草稿"),
-            false,
-            theme,
-        ));
-    }
-    meta_row = meta_row.child(
-        text(locale.tr(
-            "Inserted via / in the session composer.",
-            "可在会话输入框通过 / 快捷插入。",
-            "可在工作階段輸入框透過 / 快速插入。",
-        ))
-        .text_size(px(12.0))
-        .text_color(theme.fg_muted),
-    );
+        }
+        row.child(
+            text(locale.tr(
+                "Inserted via / in the session composer.",
+                "可在会话输入框通过 / 快捷插入。",
+                "可在工作階段輸入框透過 / 快速插入。",
+            ))
+            .text_size(px(12.0))
+            .text_color(theme.fg_muted),
+        )
+        .into_element()
+    }));
 
     let name_field = view()
         .w_full()
@@ -656,7 +781,7 @@ pub fn render_prompts_detail(
             move |val| {
                 local.draft_name.set(val.clone());
                 let body = local.draft_body.get_untracked();
-                update_dirty(saved_for_name.as_ref(), &val, &body, &b_dirty_name);
+                update_dirty(&val, &body, &b_dirty_name);
             },
         ));
 
@@ -733,7 +858,7 @@ pub fn render_prompts_detail(
                             let val = v.to_string();
                             local.draft_body.set(val.clone());
                             let name = local.draft_name.get_untracked();
-                            update_dirty(saved_for_body.as_ref(), &name, &val, &b_dirty_body);
+                            update_dirty(&name, &val, &b_dirty_body);
                         }),
                 ),
         );

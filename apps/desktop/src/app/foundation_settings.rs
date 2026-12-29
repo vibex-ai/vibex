@@ -1885,6 +1885,19 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    pub(in crate::app) fn set_show_whats_new_after_update(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state.whats_new.show_after_update = enabled;
+            this.queue_ui_state();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     pub(in crate::app) fn set_auto_update(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
             this.ui_state.desktop_behavior.auto_update = enabled;
@@ -3920,9 +3933,11 @@ impl FoundationSettings {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn build_about_snapshot(
         &mut self,
         desktop_behavior: &DesktopBehaviorUiState,
+        show_whats_new_after_update: bool,
         installation: Option<vibex_app_update::Installation>,
         update_snapshot: &vibex_app_update::UpdateSnapshot,
         agent_updates_local_available: bool,
@@ -4206,6 +4221,12 @@ impl FoundationSettings {
             update_release_url: release.as_ref().map(|r| r.notes_url.to_string()),
             release_notes_md,
             release_notes_url: active_update_channel.releases_page_url().to_string(),
+            has_whats_new_entries: !vibex_ui::bundled_entries_up_to(
+                vibex_ui::WhatsNewSurface::Desktop,
+                env!("CARGO_PKG_VERSION"),
+            )
+            .is_empty(),
+            show_whats_new_after_update,
             issues_url: "https://github.com/vibex-ai/vibex/issues".to_string(),
             discussions_url: "https://github.com/vibex-ai/vibex/discussions".to_string(),
             website_url: "https://vibex-ai.dev/".to_string(),
@@ -4353,6 +4374,7 @@ impl FoundationSettings {
                     wb.agent_update.snapshot.clone(),
                     wb.active_remote_authority_label(),
                     wb.build_settings_instance_switcher_snapshot(),
+                    wb.ui_state.whats_new.show_after_update,
                 );
                 (
                     appearance,
@@ -4762,6 +4784,7 @@ impl FoundationSettings {
         let im_channels = Arc::new(self.im_channels.to_snapshot(has_backend, &project_names));
         let about = Arc::new(self.build_about_snapshot(
             &desktop_behavior,
+            agent_update_snapshot.4,
             installation,
             &update_snapshot,
             agent_update_snapshot.0,
@@ -5061,7 +5084,24 @@ impl FoundationSettings {
                 let workbench = self.workbench.clone();
                 window.defer(cx, move |window, cx| {
                     let _ = workbench.update(cx, |wb, cx| {
-                        wb.open_onboarding_reentry(window, cx);
+                        wb.open_onboarding_reentry_with_renderer(
+                            crate::onboarding_nsh::OnboardingRenderer::Gpui,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            }
+            SettingsCommand::OpenOnboardingNsh => {
+                self.close_settings_and_dialogs(window, cx);
+                let workbench = self.workbench.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = workbench.update(cx, |wb, cx| {
+                        wb.open_onboarding_reentry_with_renderer(
+                            crate::onboarding_nsh::OnboardingRenderer::Nsh,
+                            window,
+                            cx,
+                        );
                     });
                 });
             }
@@ -6225,6 +6265,18 @@ impl FoundationSettings {
             SettingsCommand::SetShowUpdatePrompts(enabled) => {
                 self.set_show_update_prompts(enabled, cx);
             }
+            SettingsCommand::OpenWhatsNew => {
+                self.close_settings_and_dialogs(window, cx);
+                let workbench = self.workbench.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = workbench.update(cx, |wb, cx| {
+                        wb.open_whats_new_manual(window, cx);
+                    });
+                });
+            }
+            SettingsCommand::SetShowWhatsNewAfterUpdate(enabled) => {
+                self.set_show_whats_new_after_update(enabled, cx);
+            }
             SettingsCommand::SetAgentUpdatesAutoCheck(enabled) => {
                 self.set_agent_updates_auto_check(enabled, cx);
             }
@@ -6872,8 +6924,11 @@ impl Render for VibexWorkbench {
         let startup_loading = self
             .startup_loading
             .then(|| startup_loading_overlay(self.startup_loading_indicator_visible, cx));
+        if !self.onboarding.open {
+            self.onboarding.stop_nsh_host(cx);
+        }
         let onboarding_overlay = (!self.startup_loading && self.onboarding.open)
-            .then(|| onboarding::render_onboarding_overlay(self, window, cx));
+            .then(|| self.render_active_onboarding_overlay(window, cx));
         // Full-screen opaque covers (`startup_loading_overlay` and
         // `onboarding_overlay`) hide the entire workbench. Skip mounting the
         // hidden shell and chrome underneath so startup avoids off-screen
@@ -6969,6 +7024,14 @@ impl Render for VibexWorkbench {
             (!opaque_cover_active).then(|| self.ensure_selection_translation_overlay_view(cx));
         let attachment_image_preview = (!opaque_cover_active)
             .then(|| self.render_attachment_image_preview(window, cx))
+            .flatten();
+        let pasted_text_preview = (!opaque_cover_active)
+            .then(|| {
+                crate::pasted_text_preview::render_pasted_text_preview_overlay(self, window, cx)
+            })
+            .flatten();
+        let whats_new_overlay = (!opaque_cover_active)
+            .then(|| crate::whats_new_dialog::render_whats_new_overlay(self, window, cx))
             .flatten();
         // The developer HUD floats over the middle of the workbench: a
         // full-window layer centres it there, so the HUD needs no measuring and
@@ -7105,6 +7168,19 @@ impl Render for VibexWorkbench {
                 if this.onboarding.open {
                     return;
                 }
+                if this.whats_new.is_modal_open() {
+                    if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                        if this.whats_new.nsh_view_is_focused(window, cx) {
+                            return;
+                        }
+                        this.dismiss_whats_new_modal(window, cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if this.pasted_text_preview.is_some() {
+                    return;
+                }
                 let modifiers = event.keystroke.modifiers;
                 let is_copy_shortcut = event.keystroke.key.eq_ignore_ascii_case("c")
                     && !modifiers.alt
@@ -7210,6 +7286,9 @@ impl Render for VibexWorkbench {
                     cx.stop_propagation();
                 } else if this.conversation_find_open && event.keystroke.key == "escape" {
                     this.close_conversation_find(window, cx);
+                    cx.stop_propagation();
+                } else if this.pasted_text_preview.is_some() && event.keystroke.key == "escape" {
+                    this.close_pasted_text_preview(Some(window), cx);
                     cx.stop_propagation();
                 } else if this.attachment_image_preview.is_some() && event.keystroke.key == "escape"
                 {
@@ -7423,7 +7502,9 @@ impl Render for VibexWorkbench {
             .when_some(attachment_image_preview, |this, preview| {
                 this.child(preview)
             })
+            .when_some(pasted_text_preview, |this, preview| this.child(preview))
             .when_some(command_palette_overlay, |this, overlay| this.child(overlay))
+            .when_some(whats_new_overlay, |this, overlay| this.child(overlay))
             .when_some(onboarding_overlay, |this, overlay| this.child(overlay))
             .when_some(startup_loading, |this, overlay| this.child(overlay))
     }
@@ -7443,10 +7524,17 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn sync_onboarding_welcome_carousel(&mut self, cx: &mut Context<Self>) {
-        let should_run = self.onboarding.open
-            && self.onboarding.step == onboarding::OnboardingStep::Welcome
-            && !cx.reduce_motion()
-            && self.onboarding.welcome_showcase_hovered.is_none();
+        let on_welcome = match self.onboarding.renderer {
+            crate::onboarding_nsh::OnboardingRenderer::Nsh => {
+                self.onboarding.nsh_step == crate::onboarding_nsh::OnboardingNshStep::Welcome
+                    && self.onboarding.nsh_welcome_hovered.is_none()
+            }
+            crate::onboarding_nsh::OnboardingRenderer::Gpui => {
+                self.onboarding.step == onboarding::OnboardingStep::Welcome
+                    && self.onboarding.welcome_showcase_hovered.is_none()
+            }
+        };
+        let should_run = self.onboarding.open && on_welcome && !cx.reduce_motion();
         if !should_run {
             self.onboarding.welcome_carousel_task = None;
             return;
@@ -7461,16 +7549,37 @@ impl VibexWorkbench {
                     .await;
                 let keep_running = workbench.update(cx, |this, cx| {
                     let active = this.onboarding.open
-                        && this.onboarding.step == onboarding::OnboardingStep::Welcome
-                        && !cx.reduce_motion();
+                        && !cx.reduce_motion()
+                        && match this.onboarding.renderer {
+                            crate::onboarding_nsh::OnboardingRenderer::Nsh => {
+                                this.onboarding.nsh_step
+                                    == crate::onboarding_nsh::OnboardingNshStep::Welcome
+                            }
+                            crate::onboarding_nsh::OnboardingRenderer::Gpui => {
+                                this.onboarding.step == onboarding::OnboardingStep::Welcome
+                            }
+                        };
                     if !active {
                         this.onboarding.welcome_carousel_task = None;
                         return false;
                     }
-                    if this.onboarding.welcome_showcase_hovered.is_none() {
-                        this.onboarding.welcome_showcase_surface =
-                            this.onboarding.welcome_showcase_surface.next();
-                        cx.notify();
+                    match this.onboarding.renderer {
+                        crate::onboarding_nsh::OnboardingRenderer::Nsh => {
+                            if this.onboarding.nsh_welcome_hovered.is_none() {
+                                this.onboarding.nsh_welcome_tab =
+                                    this.onboarding.nsh_welcome_tab.next();
+                                this.onboarding.welcome_showcase_surface =
+                                    this.onboarding.nsh_welcome_tab.to_legacy();
+                                cx.notify();
+                            }
+                        }
+                        crate::onboarding_nsh::OnboardingRenderer::Gpui => {
+                            if this.onboarding.welcome_showcase_hovered.is_none() {
+                                this.onboarding.welcome_showcase_surface =
+                                    this.onboarding.welcome_showcase_surface.next();
+                                cx.notify();
+                            }
+                        }
                     }
                     true
                 });
@@ -7537,8 +7646,10 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.onboarding.step = step;
+        self.onboarding.nsh_step = crate::onboarding_nsh::OnboardingNshStep::from_legacy_step(step);
         if step != onboarding::OnboardingStep::Welcome {
             self.onboarding.welcome_showcase_hovered = None;
+            self.onboarding.nsh_welcome_hovered = None;
         }
         self.onboarding
             .scroll_handle
@@ -7562,13 +7673,17 @@ impl VibexWorkbench {
     pub(crate) fn dismiss_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.onboarding.reentry {
             self.ui_state.onboarding.mark_dismissed(unix_timestamp_ms());
+            self.stamp_whats_new_seen(env!("CARGO_PKG_VERSION"));
+            self.whats_new.launch_evaluated = true;
             self.queue_ui_state();
         }
         self.onboarding.open = false;
         self.onboarding.reentry = false;
         self.onboarding.suspended_for_config = false;
         self.onboarding.welcome_showcase_hovered = None;
+        self.onboarding.nsh_welcome_hovered = None;
         self.onboarding.welcome_carousel_task = None;
+        self.onboarding.stop_nsh_host(cx);
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -7582,13 +7697,19 @@ impl VibexWorkbench {
         let was_reentry = self.onboarding.reentry;
         if !was_reentry || self.ui_state.onboarding.should_show_on_launch() {
             self.ui_state.onboarding.mark_completed(unix_timestamp_ms());
+            if !was_reentry {
+                self.stamp_whats_new_seen(env!("CARGO_PKG_VERSION"));
+                self.whats_new.launch_evaluated = true;
+            }
             self.queue_ui_state();
         }
         self.onboarding.open = false;
         self.onboarding.reentry = false;
         self.onboarding.suspended_for_config = false;
         self.onboarding.welcome_showcase_hovered = None;
+        self.onboarding.nsh_welcome_hovered = None;
         self.onboarding.welcome_carousel_task = None;
+        self.onboarding.stop_nsh_host(cx);
         let selected_workspace_path = self.onboarding.selected_workspace_path.take();
         let open_pairing_after_finish =
             std::mem::take(&mut self.onboarding.open_pairing_after_finish);
@@ -7614,15 +7735,42 @@ impl VibexWorkbench {
         let effective_action = post_action.or_else(|| {
             open_pairing_after_finish.then_some(onboarding::OnboardingPostAction::OpenPairing)
         });
+        let secondary_pairing = open_pairing_after_finish
+            && !matches!(
+                effective_action,
+                Some(onboarding::OnboardingPostAction::OpenPairing)
+            );
         if let Some(action) = effective_action {
             let workbench = cx.weak_entity();
             window.defer(cx, move |window, cx| {
-                let _ = workbench.update(cx, |this, cx| match action {
-                    onboarding::OnboardingPostAction::OpenPairing => {
-                        this.open_pairing(window, cx);
+                let _ = workbench.update(cx, |this, cx| {
+                    match action {
+                        onboarding::OnboardingPostAction::OpenPairing => {
+                            this.open_pairing(window, cx);
+                        }
+                        onboarding::OnboardingPostAction::OpenAgentAuth(agent_id) => {
+                            this.open_agent_auth_management(agent_id, cx);
+                        }
+                        onboarding::OnboardingPostAction::OpenBotSpace => {
+                            if !this.ui_state.bot_sidebar.enabled {
+                                this.ui_state.bot_sidebar.enabled = true;
+                                this.queue_ui_state();
+                            }
+                            this.enter_bot_mode(cx);
+                        }
+                        onboarding::OnboardingPostAction::OpenConfigCenter => {
+                            this.open_management(cx);
+                            this.management_view.update(cx, |management, cx| {
+                                management.select_section(
+                                    vibex_desktop_model::ManagementSection::Providers,
+                                    false,
+                                    cx,
+                                );
+                            });
+                        }
                     }
-                    onboarding::OnboardingPostAction::OpenAgentAuth(agent_id) => {
-                        this.open_agent_auth_management(agent_id, cx);
+                    if secondary_pairing {
+                        this.open_pairing(window, cx);
                     }
                 });
             });
@@ -7639,7 +7787,9 @@ impl VibexWorkbench {
         self.onboarding.open = false;
         self.onboarding.suspended_for_config = true;
         self.onboarding.welcome_showcase_hovered = None;
+        self.onboarding.nsh_welcome_hovered = None;
         self.onboarding.welcome_carousel_task = None;
+        self.onboarding.stop_nsh_host(cx);
         self.focus_handle.focus(window, cx);
         self.open_agent_auth_management(agent_id, cx);
         cx.notify();
@@ -7653,12 +7803,17 @@ impl VibexWorkbench {
         self.onboarding.suspended_for_config = false;
         self.onboarding.open = true;
         self.onboarding.step = onboarding::OnboardingStep::Agents;
+        self.onboarding.nsh_step = crate::onboarding_nsh::OnboardingNshStep::Agents;
         self.onboarding
             .scroll_handle
             .set_offset(point(px(0.0), px(0.0)));
         self.ui_state.workbench.active_tab = "agent".to_string();
         self.load_agent_overview(cx);
-        self.onboarding.focus_handle.focus(window, cx);
+        if self.onboarding.renderer == crate::onboarding_nsh::OnboardingRenderer::Nsh {
+            self.ensure_onboarding_nsh_host(window, cx);
+        } else {
+            self.onboarding.focus_handle.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -7676,7 +7831,9 @@ impl VibexWorkbench {
                 .mark_auto_skipped(Some(unix_timestamp_ms()));
             self.onboarding.open = false;
             self.onboarding.welcome_showcase_hovered = None;
+            self.onboarding.nsh_welcome_hovered = None;
             self.onboarding.welcome_carousel_task = None;
+            self.onboarding.stop_nsh_host(cx);
             self.queue_ui_state();
             return;
         }
@@ -7769,6 +7926,101 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.set_close_behavior(behavior, cx);
+    }
+
+    pub(crate) fn set_onboarding_nsh_step(
+        &mut self,
+        step: crate::onboarding_nsh::OnboardingNshStep,
+        cx: &mut Context<Self>,
+    ) {
+        self.onboarding.nsh_step = step;
+        self.onboarding.step = step.to_legacy_step();
+        if step != crate::onboarding_nsh::OnboardingNshStep::Welcome {
+            self.onboarding.nsh_welcome_hovered = None;
+            self.onboarding.welcome_showcase_hovered = None;
+        }
+        if !self.onboarding.reentry {
+            self.ui_state
+                .onboarding
+                .set_last_step(step.to_legacy_step().index());
+            self.queue_ui_state();
+        }
+        if step == crate::onboarding_nsh::OnboardingNshStep::Launchpad
+            && matches!(
+                self.onboarding.history_scan,
+                onboarding::OnboardingHistoryScanState::Idle
+            )
+        {
+            self.start_onboarding_history_scan(cx);
+        }
+        self.sync_onboarding_welcome_carousel(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn onboarding_set_sidebar_frosted_glass(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_sidebar_frosted_glass(enabled, window, cx);
+        self.settings_view.update(cx, |settings, cx| {
+            settings.notify_settings_changed(cx);
+        });
+    }
+
+    pub(crate) fn onboarding_set_bot_space_enabled(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui_state.bot_sidebar.enabled = enabled;
+        self.queue_ui_state();
+        self.settings_view.update(cx, |settings, cx| {
+            settings.notify_settings_changed(cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn onboarding_set_computer_use_enabled(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_computer_enabled(enabled, cx);
+        self.settings_view.update(cx, |settings, cx| {
+            settings.notify_settings_changed(cx);
+        });
+    }
+
+    pub(crate) fn onboarding_set_speech_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.ui_state.speech.enabled = enabled;
+        if enabled && self.ui_state.speech.stt_source == vibex_desktop_model::SpeechSttSource::Off {
+            self.ui_state.speech.stt_source = vibex_desktop_model::SpeechSttSource::Builtin;
+        }
+        self.ui_state.speech.normalize();
+        self.queue_ui_state();
+        self.settings_view.update(cx, |settings, cx| {
+            settings.notify_settings_changed(cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn onboarding_set_worktree_default(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui_state.workbench.default_new_session_location = if enabled {
+            vibex_desktop_model::NewSessionLocation::NewWorktree
+        } else {
+            vibex_desktop_model::NewSessionLocation::CurrentCheckout
+        };
+        self.queue_ui_state();
+        self.settings_view.update(cx, |settings, cx| {
+            settings.notify_settings_changed(cx);
+        });
+        cx.notify();
     }
 
     pub(crate) fn onboarding_apply_network_proxy(
@@ -9936,6 +10188,13 @@ pub(in crate::app) fn user_message_attachment_action_at(
             quote.surface_id.to_string(),
         ));
     }
+    if vibex_core::is_pasted_text_attachment(attachment) {
+        let target = match attachment_index {
+            Some(index) => UserMessageImagePreviewTarget::AttachmentIndex(index),
+            None => UserMessageImagePreviewTarget::Owned(attachment.clone()),
+        };
+        return Some(UserMessageAttachmentAction::PreviewPastedText(target));
+    }
     if message_attachment_is_image(attachment) {
         let target = match attachment_index {
             Some(index) => UserMessageImagePreviewTarget::AttachmentIndex(index),
@@ -10181,6 +10440,144 @@ pub(in crate::app) fn render_user_message_file_card(
                 this.open_user_message_attachment(action, window, cx);
             });
         })
+}
+
+/// One collapsed pasted-text block rendered as a compact placeholder card above
+/// a user message bubble, with hover preview popover and click / View modal.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::app) fn render_user_message_pasted_text_card(
+    row_id: &str,
+    index: usize,
+    attachment_index: usize,
+    label: SharedString,
+    summary_line: SharedString,
+    action: UserMessageAttachmentAction,
+    locator: UserMessageRowAttachmentLocator,
+    entity: WeakEntity<VibexWorkbench>,
+    locale: locale::ResolvedLocale,
+    cx: &App,
+) -> AnyElement {
+    let view_label: SharedString = locale::text_for(locale, "View", "查看", "查看").into();
+    let action_label: SharedString = format!(
+        "{}: {label}",
+        locale::text_for(
+            locale,
+            "Preview pasted text",
+            "预览粘贴内容",
+            "預覽貼上內容"
+        )
+    )
+    .into();
+    let card_id = SharedString::from(format!("user-message-pasted-text:{row_id}:{index}"));
+    let accent =
+        inline_tokens::inline_token_color(vibex_ui::inline_token::InlineTokenKind::Paste, cx);
+    let click_entity = entity.clone();
+    let click_action = action.clone();
+    let click_locator = locator.clone();
+    let button_entity = entity.clone();
+    let button_action = action.clone();
+    let button_locator = locator.clone();
+    let card = Attachment::new()
+        .id(card_id.clone())
+        .media(
+            AttachmentMedia::new()
+                .child(Icon::new(IconName::Copy).size(px(18.0)).text_color(accent)),
+        )
+        .content(
+            AttachmentContent::new()
+                .title(AttachmentTitle::new(label.clone()))
+                .description(AttachmentDescription::new(summary_line)),
+        )
+        .actions(
+            AttachmentActions::new().child(
+                Button::new(SharedString::from(format!("{card_id}:view")))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .label(view_label)
+                    .accessibility_label(action_label)
+                    .on_click(move |_, window, cx| {
+                        let action = button_action.clone();
+                        let locator = button_locator.clone();
+                        let _ = button_entity.update(cx, |this, cx| {
+                            this.open_user_message_attachment_for_row(
+                                Some(&locator),
+                                action,
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            ),
+        )
+        .on_click(move |_, window, cx| {
+            let action = click_action.clone();
+            let locator = click_locator.clone();
+            let _ = click_entity.update(cx, |this, cx| {
+                this.open_user_message_attachment_for_row(Some(&locator), action, window, cx);
+            });
+        });
+
+    let hover_entity = entity;
+    let hover_locator = locator;
+    let hover_label = label;
+    let hover_card_id = SharedString::from(format!("user-message-pasted-hover:{row_id}:{index}"));
+    gpui_component::hover_card::HoverCard::new(hover_card_id.clone())
+        .anchor(gpui::Anchor::TopRight)
+        .open_delay(crate::pasted_text_preview::PASTE_HOVER_OPEN_DELAY)
+        .close_delay(crate::pasted_text_preview::PASTE_HOVER_CLOSE_DELAY)
+        .p_0()
+        .trigger(card)
+        .content(move |_, _, cx| {
+            let hover_state = cx.entity().downgrade();
+            let snippet = hover_entity
+                .update(cx, |this, _| {
+                    let attachment =
+                        this.resolve_user_message_attachment_at(&hover_locator, attachment_index)?;
+                    this.pasted_text_preview_cache
+                        .get_or_load_attachment(&attachment)
+                })
+                .ok()
+                .flatten();
+            let copy_entity = hover_entity.clone();
+            let copy_locator = hover_locator.clone();
+            let open_entity = hover_entity.clone();
+            let open_locator = hover_locator.clone();
+            let open_action = action.clone();
+            crate::pasted_text_preview::render_pasted_text_hover_card_content(
+                hover_card_id.as_ref(),
+                hover_label.as_ref(),
+                snippet.as_ref(),
+                hover_state,
+                locale,
+                Arc::new(move |_, cx| {
+                    let _ = copy_entity.update(cx, |this, cx| {
+                        if let Some(attachment) =
+                            this.resolve_user_message_attachment_at(&copy_locator, attachment_index)
+                        {
+                            crate::pasted_text_preview::copy_pasted_text_attachment_to_clipboard(
+                                &attachment,
+                                cx,
+                            );
+                        }
+                    });
+                }),
+                Arc::new(move |window, cx| {
+                    let action = open_action.clone();
+                    let locator = open_locator.clone();
+                    let _ = open_entity.update(cx, |this, cx| {
+                        this.open_user_message_attachment_for_row(
+                            Some(&locator),
+                            action,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+                cx,
+            )
+        })
+        .into_any_element()
 }
 
 /// One quoted UI surface reference rendered as a structured placeholder block

@@ -2183,6 +2183,8 @@ impl VibexWorkbench {
         self.sync_usage_view_backends(cx);
         self.forge_hub_view
             .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
+        self.workflow_flowchart_view
+            .update(cx, |wf, cx| wf.set_backend(Some(facade.clone()), cx));
         let tokio_runtime = gpui_tokio::Tokio::handle(cx);
         self.computer_tokio = Some(tokio_runtime.clone());
         let remote_terminal_transport = crate::code_workbench::remote_terminal_surface_transport(
@@ -4019,6 +4021,8 @@ impl VibexWorkbench {
         self.sync_usage_view_backends(cx);
         self.forge_hub_view
             .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
+        self.workflow_flowchart_view
+            .update(cx, |wf, cx| wf.set_backend(Some(facade.clone()), cx));
         let terminal_manager = runtime.terminals().manager();
         self.code_workbench.update(cx, |workbench, cx| {
             workbench.set_local_authority(true, cx);
@@ -4630,6 +4634,8 @@ impl VibexWorkbench {
             .update(cx, |usage, cx| usage.clear_backend(cx));
         self.forge_hub_view
             .update(cx, |hub, cx| hub.clear_backend(cx));
+        self.workflow_flowchart_view
+            .update(cx, |wf, cx| wf.set_backend(None, cx));
         self.reset_authority_state(cx);
     }
 
@@ -4985,6 +4991,8 @@ impl VibexWorkbench {
         self.sync_usage_view_backends(cx);
         self.forge_hub_view
             .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
+        self.workflow_flowchart_view
+            .update(cx, |wf, cx| wf.set_backend(Some(facade.clone()), cx));
         let tokio_runtime = gpui_tokio::Tokio::handle(cx);
         self.computer_tokio = Some(tokio_runtime.clone());
         let remote_terminal_transport = crate::code_workbench::remote_terminal_surface_transport(
@@ -5278,6 +5286,8 @@ impl VibexWorkbench {
                 .update(cx, |usage, cx| usage.clear_backend(cx));
             self.forge_hub_view
                 .update(cx, |hub, cx| hub.clear_backend(cx));
+            self.workflow_flowchart_view
+                .update(cx, |wf, cx| wf.set_backend(None, cx));
             self.reset_authority_state(cx);
         }
         self.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
@@ -10965,7 +10975,9 @@ impl VibexWorkbench {
                 self.management_view
                     .update(cx, |management, cx| management.set_runtime(runtime, cx));
                 self.forge_hub_view
-                    .update(cx, |hub, cx| hub.set_backend(Arc::new(facade), cx));
+                    .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
+                self.workflow_flowchart_view
+                    .update(cx, |wf, cx| wf.set_backend(Some(facade), cx));
             } else if let Some(facade) = self.backend_facade_for_runtime(LOCAL_RUNTIME_ID) {
                 self.config_bound_runtime_id = binding_key;
                 self.sync_management_pairing_context_inner(false, cx);
@@ -10973,7 +10985,9 @@ impl VibexWorkbench {
                     management.set_backend(facade.clone(), cx)
                 });
                 self.forge_hub_view
-                    .update(cx, |hub, cx| hub.set_backend(Arc::new(facade), cx));
+                    .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
+                self.workflow_flowchart_view
+                    .update(cx, |wf, cx| wf.set_backend(Some(facade), cx));
             }
         } else if let Some(facade) = self.backend_facade_for_runtime(&target_id) {
             self.config_bound_runtime_id = binding_key;
@@ -10982,7 +10996,9 @@ impl VibexWorkbench {
                 management.set_backend(facade.clone(), cx)
             });
             self.forge_hub_view
-                .update(cx, |hub, cx| hub.set_backend(Arc::new(facade), cx));
+                .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
+            self.workflow_flowchart_view
+                .update(cx, |wf, cx| wf.set_backend(Some(facade), cx));
         }
 
         if self.config_bound_runtime_id.as_deref() == Some(target_id.as_str()) {

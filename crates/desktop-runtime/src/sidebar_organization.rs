@@ -382,7 +382,39 @@ fn persist_inline_data_image(home_dir: &Path, uri: &str) -> Option<(PathBuf, Str
     Some((destination, mime))
 }
 
-/// Persists inline `data:image/...;base64,...` attachments into the host's
+fn persist_inline_data_pasted_text(home_dir: &Path, uri: &str) -> Option<(PathBuf, String)> {
+    let text = vibex_core::decode_data_pasted_text_uri(uri)?;
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() > vibex_core::MAX_PASTED_TEXT_ATTACHMENT_BYTES {
+        return None;
+    }
+    let bucket = home_dir.join("clipboard-attachments");
+    fs::create_dir_all(&bucket).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&bucket, fs::Permissions::from_mode(0o700)).ok()?;
+    }
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    let destination = bucket.join(format!("clipboard-paste-{hex}.txt"));
+    let already_persisted = fs::symlink_metadata(&destination)
+        .ok()
+        .is_some_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64);
+    if !already_persisted {
+        write_clipboard_image_atomically(&bucket, &destination, &hex, "txt", bytes).ok()?;
+    }
+    Some((
+        destination,
+        vibex_core::PASTED_TEXT_ATTACHMENT_MIME_TYPE.to_string(),
+    ))
+}
+
+/// Persists inline `data:image/...;base64,...` and pasted-text `data:` attachments into the host's
 /// `<home_dir>/clipboard-attachments/` bucket and rewrites their URIs to
 /// `file://...`.
 ///
@@ -396,7 +428,9 @@ pub fn materialize_data_image_attachments(home_dir: &Path, attachments: &mut [Me
         let Some(uri) = attachment.uri.as_deref() else {
             continue;
         };
-        let Some((path, mime)) = persist_inline_data_image(home_dir, uri) else {
+        let Some((path, mime)) = persist_inline_data_image(home_dir, uri)
+            .or_else(|| persist_inline_data_pasted_text(home_dir, uri))
+        else {
             continue;
         };
         let Some(file_uri) = file_uri_from_local_path(&path) else {

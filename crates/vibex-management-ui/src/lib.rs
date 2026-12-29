@@ -59,13 +59,14 @@ pub use bridge::{
     SelectedAgentDetailView, SkillEditorDraftInit, SkillEditorSubmit, SkillsSlice,
     TrafficMetricsView, TrafficRangeKind, agent_matches_search, classify_plugin_permission_tier,
     classify_preset_category, format_compact_tokens, group_installed_plugins, market_page_slice,
-    market_timestamp_date, mcp_market_command_preview, mcp_server_endpoint_summary,
-    nearest_rank_percentile, normalized_prompt_draft, parse_mcp_args_lines, parse_mcp_env_lines,
-    parse_mcp_header_lines, parse_safe_external_link_host, preset_matches_search,
-    prompt_body_preview, prompt_draft_differs_from, provider_matches_filter,
-    provider_matches_search, provider_tls_override_locked, reasoning_effort_label,
-    reorder_ids_by_step, resource_market_icon_url, route_group_matches_search,
-    served_model_safe_label, skill_market_repo_url, skill_market_search_query,
+    market_timestamp_date, mcp_draft_differs_from, mcp_market_command_preview,
+    mcp_server_endpoint_summary, nearest_rank_percentile, normalized_prompt_draft,
+    parse_mcp_args_lines, parse_mcp_env_lines, parse_mcp_header_lines,
+    parse_safe_external_link_host, preset_matches_search, prompt_body_preview,
+    prompt_draft_differs_from, provider_matches_filter, provider_matches_search,
+    provider_tls_override_locked, reasoning_effort_label, reorder_ids_by_step,
+    resource_market_icon_url, route_group_matches_search, served_model_safe_label,
+    skill_draft_differs_from, skill_market_repo_url, skill_market_search_query,
     sort_provider_sidebar_items, validate_proxy_url, wire_api_compact_label, wire_api_short_label,
 };
 
@@ -179,8 +180,48 @@ impl Component for ManagementRoot {
             agents_local.sync_from_snapshot(&snap);
             providers_local.sync_from_snapshot(&snap);
             mcp_local.sync_from_snapshot(&snap);
+            if mcp_local.pending_discard_nonce.get_untracked() != snap.mcp.pending_discard_nonce {
+                mcp_local
+                    .pending_discard_nonce
+                    .set(snap.mcp.pending_discard_nonce);
+                if let Some(target_section) = snap.mcp.pending_discard_section {
+                    confirm_modal.set(Some(ConfirmModalState::DiscardMcpChanges {
+                        target_section,
+                        name: mcp_local.active_editor_name(&snap),
+                    }));
+                }
+            }
             skills_local.sync_from_snapshot(&snap);
+            if skills_local.pending_discard_nonce.get_untracked()
+                != snap.skills.pending_discard_nonce
+            {
+                skills_local
+                    .pending_discard_nonce
+                    .set(snap.skills.pending_discard_nonce);
+                if let Some(target_section) = snap.skills.pending_discard_section {
+                    confirm_modal.set(Some(ConfirmModalState::DiscardSkillChanges {
+                        target_section,
+                        name: skills_local.active_editor_name(&snap),
+                    }));
+                }
+            }
             prompts_local.sync_from_snapshot(&snap);
+            if prompts_local.pending_discard_nonce.get_untracked()
+                != snap.prompts.pending_discard_nonce
+            {
+                prompts_local
+                    .pending_discard_nonce
+                    .set(snap.prompts.pending_discard_nonce);
+                if let Some(target_section) = snap.prompts.pending_discard_section {
+                    let (prompt_id, prompt_name) = prompts_local.active_prompt_identity(&snap);
+                    confirm_modal.set(Some(ConfirmModalState::DiscardPromptChanges {
+                        target_section,
+                        prompt_id,
+                        prompt_name,
+                        editor_was_open: prompts_local.editor_open.get_untracked(),
+                    }));
+                }
+            }
             plugins_local.sync_from_snapshot(&snap);
             native_import_local.sync_from_snapshot(&snap);
             agent_provider_modal_local.sync_from_snapshot(&snap);
@@ -223,7 +264,9 @@ impl Component for ManagementRoot {
                 render_top_nav_bar(
                     &snap,
                     compact_stacked,
-                    prompts_local.dirty,
+                    mcp_local,
+                    skills_local,
+                    prompts_local,
                     confirm_modal,
                     providers_local.detail_open,
                     theme,
@@ -240,18 +283,23 @@ impl Component for ManagementRoot {
                         }
                         ManagementSection::Mcp => {
                             mcp_local.detail_id.set(None);
+                            mcp_local.discard_draft();
+                            b_reset.send(ManagementCommand::SetMcpDirty { dirty: false });
                             b_reset.send(ManagementCommand::CloseMcpEditor);
                             b_reset.send(ManagementCommand::CloseMcpImport);
                             b_reset.send(ManagementCommand::CancelMcpMarketInstall);
                         }
                         ManagementSection::Skills => {
                             skills_local.detail_id.set(None);
+                            skills_local.discard_draft();
+                            b_reset.send(ManagementCommand::SetSkillDirty { dirty: false });
                             b_reset.send(ManagementCommand::CloseSkillEditor);
                             b_reset.send(ManagementCommand::CloseSkillImport);
                             b_reset.send(ManagementCommand::CancelSkillMarketInstall);
                         }
                         ManagementSection::PromptsHooks => {
-                            prompts_local.editor_open.set(false);
+                            prompts_local.discard_draft();
+                            b_reset.send(ManagementCommand::SetPromptDirty { dirty: false });
                         }
                         ManagementSection::Plugins => {
                             b_reset.send(ManagementCommand::ClosePluginDetail);
@@ -308,19 +356,15 @@ impl Component for ManagementRoot {
                     theme,
                     b_ws,
                 ),
-                ManagementSection::PromptsHooks => dynamic(move || {
-                    let snap = snap_sig.get();
-                    let workbench_width = compute_workbench_width(root_width.get());
-                    prompts::render_prompts_workbench(
-                        snap,
-                        prompts_local,
-                        confirm_modal,
-                        workbench_width,
-                        theme,
-                        b_ws.clone(),
-                    )
-                })
-                .into_element(),
+                ManagementSection::PromptsHooks => prompts::render_prompts_workbench_live(
+                    snap_sig,
+                    prompts_local,
+                    confirm_modal,
+                    root_width,
+                    locale,
+                    theme,
+                    b_ws,
+                ),
                 ManagementSection::Plugins => plugins::render_plugins_workbench_live(
                     snap_sig,
                     plugins_local,
@@ -381,8 +425,10 @@ impl Component for ManagementRoot {
                     .text_color(theme.fg)
                     .child(render_confirm_modal(
                         confirm_modal,
-                        prompts_local.editor_open,
-                        prompts_local.dirty,
+                        mcp_local,
+                        skills_local,
+                        prompts_local,
+                        providers_local.detail_open,
                         locale,
                         theme,
                         b_confirm.clone(),
@@ -836,6 +882,80 @@ mod tests {
         let (name, body) = normalized_prompt_draft("  ", " ", NshLocale::ZhCn);
         assert_eq!(name, "可复用提示词");
         assert_eq!(body, "请检查当前工作区。");
+
+        // Opening an existing prompt verbatim — including trailing newlines,
+        // CRLF line endings, or an empty body — must never report dirty.
+        let mut with_newline = saved.clone();
+        with_newline.body = "# Summarize\n\nCheck diff.\n".into();
+        assert!(!prompt_draft_differs_from(
+            Some(&with_newline),
+            &with_newline.display_name,
+            &with_newline.body,
+            NshLocale::ZhCn
+        ));
+        let mut with_crlf = saved.clone();
+        with_crlf.body = "Line 1\r\nLine 2\r\n".into();
+        assert!(!prompt_draft_differs_from(
+            Some(&with_crlf),
+            &with_crlf.display_name,
+            "Line 1\nLine 2\n",
+            NshLocale::En
+        ));
+        let mut empty_body = saved;
+        empty_body.body.clear();
+        assert!(!prompt_draft_differs_from(
+            Some(&empty_body),
+            &empty_body.display_name,
+            "",
+            NshLocale::ZhCn
+        ));
+    }
+
+    #[test]
+    fn mcp_and_skill_dirty_detection_ignores_crlf_and_tracks_real_edits() {
+        let mcp_base = McpEditorDraftInit {
+            editing_id: Some("mcp_1".into()),
+            transport: McpServerTransportKind::Stdio,
+            scope: McpServerScopeKind::User,
+            name: "GitHub MCP".into(),
+            command: "npx".into(),
+            args_text: "-y\r\n@modelcontextprotocol/server-github\r\n".into(),
+            url: String::new(),
+            env_text: "GITHUB_TOKEN=abc\r\n".into(),
+            headers_text: "Authorization: Bearer tok\r\n".into(),
+            description: "GitHub tools".into(),
+        };
+        assert!(!mcp_draft_differs_from(&mcp_base, &mcp_base));
+
+        let mut mcp_lf = mcp_base.clone();
+        mcp_lf.args_text = "-y\n@modelcontextprotocol/server-github\n".into();
+        mcp_lf.env_text = "GITHUB_TOKEN=abc\n".into();
+        mcp_lf.headers_text = "Authorization: Bearer tok\n".into();
+        assert!(!mcp_draft_differs_from(&mcp_base, &mcp_lf));
+
+        let mut mcp_edited = mcp_base.clone();
+        mcp_edited.command = "uvx".into();
+        assert!(mcp_draft_differs_from(&mcp_base, &mcp_edited));
+        mcp_edited.command = "npx".into();
+        assert!(!mcp_draft_differs_from(&mcp_base, &mcp_edited));
+
+        let skill_base = SkillEditorDraftInit {
+            editing_id: Some("skill_1".into()),
+            name: "Code Review".into(),
+            description: "Review checklist".into(),
+            body: "# Checklist\r\n\r\n- Check tests\r\n".into(),
+        };
+        assert!(!skill_draft_differs_from(&skill_base, &skill_base));
+
+        let mut skill_lf = skill_base.clone();
+        skill_lf.body = "# Checklist\n\n- Check tests\n".into();
+        assert!(!skill_draft_differs_from(&skill_base, &skill_lf));
+
+        let mut skill_edited = skill_base.clone();
+        skill_edited.body = "# Checklist\n\n- Check tests\n- Check clippy\n".into();
+        assert!(skill_draft_differs_from(&skill_base, &skill_edited));
+        skill_edited.body = skill_base.body.clone();
+        assert!(!skill_draft_differs_from(&skill_base, &skill_edited));
     }
 
     #[test]

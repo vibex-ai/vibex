@@ -304,13 +304,17 @@ fn remote_inline_image_path_and_mime(
     } else {
         return None;
     };
-    let mime = attachment
-        .mime_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| value.to_ascii_lowercase().starts_with("image/"))
-        .map(|value| value.to_ascii_lowercase())
-        .or_else(|| remote_inline_image_mime_from_extension(&path).map(str::to_string))?;
+    let mime = if vibex_core::is_pasted_text_attachment(attachment) {
+        vibex_core::PASTED_TEXT_ATTACHMENT_MIME_TYPE.to_string()
+    } else {
+        attachment
+            .mime_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| value.to_ascii_lowercase().starts_with("image/"))
+            .map(|value| value.to_ascii_lowercase())
+            .or_else(|| remote_inline_image_mime_from_extension(&path).map(str::to_string))?
+    };
     Some((path, mime))
 }
 

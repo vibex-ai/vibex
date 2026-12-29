@@ -53,6 +53,7 @@ const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ADVISORIES_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BLOCKLIST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 1024;
+const SIGNED_FEED_ENVELOPE_SCHEMA_VERSION: u32 = 1;
 const MAX_README_FETCH_BYTES: usize = 256 * 1024;
 const MAX_README_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_THEME_SWATCH_BYTES: usize = 2 * 1024 * 1024;
@@ -63,6 +64,7 @@ const MAX_VERIFIED_CACHE_SIG_BYTES: usize = 16 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_millis(150);
 const ARCHIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SEARCH_LIMIT: usize = 50;
 const CATALOG_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -70,22 +72,122 @@ const STALE_FALLBACK_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 const ADVISORY_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
 const BLOCKLIST_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
 
-fn shared_marketplace_http_client() -> VibexResult<&'static Client> {
-    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
-    let res = CLIENT.get_or_init(|| {
-        Client::builder()
-            .redirect(Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(8)
-            .user_agent("vibex-plugin-client/1.0")
-            .build()
-            .map_err(|err| format!("failed to initialize HTTP client: {err}"))
-    });
-    match res {
-        Ok(client) => Ok(client),
-        Err(msg) => Err(remote_err("plugin_http_client_failed", msg.clone())),
+const PROXY_ENV_KEYS: [&str; 8] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxyEnvFingerprint {
+    values: [Option<String>; 8],
+}
+
+impl ProxyEnvFingerprint {
+    fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
+        let values = std::array::from_fn(|idx| lookup(PROXY_ENV_KEYS[idx]));
+        Self { values }
     }
+
+    fn current() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Returns `true` when Vibex Direct proxy mode has cleared all proxy
+    /// variables and set `NO_PROXY=*` / `no_proxy=*`, so OS-level system
+    /// proxies on macOS/Windows should also be disabled explicitly.
+    fn is_explicit_direct(&self) -> bool {
+        let has_proxy = [
+            &self.values[0],
+            &self.values[1],
+            &self.values[2],
+            &self.values[4],
+            &self.values[5],
+            &self.values[6],
+        ]
+        .into_iter()
+        .any(|val| val.as_deref().is_some_and(|v| !v.trim().is_empty()));
+        let bypass_all = [&self.values[3], &self.values[7]]
+            .into_iter()
+            .any(|val| val.as_deref().is_some_and(|v| v.trim() == "*"));
+        !has_proxy && bypass_all
+    }
+}
+
+fn build_marketplace_http_client(fingerprint: &ProxyEnvFingerprint) -> VibexResult<Client> {
+    let mut builder = Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .user_agent("vibex-plugin-client/1.0");
+    if fingerprint.is_explicit_direct() {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|err| {
+        remote_err(
+            "plugin_http_client_failed",
+            format!("failed to initialize HTTP client: {err}"),
+        )
+    })
+}
+
+fn marketplace_client_cache() -> &'static Mutex<Option<(ProxyEnvFingerprint, Client)>> {
+    static CLIENT: OnceLock<Mutex<Option<(ProxyEnvFingerprint, Client)>>> = OnceLock::new();
+    CLIENT.get_or_init(|| Mutex::new(None))
+}
+
+/// Returns a pooled HTTP client synchronized with the current process proxy
+/// environment (rebuilding automatically when Vibex proxy settings change).
+fn shared_marketplace_http_client() -> VibexResult<Client> {
+    let fingerprint = ProxyEnvFingerprint::current();
+    let cache = marketplace_client_cache();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_fp, client)) = guard.as_ref()
+            && *cached_fp == fingerprint
+        {
+            return Ok(client.clone());
+        }
+    }
+    let client = build_marketplace_http_client(&fingerprint)?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((fingerprint, client.clone()));
+    Ok(client)
+}
+
+/// Rebuilds the cached marketplace HTTP client so a retry after a transient
+/// proxy/connection reset does not reuse a dead pooled socket.
+fn rebuild_marketplace_http_client() -> VibexResult<Client> {
+    let fingerprint = ProxyEnvFingerprint::current();
+    let client = build_marketplace_http_client(&fingerprint)?;
+    let mut guard = marketplace_client_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some((fingerprint, client.clone()));
+    Ok(client)
+}
+
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    while let Some(source) = current {
+        let text = source.to_string();
+        if !text.is_empty() && parts.last().map(String::as_str) != Some(text.as_str()) {
+            parts.push(text);
+        }
+        current = source.source();
+    }
+    parts.join(": ")
+}
+
+fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout() || err.is_request()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -722,6 +824,15 @@ fn market_entry_matches_category(entry: &PluginMarketEntry, category: PluginCate
     }
 }
 
+fn market_item_matches_category(item: &SignedCatalogItem, category: PluginCategory) -> bool {
+    if category == PluginCategory::BotExtension
+        && !item.manifest.contributes.cloud_assistants.is_empty()
+    {
+        return true;
+    }
+    market_entry_matches_category(&item.entry, category)
+}
+
 impl PluginConfigService {
     // -----------------------------------------------------------------------
     // Marketplace Search, Detail & Icon Proxy
@@ -762,7 +873,7 @@ impl PluginConfigService {
                     return false;
                 }
                 if let Some(cat) = req.category
-                    && !market_entry_matches_category(&item.entry, cat)
+                    && !market_item_matches_category(item, cat)
                 {
                     return false;
                 }
@@ -2619,11 +2730,9 @@ impl PluginConfigService {
         let mut last_error: Option<VibexError> = None;
         for base in &self.catalog_endpoints {
             let trimmed = base.trim_end_matches('/');
-            let json_url = format!("{trimmed}/catalog.v1.json");
-            let sig_url = format!("{trimmed}/catalog.v1.json.sig");
-            match self.fetch_signed_json::<SignedCatalogDocument>(
-                &json_url,
-                &sig_url,
+            match self.fetch_signed_feed::<SignedCatalogDocument>(
+                trimmed,
+                "catalog.v1.json",
                 MAX_CATALOG_BYTES,
             ) {
                 Ok((raw_json, raw_sig, doc)) => {
@@ -2646,7 +2755,7 @@ impl PluginConfigService {
                 }
                 Err(err) => {
                     eprintln!(
-                        "[vibex-plugin-market] catalog endpoint `{json_url}` failed ({}): {}",
+                        "[vibex-plugin-market] catalog endpoint `{trimmed}/catalog.v1.json` failed ({}): {}",
                         err.code, err.message
                     );
                     last_error = Some(err);
@@ -2722,12 +2831,10 @@ impl PluginConfigService {
                 let mut fetched_doc: Option<SignedAdvisoriesDocument> = None;
                 for base in &self.catalog_endpoints {
                     let trimmed = base.trim_end_matches('/');
-                    let json_url = format!("{trimmed}/advisories.v1.json");
-                    let sig_url = format!("{trimmed}/advisories.v1.json.sig");
                     if let Ok((raw_json, raw_sig, doc)) = self
-                        .fetch_signed_json::<SignedAdvisoriesDocument>(
-                            &json_url,
-                            &sig_url,
+                        .fetch_signed_feed::<SignedAdvisoriesDocument>(
+                            trimmed,
+                            "advisories.v1.json",
                             MAX_ADVISORIES_BYTES,
                         )
                         && doc.schema_version == PLUGIN_ADVISORIES_SCHEMA_VERSION
@@ -2866,11 +2973,9 @@ impl PluginConfigService {
 
         for base in &self.catalog_endpoints {
             let trimmed = base.trim_end_matches('/');
-            let json_url = format!("{trimmed}/blocklist.v1.json");
-            let sig_url = format!("{trimmed}/blocklist.v1.json.sig");
-            if let Ok((raw_json, raw_sig, doc)) = self.fetch_signed_json::<PluginBlocklistDocument>(
-                &json_url,
-                &sig_url,
+            if let Ok((raw_json, raw_sig, doc)) = self.fetch_signed_feed::<PluginBlocklistDocument>(
+                trimmed,
+                "blocklist.v1.json",
                 MAX_BLOCKLIST_BYTES,
             ) && doc.schema_version == PLUGIN_BLOCKLIST_SCHEMA_VERSION
             {
@@ -2999,6 +3104,81 @@ impl PluginConfigService {
         Ok(())
     }
 
+    /// Fetches a signed static marketplace feed atomically.
+    ///
+    /// Prefers the single-file signed envelope (`<stem>.signed.json`) so CDNs
+    /// cache payload and Ed25519 signature together with zero cache-skew
+    /// window, falling back to the legacy dual-file `<name>` + `<name>.sig`
+    /// pair ONLY when the envelope returns HTTP 404 (older mirrors/tests).
+    /// Tampered or malformed envelopes are rejected outright without downgrade.
+    fn fetch_signed_feed<T: serde::de::DeserializeOwned>(
+        &self,
+        base_url: &str,
+        file_name: &str,
+        max_bytes: usize,
+    ) -> VibexResult<(Vec<u8>, Vec<u8>, T)> {
+        let trimmed = base_url.trim_end_matches('/');
+        let envelope_name = signed_envelope_file_name(file_name);
+        let envelope_url = format!("{trimmed}/{envelope_name}");
+        let max_envelope_bytes = max_bytes.saturating_mul(2).saturating_add(4096);
+
+        match self.fetch_public_bytes(&envelope_url, max_envelope_bytes) {
+            Ok(envelope_bytes) => {
+                let envelope: SignedFeedEnvelope = serde_json::from_slice(&envelope_bytes)
+                    .map_err(|err| {
+                        VibexError::permission(
+                            "plugin_catalog_untrusted",
+                            format!("signed marketplace envelope failed JSON parsing: {err}"),
+                        )
+                    })?;
+                if envelope.schema_version != SIGNED_FEED_ENVELOPE_SCHEMA_VERSION {
+                    return Err(VibexError::permission(
+                        "plugin_catalog_untrusted",
+                        format!(
+                            "unexpected signed envelope schemaVersion `{}`",
+                            envelope.schema_version
+                        ),
+                    ));
+                }
+                if !envelope.algorithm.eq_ignore_ascii_case("ed25519") {
+                    return Err(VibexError::permission(
+                        "plugin_catalog_untrusted",
+                        format!(
+                            "unsupported signed envelope algorithm `{}`",
+                            envelope.algorithm
+                        ),
+                    ));
+                }
+                if envelope.payload.len() > max_bytes {
+                    return Err(VibexError::validation(
+                        "plugin_archive_unsafe",
+                        format!("signed envelope payload exceeded {max_bytes}-byte safety ceiling"),
+                    ));
+                }
+                verify_ed25519_signature(
+                    envelope.payload.as_bytes(),
+                    &envelope.signature,
+                    &self.catalog_public_key_b64,
+                )?;
+                let parsed: T = serde_json::from_str(&envelope.payload).map_err(|err| {
+                    VibexError::permission(
+                        "plugin_catalog_untrusted",
+                        format!("signed marketplace payload failed JSON parsing: {err}"),
+                    )
+                })?;
+                let mut sig_bytes = envelope.signature.trim().as_bytes().to_vec();
+                sig_bytes.push(b'\n');
+                Ok((envelope.payload.into_bytes(), sig_bytes, parsed))
+            }
+            Err(err) if is_http_not_found_error(&err) => {
+                let json_url = format!("{trimmed}/{file_name}");
+                let sig_url = format!("{trimmed}/{file_name}.sig");
+                self.fetch_signed_json(&json_url, &sig_url, max_bytes)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn fetch_signed_json<T: serde::de::DeserializeOwned>(
         &self,
         json_url: &str,
@@ -3095,21 +3275,40 @@ impl PluginConfigService {
         timeout: Duration,
     ) -> VibexResult<Vec<u8>> {
         self.validate_outbound_url(raw_url)?;
-        let client = shared_marketplace_http_client()?;
+        let mut client = shared_marketplace_http_client()?;
 
         let mut current_url = raw_url.to_owned();
         for _hop in 0..=MAX_REDIRECT_HOPS {
             self.validate_outbound_url(&current_url)?;
-            let response = client
-                .get(&current_url)
-                .timeout(timeout)
-                .send()
-                .map_err(|err| {
-                    remote_err(
+            let response = match client.get(&current_url).timeout(timeout).send() {
+                Ok(resp) => resp,
+                Err(first_err) if is_retryable_transport_error(&first_err) => {
+                    std::thread::sleep(TRANSIENT_RETRY_BACKOFF);
+                    client = rebuild_marketplace_http_client()?;
+                    client
+                        .get(&current_url)
+                        .timeout(timeout)
+                        .send()
+                        .map_err(|retry_err| {
+                            remote_err(
+                                "plugin_http_fetch_failed",
+                                format!(
+                                    "failed fetching marketplace resource: {}",
+                                    format_error_chain(&retry_err)
+                                ),
+                            )
+                        })?
+                }
+                Err(err) => {
+                    return Err(remote_err(
                         "plugin_http_fetch_failed",
-                        format!("failed fetching marketplace resource: {err}"),
-                    )
-                })?;
+                        format!(
+                            "failed fetching marketplace resource: {}",
+                            format_error_chain(&err)
+                        ),
+                    ));
+                }
+            };
             let status = response.status();
             if status.is_redirection() {
                 let location = response
@@ -3176,6 +3375,26 @@ impl PluginConfigService {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SignedFeedEnvelope {
+    schema_version: u32,
+    algorithm: String,
+    signature: String,
+    payload: String,
+}
+
+fn signed_envelope_file_name(file_name: &str) -> String {
+    match file_name.strip_suffix(".json") {
+        Some(stem) => format!("{stem}.signed.json"),
+        None => format!("{file_name}.signed.json"),
+    }
+}
+
+fn is_http_not_found_error(err: &VibexError) -> bool {
+    err.code == "plugin_http_status_error" && err.message.contains("HTTP 404")
 }
 
 /// Verifies a standard Base64 64-byte Ed25519 signature over `payload` using a
@@ -6369,5 +6588,265 @@ mod tests {
             &notion,
             PluginCategory::Other
         ));
+    }
+
+    #[test]
+    fn default_catalog_endpoints_omit_unowned_vibex_ai_domain() {
+        assert_eq!(
+            crate::plugin::DEFAULT_PLUGIN_CATALOG_ENDPOINTS,
+            &[
+                "https://raw.githubusercontent.com/vibex-ai/vibex-plugins/dist",
+                "https://cdn.jsdelivr.net/gh/vibex-ai/vibex-plugins@dist",
+            ]
+        );
+        for endpoint in crate::plugin::DEFAULT_PLUGIN_CATALOG_ENDPOINTS {
+            assert!(
+                !endpoint.contains("vibex.ai"),
+                "unowned domain must not appear in default endpoints: {endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_signed_feed_prefers_atomic_envelope_and_blocks_downgrade_on_tamper() {
+        let spawn_routes = |routes: Vec<(String, Vec<u8>)>, expected_reqs: usize| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let map: BTreeMap<String, Vec<u8>> = routes.into_iter().collect();
+            let handle = thread::spawn(move || {
+                for stream in listener.incoming().flatten().take(expected_reqs) {
+                    let mut stream = stream;
+                    let mut req_buf = [0u8; 2048];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req_line = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req_line
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if let Some(body) = map.get(path) {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            });
+            (format!("http://{addr}"), handle)
+        };
+
+        let signing_key = SigningKey::from_bytes(&[77u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
+        let doc = SignedCatalogDocument {
+            schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
+            generated_at: Some("2026-12-29T00:00:00Z".to_owned()),
+            generated_at_ms: unix_timestamp_ms(),
+            entries: Vec::new(),
+            blocklist: PluginBlocklist::default(),
+        };
+        let payload_str = serde_json::to_string_pretty(&doc).unwrap();
+        let sig_b64 = BASE64_STANDARD.encode(signing_key.sign(payload_str.as_bytes()).to_bytes());
+        let valid_envelope = json!({
+            "schemaVersion": 1,
+            "algorithm": "ed25519",
+            "signature": sig_b64,
+            "payload": payload_str,
+        })
+        .to_string()
+        .into_bytes();
+
+        // 1. Atomic single-file envelope succeeds in 1 request without legacy files.
+        let (base_ok, server_ok) = spawn_routes(
+            vec![("/catalog.v1.signed.json".to_owned(), valid_envelope)],
+            1,
+        );
+        let temp1 = tempfile::tempdir().unwrap();
+        let svc1 = PluginConfigService::new(temp1.path(), temp1.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![base_ok.clone()], pub_b64.clone());
+        let (raw_json, raw_sig, parsed) = svc1
+            .fetch_signed_feed::<SignedCatalogDocument>(
+                &base_ok,
+                "catalog.v1.json",
+                MAX_CATALOG_BYTES,
+            )
+            .expect("atomic signed envelope should verify");
+        assert_eq!(raw_json, payload_str.as_bytes());
+        assert_eq!(std::str::from_utf8(&raw_sig).unwrap().trim(), sig_b64);
+        assert_eq!(parsed.schema_version, PLUGIN_CATALOG_SCHEMA_VERSION);
+        let _ = server_ok.join();
+
+        // 2. Tampered envelope is rejected outright and does NOT downgrade to legacy files.
+        let tampered_envelope = json!({
+            "schemaVersion": 1,
+            "algorithm": "ed25519",
+            "signature": sig_b64,
+            "payload": format!("{payload_str} "),
+        })
+        .to_string()
+        .into_bytes();
+        let (base_bad, server_bad) = spawn_routes(
+            vec![
+                ("/catalog.v1.signed.json".to_owned(), tampered_envelope),
+                (
+                    "/catalog.v1.json".to_owned(),
+                    payload_str.as_bytes().to_vec(),
+                ),
+                (
+                    "/catalog.v1.json.sig".to_owned(),
+                    sig_b64.as_bytes().to_vec(),
+                ),
+            ],
+            1,
+        );
+        let temp2 = tempfile::tempdir().unwrap();
+        let svc2 = PluginConfigService::new(temp2.path(), temp2.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![base_bad.clone()], pub_b64.clone());
+        let err = svc2
+            .fetch_signed_feed::<SignedCatalogDocument>(
+                &base_bad,
+                "catalog.v1.json",
+                MAX_CATALOG_BYTES,
+            )
+            .expect_err("tampered envelope must fail without falling back");
+        assert_eq!(err.code, "plugin_catalog_untrusted");
+        let _ = server_bad.join();
+
+        // 3. HTTP 404 on .signed.json seamlessly falls back to legacy .json + .sig.
+        let (base_legacy, server_legacy) = spawn_routes(
+            vec![
+                (
+                    "/catalog.v1.json".to_owned(),
+                    payload_str.as_bytes().to_vec(),
+                ),
+                (
+                    "/catalog.v1.json.sig".to_owned(),
+                    sig_b64.as_bytes().to_vec(),
+                ),
+            ],
+            3,
+        );
+        let temp3 = tempfile::tempdir().unwrap();
+        let svc3 = PluginConfigService::new(temp3.path(), temp3.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![base_legacy.clone()], pub_b64);
+        let (legacy_json, _, legacy_doc) = svc3
+            .fetch_signed_feed::<SignedCatalogDocument>(
+                &base_legacy,
+                "catalog.v1.json",
+                MAX_CATALOG_BYTES,
+            )
+            .expect("404 envelope should fall back cleanly to legacy dual-file feed");
+        assert_eq!(legacy_json, payload_str.as_bytes());
+        assert_eq!(legacy_doc.schema_version, PLUGIN_CATALOG_SCHEMA_VERSION);
+        let _ = server_legacy.join();
+    }
+
+    #[test]
+    fn proxy_env_fingerprint_tracks_changes_and_direct_mode() {
+        let sys_default = ProxyEnvFingerprint::from_lookup(|_| None);
+        assert!(!sys_default.is_explicit_direct());
+
+        let direct = ProxyEnvFingerprint::from_lookup(|key| match key {
+            "NO_PROXY" | "no_proxy" => Some("*".to_owned()),
+            _ => None,
+        });
+        assert!(direct.is_explicit_direct());
+        assert_ne!(sys_default, direct);
+
+        let custom = ProxyEnvFingerprint::from_lookup(|key| match key {
+            "HTTPS_PROXY" => Some("http://127.0.0.1:7890".to_owned()),
+            "NO_PROXY" => Some("*".to_owned()),
+            _ => None,
+        });
+        assert!(!custom.is_explicit_direct());
+        assert_ne!(direct, custom);
+    }
+
+    #[test]
+    fn format_error_chain_includes_nested_root_causes() {
+        #[derive(Debug)]
+        struct InnerError(&'static str);
+        impl std::fmt::Display for InnerError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for InnerError {}
+
+        #[derive(Debug)]
+        struct OuterError {
+            msg: &'static str,
+            source: InnerError,
+        }
+        impl std::fmt::Display for OuterError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.msg)
+            }
+        }
+        impl std::error::Error for OuterError {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.source)
+            }
+        }
+
+        let err = OuterError {
+            msg: "error sending request",
+            source: InnerError("connection reset by peer"),
+        };
+        assert_eq!(
+            format_error_chain(&err),
+            "error sending request: connection reset by peer"
+        );
+    }
+
+    #[test]
+    fn fetch_public_bytes_retries_once_after_transient_connection_drop() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_bg = Arc::clone(&attempts);
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let n = attempts_bg.fetch_add(1, AtomicOrdering::SeqCst);
+                if n == 0 {
+                    // Drop the first TCP connection immediately to simulate a
+                    // stale pooled socket or proxy hiccup.
+                    drop(stream);
+                    continue;
+                }
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let body = b"ok-after-retry";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let svc = PluginConfigService::new(temp.path(), temp.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![format!("http://{addr}")], String::new());
+        let bytes = svc
+            .fetch_public_bytes(&format!("http://{addr}/catalog.v1.json"), 1024)
+            .expect("retry should recover from dropped first connection");
+        assert_eq!(bytes, b"ok-after-retry");
+        assert_eq!(attempts.load(AtomicOrdering::SeqCst), 2);
+        let _ = server.join();
     }
 }

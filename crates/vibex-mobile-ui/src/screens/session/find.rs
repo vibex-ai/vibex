@@ -301,7 +301,9 @@ pub fn marked_markdown_view(
                 let is_streaming = streaming.get();
                 let color = highlight_color(active.get());
                 let parsed = parse_incremental_markdown(&stream_cache, value, is_streaming);
-                Some(marked_document(parsed, &query, &color))
+                let with_cards =
+                    crate::ui::reply_cards::transform_document_reply_cards(parsed, is_streaming);
+                Some(marked_document(with_cards, &query, &color))
             })
             .options(move || MarkdownOptions {
                 streaming: streaming.get(),
@@ -309,6 +311,7 @@ pub fn marked_markdown_view(
             })
             .links(TextViewLinks::Report)
             .code_block_actions(markdown::default_code_block_actions)
+            .render_custom(crate::ui::reply_cards::render_mobile_reply_card_node)
             .on_link_press(|event: &TextViewLinkPressEvent| {
                 markdown::open_external_link_if_allowed(&event.url);
             })

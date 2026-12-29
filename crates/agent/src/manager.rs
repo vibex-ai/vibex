@@ -142,6 +142,10 @@ struct TimelineCompactionSweep {
     pending: VecDeque<VibexSessionId>,
     /// The session being swept and the sequence the next chunk starts at.
     current: Option<TimelineCompactionCursor>,
+    /// True when the last selector query returned fewer than a full batch,
+    /// meaning every eligible historical session was already returned and
+    /// draining `pending` settles the sweep without a redundant second scan.
+    selector_exhausted: bool,
 }
 
 /// One session's place in the sweep.
@@ -301,6 +305,10 @@ pub struct AgentManager {
     /// the manager; the mutex serialises the synchronous writes the way
     /// SQLite's own write lock would.
     stream_writer: StdMutex<Option<DbConnection>>,
+    /// Dedicated connection reused by the 1-second delegation deadline and
+    /// cancellation maintenance loop so idle ticks do not open a cold SQLite
+    /// connection and re-parse `sqlite_master` every second.
+    maintenance_connection: StdMutex<Option<DbConnection>>,
     context_bridge: ContextBridgeService,
     /// The out-of-turn provider event pump of each session, by the sink it
     /// reads. The pump ends when the provider drops its last sender, which
@@ -908,6 +916,7 @@ impl AgentManager {
             ui_surface_waiters: StdMutex::new(HashMap::new()),
             timeline_reader: StdMutex::new(None),
             stream_writer: StdMutex::new(None),
+            maintenance_connection: StdMutex::new(None),
             context_bridge,
             session_event_pumps: Arc::new(StdMutex::new(HashMap::new())),
             agent_initiated_turns: Arc::new(StdMutex::new(HashMap::new())),
@@ -3705,7 +3714,7 @@ impl AgentManager {
     /// running while the sweep advances is never folded underneath the live
     /// stream.
     pub fn compact_historical_timelines(&self) -> VibexResult<TimelineCompactionPass> {
-        let has_current = {
+        let (has_current, selector_exhausted) = {
             let mut sweep = self
                 .timeline_compaction_sweep
                 .lock()
@@ -3727,8 +3736,16 @@ impl AgentManager {
                     });
                 }
             }
-            sweep.current.is_some()
+            let exhausted = sweep.current.is_none() && sweep.selector_exhausted;
+            if exhausted {
+                sweep.selector_exhausted = false;
+            }
+            (sweep.current.is_some(), exhausted)
         };
+
+        if selector_exhausted {
+            return Ok(TimelineCompactionPass::settled());
+        }
 
         if !has_current {
             // Run the read-only selector scan on a dedicated connection so live
@@ -3739,6 +3756,7 @@ impl AgentManager {
                 &selector_conn,
                 TIMELINE_COMPACTION_SESSION_BATCH,
             )?;
+            let batch_exhausted = batch.len() < TIMELINE_COMPACTION_SESSION_BATCH as usize;
             let mut sweep = self
                 .timeline_compaction_sweep
                 .lock()
@@ -3751,6 +3769,7 @@ impl AgentManager {
                 });
             }
             sweep.pending = batch.into();
+            sweep.selector_exhausted = batch_exhausted;
             while let Some(session_id) = sweep.pending.pop_front() {
                 if sweep.settled.contains(&session_id) {
                     continue;
@@ -3770,6 +3789,7 @@ impl AgentManager {
             // question is coarser than the fold's. When a whole batch is
             // settled there is nothing left this sweep is willing to take, and
             // asking again would only return the same answer.
+            sweep.selector_exhausted = false;
             return Ok(TimelineCompactionPass::settled());
         }
 
@@ -3856,6 +3876,34 @@ impl AgentManager {
             Ok(value) => Ok(value),
             Err(error) => {
                 *writer = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// Runs `f` against the dedicated maintenance connection used by periodic
+    /// deadline/cancellation sweeps, keeping a warm statement cache and
+    /// dropping the connection on error so the next tick recovers cleanly.
+    pub(super) fn with_maintenance_connection<R>(
+        &self,
+        f: impl FnOnce(&mut DbConnection) -> VibexResult<R>,
+    ) -> VibexResult<R> {
+        let mut guard = self
+            .maintenance_connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            let conn = self.open_migrated()?;
+            conn.set_prepared_statement_cache_capacity(32);
+            *guard = Some(conn);
+        }
+        let conn = guard
+            .as_mut()
+            .expect("the maintenance connection was opened just above");
+        match f(conn) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                *guard = None;
                 Err(error)
             }
         }
@@ -6165,10 +6213,12 @@ impl AgentManager {
             on_turn_dispatched(appended.clone());
         }
 
+        let (expanded_request_text, provider_attachments) =
+            vibex_core::expand_pasted_text_attachments(&request.text, &request.attachments);
         let provider_turn_text = prepared_context_bridge
             .as_ref()
-            .map(|bridge| bridge.provider_text(&request.text))
-            .unwrap_or_else(|| request.text.clone());
+            .map(|bridge| bridge.provider_text(&expanded_request_text))
+            .unwrap_or(expanded_request_text);
         // Authority-composed instructions open the prompt. They are provider
         // input only: the user timeline item above was written from
         // `request.text`, so the transcript, the auto title and search all keep
@@ -6234,7 +6284,7 @@ impl AgentManager {
                 Arc::clone(&provider),
                 binding.clone(),
                 provider_turn_text.clone(),
-                &request.attachments,
+                &provider_attachments,
                 message_submission_id.clone(),
                 usage_execution_id,
                 usage_counter_origin,
@@ -6288,7 +6338,7 @@ impl AgentManager {
                             Arc::clone(&provider),
                             binding.clone(),
                             provider_turn_text,
-                            &request.attachments,
+                            &provider_attachments,
                             message_submission_id.clone(),
                             usage_execution_id,
                             usage_counter_origin,
@@ -7717,44 +7767,45 @@ impl AgentManager {
     /// through the provider is therefore best effort — a browser or computer
     /// card has no native callback at all, and its answer is the row itself.
     pub async fn expire_pending_user_input_requests(&self) -> VibexResult<usize> {
-        let mut conn = self.open_migrated()?;
         let now_ms = unix_timestamp_ms();
-        let expired = PermissionRepository::list_pending_expired(&conn, now_ms, 256)?;
-        let mut count = 0;
-        let mut drained = Vec::new();
-        for request in expired {
-            if !PermissionRepository::expire(&conn, &request.id, &request.session_id, now_ms)? {
-                // Another writer answered or expired it between the list and
-                // this write; that writer owns the outcome.
-                continue;
+        let (count, drained) = self.with_maintenance_connection(|conn| {
+            let expired = PermissionRepository::list_pending_expired(conn, now_ms, 256)?;
+            let mut count = 0;
+            let mut drained = Vec::new();
+            for request in expired {
+                if !PermissionRepository::expire(conn, &request.id, &request.session_id, now_ms)? {
+                    // Another writer answered or expired it between the list and
+                    // this write; that writer owns the outcome.
+                    continue;
+                }
+                count += 1;
+                let resolution = vibex_core::PermissionResolution {
+                    request_id: request.id.clone(),
+                    session_id: request.session_id.clone(),
+                    // `PermissionResponseKind` has no "expired" variant, and the
+                    // row itself is already `Expired`; `Deny` is the honest
+                    // provider answer for a window that closed unanswered.
+                    response: vibex_core::PermissionResponseKind::Deny,
+                    responder_device_id: None,
+                    provider_resolution_id: None,
+                    note: Some("expired".to_string()),
+                    resolved_at_ms: now_ms,
+                    responder: None,
+                };
+                self.append_timeline_item(
+                    conn,
+                    &request.session_id,
+                    TimelineSource::System,
+                    TimelinePayload::PermissionResolution(resolution.clone()),
+                    None,
+                    None,
+                    TimelineRedactionState::None,
+                )?;
+                self.settle_after_user_input_resolution(conn, &request.session_id)?;
+                drained.push((request.session_id, resolution));
             }
-            count += 1;
-            let resolution = vibex_core::PermissionResolution {
-                request_id: request.id.clone(),
-                session_id: request.session_id.clone(),
-                // `PermissionResponseKind` has no "expired" variant, and the
-                // row itself is already `Expired`; `Deny` is the honest
-                // provider answer for a window that closed unanswered.
-                response: vibex_core::PermissionResponseKind::Deny,
-                responder_device_id: None,
-                provider_resolution_id: None,
-                note: Some("expired".to_string()),
-                resolved_at_ms: now_ms,
-                responder: None,
-            };
-            self.append_timeline_item(
-                &mut conn,
-                &request.session_id,
-                TimelineSource::System,
-                TimelinePayload::PermissionResolution(resolution.clone()),
-                None,
-                None,
-                TimelineRedactionState::None,
-            )?;
-            self.settle_after_user_input_resolution(&conn, &request.session_id)?;
-            drained.push((request.session_id, resolution));
-        }
-        drop(conn);
+            Ok((count, drained))
+        })?;
         for (session_id, resolution) in drained {
             self.drain_expired_permission(&session_id, resolution).await;
         }
@@ -8025,7 +8076,9 @@ impl AgentManager {
         let _ = self.dismiss_waiting_ui_surfaces_for_session(&session.id, "user_sent_message");
         let capabilities = provider
             .capabilities_for_auth_source(Some(&selection.agent_id), &selection.auth_source);
-        let base_provider_text = provider_text.unwrap_or_else(|| request.text.clone());
+        let raw_steer_text = provider_text.unwrap_or_else(|| request.text.clone());
+        let (base_provider_text, steer_attachments) =
+            vibex_core::expand_pasted_text_attachments(&raw_steer_text, &request.attachments);
         let provider_steer_text = match request.prompt_context.as_deref() {
             Some(context) if !context.trim().is_empty() => {
                 format!("{}\n\n{base_provider_text}", context.trim())
@@ -8041,7 +8094,7 @@ impl AgentManager {
                 ProviderSteerRequest {
                     session_id: session.id.clone(),
                     text: provider_steer_text,
-                    attachments: request.attachments.clone(),
+                    attachments: steer_attachments,
                     binding,
                 },
             )

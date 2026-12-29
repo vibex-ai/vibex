@@ -5273,6 +5273,7 @@ fn spawn_runtime_event_bridge(
 
         let mut task_poll = tokio::time::interval(BRIDGE_TASK_POLL_INTERVAL);
         task_poll.tick().await;
+        let mut bridge_events_conn: Option<CachedOperatorBridgeConnection> = None;
 
         loop {
             tokio::select! {
@@ -5353,7 +5354,13 @@ fn spawn_runtime_event_bridge(
                     }
                 }
                 _ = task_poll.tick() => {
-                    bridge_task_events_once(&service, &manager, &db_path).await;
+                    bridge_task_events_once(
+                        &service,
+                        &manager,
+                        &db_path,
+                        &mut bridge_events_conn,
+                    )
+                    .await;
                 }
             }
         }
@@ -5536,22 +5543,70 @@ async fn bridge_timeline_goal_event(
     );
 }
 
+#[cfg(unix)]
+type OperatorBridgeDbFileIdentity = (u64, u64);
+
+#[cfg(not(unix))]
+type OperatorBridgeDbFileIdentity = ();
+
+fn operator_bridge_db_file_identity(path: &Path) -> Option<OperatorBridgeDbFileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Some(())
+    }
+}
+
+struct CachedOperatorBridgeConnection {
+    conn: rusqlite::Connection,
+    file_identity: Option<OperatorBridgeDbFileIdentity>,
+}
+
 async fn bridge_task_events_once(
     service: &OperatorService,
     manager: &AgentManager,
     db_path: &Path,
+    cached_conn: &mut Option<CachedOperatorBridgeConnection>,
 ) {
     let Ok(after_cursor) = service.db().get_bridge_task_event_cursor() else {
         return;
     };
     let events = {
-        let Ok(conn) = open_migrated_db(db_path) else {
-            return;
-        };
-        let Ok(rows) = VibexUseEventRepository::list_all_after(&conn, after_cursor, 100) else {
-            return;
-        };
-        rows
+        let current_identity = operator_bridge_db_file_identity(db_path);
+        if cached_conn
+            .as_ref()
+            .is_some_and(|cached| cached.file_identity != current_identity)
+        {
+            *cached_conn = None;
+        }
+        if cached_conn.is_none() {
+            let Ok(conn) = open_migrated_db(db_path) else {
+                return;
+            };
+            conn.set_prepared_statement_cache_capacity(16);
+            *cached_conn = Some(CachedOperatorBridgeConnection {
+                conn,
+                file_identity: operator_bridge_db_file_identity(db_path),
+            });
+        }
+        let conn = &cached_conn
+            .as_ref()
+            .expect("the operator bridge events connection was opened just above")
+            .conn;
+        match VibexUseEventRepository::list_all_after(conn, after_cursor, 100) {
+            Ok(rows) => rows,
+            Err(_) => {
+                *cached_conn = None;
+                return;
+            }
+        }
     };
     if events.is_empty() {
         return;

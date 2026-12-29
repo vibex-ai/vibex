@@ -12,7 +12,7 @@ impl VibexWorkbench {
             }
             config
         });
-        let (config, ui_state, persistence_note) = match config {
+        let (config, ui_state, persistence_note, ui_state_existed_on_disk) = match config {
             Ok(config) => {
                 // Before the persisted selection is applied, so a saved user
                 // theme resolves on the first frame.
@@ -28,12 +28,13 @@ impl VibexWorkbench {
                             "Corrupt UI state was detected; recovery is waiting for the runtime lock"
                                 .to_string()
                         });
-                        (Some(config), state, note)
+                        (Some(config), state, note, load.existed_on_disk)
                     }
                     Err(error) => (
                         Some(config),
                         DesktopUiStateV1::default(),
                         Some(format!("UI state load failed: {}", error.stable_code())),
+                        false,
                     ),
                 }
             }
@@ -41,15 +42,43 @@ impl VibexWorkbench {
                 None,
                 DesktopUiStateV1::default(),
                 Some(format!("Preview configuration failed: {}", error.code)),
+                false,
             ),
         };
-        Self::with_initial_state(config, ui_state, persistence_note, window, cx)
+        Self::with_initial_state_and_disk_flag(
+            config,
+            ui_state,
+            persistence_note,
+            ui_state_existed_on_disk,
+            window,
+            cx,
+        )
     }
 
+    #[cfg(test)]
     pub(in crate::app) fn with_initial_state(
+        config: Option<DesktopRuntimeConfig>,
+        ui_state: DesktopUiStateV1,
+        persistence_note: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let existed_on_disk = !ui_state.onboarding.should_show_on_launch();
+        Self::with_initial_state_and_disk_flag(
+            config,
+            ui_state,
+            persistence_note,
+            existed_on_disk,
+            window,
+            cx,
+        )
+    }
+
+    pub(in crate::app) fn with_initial_state_and_disk_flag(
         config: Option<DesktopRuntimeConfig>,
         mut ui_state: DesktopUiStateV1,
         persistence_note: Option<String>,
+        ui_state_existed_on_disk: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -124,6 +153,8 @@ impl VibexWorkbench {
             ui_state.onboarding.last_step,
             cx.focus_handle(),
         );
+        let whats_new =
+            crate::whats_new_dialog::WhatsNewDesktopState::new(ui_state_existed_on_disk);
         let settings_open_on_start = std::env::var_os("VIBEX_FOUNDATION_OPEN_SETTINGS").is_some();
         let settings_view = FoundationSettings::new(
             cx.weak_entity(),
@@ -305,6 +336,17 @@ impl VibexWorkbench {
             let mut hub = crate::forge_hub::ForgeHubView::new(window, cx);
             hub.set_default_tab(initial_repo_hub_default_tab, cx);
             hub
+        });
+        let workflow_flowchart_view =
+            cx.new(|cx| crate::workflow_flowchart::WorkflowFlowchartView::new(window, cx));
+        let artifact_pin_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(locale::text(
+                    "Describe what to change at this pin",
+                    "填写此处需要修改的批注内容",
+                    "填寫此處需要修改的批註內容",
+                ))
+                .submit_on_enter(true)
         });
         let (plugin_slots, mut plugin_ui_rx, mut plugin_watch_rx) =
             crate::plugin_slots::PluginSlotManager::new(None);
@@ -525,7 +567,16 @@ impl VibexWorkbench {
             ui_surface_forms: BTreeMap::new(),
             ui_surface_selection_handles: BTreeMap::new(),
             ui_surface_snapshots: BTreeMap::new(),
+            artifact_pin_store: crate::artifact_pins::ArtifactPinStore::default(),
+            artifact_selected_revision: BTreeMap::new(),
+            artifact_pin_mode: BTreeSet::new(),
+            artifact_active_pin_id: None,
+            artifact_pin_input,
+            artifact_show_delta: BTreeSet::new(),
             file_hover_preview: crate::file_hover_preview::FileHoverPreviewStore::default(),
+            pasted_text_preview: None,
+            pasted_text_preview_cache: crate::pasted_text_preview::PastedTextPreviewCache::default(
+            ),
             reply_cards: crate::reply_cards::ReplyCardStore::default(),
             ui_surface_html_cache: BTreeMap::new(),
             ui_surface_measured_heights: BTreeMap::new(),
@@ -542,6 +593,7 @@ impl VibexWorkbench {
             settings_snapshot: None,
             open_settings_on_start: settings_open_on_start,
             settings_view,
+            whats_new,
             remote_client: None,
             remote_ui_browser_service: None,
             timeline_inline_attachment_detail_failed: BTreeSet::new(),
@@ -649,6 +701,9 @@ impl VibexWorkbench {
             usage_refresh_in_flight: false,
             forge_hub_view,
             forge_refresh_in_flight: false,
+            workflow_flowchart_view,
+            workflow_refresh_in_flight: false,
+            workflow_running_count: 0,
             last_nsh_stage_visibility: (false, false, false),
             agent_subscription_quotas: BTreeMap::new(),
             agent_quota_loading: BTreeSet::new(),
@@ -1738,6 +1793,45 @@ impl VibexWorkbench {
                 }
             },
         ));
+        self._agent_subscriptions.push(cx.observe_in(
+            &self.workflow_flowchart_view,
+            window,
+            |this, wf, _, cx| {
+                let next_in_flight = wf.read(cx).is_loading();
+                if this.workflow_refresh_in_flight == next_in_flight {
+                    return;
+                }
+                this.workflow_refresh_in_flight = next_in_flight;
+                cx.notify();
+            },
+        ));
+        self._agent_subscriptions.push(cx.subscribe_in(
+            &self.workflow_flowchart_view,
+            window,
+            |this, _, event: &crate::workflow_flowchart::WorkflowFlowchartEvent, window, cx| {
+                match event {
+                    crate::workflow_flowchart::WorkflowFlowchartEvent::OpenStepSession(sid) => {
+                        this.focus_session_from_notification(sid.as_str(), cx);
+                    }
+                    crate::workflow_flowchart::WorkflowFlowchartEvent::InjectStepFollowup {
+                        session_id,
+                        note,
+                    } => {
+                        this.focus_session_from_notification(session_id.as_str(), cx);
+                        this.insert_composer_text_reference(note.clone(), true, window, cx);
+                    }
+                    crate::workflow_flowchart::WorkflowFlowchartEvent::RunningSummaryChanged {
+                        running_count,
+                        ..
+                    } => {
+                        if this.workflow_running_count != *running_count {
+                            this.workflow_running_count = *running_count;
+                            cx.notify();
+                        }
+                    }
+                }
+            },
+        ));
         let selection_workbench = cx.weak_entity();
         let selection_window = window.window_handle();
         self._agent_subscriptions
@@ -1967,6 +2061,172 @@ impl VibexWorkbench {
 
     pub(crate) fn open_management_from_tray(&mut self, cx: &mut Context<Self>) {
         self.open_management(cx);
+    }
+
+    pub(crate) fn open_workflows_from_tray(&mut self, cx: &mut Context<Self>) {
+        self.open_workflows(cx);
+    }
+
+    pub(crate) fn open_session_from_tray(
+        &mut self,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_session_from_notification(session_id.as_str(), cx);
+    }
+
+    pub(crate) fn set_tray_widgets(
+        &mut self,
+        widgets: Vec<vibex_desktop_model::TrayWidgetItem>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui_state.desktop_behavior.tray_widgets = widgets;
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    pub(crate) fn build_tray_panel_snapshot(
+        &self,
+        cx: &gpui::App,
+    ) -> crate::tray_panel::TrayPanelSnapshot {
+        let mut sessions: Vec<&AgentSession> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                !matches!(
+                    s.state,
+                    AgentSessionState::Archived | AgentSessionState::Closed
+                )
+            })
+            .collect();
+        sessions.sort_by(|a, b| {
+            let a_active = matches!(
+                a.state,
+                AgentSessionState::Running
+                    | AgentSessionState::Initializing
+                    | AgentSessionState::NeedsInput
+            );
+            let b_active = matches!(
+                b.state,
+                AgentSessionState::Running
+                    | AgentSessionState::Initializing
+                    | AgentSessionState::NeedsInput
+            );
+            b_active
+                .cmp(&a_active)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+        });
+
+        let running_session_count = sessions
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                )
+            })
+            .count();
+
+        let active_sessions = sessions
+            .iter()
+            .take(6)
+            .map(|s| crate::tray_panel::TraySessionSummary {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                agent_label: s.agent_id.as_str().to_string(),
+                state: s.state,
+            })
+            .collect();
+
+        let mut pending_approvals: Vec<crate::tray_panel::TrayApprovalSummary> = sessions
+            .iter()
+            .filter(|s| s.state == AgentSessionState::NeedsInput)
+            .map(|s| crate::tray_panel::TrayApprovalSummary {
+                session_id: s.id.clone(),
+                session_title: s.title.clone(),
+            })
+            .collect();
+        if let Some(sid) = self.timeline.session_id.clone()
+            && !self.timeline.pending_permission_ids().is_empty()
+            && !pending_approvals.iter().any(|p| p.session_id == sid)
+        {
+            let title = self
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| s.title.clone())
+                .unwrap_or_else(|| sid.as_str().to_string());
+            pending_approvals.insert(
+                0,
+                crate::tray_panel::TrayApprovalSummary {
+                    session_id: sid,
+                    session_title: title,
+                },
+            );
+        }
+
+        let stats = self.usage_view.read(cx).cached_statistics();
+        let (today_tokens, total_requests, usage_buckets) = if let Some(stats) = stats {
+            let total_tokens = stats.totals.total_tokens.value.unwrap_or(0);
+            let buckets = stats
+                .trend_buckets
+                .iter()
+                .rev()
+                .take(7)
+                .rev()
+                .map(|b| crate::tray_panel::TrayUsageBucket {
+                    label: b.label.clone(),
+                    tokens: b.aggregate.total_tokens.value.unwrap_or(0),
+                })
+                .collect();
+            (total_tokens, stats.totals.requests, buckets)
+        } else {
+            (0, 0, Vec::new())
+        };
+
+        let cached_quotas = self.usage_view.read(cx).cached_subscription_quotas();
+        let mut quotas: Vec<crate::tray_panel::TrayQuotaSummary> = cached_quotas
+            .iter()
+            .filter_map(|q| {
+                let remaining =
+                    q.primary_window()
+                        .and_then(|w| w.effective_remaining_percent())? as f32;
+                Some(crate::tray_panel::TrayQuotaSummary {
+                    agent_label: q.agent_label.clone(),
+                    plan_label: q.plan_label.clone(),
+                    remaining_percent: remaining,
+                })
+            })
+            .collect();
+        if quotas.is_empty() {
+            for q in self.agent_subscription_quotas.values() {
+                if let Some(remaining) = q
+                    .primary_window()
+                    .and_then(|w| w.effective_remaining_percent())
+                {
+                    quotas.push(crate::tray_panel::TrayQuotaSummary {
+                        agent_label: q.agent_label.clone(),
+                        plan_label: q.plan_label.clone(),
+                        remaining_percent: remaining as f32,
+                    });
+                }
+            }
+        }
+
+        let workflows = self.workflow_flowchart_view.read(cx).live_summary();
+        let widgets = self.ui_state.desktop_behavior.tray_widgets.clone();
+
+        crate::tray_panel::TrayPanelSnapshot {
+            active_sessions,
+            running_session_count,
+            pending_approvals,
+            today_tokens,
+            total_requests,
+            usage_buckets,
+            quotas,
+            workflows,
+            widgets,
+        }
     }
 
     pub(crate) fn plugin_backend(&self) -> Option<Arc<BackendFacade>> {
@@ -3797,6 +4057,7 @@ impl VibexWorkbench {
         self.startup_loading_indicator_visible = false;
         self.startup_loading_indicator_task = None;
         self.startup_loading_release_task = None;
+        self.evaluate_whats_new_on_launch(cx);
         // Deferred: this can run from the update that constructs the workbench,
         // and a window may only be opened once that update has finished.
         let workbench = cx.weak_entity();

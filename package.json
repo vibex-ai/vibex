@@ -11,7 +11,7 @@
     "check:desktop-ui": "node scripts/generate-tokens.mjs && node scripts/generate-tokens.mjs --self-test && node scripts/lint-desktop-ui.mjs && node scripts/lint-desktop-ui.mjs --self-test",
     "check:mobile-native": "node scripts/check-mobile-native.mjs && node scripts/check-mobile-native.mjs --self-test && node apps/mobile/scripts/check-upgrade.mjs && node apps/mobile/scripts/check-upgrade.mjs --self-test",
     "check:frontend": "node scripts/check-all.mjs --only frontend",
-    "check:release": "node scripts/check-release.mjs && node scripts/release-body.test.mjs && node scripts/release-contributors.test.mjs",
+    "check:release": "node scripts/check-release.mjs && node scripts/release-notes.test.mjs && node scripts/release-body.test.mjs && node scripts/release-contributors.test.mjs",
     "check:licenses": "node scripts/check-licenses.mjs",
     "check:native-content-package": "node scripts/check-native-content-package.mjs",
     "check:rust": "node scripts/check-rust-quality.mjs",

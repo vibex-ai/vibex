@@ -3051,3 +3051,75 @@ async fn human_session_tree_excludes_hidden_bot_standby_topics() {
     assert!(root_ids.contains(&visible_project_session.id));
     assert!(root_ids.contains(&visible_bot_home.id));
 }
+
+#[tokio::test]
+async fn human_session_tree_child_query_drives_from_parent_ownership_index() {
+    let fixture = Fixture::new();
+    let parent = fixture.session("Parent session");
+    let child = fixture.session("Child session");
+    let leaf = fixture.session("Leaf session");
+    fixture.own(&parent, &child);
+
+    let conn = fixture.service.open().unwrap();
+    let mut plan_stmt = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            team::HUMAN_SESSION_TREE_CHILDREN_SQL
+        ))
+        .unwrap();
+    let plan: Vec<String> = plan_stmt
+        .query_map(
+            rusqlite::params![parent.id.as_str(), "", false, 51_i64],
+            |row| row.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("idx_session_ownership_parent")),
+        "expected child session tree query to drive from idx_session_ownership_parent, got: {plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.contains("SCAN s") || step.contains("(session_id>?)")),
+        "child session tree query must not scan agent_sessions, got: {plan:?}"
+    );
+
+    let parent_page = fixture
+        .service
+        .human_session_tree(SessionTreeRequest {
+            parent_session_id: Some(parent.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let child_ids: Vec<_> = parent_page
+        .nodes
+        .iter()
+        .filter_map(|node| node.session_ref.session_id())
+        .collect();
+    assert_eq!(child_ids, vec![child.id.clone()]);
+    assert_eq!(parent_page.ancestors.len(), 1);
+    assert_eq!(
+        parent_page.ancestors[0].session_ref.session_id(),
+        Some(parent.id.clone())
+    );
+
+    // Repeat on a leaf session to exercise the cached read connection and empty-branch fast path.
+    let leaf_page = fixture
+        .service
+        .human_session_tree(SessionTreeRequest {
+            parent_session_id: Some(leaf.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(leaf_page.nodes.is_empty());
+    assert_eq!(leaf_page.ancestors.len(), 1);
+    assert_eq!(
+        leaf_page.ancestors[0].session_ref.session_id(),
+        Some(leaf.id.clone())
+    );
+}

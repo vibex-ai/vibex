@@ -3767,6 +3767,69 @@ fn sidebar_side_chat_status_reflects_running_needs_input_error_unread_and_idle(
                 .is_some()
         );
 
+        // Merely opening a side chat pre-warms its deferred runtime in
+        // `Initializing` before the user sends any message; the sidebar badge
+        // must remain Idle (not Running or Unread) until a turn is actually
+        // dispatched.
+        side_chat.state = AgentSessionState::Initializing;
+        workbench
+            .side_chat_sessions_by_id
+            .insert(side_id.as_str().to_string(), side_chat.clone());
+        workbench
+            .unread_agent_completion_session_ids
+            .insert(side_id.as_str().to_string());
+        assert_eq!(
+            workbench.side_chat_sidebar_status(main_id.as_str()),
+            Some((side_id.as_str().to_string(), AgentSessionState::Idle, false))
+        );
+        workbench
+            .unread_agent_completion_session_ids
+            .remove(side_id.as_str());
+
+        // Sending a message while the side chat is still initializing
+        // immediately surfaces Running via the optimistic local turn flag.
+        workbench.set_session_turn_pending(&side_id, true);
+        assert_eq!(
+            workbench.side_chat_sidebar_status(main_id.as_str()),
+            Some((
+                side_id.as_str().to_string(),
+                AgentSessionState::Running,
+                false
+            ))
+        );
+        workbench.set_session_turn_pending(&side_id, false);
+
+        // Once deferred initialization commits a binding and emits
+        // `DesktopEvent::RuntimeSelection(Ready)`, the non-selected side chat
+        // updates its SessionView selection and converges its cached session
+        // state from `Initializing` to `Idle`.
+        workbench.selected_session_id = Some(main_id.clone());
+        workbench.ensure_session_view(&side_id);
+        let mut ready_state = selection_state("gpt-5");
+        ready_state.current_binding_id = Some(vibex_core::RuntimeBindingId::new());
+        let _ = workbench.apply_desktop_event(
+            DesktopEvent::RuntimeSelection(vibex_core::AgentSessionRuntimeSelectionEvent {
+                session_id: side_id.clone(),
+                state: ready_state.clone(),
+                event: None,
+            }),
+            cx,
+        );
+        assert_eq!(
+            workbench
+                .side_chat_sessions_by_id
+                .get(side_id.as_str())
+                .map(|s| s.state),
+            Some(AgentSessionState::Idle)
+        );
+        assert_eq!(
+            workbench
+                .session_views
+                .get(side_id.as_str())
+                .and_then(|view| view.runtime_selection.as_ref()),
+            Some(&ready_state)
+        );
+
         // Running side chat surfaces as Running even when main chat is Idle.
         side_chat.state = AgentSessionState::Running;
         workbench

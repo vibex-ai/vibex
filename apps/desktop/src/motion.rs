@@ -679,6 +679,8 @@ struct HoverTrackEntry {
     owner: EntityId,
     backdrop_owner: Option<EntityId>,
     active_row: Option<String>,
+    focus_row: Option<(String, bool)>,
+    rest_row: Option<(String, bool)>,
     container_hovered: bool,
     in_zone: bool,
     owns_fill: bool,
@@ -707,6 +709,8 @@ impl HoverTrackEntry {
             owner,
             backdrop_owner: None,
             active_row: None,
+            focus_row: None,
+            rest_row: None,
             container_hovered: false,
             in_zone: false,
             owns_fill: false,
@@ -727,6 +731,35 @@ impl HoverTrackEntry {
             known_rows: HashMap::new(),
             frame_scheduled: false,
             seen: now,
+        }
+    }
+
+    fn fallback_row(&self) -> Option<(&str, bool)> {
+        self.focus_row
+            .as_ref()
+            .or(self.rest_row.as_ref())
+            .map(|(key, owns_fill)| (key.as_str(), *owns_fill))
+    }
+
+    fn settle_to_fallback(&mut self, reduced: bool, now: Instant) {
+        if let Some((fallback_key, owns_fill)) = self
+            .fallback_row()
+            .map(|(key, owns)| (key.to_string(), owns))
+        {
+            self.active_row = Some(fallback_key.clone());
+            self.in_zone = true;
+            self.owns_fill = owns_fill;
+            let target_opacity = if owns_fill { 0.0 } else { 1.0 };
+            self.set_opacity_target(target_opacity, reduced, now);
+            if let Some(known) = self.known_rows.get(&fallback_key).copied()
+                && (!self.decoupled_rows || known.epoch == self.rows_epoch)
+            {
+                self.apply_row_bounds(&fallback_key, known.rect, owns_fill, reduced, now);
+            }
+        } else {
+            self.active_row = None;
+            self.in_zone = false;
+            self.set_opacity_target(0.0, reduced, now);
         }
     }
 
@@ -848,9 +881,7 @@ impl HoverTrackEntry {
             && now.saturating_duration_since(since) >= HOVER_TRACK_GAP_GRACE
         {
             self.leave_grace_since = None;
-            self.active_row = None;
-            self.in_zone = false;
-            self.set_opacity_target(0.0, self.reduced, now);
+            self.settle_to_fallback(self.reduced, now);
         }
     }
 
@@ -968,12 +999,108 @@ impl HoverTracks {
         entry.owner = owner;
         entry.container_hovered = false;
         entry.leave_grace_since = None;
-        entry.active_row = None;
-        entry.in_zone = false;
         entry.frame_scheduled = false;
         entry.seen = now;
-        entry.set_opacity_target(0.0, reduced, now);
+        entry.settle_to_fallback(reduced, now);
         Some(entry.target_owner())
+    }
+
+    /// Moves the gliding highlight to `row_key` in response to keyboard focus
+    /// (for example arrow-key navigation in lists, menus, and pickers).
+    pub fn focus_row_at(
+        &mut self,
+        track: &str,
+        row_key: &str,
+        owns_fill: bool,
+        reduced: bool,
+        owner: EntityId,
+        now: Instant,
+    ) -> EntityId {
+        let entry = self
+            .entries
+            .entry(track.to_string())
+            .or_insert_with(|| HoverTrackEntry::new(owner, now));
+        let was_in_zone = entry.in_zone;
+        entry.owner = owner;
+        entry.focus_row = Some((row_key.to_string(), owns_fill));
+        entry.leave_grace_since = None;
+        entry.active_row = Some(row_key.to_string());
+        entry.in_zone = true;
+        entry.owns_fill = owns_fill;
+        entry.reduced = reduced;
+        entry.frame_scheduled = false;
+        entry.seen = now;
+        if !was_in_zone || reduced {
+            entry.snap_next_rect = true;
+        }
+        let target_opacity = if owns_fill { 0.0 } else { 1.0 };
+        entry.set_opacity_target(target_opacity, reduced, now);
+        if let Some(known) = entry.known_rows.get(row_key).copied()
+            && (!entry.decoupled_rows || known.epoch == entry.rows_epoch)
+        {
+            entry.apply_row_bounds(row_key, known.rect, owns_fill, reduced, now);
+        }
+        entry.target_owner()
+    }
+
+    /// Clears keyboard focus on `row_key`, returning the highlight to the rest
+    /// row (when set) or fading out while the pointer is outside the list.
+    pub fn blur_row_at(
+        &mut self,
+        track: &str,
+        row_key: &str,
+        reduced: bool,
+        owner: EntityId,
+        now: Instant,
+    ) -> Option<EntityId> {
+        let entry = self.entries.get_mut(track)?;
+        if entry
+            .focus_row
+            .as_ref()
+            .is_some_and(|(key, _)| key == row_key)
+        {
+            entry.focus_row = None;
+        }
+        if entry.container_hovered || entry.active_row.as_deref() != Some(row_key) {
+            return None;
+        }
+        entry.owner = owner;
+        entry.reduced = reduced;
+        entry.frame_scheduled = false;
+        entry.seen = now;
+        entry.settle_to_fallback(reduced, now);
+        Some(entry.target_owner())
+    }
+
+    /// Sets the resting row that the glide fill settles onto while neither the
+    /// pointer nor keyboard focus targets another row (e.g. an open menu's
+    /// currently chosen option).
+    pub fn set_rest_row_at(
+        &mut self,
+        track: &str,
+        rest_row: Option<(&str, bool)>,
+        reduced: bool,
+        owner: EntityId,
+        now: Instant,
+    ) -> Option<EntityId> {
+        let entry = self
+            .entries
+            .entry(track.to_string())
+            .or_insert_with(|| HoverTrackEntry::new(owner, now));
+        entry.owner = owner;
+        entry.reduced = reduced;
+        entry.seen = now;
+        let next = rest_row.map(|(k, owns)| (k.to_string(), owns));
+        if entry.rest_row == next {
+            return None;
+        }
+        entry.rest_row = next;
+        if !entry.container_hovered && entry.focus_row.is_none() {
+            entry.frame_scheduled = false;
+            entry.settle_to_fallback(reduced, now);
+            return Some(entry.target_owner());
+        }
+        None
     }
 
     pub fn enter_row_at(
@@ -1034,9 +1161,7 @@ impl HoverTracks {
             entry.leave_grace_since = Some(now);
         } else {
             entry.leave_grace_since = None;
-            entry.active_row = None;
-            entry.in_zone = false;
-            entry.set_opacity_target(0.0, reduced, now);
+            entry.settle_to_fallback(reduced, now);
         }
         Some(entry.target_owner())
     }
@@ -1064,7 +1189,7 @@ impl HoverTracks {
         let Some(entry) = self.entries.get_mut(track) else {
             return;
         };
-        if entry.decoupled_rows {
+        if entry.decoupled_rows || entry.focus_row.is_some() || entry.rest_row.is_some() {
             entry.known_rows.insert(
                 row_key.to_string(),
                 KnownHoverTrackRow {
@@ -1442,6 +1567,62 @@ pub fn hover_track_rows_prepaint_marker(
             owner,
         })
         .into_any_element()
+}
+
+/// Glides `track_id` to `row_key` in response to keyboard focus or selection.
+pub fn hover_track_focus_row(
+    owner: EntityId,
+    track_id: &str,
+    row_key: &str,
+    owns_fill: bool,
+    cx: &mut App,
+) {
+    let owner = scoped_hover_owner().unwrap_or(owner);
+    let reduced = cx.reduce_motion();
+    let target = HOVER_TRACKS.with(|tracks| {
+        tracks.borrow_mut().focus_row_at(
+            track_id,
+            row_key,
+            owns_fill,
+            reduced,
+            owner,
+            Instant::now(),
+        )
+    });
+    cx.notify(target);
+}
+
+/// Releases keyboard focus on `row_key` for `track_id`.
+pub fn hover_track_blur_row(owner: EntityId, track_id: &str, row_key: &str, cx: &mut App) {
+    let owner = scoped_hover_owner().unwrap_or(owner);
+    let reduced = cx.reduce_motion();
+    let notify = HOVER_TRACKS.with(|tracks| {
+        tracks
+            .borrow_mut()
+            .blur_row_at(track_id, row_key, reduced, owner, Instant::now())
+    });
+    if let Some(target) = notify {
+        cx.notify(target);
+    }
+}
+
+/// Sets or clears the resting row for `track_id` while nothing is pointed at.
+pub fn hover_track_set_rest_row(
+    owner: EntityId,
+    track_id: &str,
+    rest_row: Option<(&str, bool)>,
+    cx: &mut App,
+) {
+    let owner = scoped_hover_owner().unwrap_or(owner);
+    let reduced = cx.reduce_motion();
+    let notify = HOVER_TRACKS.with(|tracks| {
+        tracks
+            .borrow_mut()
+            .set_rest_row_at(track_id, rest_row, reduced, owner, Instant::now())
+    });
+    if let Some(target) = notify {
+        cx.notify(target);
+    }
 }
 
 /// Paints the shared sliding hover pill behind a container's rows.

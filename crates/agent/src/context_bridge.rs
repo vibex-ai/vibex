@@ -352,7 +352,9 @@ fn build_projection(
         .filter(|item| item.redaction_state != TimelineRedactionState::Redacted)
         .filter_map(|item| match &item.payload {
             TimelinePayload::UserMessage(payload) => {
-                sanitize_bridge_text(&payload.text, RECENT_TURN_TEXT_LIMIT).map(
+                let (expanded_text, _) =
+                    vibex_core::expand_pasted_text_attachments(&payload.text, &payload.attachments);
+                sanitize_bridge_text(&expanded_text, RECENT_TURN_TEXT_LIMIT).map(
                     |(text, changed)| {
                         truncated |= changed;
                         ContextBridgeTurn {

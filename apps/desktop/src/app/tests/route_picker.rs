@@ -1058,6 +1058,84 @@ fn onboarding_full_window_flow_renders_and_transitions_cleanly(cx: &mut gpui::Te
 }
 
 #[gpui::test]
+fn nsh_onboarding_flow_handles_all_five_steps_capabilities_and_dual_renderer_reentry(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::onboarding_nsh::{OnboardingNshCommand, OnboardingNshStep, OnboardingRenderer};
+
+    cx.update(gpui_component::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+
+    let (workbench, cx) = cx.add_window_view(|window, cx| {
+        let mut ui_state = DesktopUiStateV1::default();
+        ui_state.onboarding.mark_completed(1_000);
+        VibexWorkbench::with_initial_state(None, ui_state, None, window, cx)
+    });
+    cx.run_until_parked();
+
+    workbench.update_in(cx, |this, window, cx| {
+        this.startup_loading = false;
+        this.open_onboarding_reentry_with_renderer(OnboardingRenderer::Nsh, window, cx);
+    });
+    assert!(workbench.read_with(cx, |this, _| {
+        this.onboarding.open
+            && this.onboarding.reentry
+            && this.onboarding.renderer == OnboardingRenderer::Nsh
+            && this.onboarding.nsh_host.is_some()
+    }));
+
+    for step in OnboardingNshStep::ALL {
+        workbench.update_in(cx, |this, window, cx| {
+            this.handle_onboarding_nsh_command(OnboardingNshCommand::SetStep(step), window, cx);
+        });
+        assert_eq!(
+            workbench.read_with(cx, |this, _| this.onboarding.nsh_step),
+            step
+        );
+    }
+
+    workbench.update_in(cx, |this, window, cx| {
+        this.handle_onboarding_nsh_command(
+            OnboardingNshCommand::SetComputerUseEnabled(true),
+            window,
+            cx,
+        );
+        this.handle_onboarding_nsh_command(
+            OnboardingNshCommand::SetSpeechEnabled(true),
+            window,
+            cx,
+        );
+        this.handle_onboarding_nsh_command(
+            OnboardingNshCommand::SetWorktreeDefault(true),
+            window,
+            cx,
+        );
+    });
+    assert!(workbench.read_with(cx, |this, _| this.ui_state().computer.enabled));
+    assert!(workbench.read_with(cx, |this, _| this.ui_state().speech.enabled));
+    assert_eq!(
+        workbench.read_with(cx, |this, _| {
+            this.ui_state().workbench.default_new_session_location
+        }),
+        vibex_desktop_model::NewSessionLocation::NewWorktree
+    );
+
+    workbench.update_in(cx, |this, window, cx| {
+        this.open_onboarding_reentry_with_renderer(OnboardingRenderer::Gpui, window, cx);
+    });
+    assert!(workbench.read_with(cx, |this, _| {
+        this.onboarding.open
+            && this.onboarding.renderer == OnboardingRenderer::Gpui
+            && this.onboarding.nsh_host.is_none()
+    }));
+
+    workbench.update_in(cx, |this, window, cx| {
+        this.dismiss_onboarding(window, cx);
+    });
+    assert!(!workbench.read_with(cx, |this, _| this.onboarding.open));
+}
+
+#[gpui::test]
 fn sidebar_and_title_bar_support_project_rename_and_double_click_inline_rename(
     cx: &mut gpui::TestAppContext,
 ) {

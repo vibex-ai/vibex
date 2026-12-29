@@ -1895,6 +1895,15 @@ impl SessionService {
         (*self.bundle_host_id).clone()
     }
 
+    /// SemVer string reported by the connected Desktop or Server runtime
+    /// during the Remote v2 handshake, when available.
+    pub fn host_server_version(&self) -> Option<String> {
+        self.web
+            .transport()
+            .server_info()
+            .map(|info| info.desktop_version)
+    }
+
     /// Updates the displayed runtime label (for example after a local rename
     /// or when a local custom name overrides the server's published name).
     pub fn set_runtime_label(&self, label: &str) {
@@ -1933,6 +1942,12 @@ impl SessionService {
             ResumeAction::ProbeOnly => {
                 self.probe_now.set(true);
                 self.connection_wake.notify_one();
+                // Even while the app stays backgrounded (lock-screen / home-screen
+                // glance), reconcile stale active Live Updates promptly on wake so
+                // sessions that already finished on desktop do not stay "Running".
+                if !catalog_fresh && self.has_active_live_sessions() {
+                    self.request_refresh(RefreshUrgency::Prompt, false);
+                }
             }
             ResumeAction::ProbeAndRefresh => {
                 self.probe_now.set(true);
@@ -3183,10 +3198,11 @@ impl SessionService {
             }
             let _guard = AbandonWorker(service.refresh.clone());
             while service.alive.get() {
+                let fast_pacing = service.foreground.get() || service.has_active_live_sessions();
                 let step = service
                     .refresh
                     .borrow_mut()
-                    .next_step(std::time::Instant::now(), service.foreground.get());
+                    .next_step(std::time::Instant::now(), fast_pacing);
                 match step {
                     RefreshStep::Exit => break,
                     RefreshStep::Wait(wait) => {
@@ -3719,6 +3735,18 @@ impl SessionService {
                             self.refresh();
                         } else if self.has_pending_unknown_mutations() {
                             self.reconcile_unknown_mutations();
+                        } else if heartbeat_mode == HeartbeatMode::Periodic
+                            && !self.foreground.get()
+                            && self.has_active_live_sessions()
+                            && !self.refresh.borrow().catalog_fresh(
+                                std::time::Instant::now(),
+                                self.connection_generation.get(),
+                            )
+                        {
+                            // Safety net: if a background `sidebar` invalidation was
+                            // missed while Live Updates shows running sessions, reconcile
+                            // on the periodic heartbeat so stale cards never linger.
+                            self.request_refresh(RefreshUrgency::Invalidation, false);
                         }
                         // A scope update that failed earlier is tried again
                         // on a live socket, on its retry schedule.
@@ -4541,27 +4569,174 @@ impl SessionService {
             .filter(|parent| parent != session_id && !self.is_side_chat_session(parent))
     }
 
+    /// Extracts a concise single-line summary from the currently loaded timeline
+    /// for completed or failed notifications and Live Update terminal cards.
+    fn loaded_session_summary_detail(&self, session_id: &str, is_failed: bool) -> Option<String> {
+        let model = self.model.borrow();
+        if model.session_id.as_ref().map(|id| id.as_str()) != Some(session_id)
+            || model.items.is_empty()
+        {
+            return None;
+        }
+        if is_failed {
+            for item in model.items.iter().rev() {
+                if let TimelinePayload::Error(err) = &item.payload {
+                    let cleaned = clean_notification_excerpt(&err.message, 120);
+                    if !cleaned.is_empty() {
+                        return Some(cleaned);
+                    }
+                }
+            }
+            return None;
+        }
+
+        // Count unique files touched during the latest turn (after the last user message).
+        let last_user_idx = model
+            .items
+            .iter()
+            .rposition(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+            .unwrap_or(0);
+        let turn_slice = &model.items[last_user_idx..];
+
+        let mut touched_files: BTreeSet<&str> = BTreeSet::new();
+        let mut last_agent_text: Option<&str> = None;
+        for item in turn_slice {
+            match &item.payload {
+                TimelinePayload::FileOperation(op) => {
+                    let path = op.path.trim();
+                    if !path.is_empty() {
+                        touched_files.insert(path);
+                    }
+                }
+                TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                    last_agent_text = Some(msg.text.as_str());
+                }
+                _ => {}
+            }
+        }
+
+        let excerpt = last_agent_text
+            .map(|raw| clean_notification_excerpt(raw, 110))
+            .filter(|s| !s.is_empty());
+        let file_count = touched_files.len();
+        let locale = copy::language().locale();
+        let count_str = file_count.to_string();
+        let file_label = if file_count == 1 {
+            locale.text_filled("Updated 1 file", "修改 1 个文件", "修改 1 個檔案", &[])
+        } else {
+            locale.text_filled(
+                "Updated {count} files",
+                "修改 {count} 个文件",
+                "修改 {count} 個檔案",
+                &[("count", count_str)],
+            )
+        };
+        match (file_count, excerpt) {
+            (n, Some(text)) if n > 0 => Some(format!("{file_label} · {text}")),
+            (n, None) if n > 0 => Some(file_label),
+            (_, Some(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when any tracked workspace or Bot session is currently
+    /// running or waiting for input, meaning Live Updates / Fluid Cloud is active.
+    fn has_active_live_sessions(&self) -> bool {
+        if self.pending.get_untracked().is_some() || self.question.get_untracked().is_some() {
+            return true;
+        }
+        self.sessions.with_untracked(|sessions| {
+            sessions
+                .iter()
+                .any(|s| matches!(s.state, SessionState::Running | SessionState::Waiting))
+        })
+    }
+
+    /// Applies an authoritative notification lifecycle signal (`TurnCompleted`,
+    /// `TurnFailed`, `ApprovalRequired`, `InputRequired`) immediately to local
+    /// session state so Live Updates and sidebar status reflect desktop turn
+    /// completion without waiting for a throttled catalog poll.
+    fn apply_notification_session_state(&self, session_id: &str, kind: &AgentNotificationKind) {
+        let (agent_state, ui_state) = match kind {
+            AgentNotificationKind::TurnCompleted => (AgentSessionState::Idle, SessionState::Idle),
+            AgentNotificationKind::TurnFailed => (AgentSessionState::Error, SessionState::Failed),
+            AgentNotificationKind::ApprovalRequired { .. }
+            | AgentNotificationKind::InputRequired { .. } => {
+                (AgentSessionState::NeedsInput, SessionState::Waiting)
+            }
+        };
+
+        self.session_states
+            .borrow_mut()
+            .insert(session_id.to_owned(), agent_state);
+
+        if matches!(
+            kind,
+            AgentNotificationKind::TurnCompleted | AgentNotificationKind::TurnFailed
+        ) {
+            if self
+                .pending_turn
+                .get_untracked()
+                .is_some_and(|pending| pending.session_id == session_id)
+            {
+                self.pending_turn.set(None);
+                self.sync_bot_optimistic_running_session();
+            }
+            if self
+                .optimistic_continuing_session
+                .get_untracked()
+                .as_deref()
+                == Some(session_id)
+            {
+                self.optimistic_continuing_session.set(None);
+                self.sync_bot_optimistic_running_session();
+            }
+        }
+
+        self.sessions.update(|sessions| {
+            if let Some(row) = sessions.iter_mut().find(|row| row.id == session_id) {
+                row.state = ui_state;
+            }
+        });
+        self.session_records.update(|records| {
+            if let Some(rec) = records.iter_mut().find(|rec| rec.id.as_str() == session_id) {
+                rec.state = agent_state;
+            }
+        });
+        if self.is_bot_session(session_id) {
+            self.bots.sync_sessions_and_unread();
+        }
+    }
+
     /// Presents a notification and keeps its session for a later tap.
     fn present_notification(&self, intent: vibex_core::AgentNotificationIntent) {
-        match &intent.kind {
+        let session_id = intent.session_id.as_str().to_owned();
+        let (pending_request_id, pending_is_question) = match &intent.kind {
             AgentNotificationKind::ApprovalRequired { request_id } => {
-                self.pending_notice_by_session.borrow_mut().insert(
-                    intent.session_id.as_str().to_owned(),
-                    (request_id.as_str().to_owned(), false),
-                );
+                self.pending_notice_by_session
+                    .borrow_mut()
+                    .insert(session_id.clone(), (request_id.as_str().to_owned(), false));
+                (Some(request_id.as_str().to_owned()), false)
             }
             AgentNotificationKind::InputRequired { request_id } => {
-                self.pending_notice_by_session.borrow_mut().insert(
-                    intent.session_id.as_str().to_owned(),
-                    (request_id.as_str().to_owned(), true),
-                );
+                self.pending_notice_by_session
+                    .borrow_mut()
+                    .insert(session_id.clone(), (request_id.as_str().to_owned(), true));
+                (Some(request_id.as_str().to_owned()), true)
             }
             AgentNotificationKind::TurnCompleted | AgentNotificationKind::TurnFailed => {
                 self.pending_notice_by_session
                     .borrow_mut()
-                    .remove(intent.session_id.as_str());
+                    .remove(session_id.as_str());
+                (None, false)
             }
-        }
+        };
+
+        // Always sync local session state and trigger a prompt catalog refresh on
+        // lifecycle notifications — even when OS alerts are muted or foregrounded —
+        // so Live Updates / Fluid Cloud immediately reflects desktop completion.
+        self.apply_notification_session_state(&session_id, &intent.kind);
+        self.request_refresh(RefreshUrgency::Prompt, false);
         let kind = match intent.kind {
             AgentNotificationKind::TurnCompleted => crate::settings::NotificationKind::Completed,
             AgentNotificationKind::ApprovalRequired { .. }
@@ -4574,45 +4749,241 @@ impl SessionService {
             return;
         }
         let background = nsh_core::element::lifecycle() != Lifecycle::Active;
-        let active = self.active.get_untracked().as_deref() == Some(intent.session_id.as_str());
+        let active = self.active.get_untracked().as_deref() == Some(session_id.as_str());
         if active && !background {
             return;
         }
         if intent.expires_at_ms <= unix_timestamp_ms() {
             return;
         }
-        let body = match intent.kind {
-            AgentNotificationKind::ApprovalRequired { .. } => copy::text(
-                "An Agent operation is waiting for approval",
-                "有一项 Agent 操作等待批准",
-                "有一項 Agent 操作等待批准",
+
+        let sessions_summary = self.sessions.get_untracked();
+        let records = self.session_records.get_untracked();
+
+        // On Android, when Live Updates is enabled and NO other session is active,
+        // the Live Update card itself immediately transitions to the rich COMPLETED
+        // terminal card for this exact session — suppress a duplicate regular card
+        // so the shade and status bar stay clean.
+        #[cfg(target_os = "android")]
+        if matches!(intent.kind, AgentNotificationKind::TurnCompleted)
+            && crate::settings::notifications_master_enabled()
+            && crate::settings::live_updates_enabled()
+        {
+            let other_active = sessions_summary.iter().any(|s| {
+                s.id != session_id
+                    && matches!(s.state, SessionState::Running | SessionState::Waiting)
+            });
+            if !other_active {
+                return;
+            }
+        }
+
+        let summary = sessions_summary.iter().find(|s| s.id == session_id);
+        let record = records.iter().find(|r| r.id.as_str() == session_id);
+        let bot_meta = self.bots.live_metadata_for_session(&session_id);
+
+        let (
+            is_bot,
+            bot_id,
+            bot_avatar_revision,
+            actor_name,
+            session_title,
+            project_name,
+            agent_id,
+        ) = if let Some(meta) = bot_meta.as_ref() {
+            crate::live_activity::register_bot_avatar(&meta.bot_id, meta.avatar.clone());
+            let raw_title = summary
+                .map(|s| s.title.as_str())
+                .or_else(|| record.map(|r| r.title.as_str()))
+                .unwrap_or("");
+            let title = resolve_bot_notification_title(
+                &meta.bot_name,
+                meta.topic_title.as_deref(),
+                raw_title,
+            );
+            let agent_id = record
+                .map(|r| r.agent_id.as_str().to_owned())
+                .unwrap_or_default();
+            (
+                true,
+                Some(meta.bot_id.clone()),
+                meta.avatar.revision,
+                meta.bot_name.clone(),
+                title,
+                String::new(),
+                agent_id,
+            )
+        } else {
+            let agent_id = record
+                .map(|r| r.agent_id.as_str().to_owned())
+                .or_else(|| summary.map(|s| s.agent.clone()))
+                .unwrap_or_default();
+            let raw_agent_name = summary.map(|s| s.agent.as_str()).unwrap_or("");
+            let actor_name =
+                crate::live_activity::format_agent_display_name(&agent_id, raw_agent_name);
+            let raw_title = summary
+                .map(|s| s.title.trim())
+                .filter(|t| !t.is_empty())
+                .or_else(|| record.map(|r| r.title.trim()).filter(|t| !t.is_empty()))
+                .unwrap_or_else(|| copy::text("Untitled session", "未命名会话", "未命名工作階段"));
+            let project_name = summary
+                .map(|s| s.project_name.trim())
+                .filter(|p| !p.is_empty())
+                .unwrap_or("")
+                .to_owned();
+            (
+                false,
+                None,
+                0,
+                actor_name,
+                raw_title.to_owned(),
+                project_name,
+                agent_id,
+            )
+        };
+
+        let host_name = self
+            .runtime
+            .get_untracked()
+            .map(|name| name.as_str().trim().to_owned())
+            .filter(|name| !name.is_empty());
+
+        let active_pending = self.pending.get_untracked();
+        let active_question = self.question.get_untracked();
+        let approval = match &intent.kind {
+            AgentNotificationKind::ApprovalRequired { .. }
+            | AgentNotificationKind::InputRequired { .. } => {
+                crate::live_activity::build_approval_payload_from_state(
+                    &session_id,
+                    pending_request_id.as_deref(),
+                    pending_is_question,
+                    active,
+                    active_pending.as_ref(),
+                    active_question.as_ref(),
+                )
+            }
+            _ => None,
+        };
+
+        let (kind_wire, prefix, default_body, bot_expr_wire) = match intent.kind {
+            AgentNotificationKind::ApprovalRequired { .. } => (
+                "approval",
+                copy::text("Approval needed", "需你批准", "需你核准"),
+                copy::text(
+                    "Waiting for your permission to continue",
+                    "有一项操作等待你的批准",
+                    "有一項操作等待你的核准",
+                ),
+                "needs_you",
             ),
-            AgentNotificationKind::InputRequired { .. } => copy::text(
-                "An Agent is waiting for your input",
-                "Agent 正在等待你的输入",
-                "Agent 正在等待你的輸入",
+            AgentNotificationKind::InputRequired { .. } => (
+                "input",
+                copy::text("Reply needed", "等待回复", "等待回覆"),
+                copy::text(
+                    "Waiting for your answer to continue",
+                    "正在等待你的输入",
+                    "正在等待你的輸入",
+                ),
+                "needs_you",
             ),
-            AgentNotificationKind::TurnFailed => copy::text(
-                "An Agent turn failed",
-                "Agent 回合执行失败",
-                "Agent 回合執行失敗",
+            AgentNotificationKind::TurnFailed => (
+                "failed",
+                copy::text("Turn failed", "执行失败", "執行失敗"),
+                copy::text(
+                    "Stopped with an error — tap to inspect",
+                    "回合因错误停止，点击查看详情",
+                    "回合因錯誤停止，點擊查看詳情",
+                ),
+                "needs_you",
             ),
-            AgentNotificationKind::TurnCompleted => copy::text(
-                "An Agent completed its work",
-                "Agent 已完成工作",
-                "Agent 已完成工作",
+            AgentNotificationKind::TurnCompleted => (
+                "completed",
+                copy::text("Completed", "已完成", "已完成"),
+                copy::text(
+                    "Turn finished — tap to view result",
+                    "回合已完成，点击查看结果",
+                    "回合已完成，點擊查看結果",
+                ),
+                "celebration",
             ),
         };
+
+        let title = format!("{prefix} · {session_title}");
+        let detail = if let Some(app) = &approval {
+            match (app.title.trim(), app.summary.trim()) {
+                (t, s) if !t.is_empty() && !s.is_empty() => Some(format!("{t} · {s}")),
+                (t, _) if !t.is_empty() => Some(t.to_owned()),
+                (_, s) if !s.is_empty() => Some(s.to_owned()),
+                _ => None,
+            }
+        } else {
+            let is_failed = matches!(intent.kind, AgentNotificationKind::TurnFailed);
+            self.loaded_session_summary_detail(&session_id, is_failed)
+                .or_else(|| {
+                    bot_meta
+                        .as_ref()
+                        .and_then(|meta| meta.topic_preview.as_deref())
+                        .map(|raw| clean_notification_excerpt(raw, 110))
+                        .filter(|s| !s.is_empty())
+                })
+        };
+        let body = detail.unwrap_or_else(|| default_body.to_owned());
+
+        let mut sub_parts: Vec<String> = Vec::new();
+        if !actor_name.is_empty() && !actor_name.eq_ignore_ascii_case(&session_title) {
+            sub_parts.push(actor_name.clone());
+        } else if is_bot {
+            sub_parts.push("Bot".to_owned());
+        }
+        if !project_name.is_empty()
+            && !sub_parts
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&project_name))
+        {
+            sub_parts.push(project_name);
+        }
+        if let Some(host) = host_name
+            && !sub_parts.iter().any(|p| p.eq_ignore_ascii_case(&host))
+        {
+            sub_parts.push(host);
+        }
+        let sub_text = if sub_parts.is_empty() {
+            None
+        } else {
+            Some(sub_parts.join(" · "))
+        };
+
         let id = intent.notification_id.clone();
         self.notification_sessions
             .borrow_mut()
-            .insert(id.clone(), intent.session_id.as_str().to_owned());
+            .insert(id.clone(), session_id.clone());
+
+        let payload = crate::live_activity::AgentNotificationPayload {
+            notification_id: id.clone(),
+            session_id,
+            kind: kind_wire,
+            locale: copy::language().locale().tag().to_owned(),
+            lock_screen_details: crate::settings::lock_screen_details_enabled(),
+            title: title.clone(),
+            body: body.clone(),
+            expanded_body: body.clone(),
+            sub_text,
+            agent_id,
+            agent_name: actor_name,
+            is_bot,
+            bot_id,
+            bot_expression: bot_expr_wire.to_owned(),
+            bot_avatar_revision,
+            approval,
+        };
+        if crate::live_activity::push_agent_notification(&payload) {
+            return;
+        }
+
         spawn(async move {
             let _ = request_notification_permission().await;
-            let _ = show_notification(nsh_core::notifications::Notification::new(
-                id, "Vibex", body,
-            ))
-            .await;
+            let _ = show_notification(nsh_core::notifications::Notification::new(id, title, body))
+                .await;
         });
     }
 
@@ -4645,6 +5016,41 @@ impl SessionService {
             notice.window_id,
             notice.observed_at_ms
         );
+        let agent_id = notice.agent_id.as_str().to_owned();
+        let agent_name =
+            crate::live_activity::format_agent_display_name(&agent_id, notice.agent_id.as_str());
+        let host_name = self
+            .runtime
+            .get_untracked()
+            .map(|name| name.as_str().trim().to_owned())
+            .filter(|name| !name.is_empty());
+        let sub_text = match (agent_name.is_empty(), host_name) {
+            (false, Some(host)) => Some(format!("{agent_name} · {host}")),
+            (false, None) => Some(agent_name.clone()),
+            (true, Some(host)) => Some(host),
+            (true, None) => None,
+        };
+        let payload = crate::live_activity::AgentNotificationPayload {
+            notification_id: id.clone(),
+            session_id: String::new(),
+            kind: "quota",
+            locale: locale.tag().to_owned(),
+            lock_screen_details: crate::settings::lock_screen_details_enabled(),
+            title: title.clone(),
+            body: body.clone(),
+            expanded_body: body.clone(),
+            sub_text,
+            agent_id,
+            agent_name,
+            is_bot: false,
+            bot_id: None,
+            bot_expression: String::new(),
+            bot_avatar_revision: 0,
+            approval: None,
+        };
+        if crate::live_activity::push_agent_notification(&payload) {
+            return;
+        }
         spawn(async move {
             let _ = request_notification_permission().await;
             let _ = show_notification(nsh_core::notifications::Notification::new(id, title, body))
@@ -4969,6 +5375,7 @@ impl SessionService {
             BackendEvent::SessionInterrupted(session_id) => {
                 self.note_online();
                 self.pause_next_auto_continue(session_id.as_str());
+                self.request_refresh(RefreshUrgency::Prompt, false);
             }
             BackendEvent::Disconnected => {
                 self.connection.set(ConnectionState::Connecting);
@@ -5358,6 +5765,7 @@ impl SessionService {
             return;
         }
         self.bots.close_active_room();
+        crate::live_activity::cancel_session_notifications(session_id.as_str());
         if mark_read {
             self.mark_read(id);
         }
@@ -6901,21 +7309,28 @@ impl SessionService {
         }
     }
 
-    /// Opens the session referenced by a Live Update notification tap.
+    /// Opens the session referenced by a Live Update or Agent notification tap.
     pub fn open_live_activity_session(&self, requested_id: Option<&str>) {
         let sessions = self.sessions.get_untracked();
+        let records = self.session_records.get_untracked();
         let active_id = self.active.get_untracked();
         let target_id = requested_id
             .map(str::trim)
             .filter(|id| !id.is_empty())
-            .filter(|id| active_id.as_deref() == Some(*id) || sessions.iter().any(|s| s.id == *id))
+            .filter(|id| {
+                active_id.as_deref() == Some(*id)
+                    || sessions.iter().any(|s| s.id == *id)
+                    || records.iter().any(|r| r.id.as_str() == *id)
+                    || self.bots.bot_for_session(id).is_some()
+            })
             .map(str::to_owned)
             .or(active_id.clone());
 
-        if let Some(target_id) = target_id
-            && active_id.as_deref() != Some(target_id.as_str())
-        {
-            self.open(&target_id);
+        if let Some(target_id) = target_id {
+            crate::live_activity::cancel_session_notifications(&target_id);
+            if active_id.as_deref() != Some(target_id.as_str()) {
+                self.open(&target_id);
+            }
         }
     }
 
@@ -6954,6 +7369,7 @@ impl SessionService {
 
         let request_id_str = request_id.as_str().to_owned();
         let is_active = self.active.get_untracked().as_deref() == Some(session_id.as_str());
+        crate::live_activity::cancel_session_notifications(session_id.as_str());
         self.pending_notice_by_session
             .borrow_mut()
             .remove(session_id.as_str());
@@ -7013,7 +7429,12 @@ impl SessionService {
 
     /// Collects the current multi-session snapshot consumed by Android Live Updates.
     pub fn live_activity_input(&self) -> crate::live_activity::LiveActivityInput {
-        let sessions_summary = self.sessions.get_untracked();
+        let offline = self.connection.get_untracked() == ConnectionState::Offline;
+        let sessions_summary = if offline {
+            Vec::new()
+        } else {
+            self.sessions.get_untracked()
+        };
         let records = self.session_records.get_untracked();
         let pending_notices = self.pending_notice_by_session.borrow();
         let record_by_id: BTreeMap<&str, &AgentSession> = records
@@ -7033,11 +7454,71 @@ impl SessionService {
                     .get(summary.id.as_str())
                     .map(|(req_id, is_q)| (Some(req_id.clone()), *is_q))
                     .unwrap_or((None, false));
+
+                let bot_meta = self.bots.live_metadata_for_session(&summary.id);
+                let (
+                    title,
+                    agent_name,
+                    project_name,
+                    bot_id,
+                    bot_name,
+                    bot_avatar_revision,
+                    bot_expression,
+                    topic_preview,
+                ) = if let Some(meta) = bot_meta {
+                    crate::live_activity::register_bot_avatar(&meta.bot_id, meta.avatar.clone());
+                    let title = resolve_bot_notification_title(
+                        &meta.bot_name,
+                        meta.topic_title.as_deref(),
+                        &summary.title,
+                    );
+                    (
+                        title,
+                        meta.bot_name.clone(),
+                        String::new(),
+                        Some(meta.bot_id),
+                        Some(meta.bot_name),
+                        meta.avatar.revision,
+                        Some(meta.expression),
+                        meta.topic_preview,
+                    )
+                } else {
+                    (
+                        summary.title.clone(),
+                        crate::live_activity::format_agent_display_name(&agent_id, &summary.agent),
+                        summary.project_name.clone(),
+                        None,
+                        None,
+                        0,
+                        None,
+                        None,
+                    )
+                };
+
+                let summary_detail = match summary.state {
+                    SessionState::Failed => self.loaded_session_summary_detail(&summary.id, true),
+                    SessionState::Idle => self
+                        .loaded_session_summary_detail(&summary.id, false)
+                        .or_else(|| {
+                            topic_preview
+                                .as_deref()
+                                .map(|raw| clean_notification_excerpt(raw, 110))
+                                .filter(|s| !s.is_empty())
+                        }),
+                    SessionState::Running | SessionState::Waiting => None,
+                };
+
                 crate::live_activity::LiveActivitySessionInput {
                     id: summary.id.clone(),
-                    title: summary.title.clone(),
+                    title,
                     agent_id,
-                    agent_name: summary.agent.clone(),
+                    agent_name,
+                    project_name,
+                    bot_id,
+                    bot_name,
+                    bot_avatar_revision,
+                    bot_expression,
+                    summary_detail,
                     state: summary.state,
                     updated_at_ms,
                     pending_request_id,
@@ -21053,11 +21534,10 @@ fn side_chat_badge_state(
             .get(child_id.as_str())
             .map(|session| session.state)
         {
-            Some(AgentSessionState::Running | AgentSessionState::Initializing) => {
-                SidebarSideChatBadgeState::Running
-            }
+            Some(AgentSessionState::Running) => SidebarSideChatBadgeState::Running,
             Some(AgentSessionState::NeedsInput) => SidebarSideChatBadgeState::NeedsInput,
             Some(AgentSessionState::Error) => SidebarSideChatBadgeState::Error,
+            Some(AgentSessionState::Initializing) => SidebarSideChatBadgeState::Idle,
             _ if unread_session_ids.contains(child_id) => SidebarSideChatBadgeState::Unread,
             _ => SidebarSideChatBadgeState::Idle,
         };
@@ -21082,6 +21562,73 @@ fn is_authoritative_turn_item(item: &vibex_core::TimelineItem) -> bool {
 fn is_placeholder_session_title(session: &AgentSession) -> bool {
     let title = session.title.trim();
     title.is_empty() || title == format!("{} session", session.agent_id)
+}
+
+fn resolve_bot_notification_title(
+    bot_name: &str,
+    topic_title: Option<&str>,
+    raw_session_title: &str,
+) -> String {
+    if let Some(topic) = topic_title.map(str::trim).filter(|t| !t.is_empty()) {
+        return topic.to_owned();
+    }
+    let raw = raw_session_title.trim();
+    let is_generic = raw.is_empty()
+        || raw.eq_ignore_ascii_case("new session")
+        || raw == "新会话"
+        || raw == "新工作階段"
+        || raw.eq_ignore_ascii_case("home")
+        || raw == "主会话"
+        || raw == "主工作階段";
+    if !is_generic {
+        return raw.to_owned();
+    }
+    let fallback = bot_name.trim();
+    if fallback.is_empty() {
+        copy::text("Bot session", "Bot 会话", "Bot 工作階段").to_owned()
+    } else {
+        fallback.to_owned()
+    }
+}
+
+fn clean_notification_excerpt(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for line in raw.lines() {
+        let trimmed = line
+            .trim()
+            .trim_start_matches(['#', '>', '-', '*', '•', ' '])
+            .trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") {
+            continue;
+        }
+        for ch in trimmed.chars() {
+            if matches!(ch, '`' | '*' | '_' | '\r' | '\n') {
+                continue;
+            }
+            if ch.is_whitespace() {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                out.push(ch);
+                prev_space = false;
+            }
+            if out.chars().count() >= max_chars {
+                let truncated: String = out
+                    .chars()
+                    .take(max_chars.saturating_sub(1).max(1))
+                    .collect();
+                return format!("{}…", truncated.trim_end());
+            }
+        }
+        if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_owned()
 }
 
 fn summary(session: &AgentSession, spaces: &[WorkspaceSummary]) -> SessionSummary {
@@ -35145,6 +35692,50 @@ mod background_send_reconciliation_tests {
         // System recognition available -> always show button regardless of desktop STT.
         assert!(super::effective_voice_available(true, false, false, false));
         assert!(super::effective_voice_available(true, true, true, false));
+    }
+
+    #[test]
+    fn side_chat_badge_state_treats_initializing_as_idle_until_running() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let sid = VibexSessionId::new();
+        let sid_str = sid.as_str().to_owned();
+        let make_session = |state| AgentSession {
+            id: sid.clone(),
+            project_id: vibex_core::ProjectId::new(),
+            workspace_id: vibex_core::WorkspaceId::new(),
+            agent_id: AgentId::parse("codex").unwrap(),
+            title: "Side Chat".to_owned(),
+            state,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            workspace_root: "/work".to_owned(),
+            workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            last_message_at_ms: 1,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: Default::default(),
+            terminal: None,
+        };
+        let ids = vec![sid_str.clone()];
+        let unread = BTreeSet::from([sid_str.clone()]);
+
+        let init = make_session(AgentSessionState::Initializing);
+        let init_map = BTreeMap::from([(sid_str.as_str(), &init)]);
+        assert_eq!(
+            super::side_chat_badge_state(&ids, &init_map, &unread),
+            super::SidebarSideChatBadgeState::Idle,
+            "freshly opened side chat still initializing must not show Running or Unread"
+        );
+
+        let running = make_session(AgentSessionState::Running);
+        let running_map = BTreeMap::from([(sid_str.as_str(), &running)]);
+        assert_eq!(
+            super::side_chat_badge_state(&ids, &running_map, &unread),
+            super::SidebarSideChatBadgeState::Running
+        );
     }
 }
 

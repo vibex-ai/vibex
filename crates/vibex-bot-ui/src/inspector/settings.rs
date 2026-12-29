@@ -6,10 +6,11 @@ use std::{sync::Arc, time::Duration};
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
-    BotAutonomyPreset, BotAvatarColor, BotLiveBackendSelection, BotLiveBrainSource,
+    BotAutonomyPreset, BotAvatarColor, BotBackingKind, BotLiveBackendSelection, BotLiveBrainSource,
     BotLiveCapabilitySupport, BotLiveCaptureScope, BotLiveCoPilotConfig, BotLiveCoPilotMode,
     BotLiveCoPilotPhase, BotLiveSttConfig, BotLiveTtsConfig, BotMemoryScope, BotRemoteGrantKind,
-    BotReplyStyle, BotStatusSnapshot, ComputerPlatform, DEFAULT_GEMINI_LIVE_MODEL,
+    BotReplyStyle, BotStatusSnapshot, CloudAssistantAccountUpdateRequest,
+    CloudAssistantConnectionState, ComputerPlatform, DEFAULT_GEMINI_LIVE_MODEL,
     REMOTE_CAPABILITY_BOT_EVENTS_V1, REMOTE_CAPABILITY_PEER_FEDERATION_V1, ScheduledTaskStatus,
     default_bot_silhouette, default_native_realtime_model,
 };
@@ -44,13 +45,27 @@ use super::{
 };
 
 /// Human-readable localized title for each Settings drill-down subpage.
-pub(crate) fn settings_page_title(page: BotSettingsPage, locale: BotSpaceLocale) -> &'static str {
+pub(crate) fn settings_page_title(
+    page: BotSettingsPage,
+    is_cloud: bool,
+    locale: BotSpaceLocale,
+) -> &'static str {
     match page {
         BotSettingsPage::AgentModel => locale.tr("Agent & Model", "Agent 与模型", "Agent 與模型"),
         BotSettingsPage::IdentityBehavior => {
-            locale.tr("Identity & Behavior", "形象与行为", "形象與行為")
+            if is_cloud {
+                locale.tr("Identity & Appearance", "形象与资料", "形象與資料")
+            } else {
+                locale.tr("Identity & Behavior", "形象与行为", "形象與行為")
+            }
         }
-        BotSettingsPage::TagGroup => locale.tr("Tag & Group", "标签与分组", "標籤與分組"),
+        BotSettingsPage::TagGroup => {
+            if is_cloud {
+                locale.tr("Tag", "标签", "標籤")
+            } else {
+                locale.tr("Tag & Group", "标签与分组", "標籤與分組")
+            }
+        }
         BotSettingsPage::Automation => locale.tr("Automation", "自动化与巡检", "自動化與巡檢"),
         BotSettingsPage::MemoryMaintenance => {
             locale.tr("Memory Maintenance", "记忆与整理", "記憶與整理")
@@ -74,9 +89,10 @@ pub(crate) fn render_bot_settings_view(
     avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement {
     let locale = snap.locale;
+    let is_cloud = status.bot.backing_kind == BotBackingKind::CloudAssistant;
     let bot_name = status.bot.name.clone();
     let settings_label = locale.tr("Settings", "设置", "設定");
-    let sub_title = subpage.map(|p| settings_page_title(p, locale));
+    let sub_title = subpage.map(|p| settings_page_title(p, is_cloud, locale));
 
     let settings_scroll_ref = element_ref();
     if subpage.is_none() && sig.restore_settings_scroll.get_untracked() {
@@ -124,7 +140,13 @@ pub(crate) fn render_bot_settings_view(
     );
 
     let body = match subpage {
-        None => render_settings_root(snap, status, theme, bridge, sig).into_element(),
+        None => {
+            if is_cloud {
+                render_cloud_settings_root(snap, status, theme, bridge, sig).into_element()
+            } else {
+                render_settings_root(snap, status, theme, bridge, sig).into_element()
+            }
+        }
         Some(BotSettingsPage::AgentModel) => {
             render_agent_model_subpage(snap, status, theme, sig).into_element()
         }
@@ -170,6 +192,292 @@ pub(crate) fn render_bot_settings_view(
                 .min_h(px(0.0))
                 .child(view().w_full().p(px(14.0)).gap(px(16.0)).child(body)),
         )
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Assistant Settings Root (trimmed from Local Bot Settings Root)
+// ---------------------------------------------------------------------------
+
+fn render_cloud_settings_root(
+    snap: &BotSpaceSnapshot,
+    status: &BotStatusSnapshot,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    sig: BotInspectorSignals,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let bot = &status.bot;
+    let account = crate::cloud_assistant::account_for_bot(snap, &bot.id);
+    let is_narrow = sig.is_narrow();
+    let is_paused = bot.paused;
+
+    let current_tag = snap
+        .bot_tags
+        .get(&bot.id)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let tag_value = current_tag
+        .map(ToString::to_string)
+        .unwrap_or_else(|| locale.tr("None", "无", "無").to_string());
+    let service_value = account.map(|a| a.connector_display_name.clone());
+
+    let b_pause = bridge.clone();
+    let bid_pause = bot.id.clone();
+
+    let identity_rows = view()
+        .child(inset_nav_row(
+            Some(icons::sliders()),
+            locale.tr("Identity & Appearance", "形象与资料", "形象與資料"),
+            None,
+            (!is_narrow).then_some(service_value).flatten(),
+            None,
+            theme,
+            move || {
+                sig.route.set(BotInspectorRoute::SettingsSubpage(
+                    BotSettingsPage::IdentityBehavior,
+                ));
+            },
+        ))
+        .child(inset_divider(true, theme))
+        .child(inset_nav_row(
+            Some(icons::tag()),
+            locale.tr("Tag", "标签", "標籤"),
+            None,
+            (!is_narrow).then_some(tag_value),
+            None,
+            theme,
+            move || {
+                sig.route.set(BotInspectorRoute::SettingsSubpage(
+                    BotSettingsPage::TagGroup,
+                ));
+            },
+        ))
+        .child(inset_divider(true, theme))
+        .child(inset_toggle_row(
+            Some(icons::zap()),
+            locale.tr("Active", "启用状态", "啟用狀態"),
+            None,
+            None,
+            !is_paused,
+            theme.primary,
+            theme,
+            None,
+            move || {
+                b_pause.send(BotSpaceCommand::SetBotPaused {
+                    bot_id: bid_pause.clone(),
+                    paused: !is_paused,
+                });
+            },
+        ));
+
+    let mut out = view().w_full().gap(px(14.0)).child(inset_group(
+        Some(locale.tr("Identity", "形象与资料", "形象與資料")),
+        None,
+        identity_rows,
+        theme,
+    ));
+
+    if let Some(acc) = account {
+        let is_advisory_disabled =
+            acc.connection_state == CloudAssistantConnectionState::DisabledByAdvisory;
+        let receive_proactive = acc.receive_proactive;
+        let acc_proactive = acc.account_id.clone();
+        let b_proactive = bridge.clone();
+
+        let mut conn_rows = view().child(view().px(px(13.0)).py(px(9.0)).child(info_row(
+            locale.tr("Service", "服务", "服務"),
+            acc.connector_display_name.clone(),
+            theme,
+        )));
+        if let Some(email) = acc
+            .account_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            conn_rows = conn_rows.child(inset_divider(false, theme)).child(
+                view().px(px(13.0)).py(px(9.0)).child(info_row(
+                    locale.tr("Account", "账号", "帳號"),
+                    email.to_string(),
+                    theme,
+                )),
+            );
+        }
+        if let Some(ref pid) = acc.plugin_id {
+            let plugin_val = match acc.plugin_version.as_deref() {
+                Some(ver) => format!("v{ver}"),
+                None => pid.clone(),
+            };
+            let b_plugin = bridge.clone();
+            let pid_open = Some(pid.clone());
+            conn_rows = conn_rows
+                .child(inset_divider(false, theme))
+                .child(inset_nav_row(
+                    Some(icons::cloud()),
+                    locale.tr("Connector plugin", "连接器插件", "連接器外掛"),
+                    None,
+                    (!is_narrow).then_some(plugin_val),
+                    is_advisory_disabled.then_some(theme.danger),
+                    theme,
+                    move || {
+                        b_plugin.send(BotSpaceCommand::OpenPluginsConnectors {
+                            plugin_id: pid_open.clone(),
+                        });
+                    },
+                ));
+        }
+
+        conn_rows = conn_rows
+            .child(inset_divider(true, theme))
+            .child(inset_toggle_row(
+                Some(icons::eye()),
+                locale.tr(
+                    "Receive proactive updates",
+                    "接收主动消息提醒",
+                    "接收主動訊息提醒",
+                ),
+                None,
+                None,
+                receive_proactive,
+                theme.primary,
+                theme,
+                None,
+                move || {
+                    b_proactive.send(BotSpaceCommand::UpdateCloudAssistantAccount(
+                        CloudAssistantAccountUpdateRequest {
+                            account_id: acc_proactive.clone(),
+                            display_name: None,
+                            accent_color: None,
+                            receive_proactive: Some(!receive_proactive),
+                            paused: None,
+                        },
+                    ));
+                },
+            ));
+
+        if !is_advisory_disabled {
+            let acc_sync = acc.account_id.clone();
+            let b_sync = bridge.clone();
+            let acc_rec = acc.account_id.clone();
+            let cid_rec = acc.connector_id.clone();
+            let b_rec = bridge.clone();
+            conn_rows = conn_rows
+                .child(inset_divider(true, theme))
+                .child(inset_action_row(
+                    icons::refresh_cw(),
+                    locale.tr("Sync now", "立即同步", "立即同步"),
+                    theme.fg,
+                    theme,
+                    move || {
+                        b_sync.send(BotSpaceCommand::RetryCloudAssistantSync {
+                            account_id: acc_sync.clone(),
+                        });
+                    },
+                ))
+                .child(inset_divider(true, theme))
+                .child(inset_action_row(
+                    icons::cloud(),
+                    locale.tr("Reconnect account", "重新登录账号", "重新登入帳號"),
+                    theme.fg,
+                    theme,
+                    move || {
+                        b_rec.send(BotSpaceCommand::OpenCloudAssistantDialog {
+                            reconnect_account_id: Some(acc_rec.clone()),
+                            connector_id: Some(cid_rec.clone()),
+                        });
+                    },
+                ));
+        }
+
+        out = out.child(inset_group(
+            Some(locale.tr("Cloud Connection", "云端连接", "雲端連線")),
+            None,
+            conn_rows,
+            theme,
+        ));
+
+        let confirming_disc = sig.confirm_delete_bot.get().as_ref() == Some(&bot.id);
+        let b_disc = bridge;
+        let acc_disc = acc.account_id.clone();
+        let bid_arm = bot.id.clone();
+        let disconnect_prompt = locale.tr_fmt(
+            "Disconnect \"{name}\" from Vibex? Your remote conversation history stays untouched.",
+            "断开「{name}」与 Vibex 的连接？仅移除本地凭证，不会删除云端历史会话。",
+            "中斷「{name}」與 Vibex 的連線？僅移除本機憑證，不會刪除雲端歷史對話。",
+            &[("name", bot.name.clone())],
+        );
+
+        let danger_footer = if confirming_disc {
+            view()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(11.0))
+                .bg(with_alpha(theme.danger, 0.09))
+                .border_1()
+                .border_color(with_alpha(theme.danger, 0.24))
+                .gap(px(8.0))
+                .child(
+                    text(disconnect_prompt)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.danger),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(pill_button(
+                            locale.tr("Cancel", "取消", "取消"),
+                            None,
+                            theme.surface_card,
+                            theme.surface_hover,
+                            theme.fg_secondary,
+                            None,
+                            move || sig.confirm_delete_bot.set(None),
+                        ))
+                        .child(pill_button(
+                            locale.tr("Disconnect", "确认断开", "確認中斷"),
+                            Some(icons::trash()),
+                            theme.danger,
+                            theme.danger,
+                            theme.danger_fg,
+                            None,
+                            move || {
+                                sig.confirm_delete_bot.set(None);
+                                b_disc.send(BotSpaceCommand::DisconnectCloudAssistant {
+                                    account_id: acc_disc.clone(),
+                                });
+                            },
+                        )),
+                )
+        } else {
+            view().w_full().pt(px(2.0)).child(
+                button()
+                    .on_press(move || sig.confirm_delete_bot.set(Some(bid_arm.clone())))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .cursor_pointer()
+                    .transition_colors()
+                    .duration(120.0)
+                    .hover(move |s| s.bg(with_alpha(theme.danger, 0.12)))
+                    .child(svg(icons::trash()).size(px(13.5)).text_color(theme.danger))
+                    .child(
+                        text(locale.tr("Disconnect account", "断开账号", "中斷帳號"))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.danger),
+                    ),
+            )
+        };
+        out = out.child(danger_footer);
+    }
+
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -707,6 +1015,7 @@ fn render_identity_behavior_subpage(
 ) -> impl IntoElement {
     let locale = snap.locale;
     let bot = &status.bot;
+    let is_cloud = bot.backing_kind == BotBackingKind::CloudAssistant;
 
     let cur_name = sig.profile_name.get();
     let cur_desc = sig.profile_desc.get();
@@ -1099,8 +1408,10 @@ fn render_identity_behavior_subpage(
         .w_full()
         .gap(px(14.0))
         .child(profile_group)
-        .child(appearance_group)
-        .child(behavior_group);
+        .child(appearance_group);
+    if !is_cloud {
+        out = out.child(behavior_group);
+    }
     if text_dirty {
         out = out.child(
             view()
@@ -1434,21 +1745,22 @@ fn render_tag_group_subpage(
         );
     }
 
-    view()
-        .w_full()
-        .gap(px(14.0))
-        .child(inset_group(
-            Some(locale.tr("Sidebar Tag", "侧边栏标签", "側邊欄標籤")),
-            None,
-            view().p(px(12.0)).child(tag_row),
-            theme,
-        ))
-        .child(inset_group(
+    let is_cloud = bot.backing_kind == BotBackingKind::CloudAssistant;
+    let mut out = view().w_full().gap(px(14.0)).child(inset_group(
+        Some(locale.tr("Sidebar Tag", "侧边栏标签", "側邊欄標籤")),
+        None,
+        view().p(px(12.0)).child(tag_row),
+        theme,
+    ));
+    if !is_cloud {
+        out = out.child(inset_group(
             Some(locale.tr("Group Assignment", "所属分组", "所屬分組")),
             None,
             group_body,
             theme,
-        ))
+        ));
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

@@ -1627,14 +1627,14 @@ impl VibexWorkbench {
                 self.composer_queue_edit_input.clone(),
                 self.composer_queue_edit_attachments.clone(),
                 self.composer_queue_edit_geometry.input_bounds,
-                "primary".to_string(),
+                "queue-edit".to_string(),
             ))
         } else if let Some(edit) = self.inline_user_message_edit.as_ref() {
             Some((
                 self.user_message_edit_input.clone(),
                 edit.attachments.clone(),
                 edit.geometry.input_bounds,
-                "primary".to_string(),
+                "user-message-edit".to_string(),
             ))
         } else if self.new_session_open {
             Some((
@@ -1753,8 +1753,11 @@ impl VibexWorkbench {
                 let attachment_id = attachment.id.clone();
                 let label = attachment.label.clone();
                 let is_image = attachment.is_image();
+                let is_pasted_text = attachment.is_pasted_text();
                 let chip_kind = if is_image {
                     vibex_ui::inline_token::InlineTokenKind::Image
+                } else if is_pasted_text {
+                    vibex_ui::inline_token::InlineTokenKind::Paste
                 } else {
                     vibex_ui::inline_token::InlineTokenKind::File
                 };
@@ -1766,18 +1769,57 @@ impl VibexWorkbench {
                 let chip_hover_border =
                     inline_tokens::inline_token_opaque_chip_bg(chip_color, 0.55, cx);
                 let preview_attachment = attachment.clone();
+                let paste_attachment = attachment.clone();
                 let tab_attachment = attachment.clone();
-                let tab_path = (!is_image)
+                let tab_path = (!is_image && !is_pasted_text)
                     .then(|| self.composer_attachment_tab_path(&attachment))
                     .flatten();
                 let preview_source = attachment.path.as_ref().filter(|_| is_image).map(|path| {
                     Arc::<std::path::Path>::from(std::path::PathBuf::from(path).into_boxed_path())
                 });
+                let paste_preview_path = attachment
+                    .path
+                    .as_ref()
+                    .filter(|_| is_pasted_text)
+                    .map(std::path::PathBuf::from);
+                let paste_target = is_pasted_text.then(|| {
+                    if scope == "new-session" {
+                        crate::pasted_text_preview::ComposerPasteTarget::NewSession {
+                            attachment_id: attachment_id.clone(),
+                        }
+                    } else if scope == "user-message-edit" {
+                        crate::pasted_text_preview::ComposerPasteTarget::UserMessageEdit {
+                            attachment_id: attachment_id.clone(),
+                        }
+                    } else if scope == "queue-edit" {
+                        crate::pasted_text_preview::ComposerPasteTarget::QueueEdit {
+                            attachment_id: attachment_id.clone(),
+                        }
+                    } else if let Some(sid) = scope
+                        .strip_prefix("side-chat-")
+                        .and_then(|id| VibexSessionId::parse(id).ok())
+                    {
+                        crate::pasted_text_preview::ComposerPasteTarget::MainComposer {
+                            session_id: Some(sid),
+                            attachment_id: attachment_id.clone(),
+                        }
+                    } else {
+                        crate::pasted_text_preview::ComposerPasteTarget::MainComposer {
+                            session_id: None,
+                            attachment_id: attachment_id.clone(),
+                        }
+                    }
+                });
+                let paste_tooltip_entity = cx.weak_entity();
+                let paste_tooltip_locale = self.resolved_locale();
+                let paste_tooltip_label = label.clone();
                 let token_width = f32::from(bounds.size.width).max(24.0);
                 let action_label = format!(
                     "{}: {label}",
                     if is_image {
                         locale::text("Preview image", "预览图片", "預覽圖片")
+                    } else if is_pasted_text {
+                        locale::text("Preview pasted text", "预览粘贴内容", "預覽貼上內容")
                     } else {
                         locale::text("Open attachment", "打开附件", "開啟附件")
                     }
@@ -1863,6 +1905,40 @@ impl VibexWorkbench {
                                     this.open_attachment_preview(
                                         preview_attachment.clone(),
                                         true,
+                                        window,
+                                        cx,
+                                    )
+                                }))
+                        })
+                        .when_some(paste_preview_path, |this, paste_path| {
+                            this.cursor_pointer()
+                                .tooltip(move |window, cx| {
+                                    let snippet = paste_tooltip_entity
+                                        .update(cx, |this, _| {
+                                            this.pasted_text_preview_cache
+                                                .get_or_load_path(&paste_path)
+                                        })
+                                        .ok()
+                                        .flatten();
+                                    let tooltip_label = paste_tooltip_label.clone();
+                                    Tooltip::element(move |_, cx| {
+                                        crate::pasted_text_preview::render_pasted_text_tooltip_body(
+                                            &tooltip_label,
+                                            snippet.as_ref(),
+                                            paste_tooltip_locale,
+                                            cx,
+                                        )
+                                    })
+                                    .m_0()
+                                    .rounded(px(12.0))
+                                    .p_0()
+                                    .shadow_lg()
+                                    .build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_composer_pasted_text_preview(
+                                        paste_attachment.clone(),
+                                        paste_target.clone(),
                                         window,
                                         cx,
                                     )

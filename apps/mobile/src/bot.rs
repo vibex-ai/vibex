@@ -138,6 +138,17 @@ pub(crate) struct BotNavigationCallbacks {
     pub on_remember_room: Rc<dyn Fn(&str)>,
 }
 
+/// Compact metadata describing the Bot owning a live or notifying session.
+#[derive(Clone, Debug)]
+pub(crate) struct BotLiveMetadata {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub avatar: BotAvatar,
+    pub expression: BotExpressionState,
+    pub topic_title: Option<String>,
+    pub topic_preview: Option<String>,
+}
+
 struct BotCache {
     statuses: Vec<BotStatusSnapshot>,
     needs_you: Vec<BotNeedsYouEntry>,
@@ -1128,6 +1139,39 @@ impl BotController {
             return None;
         }
         self.cache.borrow().session_to_bot.get(session_id).cloned()
+    }
+
+    /// Returns display name, 3D avatar, expression, and optional topic metadata
+    /// for a session owned by a persistent Vibex Bot.
+    pub(crate) fn live_metadata_for_session(&self, session_id: &str) -> Option<BotLiveMetadata> {
+        if !self.feature_enabled.get_untracked() {
+            return None;
+        }
+        let cache = self.cache.borrow();
+        let bot_id = cache.session_to_bot.get(session_id)?;
+        let status = cache.statuses.iter().find(|s| s.bot.id == *bot_id)?;
+        let topic = cache
+            .topics_by_bot
+            .get(bot_id)
+            .and_then(|topics| topics.iter().find(|t| t.session_id.as_str() == session_id));
+        let topic_title = topic
+            .filter(|t| !t.is_home)
+            .map(|t| t.title.trim())
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let topic_preview = topic
+            .and_then(|t| t.preview.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        Some(BotLiveMetadata {
+            bot_id: status.bot.id.as_str().to_owned(),
+            bot_name: status.bot.name.clone(),
+            avatar: status.bot.avatar.clone(),
+            expression: status.expression,
+            topic_title,
+            topic_preview,
+        })
     }
 
     /// Returns the preferred direct-topic session id for `bot_id`: the most

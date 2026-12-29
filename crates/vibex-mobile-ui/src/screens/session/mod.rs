@@ -2279,6 +2279,23 @@ fn shell(
     let bot_needs_you_for_room = host.bot.needs_you_count;
     let on_open_needs_you_from_room = host.bot.on_open_needs_you.clone();
 
+    provide_context(crate::ui::reply_cards::MobileReplyCardActions {
+        on_send: Some(host.on_send.clone()),
+        on_open_file: Some({
+            let open_files = host.on_open_files.clone();
+            let open_file = host.on_open_file.clone();
+            Rc::new(move |path: &str, line: Option<u32>| {
+                if bot_chat_active.get_untracked() {
+                    return;
+                }
+                open_files();
+                open_file(path, line);
+                tab.set(WorkbenchTab::Files);
+                pager.open(ShellPage::Workbench);
+            })
+        }),
+    });
+
     view()
         .flex_1()
         .relative()

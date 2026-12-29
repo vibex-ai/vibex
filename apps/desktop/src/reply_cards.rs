@@ -23,13 +23,14 @@ use gpui_component::{
     highlighter::SyntaxHighlighter,
     v_flex,
 };
-use vibex_core::{FileEntryKind, IntelligentUiMode};
+use vibex_core::{FileEntryKind, IntelligentUiMode, UiTableColumn};
 use vibex_desktop_model::file_icon_descriptor;
 use vibex_ui::reply_cards::{
     REPLY_CARD_LANGUAGE, ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token,
     extract_unit, is_no_token, is_yes_token, less_is_better_unit, parse_file_diff_counts,
     parse_numeric_value, parse_reply_card, split_option_list,
 };
+use vibex_ui::ui_surface::compute_table_column_weights;
 
 use crate::assets::file_icon;
 use crate::locale::{self, ResolvedLocale};
@@ -489,12 +490,12 @@ fn render_reply_card_frame(
     });
 
     let body = if plain || (can_toggle_table && memory.show_table) {
-        render_plain_fallback(card, locale, cx)
+        render_plain_fallback(card, card_key, locale, cx)
     } else {
         match card.kind {
-            ReplyCardKind::Compare => render_compare_card(card, locale, cx),
+            ReplyCardKind::Compare => render_compare_card(card, card_key, locale, cx),
             ReplyCardKind::Stats => render_stats_card(card, cx),
-            ReplyCardKind::Chart => render_chart_card(card, cx),
+            ReplyCardKind::Chart => render_chart_card(card, card_key, cx),
             ReplyCardKind::Usage => render_usage_card(card, cx),
             ReplyCardKind::Checks => render_checks_card(card, cx),
             ReplyCardKind::Steps => render_steps_card(card, cx),
@@ -503,7 +504,7 @@ fn render_reply_card_frame(
             ReplyCardKind::Links => render_links_card(card, callbacks, cx),
             ReplyCardKind::Files => render_files_card(card, callbacks, cx),
             ReplyCardKind::Timeline => render_timeline_card(card, cx),
-            ReplyCardKind::Code => render_code_card(card, cx),
+            ReplyCardKind::Code => render_code_card(card, card_key, cx),
             ReplyCardKind::Todo => render_todo_card(card, card_key, &memory, locale, callbacks, cx),
             ReplyCardKind::Draft => render_draft_card(card, card_key, locale, cx),
             ReplyCardKind::Choice => {
@@ -513,7 +514,7 @@ fn render_reply_card_frame(
             ReplyCardKind::Form => render_form_card(card, card_key, &memory, locale, callbacks, cx),
             ReplyCardKind::Gallery => render_gallery_card(card, callbacks, cx),
             ReplyCardKind::App => render_app_card(card, card_key, locale, cx),
-            ReplyCardKind::Table => render_data_table(card, cx),
+            ReplyCardKind::Table => render_data_table(card, card_key, cx),
         }
     };
 
@@ -631,28 +632,66 @@ fn card_header_aside(card: &ReplyCard, memory: &ReplyCardMemory, plain: bool) ->
     }
 }
 
-fn render_plain_fallback(card: &ReplyCard, locale: ResolvedLocale, cx: &App) -> AnyElement {
+fn render_plain_fallback(
+    card: &ReplyCard,
+    card_key: &str,
+    locale: ResolvedLocale,
+    cx: &App,
+) -> AnyElement {
     if matches!(card.kind, ReplyCardKind::Code | ReplyCardKind::App) {
-        return render_code_card(card, cx);
+        return render_code_card(card, card_key, cx);
     }
     if card.kind == ReplyCardKind::Draft {
-        return render_draft_card(card, "plain", locale, cx);
+        return render_draft_card(card, card_key, locale, cx);
     }
-    render_data_table(card, cx)
+    render_data_table(card, card_key, cx)
 }
 
-fn render_compare_card(card: &ReplyCard, locale: ResolvedLocale, cx: &App) -> AnyElement {
+fn reply_card_column_weights(
+    headers: &[String],
+    rows: &[Vec<String>],
+    col_count: usize,
+) -> Vec<f32> {
+    let columns: Vec<UiTableColumn> = (0..col_count)
+        .map(|idx| UiTableColumn {
+            key: format!("c{idx}"),
+            label: headers.get(idx).cloned().unwrap_or_default(),
+        })
+        .collect();
+    compute_table_column_weights(&columns, rows)
+}
+
+fn flex_column_cell(weight: f32) -> gpui::Div {
+    let mut cell = div().min_w_0();
+    cell.style().flex_grow = Some(weight.max(0.25));
+    cell.style().flex_shrink = Some(1.0);
+    cell.style().flex_basis = Some(px(0.0).into());
+    cell
+}
+
+fn render_compare_card(
+    card: &ReplyCard,
+    card_key: &str,
+    locale: ResolvedLocale,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let Some(headers) = card.headers.as_ref().filter(|h| h.len() >= 2) else {
         return render_wait_rows(3, cx);
     };
     let options = &headers[1..];
+    let col_count = headers
+        .len()
+        .max(card.rows.iter().map(Vec::len).max().unwrap_or(0));
+    let weights = reply_card_column_weights(headers, &card.rows, col_count);
+
     let best_name = card.setting("best").unwrap_or("");
-    let best_idx = (!best_name.is_empty())
+    let best_col_idx = (!best_name.is_empty())
         .then(|| {
             options
                 .iter()
                 .position(|name| name.trim() == best_name.trim())
+                .map(|idx| idx + 1)
         })
         .flatten();
 
@@ -669,124 +708,182 @@ fn render_compare_card(card: &ReplyCard, locale: ResolvedLocale, cx: &App) -> An
         .map(|row| compare_numeric_winner(row, options.len()))
         .collect();
 
-    // Render column-by-column so the recommended column has a single seamless
-    // rounded accent frame from header down to the last row.
-    let label_col = v_flex()
-        .w(px(120.0))
-        .flex_none()
-        .child(
-            div()
-                .h(px(40.0))
-                .flex()
-                .items_center()
-                .px_2()
-                .border_b_1()
-                .border_color(border_subtle)
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(headers.first().cloned().unwrap_or_default()),
-        )
-        .children(card.rows.iter().enumerate().map(|(r, row)| {
-            let is_last = r + 1 == card.rows.len();
-            div()
-                .min_h(px(44.0))
-                .flex()
-                .items_center()
-                .px_2()
-                .py_2()
-                .when(!is_last, |this| {
-                    this.border_b_1().border_color(border_subtle)
-                })
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(row.first().cloned().unwrap_or_default())
-        }));
+    // Render row-by-row so every column in a row automatically shares one
+    // stretched height when multi-line cells wrap, while keeping a continuous
+    // rounded accent frame around the recommended (`best:`) column.
+    let header_row = h_flex()
+        .w_full()
+        .min_w_0()
+        .items_stretch()
+        .children((0..col_count).map(|c_idx| {
+            let weight = weights.get(c_idx).copied().unwrap_or(1.0);
+            let is_label = c_idx == 0;
+            let is_best = best_col_idx == Some(c_idx);
+            let label = headers.get(c_idx).cloned().unwrap_or_default();
 
-    let option_cols = options.iter().enumerate().map(|(col_idx, option_name)| {
-        let is_best = best_idx == Some(col_idx);
-        let mut col = v_flex().flex_1().min_w(px(160.0)).when(is_best, |this| {
-            this.rounded(px(10.0))
-                .border_1()
-                .border_color(best_border)
-                .bg(best_bg)
-        });
-
-        // Header cell
-        col = col.child(
-            h_flex()
-                .min_h(px(40.0))
-                .items_center()
-                .gap_1p5()
-                .px_3()
-                .py_2()
-                .border_b_1()
-                .border_color(if is_best {
-                    accent.opacity(0.28)
-                } else {
-                    border_subtle
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(option_name.clone()),
-                )
-                .when(is_best, |this| {
-                    this.child(
-                        div()
-                            .flex_none()
-                            .rounded(px(5.0))
-                            .px_1p5()
-                            .py(px(1.0))
-                            .bg(accent.opacity(if theme.is_dark() { 0.22 } else { 0.12 }))
-                            .text_color(accent)
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(suggested_label),
-                    )
-                }),
-        );
-
-        // Data cells
-        for (r, row) in card.rows.iter().enumerate() {
-            let is_last = r + 1 == card.rows.len();
-            let cell_text = row.get(col_idx + 1).map(String::as_str).unwrap_or("");
-            let wins = row_winners.get(r).copied().flatten() == Some(col_idx);
-            let cell_el: AnyElement = if is_yes_token(cell_text) {
-                Icon::new(IconName::Check)
-                    .size(px(14.0))
-                    .text_color(theme.success)
-                    .into_any_element()
-            } else if is_no_token(cell_text) {
-                let shown = if matches!(cell_text.trim(), "×" | "✗" | "✘" | "❌" | "-" | "–" | "—")
-                {
-                    "—".to_string()
-                } else {
-                    cell_text.to_string()
-                };
+            let inner = if is_label {
                 div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(shown)
-                    .into_any_element()
+                    .w_full()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .px_2p5()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(border_subtle)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .line_height(relative(1.4))
+                            .text_color(theme.muted_foreground)
+                            .child(label),
+                    )
             } else {
                 div()
-                    .text_xs()
-                    .text_color(theme.foreground)
-                    .when(wins, |this| this.font_weight(FontWeight::SEMIBOLD))
-                    .child(cell_text.to_string())
-                    .into_any_element()
-            };
-
-            col = col.child(
-                div()
-                    .min_h(px(44.0))
+                    .w_full()
+                    .min_w_0()
+                    .flex_1()
                     .flex()
-                    .items_center()
+                    .flex_col()
+                    .justify_center()
                     .px_3()
                     .py_2()
+                    .border_b_1()
+                    .border_color(if is_best {
+                        accent.opacity(0.28)
+                    } else {
+                        border_subtle
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_xs()
+                                    .line_height(relative(1.4))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(label),
+                            )
+                            .when(is_best, |this| {
+                                this.child(
+                                    div()
+                                        .flex_none()
+                                        .rounded(px(5.0))
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .bg(accent.opacity(if theme.is_dark() {
+                                            0.22
+                                        } else {
+                                            0.12
+                                        }))
+                                        .text_color(accent)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(suggested_label),
+                                )
+                            }),
+                    )
+            };
+
+            flex_column_cell(weight)
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .when(is_best, |this| {
+                    this.rounded_t(px(10.0))
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(best_border)
+                        .bg(best_bg)
+                        .when(card.rows.is_empty(), |cell| {
+                            cell.rounded_b(px(10.0)).border_b_1()
+                        })
+                })
+                .child(inner)
+        }));
+
+    let body_rows = card.rows.iter().enumerate().map(|(r, row)| {
+        let is_last = r + 1 == card.rows.len();
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .items_stretch()
+            .children((0..col_count).map(|c_idx| {
+                let weight = weights.get(c_idx).copied().unwrap_or(1.0);
+                let is_label = c_idx == 0;
+                let is_best = best_col_idx == Some(c_idx);
+                let cell_text = row.get(c_idx).map(String::as_str).unwrap_or("");
+                let wins = !is_label
+                    && row_winners.get(r).copied().flatten() == Some(c_idx.saturating_sub(1));
+
+                let cell_el: AnyElement = if is_label {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_xs()
+                        .line_height(relative(1.45))
+                        .text_color(theme.muted_foreground)
+                        .child(cell_text.to_string())
+                        .into_any_element()
+                } else if is_yes_token(cell_text) {
+                    Icon::new(IconName::Check)
+                        .size(px(14.0))
+                        .text_color(theme.success)
+                        .into_any_element()
+                } else if is_no_token(cell_text) {
+                    let shown =
+                        if matches!(cell_text.trim(), "×" | "✗" | "✘" | "❌" | "-" | "–" | "—")
+                        {
+                            "—".to_string()
+                        } else {
+                            cell_text.to_string()
+                        };
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_xs()
+                        .line_height(relative(1.45))
+                        .text_color(theme.muted_foreground)
+                        .child(shown)
+                        .into_any_element()
+                } else {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_xs()
+                        .line_height(relative(1.45))
+                        .text_color(theme.foreground)
+                        .when(wins, |this| this.font_weight(FontWeight::SEMIBOLD))
+                        .child(cell_text.to_string())
+                        .into_any_element()
+                };
+
+                let inner = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_1()
+                    .min_h(px(40.0))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .when(is_label, |this| this.px_2p5().py_2())
+                    .when(!is_label, |this| this.px_3().py_2())
                     .when(!is_last, |this| {
                         this.border_b_1().border_color(if is_best {
                             accent.opacity(0.18)
@@ -794,31 +891,49 @@ fn render_compare_card(card: &ReplyCard, locale: ResolvedLocale, cx: &App) -> An
                             border_subtle
                         })
                     })
-                    .child(cell_el),
-            );
-        }
+                    .child(cell_el);
 
-        col
+                flex_column_cell(weight)
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .when(is_best, |this| {
+                        this.border_l_1()
+                            .border_r_1()
+                            .border_color(best_border)
+                            .bg(best_bg)
+                            .when(is_last, |cell| cell.rounded_b(px(10.0)).border_b_1())
+                    })
+                    .child(inner)
+            }))
     });
+
+    let table_body = v_flex()
+        .min_w_0()
+        .when(col_count <= 4, |this| this.w_full())
+        .when(col_count > 4, |this| {
+            this.min_w(px((col_count as f32) * 150.0))
+        })
+        .child(header_row)
+        .children(body_rows);
+
+    let table_container: AnyElement = if col_count > 4 {
+        div()
+            .id(SharedString::from(format!("rc-compare-scroll:{card_key}")))
+            .w_full()
+            .min_w_0()
+            .overflow_x_scroll()
+            .child(table_body)
+            .into_any_element()
+    } else {
+        table_body.into_any_element()
+    };
 
     v_flex()
         .w_full()
+        .min_w_0()
         .gap_2()
-        .child(
-            div()
-                .id("rc-compare-scroll")
-                .w_full()
-                .overflow_x_scroll()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_full()
-                        .items_stretch()
-                        .gap_1()
-                        .child(label_col)
-                        .children(option_cols),
-                ),
-        )
+        .child(table_container)
         .when(!card.done && card.rows.len() < 3, |this| {
             this.child(render_wait_rows(3 - card.rows.len(), cx))
         })
@@ -874,6 +989,7 @@ fn render_stats_card(card: &ReplyCard, cx: &App) -> AnyElement {
         v_flex()
             .flex_1()
             .min_w(px(120.0))
+            .overflow_hidden()
             .rounded(px(12.0))
             .border_1()
             .border_color(theme.border)
@@ -883,6 +999,8 @@ fn render_stats_card(card: &ReplyCard, cx: &App) -> AnyElement {
             .gap_1()
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .truncate()
@@ -890,6 +1008,8 @@ fn render_stats_card(card: &ReplyCard, cx: &App) -> AnyElement {
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_xl()
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.foreground)
@@ -899,6 +1019,8 @@ fn render_stats_card(card: &ReplyCard, cx: &App) -> AnyElement {
             .when(!change.is_empty(), |this| {
                 this.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_xs()
                         .text_color(change_color)
                         .truncate()
@@ -915,7 +1037,7 @@ fn render_stats_card(card: &ReplyCard, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn render_chart_card(card: &ReplyCard, cx: &App) -> AnyElement {
+fn render_chart_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
     let theme = cx.theme();
     if card.rows.is_empty() {
         return render_wait_rows(3, cx);
@@ -931,11 +1053,11 @@ fn render_chart_card(card: &ReplyCard, cx: &App) -> AnyElement {
             .any(|cell| parse_numeric_value(cell).is_some())
     });
     if !has_numbers {
-        return render_data_table(card, cx);
+        return render_data_table(card, card_key, cx);
     }
 
     if matches!(chart_kind.as_str(), "share" | "pie" | "donut") {
-        return render_share_chart(card, unit, cx);
+        return render_share_chart(card, card_key, unit, cx);
     }
     if chart_kind == "column" {
         return render_column_chart(card, unit, cx);
@@ -1270,7 +1392,7 @@ fn render_column_chart(card: &ReplyCard, unit: &str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn render_share_chart(card: &ReplyCard, unit: &str, cx: &App) -> AnyElement {
+fn render_share_chart(card: &ReplyCard, card_key: &str, unit: &str, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let palette = chart_series_palette(theme);
     let parsed: Vec<(String, String, f64)> = card
@@ -1285,7 +1407,7 @@ fn render_share_chart(card: &ReplyCard, unit: &str, cx: &App) -> AnyElement {
         .collect();
     let total: f64 = parsed.iter().map(|(_, _, v)| *v).sum();
     if total <= 0.0 {
-        return render_data_table(card, cx);
+        return render_data_table(card, card_key, cx);
     }
 
     let bar = h_flex()
@@ -1492,7 +1614,11 @@ fn render_state_list_card(card: &ReplyCard, cx: &App) -> AnyElement {
                             .gap_0p5()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
                                     .text_xs()
+                                    .line_height(relative(1.45))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .child(name),
@@ -1500,7 +1626,11 @@ fn render_state_list_card(card: &ReplyCard, cx: &App) -> AnyElement {
                             .when(!detail.is_empty(), |this| {
                                 this.child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
                                         .text_xs()
+                                        .line_height(relative(1.45))
                                         .text_color(theme.muted_foreground)
                                         .child(detail),
                                 )
@@ -1554,7 +1684,11 @@ fn render_points_card(card: &ReplyCard, cx: &App) -> AnyElement {
                     .gap_0p5()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
                             .text_xs()
+                            .line_height(relative(1.45))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
                             .child(point),
@@ -1562,7 +1696,11 @@ fn render_points_card(card: &ReplyCard, cx: &App) -> AnyElement {
                     .when(!why.is_empty(), |this| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_xs()
+                                .line_height(relative(1.45))
                                 .text_color(theme.muted_foreground)
                                 .child(why),
                         )
@@ -1594,7 +1732,8 @@ fn render_facts_card(card: &ReplyCard, cx: &App) -> AnyElement {
         let is_last = idx + 1 == card.rows.len();
         h_flex()
             .w_full()
-            .items_baseline()
+            .min_w_0()
+            .items_start()
             .justify_between()
             .gap_4()
             .py_1p5()
@@ -1605,7 +1744,10 @@ fn render_facts_card(card: &ReplyCard, cx: &App) -> AnyElement {
                 div()
                     .w(px(140.0))
                     .flex_none()
+                    .overflow_hidden()
+                    .whitespace_normal()
                     .text_xs()
+                    .line_height(relative(1.45))
                     .text_color(theme.muted_foreground)
                     .child(key),
             )
@@ -1613,7 +1755,10 @@ fn render_facts_card(card: &ReplyCard, cx: &App) -> AnyElement {
                 div()
                     .min_w_0()
                     .flex_1()
+                    .overflow_hidden()
+                    .whitespace_normal()
                     .text_xs()
+                    .line_height(relative(1.45))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(val),
@@ -1881,7 +2026,7 @@ fn render_timeline_card(card: &ReplyCard, cx: &App) -> AnyElement {
     v_flex().w_full().children(rows).into_any_element()
 }
 
-fn render_code_card(card: &ReplyCard, cx: &App) -> AnyElement {
+fn render_code_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let raw = card.raw_body.as_deref().unwrap_or("").trim_end();
     let lang = card
@@ -1953,10 +2098,11 @@ fn render_code_card(card: &ReplyCard, cx: &App) -> AnyElement {
         );
     }
 
-    let mut out = v_flex().w_full().gap_2p5().child(
+    let mut out = v_flex().w_full().min_w_0().gap_2p5().child(
         div()
-            .id("rc-code-scroll")
+            .id(SharedString::from(format!("rc-code-scroll:{card_key}")))
             .w_full()
+            .min_w_0()
             .overflow_x_scroll()
             .rounded_md()
             .bg(theme.muted.opacity(0.4))
@@ -2297,11 +2443,17 @@ fn render_choice_card(
                     .gap_0p5()
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
                             .items_center()
                             .gap_1p5()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .whitespace_normal()
                                     .text_xs()
+                                    .line_height(relative(1.45))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
                                     .child(option),
@@ -2309,6 +2461,7 @@ fn render_choice_card(
                             .when(is_best, |this| {
                                 this.child(
                                     div()
+                                        .flex_none()
                                         .rounded(px(5.0))
                                         .px_1p5()
                                         .py(px(1.0))
@@ -2323,7 +2476,11 @@ fn render_choice_card(
                     .when(!why.is_empty(), |this| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_xs()
+                                .line_height(relative(1.45))
                                 .text_color(theme.muted_foreground)
                                 .child(why),
                         )
@@ -2528,7 +2685,8 @@ fn render_form_card(
             let unit = row.get(2).cloned().unwrap_or_default();
             h_flex()
                 .w_full()
-                .items_center()
+                .min_w_0()
+                .items_start()
                 .justify_between()
                 .gap_3()
                 .py_1()
@@ -2536,12 +2694,17 @@ fn render_form_card(
                 .border_color(theme.border.opacity(0.45))
                 .child(
                     div()
+                        .min_w_0()
+                        .flex_1()
+                        .whitespace_normal()
                         .text_xs()
+                        .line_height(relative(1.45))
                         .text_color(theme.muted_foreground)
                         .child(name),
                 )
                 .child(
                     h_flex()
+                        .flex_none()
                         .items_center()
                         .gap_1()
                         .child(
@@ -2708,7 +2871,7 @@ fn render_app_card(
         .into_any_element()
 }
 
-fn render_data_table(card: &ReplyCard, cx: &App) -> AnyElement {
+fn render_data_table(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let Some(headers) = card.headers.as_ref().filter(|h| !h.is_empty()) else {
         if card.rows.is_empty() {
@@ -2716,10 +2879,15 @@ fn render_data_table(card: &ReplyCard, cx: &App) -> AnyElement {
         }
         return v_flex()
             .w_full()
+            .min_w_0()
             .gap_1()
             .children(card.rows.iter().map(|row| {
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
                     .text_xs()
+                    .line_height(relative(1.45))
                     .text_color(theme.foreground)
                     .child(row.join(" · "))
             }))
@@ -2728,53 +2896,98 @@ fn render_data_table(card: &ReplyCard, cx: &App) -> AnyElement {
     let cols = headers
         .len()
         .max(card.rows.iter().map(Vec::len).max().unwrap_or(0));
+    let weights = reply_card_column_weights(headers, &card.rows, cols);
 
     let header_row = h_flex()
         .w_full()
+        .min_w_0()
+        .items_stretch()
         .border_b_1()
         .border_color(theme.border)
         .bg(theme.table_head)
         .children((0..cols).map(|c| {
-            div()
-                .flex_1()
-                .min_w(px(90.0))
+            let weight = weights.get(c).copied().unwrap_or(1.0);
+            flex_column_cell(weight)
+                .flex()
+                .flex_col()
+                .justify_center()
+                .overflow_hidden()
                 .px_2p5()
-                .py_1p5()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.table_head_foreground)
-                .child(headers.get(c).cloned().unwrap_or_default())
+                .py_2()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_xs()
+                        .line_height(relative(1.4))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.table_head_foreground)
+                        .child(headers.get(c).cloned().unwrap_or_default()),
+                )
         }));
 
     let body_rows = card.rows.iter().enumerate().map(|(r, row)| {
         let is_last = r + 1 == card.rows.len();
         h_flex()
             .w_full()
+            .min_w_0()
+            .items_stretch()
             .when(!is_last, |this| {
                 this.border_b_1().border_color(theme.border.opacity(0.55))
             })
             .hover(|s| s.bg(theme.table_hover))
             .children((0..cols).map(|c| {
-                div()
-                    .flex_1()
-                    .min_w(px(90.0))
+                let weight = weights.get(c).copied().unwrap_or(1.0);
+                flex_column_cell(weight)
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .overflow_hidden()
                     .px_2p5()
-                    .py_1p5()
-                    .text_xs()
-                    .text_color(theme.foreground)
-                    .child(row.get(c).cloned().unwrap_or_default())
+                    .py_2()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .line_height(relative(1.45))
+                            .text_color(theme.foreground)
+                            .child(row.get(c).cloned().unwrap_or_default()),
+                    )
             }))
     });
 
-    div()
-        .id("rc-table-scroll")
-        .w_full()
-        .overflow_x_scroll()
-        .rounded_md()
-        .border_1()
-        .border_color(theme.border.opacity(0.8))
-        .child(v_flex().w_full().child(header_row).children(body_rows))
-        .into_any_element()
+    let table_inner = v_flex()
+        .min_w_0()
+        .when(cols <= 4, |this| this.w_full())
+        .when(cols > 4, |this| this.min_w(px((cols as f32) * 140.0)))
+        .child(header_row)
+        .children(body_rows);
+
+    if cols > 4 {
+        div()
+            .id(SharedString::from(format!("rc-table-scroll:{card_key}")))
+            .w_full()
+            .min_w_0()
+            .overflow_x_scroll()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border.opacity(0.8))
+            .child(table_inner)
+            .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .min_w_0()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border.opacity(0.8))
+            .overflow_hidden()
+            .child(table_inner)
+            .into_any_element()
+    }
 }
 
 fn render_wait_rows(count: usize, cx: &App) -> AnyElement {

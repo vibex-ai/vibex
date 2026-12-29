@@ -828,7 +828,18 @@ pub fn classify_state_token(raw: &str) -> ReplyCardState {
     }
     if matches!(
         lower.as_str(),
-        "run" | "running" | "in_progress" | "in progress" | "active" | "now" | "进行中" | "执行中"
+        "run"
+            | "running"
+            | "doing"
+            | "wip"
+            | "in_progress"
+            | "in-progress"
+            | "in progress"
+            | "active"
+            | "now"
+            | "进行中"
+            | "执行中"
+            | "处理中"
     ) {
         return ReplyCardState::Running;
     }

@@ -228,7 +228,7 @@ impl VibexUseBudgetRepository {
 
     pub fn expired_tasks(conn: &Connection, now_ms: i64) -> VibexResult<Vec<AgentDelegation>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT d.delegation_id FROM agent_delegations d
             JOIN vibex_use_task_limits l ON l.task_id = d.delegation_id
             WHERE l.deadline_at_ms <= ?1 AND d.cancellation_requested_at_ms IS NULL

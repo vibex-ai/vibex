@@ -53,8 +53,8 @@ use vibex_forge_ui::{
 use vibex_ui::{
     BranchForgeCardAction, BranchForgeCardModel, ForgeStatusTone, RepoHubTab, StewardPendingOffer,
     build_address_review_prompt, build_fix_ci_prompt, build_resolve_conflicts_prompt,
-    build_work_on_issue_prompt, extract_repo_steward_pending_offers, project_branch_forge_card,
-    repo_hub_title,
+    build_work_on_issue_prompt, extract_repo_steward_pending_offers, find_repo_steward_binding,
+    project_branch_forge_card, repo_hub_title,
 };
 
 use crate::locale;
@@ -2416,7 +2416,10 @@ impl ForgeHubView {
         };
         let repo_key = repo.repo_key();
         if !force
-            && self.steward_repo_key.as_deref() == Some(repo_key.as_str())
+            && self
+                .steward_repo_key
+                .as_deref()
+                .is_some_and(|existing| existing.eq_ignore_ascii_case(&repo_key))
             && !self.steward_loading
         {
             return;
@@ -2443,20 +2446,20 @@ impl ForgeHubView {
                 )
                 .await;
 
-            let binding = stewards_res
-                .ok()
-                .and_then(|list| list.into_iter().find(|b| b.repo_key == repo_key));
+            let binding_res = stewards_res
+                .map(|list| find_repo_steward_binding(&list, &repo_key).cloned())
+                .map_err(|err| err.message);
             let runs = runs_res.unwrap_or_default();
             let workflows = workflows_res.unwrap_or_default();
-            let app_profiles = app_profiles_res.unwrap_or_default();
+            let app_profiles_res = app_profiles_res.map_err(|err| err.message);
 
             let (pending_offers, active_worker_count, quota_resume_at_ms) =
-                if let Some(ref bound) = binding {
+                if let Ok(Some(ref bound)) = binding_res {
                     match backend.bot().get_bot_status(bound.bot_id.clone()).await {
                         Ok(status) => (
                             extract_repo_steward_pending_offers(
                                 &bound.bot_id,
-                                &repo_key,
+                                &bound.repo_key,
                                 &status.pending_offers,
                             ),
                             status.active_workers.len(),
@@ -2487,14 +2490,14 @@ impl ForgeHubView {
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             });
             (
-                binding,
+                binding_res,
                 runs,
                 workflows,
                 pending_offers,
                 active_worker_count,
                 quota_resume_at_ms,
                 bots,
-                app_profiles,
+                app_profiles_res,
             )
         });
 
@@ -2507,24 +2510,38 @@ impl ForgeHubView {
                 view.steward_loading = false;
                 view.snapshot_now_ms = unix_timestamp_ms();
                 if let Ok((
-                    binding,
+                    binding_res,
                     runs,
                     workflows,
                     pending_offers,
                     active_worker_count,
                     quota_resume_at_ms,
                     bots,
-                    app_profiles,
+                    app_profiles_res,
                 )) = outcome
                 {
-                    view.steward_binding = binding;
+                    let loaded_binding_ok = binding_res.is_ok();
+                    apply_steward_binding_refresh(
+                        &mut view.steward_binding,
+                        &mut view.pending_steward_auth_identity,
+                        &mut view.error_message,
+                        binding_res,
+                    );
                     view.steward_runs = runs;
                     view.steward_workflows = workflows;
-                    view.steward_pending_offers = pending_offers;
-                    view.steward_active_worker_count = active_worker_count;
-                    view.steward_quota_resume_at_ms = quota_resume_at_ms;
+                    if loaded_binding_ok {
+                        view.steward_pending_offers = pending_offers;
+                        view.steward_active_worker_count = active_worker_count;
+                        view.steward_quota_resume_at_ms = quota_resume_at_ms;
+                    }
                     view.steward_bots = bots;
-                    view.github_app_profiles = app_profiles;
+                    match app_profiles_res {
+                        Ok(app_profiles) => view.github_app_profiles = app_profiles,
+                        Err(err) if view.error_message.is_none() => {
+                            view.error_message = Some(err);
+                        }
+                        Err(_) => {}
+                    }
                 }
                 cx.notify();
             });
@@ -2868,53 +2885,67 @@ impl ForgeHubView {
 
             let mut updated_binding = None;
             let mut cleared_stale_binding = false;
-            let pending_identity = if saved.installed_on_repo
-                && let Some(installation_id) = saved.installation_id
-            {
-                let identity = StewardAuthIdentity::GitHubApp {
-                    app_profile_id: saved.profile.id.clone(),
-                    installation_id,
-                    bot_login: saved.profile.bot_login.clone(),
-                    bot_user_id: saved.profile.bot_user_id,
-                };
-                if let Some(binding) = existing_binding {
-                    let stale_repo_key = binding.repo_key.clone();
-                    match backend
-                        .forge()
-                        .bind_repo_steward(BindRepoStewardInput {
-                            repo: binding.repo,
-                            bot_id: binding.bot_id,
-                            primary_project_id: binding.primary_project_id.clone(),
-                            primary_workspace_id: binding.primary_workspace_id,
-                            account_login: binding.account_login,
-                            auth_identity: Some(identity.clone()),
-                            also_grant_project: binding.primary_project_id.is_some(),
-                            policy: Some(binding.policy),
-                            poll_interval_secs: Some(binding.poll_interval_secs),
-                            daily_budget_micro_usd: binding.daily_budget_micro_usd,
-                            max_concurrent_workers: Some(binding.max_concurrent_workers),
-                        })
-                        .await
-                    {
-                        Ok(res) => {
-                            updated_binding = Some(res.binding);
-                            None
+            let pending_identity =
+                if saved.installed_on_repo
+                    && let Some(installation_id) = saved.installation_id
+                {
+                    let identity = StewardAuthIdentity::GitHubApp {
+                        app_profile_id: saved.profile.id.clone(),
+                        installation_id,
+                        bot_login: saved.profile.bot_login.clone(),
+                        bot_user_id: saved.profile.bot_user_id,
+                    };
+                    let target_binding =
+                        match existing_binding {
+                            Some(binding) => Some(binding),
+                            None => match verify_repo.as_ref() {
+                                Some(repo) => {
+                                    let repo_key = repo.repo_key();
+                                    backend.forge().list_repo_stewards().await.ok().and_then(
+                                        |list| find_repo_steward_binding(&list, &repo_key).cloned(),
+                                    )
+                                }
+                                None => None,
+                            },
+                        };
+                    if let Some(binding) = target_binding {
+                        let stale_repo_key = binding.repo_key.clone();
+                        match backend
+                            .forge()
+                            .bind_repo_steward(BindRepoStewardInput {
+                                repo: binding.repo,
+                                bot_id: binding.bot_id,
+                                primary_project_id: binding.primary_project_id.clone(),
+                                primary_workspace_id: binding.primary_workspace_id,
+                                account_login: binding.account_login,
+                                auth_identity: Some(identity.clone()),
+                                also_grant_project: binding.primary_project_id.is_some(),
+                                policy: Some(binding.policy),
+                                poll_interval_secs: Some(binding.poll_interval_secs),
+                                daily_budget_micro_usd: binding.daily_budget_micro_usd,
+                                max_concurrent_workers: Some(binding.max_concurrent_workers),
+                            })
+                            .await
+                        {
+                            Ok(res) => {
+                                updated_binding = Some(res.binding);
+                                None
+                            }
+                            Err(err) if err.code == "bot_not_found" => {
+                                let _ = backend.forge().unbind_repo_steward(stale_repo_key).await;
+                                cleared_stale_binding = true;
+                                Some(identity)
+                            }
+                            Err(err) => {
+                                return Err((err.message, Some(profiles)));
+                            }
                         }
-                        Err(err) if err.code == "bot_not_found" => {
-                            let _ = backend.forge().unbind_repo_steward(stale_repo_key).await;
-                            cleared_stale_binding = true;
-                            Some(identity)
-                        }
-                        Err(err) => {
-                            return Err((err.message, Some(profiles)));
-                        }
+                    } else {
+                        Some(identity)
                     }
                 } else {
-                    Some(identity)
-                }
-            } else {
-                None
-            };
+                    None
+                };
 
             Ok::<_, (String, Option<Vec<ForgeGitHubAppProfile>>)>((
                 saved,
@@ -2937,6 +2968,7 @@ impl ForgeHubView {
                         pending_identity,
                         cleared_stale_binding,
                     ))) => {
+                        let persisted = updated_binding.is_some();
                         view.github_app_profiles = profiles;
                         view.github_app_modal_open = false;
                         view.github_app_error = None;
@@ -2958,11 +2990,18 @@ impl ForgeHubView {
                                 "已驗證並儲存 GitHub App {bot}。原倉庫管家 Bot 已不存在，請重新選擇一個 Bot 啟用。",
                                 &[("bot", saved.profile.bot_login)],
                             )
-                        } else if saved.installed_on_repo {
+                        } else if persisted {
                             locale::text_filled(
                                 "Connected GitHub App {bot} for Repo Steward.",
                                 "已连接 GitHub App {bot} 作为仓库管家执行身份。",
                                 "已連接 GitHub App {bot} 作為倉庫管家執行身份。",
+                                &[("bot", saved.profile.bot_login)],
+                            )
+                        } else if saved.installed_on_repo {
+                            locale::text_filled(
+                                "Saved and selected {bot}. Click \"Assign Steward\" below to save and activate.",
+                                "已保存并暂选 {bot}，点击下方「指派仓库管家」后保存生效。",
+                                "已儲存並暫選 {bot}，點擊下方「指派倉庫管家」後儲存生效。",
                                 &[("bot", saved.profile.bot_login)],
                             )
                         } else {
@@ -3004,6 +3043,7 @@ impl ForgeHubView {
         let Some(repo) = self.repo.clone() else {
             return;
         };
+        let repo_key = repo.repo_key();
         let existing_binding = self.steward_binding.clone();
         let backend = self.backend.clone();
         self.steward_saving = true;
@@ -3023,8 +3063,17 @@ impl ForgeHubView {
                 bot_login: resolved.profile.bot_login.clone(),
                 bot_user_id: resolved.profile.bot_user_id,
             };
+            let target_binding = match existing_binding {
+                Some(binding) => Some(binding),
+                None => backend
+                    .forge()
+                    .list_repo_stewards()
+                    .await
+                    .ok()
+                    .and_then(|list| find_repo_steward_binding(&list, &repo_key).cloned()),
+            };
             let mut cleared_stale_binding = false;
-            let updated_binding = if let Some(binding) = existing_binding {
+            let updated_binding = if let Some(binding) = target_binding {
                 let stale_repo_key = binding.repo_key.clone();
                 match backend
                     .forge()
@@ -3068,6 +3117,7 @@ impl ForgeHubView {
                 view.steward_saving = false;
                 match outcome {
                     Ok(Ok((bot_login, identity, updated_binding, cleared_stale_binding))) => {
+                        let persisted = updated_binding.is_some();
                         if let Some(binding) = updated_binding {
                             view.steward_binding = Some(binding);
                             view.pending_steward_auth_identity = None;
@@ -3084,11 +3134,18 @@ impl ForgeHubView {
                                 "已選中 {bot}。原倉庫管家 Bot 已不存在，請重新選擇一個 Bot 綁定。",
                                 &[("bot", bot_login)],
                             )
-                        } else {
+                        } else if persisted {
                             locale::text_filled(
                                 "Repo Steward execution identity switched to {bot}.",
                                 "仓库管家执行身份已切换为 {bot}。",
                                 "倉庫管家執行身份已切換為 {bot}。",
+                                &[("bot", bot_login)],
+                            )
+                        } else {
+                            locale::text_filled(
+                                "Selected {bot} as execution identity. Click \"Assign Steward\" below to save and activate.",
+                                "已暂选 {bot} 作为执行身份，点击下方「指派仓库管家」后保存生效。",
+                                "已暫選 {bot} 作為執行身份，點擊下方「指派倉庫管家」後儲存生效。",
                                 &[("bot", bot_login)],
                             )
                         };
@@ -7059,6 +7116,27 @@ fn compact_workspace_display_path(raw: &str) -> String {
     trimmed.to_string()
 }
 
+fn apply_steward_binding_refresh(
+    current_binding: &mut Option<RepoStewardBinding>,
+    pending_auth_identity: &mut Option<StewardAuthIdentity>,
+    error_message: &mut Option<String>,
+    binding_res: Result<Option<RepoStewardBinding>, String>,
+) {
+    match binding_res {
+        Ok(binding) => {
+            if binding.is_some() {
+                *pending_auth_identity = None;
+            }
+            *current_binding = binding;
+        }
+        Err(err) => {
+            if error_message.is_none() {
+                *error_message = Some(err);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -7306,5 +7384,85 @@ mod tests {
             cross_final_headers.get("user-agent").map(String::as_str),
             Some("VibexRedirectTest/1.0")
         );
+    }
+
+    #[test]
+    fn apply_steward_binding_refresh_preserves_identity_on_reload_and_transient_errors() {
+        let remote_repo = ForgeRepoRef {
+            kind: vibex_core::ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "PeatBoy".to_string(),
+            name: "Vibex".to_string(),
+            remote_name: "origin".to_string(),
+        };
+        let app_identity = StewardAuthIdentity::GitHubApp {
+            app_profile_id: "ghapp_vibex".to_string(),
+            installation_id: 6389293,
+            bot_login: "vibex-ai[bot]".to_string(),
+            bot_user_id: Some(12345),
+        };
+        let persisted_binding = RepoStewardBinding {
+            repo_key: remote_repo.repo_key().to_ascii_lowercase(),
+            repo: remote_repo.clone(),
+            primary_project_id: None,
+            primary_workspace_id: None,
+            account_login: Some("PeatBoy".to_string()),
+            auth_identity: app_identity.clone(),
+            bot_id: BotId::new(),
+            enabled: true,
+            policy: RepoAutomationPolicy::default(),
+            poll_interval_secs: 120,
+            daily_budget_micro_usd: None,
+            max_concurrent_workers: 2,
+            webhook_secret_ref: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 2_000,
+        };
+
+        // 1. Refreshing an unbound repo preserves the staged pending identity draft.
+        let mut current_binding = None;
+        let mut pending_identity = Some(app_identity.clone());
+        let mut error_message = None;
+        apply_steward_binding_refresh(
+            &mut current_binding,
+            &mut pending_identity,
+            &mut error_message,
+            Ok(None),
+        );
+        assert!(current_binding.is_none());
+        assert_eq!(pending_identity, Some(app_identity.clone()));
+        assert!(error_message.is_none());
+
+        // 2. Refreshing a bound repo matches mixed-case repo_key and clears pending draft.
+        let matched = find_repo_steward_binding(
+            std::slice::from_ref(&persisted_binding),
+            &remote_repo.repo_key(),
+        )
+        .cloned();
+        apply_steward_binding_refresh(
+            &mut current_binding,
+            &mut pending_identity,
+            &mut error_message,
+            Ok(matched),
+        );
+        assert_eq!(
+            current_binding.as_ref().map(|b| &b.auth_identity),
+            Some(&app_identity)
+        );
+        assert!(pending_identity.is_none());
+        assert!(error_message.is_none());
+
+        // 3. Transient backend error on refresh keeps existing GitHub App binding instead of reverting.
+        apply_steward_binding_refresh(
+            &mut current_binding,
+            &mut pending_identity,
+            &mut error_message,
+            Err("temporary rpc timeout".to_string()),
+        );
+        assert_eq!(
+            current_binding.as_ref().map(|b| &b.auth_identity),
+            Some(&app_identity)
+        );
+        assert_eq!(error_message.as_deref(), Some("temporary rpc timeout"));
     }
 }

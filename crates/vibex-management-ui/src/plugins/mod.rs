@@ -1134,6 +1134,8 @@ fn render_discover_card(
     let icon_uri = resolve_plugin_icon_uri(snap, entry.plugin_id.as_str());
     let fallback_icon = if entry.has_themes {
         icons::palette()
+    } else if entry.category == PluginCategory::BotExtension {
+        icons::bot()
     } else if entry.category == PluginCategory::Connector {
         icons::plug()
     } else {
@@ -1156,7 +1158,9 @@ fn render_discover_card(
     );
 
     let mut chips: Vec<&'static str> = Vec::new();
-    if entry.category == PluginCategory::Connector {
+    if entry.category == PluginCategory::BotExtension {
+        chips.push(locale.tr("Bot Extension", "Bot 扩展", "Bot 擴充"));
+    } else if entry.category == PluginCategory::Connector {
         chips.push(locale.tr("Connector", "连接器", "連接器"));
     }
     if entry.has_native_ui {

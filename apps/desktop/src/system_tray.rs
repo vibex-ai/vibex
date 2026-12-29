@@ -1,9 +1,12 @@
+use std::cell::RefCell;
 use std::io::Cursor;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Bounds, Entity, Global, QuitMode,
-    SystemNotificationResponse, Window, WindowBounds, WindowDecorations, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Bounds, Entity, Focusable as _,
+    Global, QuitMode, SystemNotificationResponse, Task, Window, WindowBounds, WindowDecorations,
+    WindowKind, WindowOptions, point, px, size,
 };
 use gpui_component::Root;
 use image::ImageReader;
@@ -16,10 +19,13 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use crate::app::VibexWorkbench;
 use crate::locale::{self, ResolvedLocale};
+use crate::tray_panel::{TRAY_PANEL_HEIGHT, TRAY_PANEL_WIDTH, TrayPanelAction, TrayPanelView};
 use crate::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH};
 
 const TRAY_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const TRAY_PANEL_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const TRAY_ICON_BYTES: &[u8] = include_bytes!("../assets/app-icons/tray-icon.png");
+const PANEL_ID: &str = "vibex-tray-panel";
 const OPEN_ID: &str = "vibex-tray-open";
 const NEW_SESSION_ID: &str = "vibex-tray-new-session";
 const CONFIG_CENTER_ID: &str = "vibex-tray-config-center";
@@ -28,6 +34,7 @@ const COMPUTER_USE_ID: &str = "vibex-tray-computer-use";
 const QUIT_ID: &str = "vibex-tray-quit";
 
 struct TrayMenuItems {
+    panel: MenuItem,
     open: MenuItem,
     new_session: MenuItem,
     config_center: MenuItem,
@@ -44,6 +51,10 @@ pub(crate) struct SystemTray {
     workbench: Entity<VibexWorkbench>,
     application_id: String,
     visible_window: Option<AnyWindowHandle>,
+    tray_panel_window: Option<AnyWindowHandle>,
+    tray_panel_view: Option<Entity<TrayPanelView>>,
+    tray_panel_opening: bool,
+    tray_panel_refresh_task: Option<Task<()>>,
     restoring: bool,
     pending_actions: Vec<PendingTrayAction>,
     last_window_bounds: WindowBounds,
@@ -62,6 +73,17 @@ impl SystemTray {
     ) -> Result<Self, String> {
         let strings = locale::strings(locale);
         let items = TrayMenuItems {
+            panel: MenuItem::with_id(
+                PANEL_ID,
+                locale::text_for(
+                    locale,
+                    "Quick Control Panel",
+                    "快捷控制面板",
+                    "快捷控制面板",
+                ),
+                true,
+                None,
+            ),
             open: MenuItem::with_id(OPEN_ID, strings.tray_open_vibex, true, None),
             new_session: MenuItem::with_id(NEW_SESSION_ID, strings.sidebar_new_session, true, None),
             config_center: MenuItem::with_id(
@@ -81,8 +103,11 @@ impl SystemTray {
             ),
             quit: MenuItem::with_id(QUIT_ID, strings.tray_quit_vibex, true, None),
         };
+        let top_separator = PredefinedMenuItem::separator();
         let separator = PredefinedMenuItem::separator();
         let menu = Menu::with_items(&[
+            &items.panel,
+            &top_separator,
             &items.open,
             &items.new_session,
             &items.config_center,
@@ -109,6 +134,10 @@ impl SystemTray {
             workbench,
             application_id,
             visible_window: Some(window.window_handle()),
+            tray_panel_window: None,
+            tray_panel_view: None,
+            tray_panel_opening: false,
+            tray_panel_refresh_task: None,
             restoring: false,
             pending_actions: Vec::new(),
             last_window_bounds: window.window_bounds(),
@@ -122,6 +151,12 @@ impl SystemTray {
             return;
         }
         let strings = locale::strings(locale);
+        self.items.panel.set_text(locale::text_for(
+            locale,
+            "Quick Control Panel",
+            "快捷控制面板",
+            "快捷控制面板",
+        ));
         self.items.open.set_text(strings.tray_open_vibex);
         self.items.new_session.set_text(strings.sidebar_new_session);
         self.items.config_center.set_text(strings.sidebar_providers);
@@ -283,26 +318,230 @@ impl SystemTray {
         });
     }
 
+    pub(crate) fn close_bento_panel_from_view(&mut self, cx: &mut App) {
+        self.close_bento_panel(cx);
+    }
+
+    fn close_bento_panel(&mut self, cx: &mut App) {
+        self.tray_panel_opening = false;
+        self.tray_panel_refresh_task = None;
+        self.tray_panel_view = None;
+        if let Some(handle) = self.tray_panel_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn toggle_bento_panel(&mut self, cx: &mut App) {
+        if self.quitting {
+            return;
+        }
+        if self.tray_panel_window.is_some() {
+            self.close_bento_panel(cx);
+            return;
+        }
+        if self.tray_panel_opening {
+            return;
+        }
+        let snapshot = self.workbench.read(cx).build_tray_panel_snapshot(cx);
+        let options = tray_panel_window_options(self.application_id.clone(), cx);
+        let view_slot: Rc<RefCell<Option<Entity<TrayPanelView>>>> = Rc::new(RefCell::new(None));
+        let capture_slot = view_slot.clone();
+        self.tray_panel_opening = true;
+
+        let open_window = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| {
+                cx.observe_window_activation(window, |this: &mut TrayPanelView, window, cx| {
+                    if !window.is_window_active() {
+                        this.handle_window_deactivated(cx);
+                    }
+                })
+                .detach();
+                TrayPanelView::new(
+                    snapshot,
+                    |action, cx| {
+                        if cx.has_global::<SystemTray>() {
+                            cx.update_global::<SystemTray, _>(|tray, cx| {
+                                tray.handle_bento_action(action, cx);
+                            });
+                        }
+                    },
+                    cx,
+                )
+            });
+            *capture_slot.borrow_mut() = Some(view.clone());
+            let focus = view.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.new(|cx| {
+                use gpui::Styled as _;
+                Root::new(view, window, cx).bg(gpui::transparent_black())
+            })
+        });
+
+        cx.spawn(async move |cx| {
+            let result = open_window.await;
+            let panel_view = view_slot.borrow_mut().take();
+            cx.update(|cx| {
+                if cx.has_global::<SystemTray>() {
+                    cx.update_global::<SystemTray, _>(|tray, cx| {
+                        tray.finish_open_bento_panel(result, panel_view, cx);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_open_bento_panel(
+        &mut self,
+        result: anyhow::Result<gpui::WindowHandle<Root>>,
+        panel_view: Option<Entity<TrayPanelView>>,
+        cx: &mut App,
+    ) {
+        self.tray_panel_opening = false;
+        let window_handle = match result {
+            Ok(window) => window,
+            Err(error) => {
+                eprintln!("failed to open Vibex Bento tray panel: {error}");
+                self.restore(cx);
+                return;
+            }
+        };
+        if self.quitting {
+            let _ = window_handle.update(cx, |_, window, _| window.remove_window());
+            return;
+        }
+        let any_handle: AnyWindowHandle = window_handle.into();
+        self.tray_panel_window = Some(any_handle);
+        self.tray_panel_view = panel_view.clone();
+        let _ = any_handle.update(cx, |_, window, _| window.activate_window());
+        cx.activate(true);
+
+        if let Some(view) = panel_view {
+            let weak_view = view.downgrade();
+            let workbench = self.workbench.clone();
+            self.tray_panel_refresh_task = Some(cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(TRAY_PANEL_REFRESH_INTERVAL)
+                        .await;
+                    let keep_going = cx.update(|cx| {
+                        let Some(view) = weak_view.upgrade() else {
+                            return false;
+                        };
+                        let snapshot = workbench.read(cx).build_tray_panel_snapshot(cx);
+                        view.update(cx, |panel, cx| panel.update_snapshot(snapshot, cx));
+                        true
+                    });
+                    if !keep_going {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    fn handle_bento_action(&mut self, action: TrayPanelAction, cx: &mut App) {
+        match action {
+            TrayPanelAction::HidePanel => self.close_bento_panel(cx),
+            TrayPanelAction::SaveWidgets(widgets) => {
+                self.workbench.update(cx, |workbench, cx| {
+                    workbench.set_tray_widgets(widgets, cx);
+                });
+            }
+            TrayPanelAction::OpenMain => {
+                self.close_bento_panel(cx);
+                self.restore(cx);
+            }
+            TrayPanelAction::NewSession => {
+                self.close_bento_panel(cx);
+                self.with_visible_window(cx, |workbench, window, cx| {
+                    workbench.update(cx, |workbench, cx| {
+                        workbench.open_new_session_from_tray(window, cx)
+                    });
+                });
+            }
+            TrayPanelAction::OpenSession(session_id) => {
+                self.close_bento_panel(cx);
+                self.with_visible_window(cx, move |workbench, _, cx| {
+                    workbench.update(cx, |workbench, cx| {
+                        workbench.open_session_from_tray(session_id, cx);
+                    });
+                });
+            }
+            TrayPanelAction::OpenWorkflows => {
+                self.close_bento_panel(cx);
+                self.with_visible_window(cx, |workbench, _, cx| {
+                    workbench.update(cx, |workbench, cx| {
+                        workbench.open_workflows_from_tray(cx);
+                    });
+                });
+            }
+            TrayPanelAction::OpenConfigCenter => {
+                self.close_bento_panel(cx);
+                self.with_visible_window(cx, |workbench, _, cx| {
+                    workbench.update(cx, |workbench, cx| workbench.open_management_from_tray(cx));
+                });
+            }
+            TrayPanelAction::OpenSettings => {
+                self.close_bento_panel(cx);
+                self.with_visible_window(cx, |workbench, window, cx| {
+                    workbench.update(cx, |workbench, cx| {
+                        workbench.open_settings_from_tray(window, cx)
+                    });
+                });
+            }
+            TrayPanelAction::OpenComputerUse => {
+                self.close_bento_panel(cx);
+                self.with_visible_window(cx, |workbench, _, cx| {
+                    workbench.update(cx, |workbench, cx| workbench.open_computer_panel(cx));
+                });
+            }
+            TrayPanelAction::Quit => {
+                self.close_bento_panel(cx);
+                self.quitting = true;
+                self.pending_actions.clear();
+                cx.quit();
+            }
+        }
+    }
+
     fn handle_menu_event(&mut self, event: MenuEvent, cx: &mut App) {
         match event.id.as_ref() {
-            OPEN_ID => self.restore(cx),
-            NEW_SESSION_ID => self.with_visible_window(cx, |workbench, window, cx| {
-                workbench.update(cx, |workbench, cx| {
-                    workbench.open_new_session_from_tray(window, cx)
+            PANEL_ID => self.toggle_bento_panel(cx),
+            OPEN_ID => {
+                self.close_bento_panel(cx);
+                self.restore(cx);
+            }
+            NEW_SESSION_ID => {
+                self.close_bento_panel(cx);
+                self.with_visible_window(cx, |workbench, window, cx| {
+                    workbench.update(cx, |workbench, cx| {
+                        workbench.open_new_session_from_tray(window, cx)
+                    });
                 });
-            }),
-            CONFIG_CENTER_ID => self.with_visible_window(cx, |workbench, _, cx| {
-                workbench.update(cx, |workbench, cx| workbench.open_management_from_tray(cx));
-            }),
-            SETTINGS_ID => self.with_visible_window(cx, |workbench, window, cx| {
-                workbench.update(cx, |workbench, cx| {
-                    workbench.open_settings_from_tray(window, cx)
+            }
+            CONFIG_CENTER_ID => {
+                self.close_bento_panel(cx);
+                self.with_visible_window(cx, |workbench, _, cx| {
+                    workbench.update(cx, |workbench, cx| workbench.open_management_from_tray(cx));
                 });
-            }),
-            COMPUTER_USE_ID => self.with_visible_window(cx, |workbench, _, cx| {
-                workbench.update(cx, |workbench, cx| workbench.open_computer_panel(cx));
-            }),
+            }
+            SETTINGS_ID => {
+                self.close_bento_panel(cx);
+                self.with_visible_window(cx, |workbench, window, cx| {
+                    workbench.update(cx, |workbench, cx| {
+                        workbench.open_settings_from_tray(window, cx)
+                    });
+                });
+            }
+            COMPUTER_USE_ID => {
+                self.close_bento_panel(cx);
+                self.with_visible_window(cx, |workbench, _, cx| {
+                    workbench.update(cx, |workbench, cx| workbench.open_computer_panel(cx));
+                });
+            }
             QUIT_ID => {
+                self.close_bento_panel(cx);
                 self.quitting = true;
                 self.pending_actions.clear();
                 cx.quit();
@@ -425,7 +664,7 @@ fn poll_events(cx: &mut App) {
                             ..
                         }
                     ) {
-                        cx.update_global::<SystemTray, _>(|tray, cx| tray.restore(cx));
+                        cx.update_global::<SystemTray, _>(|tray, cx| tray.toggle_bento_panel(cx));
                     }
                 }
                 false
@@ -459,6 +698,36 @@ fn load_tray_icon() -> Result<Icon, String> {
     let (width, height) = image.dimensions();
     Icon::from_rgba(image.into_raw(), width, height)
         .map_err(|error| format!("failed to load Vibex tray icon pixels: {error}"))
+}
+
+fn tray_panel_window_options(application_id: String, cx: &App) -> WindowOptions {
+    let panel_size = size(px(TRAY_PANEL_WIDTH), px(TRAY_PANEL_HEIGHT));
+    let bounds = cx
+        .primary_display()
+        .map(|display| {
+            let db = display.bounds();
+            let margin = px(12.0);
+            let x = (db.origin.x + db.size.width - panel_size.width - margin).max(db.origin.x);
+            let y = db.origin.y + px(36.0);
+            Bounds::new(point(x, y), panel_size)
+        })
+        .unwrap_or_else(|| Bounds::centered(None, panel_size, cx));
+
+    #[cfg(target_os = "windows")]
+    let kind = WindowKind::PopUp;
+    #[cfg(not(target_os = "windows"))]
+    let kind = WindowKind::Floating;
+
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        kind,
+        titlebar: None,
+        window_decorations: Some(WindowDecorations::Client),
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
+        focus: true,
+        app_id: Some(application_id),
+        ..Default::default()
+    }
 }
 
 fn workbench_window_options(

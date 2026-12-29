@@ -5432,6 +5432,18 @@ impl BotService {
         }
         bot.updated_at_ms = unix_timestamp_ms();
         BotRepository::update(&conn, &bot)?;
+        if bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+            && let Some(ref account_id) = bot.cloud_assistant_account_id
+            && let Some(cloud) = self.cloud_assistants()
+        {
+            let _ = cloud.update_account(vibex_core::CloudAssistantAccountUpdateRequest {
+                account_id: account_id.clone(),
+                display_name: Some(bot.name.clone()),
+                accent_color: None,
+                receive_proactive: None,
+                paused: None,
+            });
+        }
         for revoked_project_id in &removed_project_ids {
             let _ = vibex_db::ForgeStewardRepository::apply_project_revocation_to_stewards(
                 &conn,
@@ -5837,6 +5849,18 @@ impl BotService {
             let conn = self.open()?;
             BotRepository::set_paused(&conn, bot_id, paused)?
         };
+        if bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+            && let Some(ref account_id) = bot.cloud_assistant_account_id
+            && let Some(cloud) = self.cloud_assistants()
+        {
+            let _ = cloud.update_account(vibex_core::CloudAssistantAccountUpdateRequest {
+                account_id: account_id.clone(),
+                display_name: None,
+                accent_color: None,
+                receive_proactive: None,
+                paused: Some(paused),
+            });
+        }
         if paused {
             self.invalidate_standby_for_bot(bot_id).await;
         }
@@ -8394,8 +8418,13 @@ impl BotService {
                 .collect();
         let open_items = BotItemRepository::list_by_bot(&conn, &bot.id, false)?;
         let links = BotSessionRepository::list_by_bot(&conn, &bot.id)?;
-        let needs_you =
+        let mut needs_you =
             self.collect_needs_you_for_bot(&conn, bot, &open_items, &links, &marks, now)?;
+        if let Some(cloud) = self.cloud_assistants()
+            && let Ok(cloud_entries) = cloud.list_needs_you_entries(Some(&bot.id), &marks)
+        {
+            needs_you.extend(cloud_entries);
+        }
         if !needs_you.is_empty() {
             return Ok(BotExpressionState::NeedsYou);
         }
@@ -8537,8 +8566,14 @@ impl BotService {
         let pending_waits = BotWaitRepository::list_by_bot(conn, &bot.id, true)?;
         let open_items = BotItemRepository::list_by_bot(conn, &bot.id, false)?;
         let managed_sessions = self.collect_managed_sessions(conn, &bot, &open_items, false)?;
-        let needs_you =
+        let mut needs_you =
             self.collect_needs_you_for_bot(conn, &bot, &open_items, &links, marks, now)?;
+        if let Some(cloud) = self.cloud_assistants()
+            && let Ok(cloud_entries) = cloud.list_needs_you_entries(Some(&bot.id), marks)
+        {
+            needs_you.extend(cloud_entries);
+            needs_you.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
+        }
         let unread_count = needs_you.iter().filter(|entry| entry.unread).count();
         let quota_resume_at_ms = pending_waits
             .iter()

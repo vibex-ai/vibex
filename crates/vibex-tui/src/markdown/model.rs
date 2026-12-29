@@ -211,6 +211,11 @@ impl MarkdownDocument {
                     | Block::Math { source }
                     | Block::Diagram { source, .. }
                     | Block::Literal(source) => output.push_str(source),
+                    Block::ReplyCard { meta, source, .. } => {
+                        let card =
+                            vibex_ui::reply_cards::parse_reply_card(meta.as_deref(), source, true);
+                        output.push_str(&card.plain_summary());
+                    }
                     Block::List { items, .. } => {
                         for item in items {
                             append_blocks(&item.children, output);
@@ -340,6 +345,11 @@ pub enum Block {
         kind: DiagramKind,
         source: String,
     },
+    ReplyCard {
+        meta: Option<String>,
+        source: String,
+        closed: bool,
+    },
     List {
         start: Option<u64>,
         items: Vec<ListItem>,
@@ -393,6 +403,7 @@ impl Block {
             Self::Diff { .. } => "diff",
             Self::Math { .. } => "math",
             Self::Diagram { .. } => "diagram",
+            Self::ReplyCard { .. } => "reply_card",
             Self::List { .. } => "list",
             Self::DefinitionList(_) => "definition_list",
             Self::Table { .. } => "table",

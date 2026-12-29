@@ -232,6 +232,9 @@ pub fn classify_attachment(attachment: &MessageAttachment) -> InlineTokenKind {
     if parse_ui_surface_quote_attachment(attachment).is_some() {
         return InlineTokenKind::UiSurface;
     }
+    if vibex_core::is_pasted_text_attachment(attachment) {
+        return InlineTokenKind::Paste;
+    }
     if attachment_is_image(attachment) {
         return InlineTokenKind::Image;
     }
@@ -1839,5 +1842,14 @@ mod tests {
             inline_text_offset: None,
         };
         assert!(!attachment_is_image(&utf8_uri));
+
+        let pasted = MessageAttachment {
+            label: "Pasted · 15 lines".to_string(),
+            mime_type: Some(vibex_core::PASTED_TEXT_ATTACHMENT_MIME_TYPE.to_string()),
+            uri: Some("file:///tmp/clipboard-paste-abc.txt".to_string()),
+            inline_text_offset: Some(0),
+        };
+        assert_eq!(classify_attachment(&pasted), InlineTokenKind::Paste);
+        assert!(!attachment_is_image(&pasted));
     }
 }

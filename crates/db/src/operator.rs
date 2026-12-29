@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -428,9 +429,44 @@ pub struct OperatorPruneSummary {
     pub expired_tokens: usize,
 }
 
+#[cfg(unix)]
+type OperatorDbFileIdentity = (u64, u64);
+
+#[cfg(not(unix))]
+type OperatorDbFileIdentity = ();
+
+fn operator_db_file_identity(path: &Path) -> Option<OperatorDbFileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Some(())
+    }
+}
+
+struct CachedOperatorDbConnection {
+    conn: Connection,
+    file_identity: Option<OperatorDbFileIdentity>,
+}
+
+impl std::fmt::Debug for CachedOperatorDbConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedOperatorDbConnection")
+            .field("file_identity", &self.file_identity)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OperatorDb {
     db_path: PathBuf,
+    read_connection: Arc<StdMutex<Option<CachedOperatorDbConnection>>>,
 }
 
 impl OperatorDb {
@@ -444,7 +480,10 @@ impl OperatorDb {
         // branch's migration sequence, ensure the Operator Access tables exist
         // idempotently without disturbing existing migration rows.
         ensure_operator_schema_tables(&mut conn)?;
-        Ok(Self { db_path })
+        Ok(Self {
+            db_path,
+            read_connection: Arc::new(StdMutex::new(None)),
+        })
     }
 
     pub fn db_path(&self) -> &Path {
@@ -455,23 +494,64 @@ impl OperatorDb {
         open_database(&self.db_path)
     }
 
+    /// Runs a short read-only query on a shared warm SQLite connection so
+    /// periodic operator sync/bridge ticks do not cold-open `vibex.db` on
+    /// every interval. Reopens transparently if the database file is replaced
+    /// on disk or a query returns an error.
+    fn with_read_connection<R>(
+        &self,
+        f: impl FnOnce(&Connection) -> VibexResult<R>,
+    ) -> VibexResult<R> {
+        let mut guard = self
+            .read_connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current_identity = operator_db_file_identity(&self.db_path);
+        if guard
+            .as_ref()
+            .is_some_and(|cached| cached.file_identity != current_identity)
+        {
+            *guard = None;
+        }
+        if guard.is_none() {
+            let conn = self.conn()?;
+            conn.set_prepared_statement_cache_capacity(32);
+            let file_identity = operator_db_file_identity(&self.db_path);
+            *guard = Some(CachedOperatorDbConnection {
+                conn,
+                file_identity,
+            });
+        }
+        let cached = guard
+            .as_ref()
+            .expect("the OperatorDb read connection was opened just above");
+        match f(&cached.conn) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                *guard = None;
+                Err(error)
+            }
+        }
+    }
+
     pub fn load_config(&self) -> VibexResult<OperatorConfig> {
-        let conn = self.conn()?;
-        Self::load_config_conn(&conn)
+        self.with_read_connection(Self::load_config_conn)
     }
 
     pub fn load_config_conn(conn: &Connection) -> VibexResult<OperatorConfig> {
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT config_json FROM operator_config WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
+        let mut stmt = conn
+            .prepare_cached("SELECT config_json FROM operator_config WHERE id = 1")
             .map_err(storage_err(
                 "operator_config_load_failed",
-                "failed to load operator configuration",
+                "failed to prepare operator configuration query",
             ))?;
+        let raw: Option<String> =
+            stmt.query_row([], |row| row.get(0))
+                .optional()
+                .map_err(storage_err(
+                    "operator_config_load_failed",
+                    "failed to load operator configuration",
+                ))?;
         match raw {
             Some(json) => json_from_db(json),
             None => Ok(OperatorConfig::default()),
@@ -906,60 +986,66 @@ impl OperatorDb {
     }
 
     pub fn list_principals(&self) -> VibexResult<Vec<OperatorPrincipal>> {
-        let conn = self.conn()?;
-        let mut stmt = conn
-            .prepare(
-                "
-                SELECT
-                    principal_id, display_name, scopes_json, workspace_allowlist_json,
-                    agent_allowlist_json, status, approval_policy_json,
-                    rate_limit_per_minute, webhook_url, webhook_secret,
-                    webhook_failures, last_acked_seq, created_at_ms,
-                    updated_at_ms, expires_at_ms
-                FROM operator_principals
-                ORDER BY created_at_ms DESC
-                ",
-            )
-            .map_err(storage_err(
-                "operator_principal_list_failed",
-                "failed to prepare operator principal query",
-            ))?;
-        let rows = stmt
-            .query_map([], |row| map_principal_from_offset(row, 0))
-            .map_err(storage_err(
-                "operator_principal_list_failed",
-                "failed to list operator principals",
-            ))?;
-        let mut principals = Vec::new();
-        for row in rows {
-            let mut principal = row.map_err(storage_err(
-                "operator_principal_decode_failed",
-                "failed to decode operator principal",
-            ))?;
-            Self::attach_latest_token_preview(&conn, &mut principal)?;
-            principals.push(principal);
-        }
-        Ok(principals)
+        self.with_read_connection(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "
+                    SELECT
+                        principal_id, display_name, scopes_json, workspace_allowlist_json,
+                        agent_allowlist_json, status, approval_policy_json,
+                        rate_limit_per_minute, webhook_url, webhook_secret,
+                        webhook_failures, last_acked_seq, created_at_ms,
+                        updated_at_ms, expires_at_ms
+                    FROM operator_principals
+                    ORDER BY created_at_ms DESC
+                    ",
+                )
+                .map_err(storage_err(
+                    "operator_principal_list_failed",
+                    "failed to prepare operator principal query",
+                ))?;
+            let rows = stmt
+                .query_map([], |row| map_principal_from_offset(row, 0))
+                .map_err(storage_err(
+                    "operator_principal_list_failed",
+                    "failed to list operator principals",
+                ))?;
+            let mut principals = Vec::new();
+            for row in rows {
+                let mut principal = row.map_err(storage_err(
+                    "operator_principal_decode_failed",
+                    "failed to decode operator principal",
+                ))?;
+                Self::attach_latest_token_preview(conn, &mut principal)?;
+                principals.push(principal);
+            }
+            Ok(principals)
+        })
     }
 
     pub fn count_active_principals(&self, now_ms: i64) -> VibexResult<usize> {
-        let conn = self.conn()?;
-        let active = enum_to_db(&OperatorPrincipalStatus::Active)?;
-        let count: i64 = conn
-            .query_row(
-                "
-                SELECT COUNT(*)
-                FROM operator_principals
-                WHERE status = ?1 AND expires_at_ms > ?2
-                ",
-                params![active, now_ms],
-                |row| row.get(0),
-            )
-            .map_err(storage_err(
-                "operator_principal_count_failed",
-                "failed to count active operator principals",
-            ))?;
-        Ok(count.max(0) as usize)
+        self.with_read_connection(|conn| {
+            let active = enum_to_db(&OperatorPrincipalStatus::Active)?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "
+                    SELECT COUNT(*)
+                    FROM operator_principals
+                    WHERE status = ?1 AND expires_at_ms > ?2
+                    ",
+                )
+                .map_err(storage_err(
+                    "operator_principal_count_failed",
+                    "failed to prepare active operator principal count query",
+                ))?;
+            let count: i64 = stmt
+                .query_row(params![active, now_ms], |row| row.get(0))
+                .map_err(storage_err(
+                    "operator_principal_count_failed",
+                    "failed to count active operator principals",
+                ))?;
+            Ok(count.max(0) as usize)
+        })
     }
 
     pub fn get_principal(
@@ -1010,8 +1096,8 @@ impl OperatorDb {
             return Ok(());
         }
         let now_ms = unix_timestamp_ms();
-        let secret: Option<String> = conn
-            .query_row(
+        let mut stmt = conn
+            .prepare_cached(
                 "
                 SELECT token_secret
                 FROM operator_tokens
@@ -1022,9 +1108,15 @@ impl OperatorDb {
                 ORDER BY created_at_ms DESC
                 LIMIT 1
                 ",
-                params![principal.principal_id.as_str(), now_ms],
-                |row| row.get(0),
             )
+            .map_err(storage_err(
+                "operator_token_preview_failed",
+                "failed to prepare operator token preview query",
+            ))?;
+        let secret: Option<String> = stmt
+            .query_row(params![principal.principal_id.as_str(), now_ms], |row| {
+                row.get(0)
+            })
             .optional()
             .map_err(storage_err(
                 "operator_token_preview_failed",
@@ -1860,19 +1952,22 @@ impl OperatorDb {
     }
 
     pub fn get_bridge_task_event_cursor(&self) -> VibexResult<i64> {
-        let conn = self.conn()?;
-        let cursor: Option<i64> = conn
-            .query_row(
-                "SELECT bridge_task_event_cursor FROM operator_config WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(storage_err(
-                "operator_bridge_cursor_load_failed",
-                "failed to load operator bridge task event cursor",
-            ))?;
-        Ok(cursor.unwrap_or(0))
+        self.with_read_connection(|conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT bridge_task_event_cursor FROM operator_config WHERE id = 1")
+                .map_err(storage_err(
+                    "operator_bridge_cursor_load_failed",
+                    "failed to prepare operator bridge task event cursor query",
+                ))?;
+            let cursor: Option<i64> =
+                stmt.query_row([], |row| row.get(0))
+                    .optional()
+                    .map_err(storage_err(
+                        "operator_bridge_cursor_load_failed",
+                        "failed to load operator bridge task event cursor",
+                    ))?;
+            Ok(cursor.unwrap_or(0))
+        })
     }
 
     pub fn set_bridge_task_event_cursor(&self, cursor: i64) -> VibexResult<()> {
@@ -2831,6 +2926,59 @@ mod tests {
                 .default_decision,
             OperatorApprovalDecision::Escalate
         );
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn cached_read_connection_observes_updates_and_reopens_after_file_replacement() {
+        let path = temp_db_path("cached_read_reopen");
+        let db = OperatorDb::open(&path).expect("open operator db");
+
+        // Warm the cached read connection across the periodic sync/bridge reads.
+        let _ = db.load_config().expect("load initial config");
+        assert!(
+            db.list_principals()
+                .expect("list initial principals")
+                .is_empty()
+        );
+        assert_eq!(
+            db.get_bridge_task_event_cursor()
+                .expect("read initial bridge cursor"),
+            0
+        );
+
+        // Subsequent writes on separate connections must remain visible to the cached reader.
+        db.set_bridge_task_event_cursor(42)
+            .expect("advance bridge cursor");
+        assert_eq!(
+            db.get_bridge_task_event_cursor()
+                .expect("read updated bridge cursor"),
+            42
+        );
+
+        // Replacing the database file in-place (new inode) must invalidate the cached reader.
+        #[cfg(unix)]
+        {
+            let replacement = temp_db_path("cached_read_reopen_replacement");
+            {
+                let fresh = OperatorDb::open(&replacement).expect("open replacement operator db");
+                fresh
+                    .set_bridge_task_event_cursor(99)
+                    .expect("set replacement bridge cursor");
+            }
+            let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+            std::fs::rename(&replacement, &path).expect("replace db file");
+            let _ = std::fs::remove_file(format!("{}-wal", replacement.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", replacement.display()));
+            assert_eq!(
+                db.get_bridge_task_event_cursor()
+                    .expect("reopen after replacement"),
+                99
+            );
+            cleanup(replacement);
+        }
 
         cleanup(path);
     }

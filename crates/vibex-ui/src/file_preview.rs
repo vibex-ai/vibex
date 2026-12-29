@@ -112,20 +112,23 @@ pub fn parse_file_target_with_range(raw: &str) -> (String, Option<FileLineRange>
 }
 
 fn parse_hash_line_range(fragment: &str) -> Option<FileLineRange> {
+    fn strip_col(part: &str) -> &str {
+        part.split_once(['C', 'c']).map_or(part, |(line, _)| line)
+    }
+
     let frag = fragment.trim();
     let rest = frag.strip_prefix('L').or_else(|| frag.strip_prefix('l'))?;
     if let Some((start_str, end_str)) = rest.split_once('-').or_else(|| rest.split_once('\u{2013}'))
     {
-        let start = parse_positive_usize(start_str)?;
+        let start = parse_positive_usize(strip_col(start_str))?;
         let end_clean = end_str
             .strip_prefix('L')
             .or_else(|| end_str.strip_prefix('l'))
             .unwrap_or(end_str);
-        let end = parse_positive_usize(end_clean)?;
+        let end = parse_positive_usize(strip_col(end_clean))?;
         return FileLineRange::normalize(start, Some(end));
     }
-    let start_clean = rest.split_once('C').map_or(rest, |(line, _)| line);
-    let start = parse_positive_usize(start_clean)?;
+    let start = parse_positive_usize(strip_col(rest))?;
     FileLineRange::normalize(start, None)
 }
 
@@ -410,6 +413,54 @@ impl WorkspaceFileIndex {
     pub fn is_empty(&self) -> bool {
         self.files.is_empty() && self.directories.is_empty() && self.workspace_root.is_none()
     }
+
+    pub fn contains_file(&self, relative: &str) -> bool {
+        self.files.contains(relative)
+    }
+
+    pub fn contains_directory(&self, relative: &str) -> bool {
+        self.directories.contains(relative)
+    }
+
+    /// Resolves a normalized workspace-relative path, unambiguous suffix, or
+    /// unique filename basename against the indexed workspace tree.
+    ///
+    /// Returns `(resolved_relative_path, is_directory)`.
+    pub fn resolve_relative_entry(&self, candidate: &str) -> Option<(String, bool)> {
+        let norm = normalize_relative_slash_path(candidate);
+        if norm.is_empty() {
+            return None;
+        }
+        if self.files.contains(&norm) {
+            return Some((norm, false));
+        }
+        if self.directories.contains(&norm) {
+            return Some((norm, true));
+        }
+        if norm.contains('/') {
+            let suffix = format!("/{norm}");
+            let mut matched: Option<&String> = None;
+            let mut ambiguous = false;
+            for file in &self.files {
+                if file.ends_with(&suffix) {
+                    if matched.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    matched = Some(file);
+                }
+            }
+            if !ambiguous && let Some(found) = matched {
+                return Some((found.clone(), false));
+            }
+        } else if looks_like_filename(&norm)
+            && let Some(matches) = self.by_basename.get(&norm)
+            && matches.len() == 1
+        {
+            return Some((matches[0].clone(), false));
+        }
+        None
+    }
 }
 
 /// Resolved inline-code reference pointing to a real workspace file or folder.
@@ -472,10 +523,12 @@ pub fn resolve_inline_code_file_ref(
     }
 
     let (raw_path, range) = parse_file_target_with_range(trimmed);
-    let cleaned = raw_path
-        .strip_prefix("file://")
-        .unwrap_or(&raw_path)
-        .trim_start_matches('@');
+    let decoded = if crate::markdown::is_file_url(&raw_path) {
+        crate::markdown::normalize_local_file_path(&raw_path)
+    } else {
+        raw_path
+    };
+    let cleaned = decoded.trim().trim_start_matches('@');
     if cleaned.is_empty() {
         return None;
     }
@@ -596,20 +649,52 @@ fn looks_like_explicit_spaced_path(text: &str) -> bool {
             && matches!(text.as_bytes()[2], b'/' | b'\\'))
 }
 
-fn strip_workspace_root(path: &str, workspace_root: Option<&str>) -> Option<String> {
+/// Strips `workspace_root` from an absolute `path`, enforcing a real path
+/// segment boundary so sibling directories sharing a prefix (e.g. `/repo-other`
+/// vs `/repo`) never match. Handles `/` vs `\` separators and Windows drive
+/// letters with or without a leading POSIX `/`.
+pub fn strip_workspace_root(path: &str, workspace_root: Option<&str>) -> Option<String> {
     let root = workspace_root?;
     let norm_root = normalize_absolute_slash_path(root);
+    if norm_root.is_empty() {
+        return None;
+    }
     let norm_path = normalize_absolute_slash_path(path);
-    let rest = norm_path.strip_prefix(&norm_root)?;
+    let rest = strip_path_prefix_boundary(&norm_path, &norm_root)?;
     let rest = rest.trim_start_matches('/');
     (!rest.is_empty()).then(|| normalize_relative_slash_path(rest))
 }
 
+fn strip_path_prefix_boundary<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    if let Some(rest) = path.strip_prefix(root) {
+        if rest.is_empty() || rest.starts_with('/') {
+            return Some(rest);
+        }
+        return None;
+    }
+    // Windows drive letters may differ only in ASCII case (`c:/...` vs `C:/...`).
+    if crate::markdown::is_windows_drive_path(path)
+        && crate::markdown::is_windows_drive_path(root)
+        && path.len() >= root.len()
+        && path.is_char_boundary(root.len())
+        && path[..root.len()].eq_ignore_ascii_case(root)
+    {
+        let rest = &path[root.len()..];
+        if rest.is_empty() || rest.starts_with('/') {
+            return Some(rest);
+        }
+    }
+    None
+}
+
 fn normalize_absolute_slash_path(path: &str) -> String {
-    path.trim()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_string()
+    let replaced = path.trim().replace('\\', "/");
+    let stripped = if crate::markdown::is_windows_drive_path(&replaced) {
+        replaced.trim_start_matches('/')
+    } else {
+        replaced.as_str()
+    };
+    stripped.trim_end_matches('/').to_string()
 }
 
 pub fn normalize_relative_slash_path(path: &str) -> String {
@@ -816,5 +901,38 @@ mod tests {
         assert!(resolve_inline_code_file_ref("stopReason", &index).is_none());
         assert!(resolve_inline_code_file_ref("session/prompt", &index).is_none());
         assert!(resolve_inline_code_file_ref("IMPORTANCE_LOW", &index).is_none());
+    }
+
+    #[test]
+    fn strip_workspace_root_enforces_segment_boundary_and_windows_drives() {
+        assert_eq!(
+            strip_workspace_root(
+                "/home/peatboy/vibex/apps/server/Cargo.toml",
+                Some("/home/peatboy/vibex"),
+            ),
+            Some("apps/server/Cargo.toml".to_string())
+        );
+        // Sibling directory sharing a prefix must not be treated as inside the workspace.
+        assert_eq!(
+            strip_workspace_root(
+                "/home/peatboy/vibex-other/Cargo.toml",
+                Some("/home/peatboy/vibex"),
+            ),
+            None
+        );
+        assert_eq!(
+            strip_workspace_root(
+                "/c:/Users/Alice/repo/src/lib.rs",
+                Some(r"C:\Users\Alice\repo\"),
+            ),
+            Some("src/lib.rs".to_string())
+        );
+        assert_eq!(
+            parse_file_target_with_range("file:///repo/src/lib.rs#L10C4-L24C12"),
+            (
+                "file:///repo/src/lib.rs".to_string(),
+                Some(FileLineRange { start: 10, end: 24 })
+            )
+        );
     }
 }

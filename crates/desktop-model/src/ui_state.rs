@@ -51,6 +51,8 @@ pub const PROJECT_DIRECTORY_FAVORITE_LIMIT: usize = 12;
 /// session is selected. Bounded so a long session history cannot grow the
 /// UI-state file without limit.
 pub const SCOPED_LAYOUT_LIMIT: usize = 64;
+/// Maximum number of dismissed What's New tip IDs persisted in desktop UI state.
+pub const WHATS_NEW_DISMISSED_TIP_LIMIT: usize = 128;
 /// How many runtime authorities may keep an ad-hoc split in
 /// [`DesktopUiStateV1::session_split`].
 pub const SESSION_SPLIT_AUTHORITY_LIMIT: usize = 32;
@@ -1192,6 +1194,7 @@ pub enum SidebarTopNavItem {
     ConfigCenter,
     UsageStatistics,
     RepoHub,
+    Workflows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1204,11 +1207,12 @@ pub enum SidebarTopNavMoveAction {
 }
 
 impl SidebarTopNavItem {
-    pub const DEFAULT_ORDER: [Self; 4] = [
+    pub const DEFAULT_ORDER: [Self; 5] = [
         Self::NewSession,
         Self::ConfigCenter,
         Self::UsageStatistics,
         Self::RepoHub,
+        Self::Workflows,
     ];
 
     pub fn normalize_order(order: &[Self]) -> Vec<Self> {
@@ -2729,6 +2733,161 @@ pub enum UpdateChannelPreference {
     Nightly,
 }
 
+/// Built-in Bento widget kinds rendered inside the customizable system tray
+/// control panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayWidgetKind {
+    ActiveSessions,
+    PendingApprovals,
+    TodayUsage,
+    SubscriptionQuota,
+    WorkflowsStatus,
+    QuickActions,
+}
+
+impl TrayWidgetKind {
+    pub const ALL: [Self; 6] = [
+        Self::ActiveSessions,
+        Self::PendingApprovals,
+        Self::TodayUsage,
+        Self::SubscriptionQuota,
+        Self::WorkflowsStatus,
+        Self::QuickActions,
+    ];
+
+    pub const fn default_size(self) -> TrayWidgetSize {
+        match self {
+            Self::ActiveSessions => TrayWidgetSize::Large4x2,
+            Self::PendingApprovals => TrayWidgetSize::Small2x1,
+            Self::TodayUsage => TrayWidgetSize::Small2x1,
+            Self::SubscriptionQuota => TrayWidgetSize::Wide4x1,
+            Self::WorkflowsStatus => TrayWidgetSize::Wide4x1,
+            Self::QuickActions => TrayWidgetSize::Wide4x1,
+        }
+    }
+}
+
+/// Grid span in the 4-column Bento system tray panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayWidgetSize {
+    Small2x1,
+    Medium2x2,
+    Wide4x1,
+    Large4x2,
+}
+
+impl TrayWidgetSize {
+    pub const fn col_span(self) -> usize {
+        match self {
+            Self::Small2x1 | Self::Medium2x2 => 2,
+            Self::Wide4x1 | Self::Large4x2 => 4,
+        }
+    }
+
+    pub const fn is_tall(self) -> bool {
+        matches!(self, Self::Medium2x2 | Self::Large4x2)
+    }
+
+    pub const fn next_size(self) -> Self {
+        match self {
+            Self::Small2x1 => Self::Wide4x1,
+            Self::Wide4x1 => Self::Medium2x2,
+            Self::Medium2x2 => Self::Large4x2,
+            Self::Large4x2 => Self::Small2x1,
+        }
+    }
+}
+
+/// One persisted Bento widget tile inside the system tray panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrayWidgetItem {
+    pub kind: TrayWidgetKind,
+    pub size: TrayWidgetSize,
+}
+
+/// Named one-click Bento layout presets for the system tray panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayPresetId {
+    Balanced,
+    Compact,
+    Monitor,
+}
+
+impl TrayPresetId {
+    pub const ALL: [Self; 3] = [Self::Balanced, Self::Compact, Self::Monitor];
+
+    pub fn widgets(self) -> Vec<TrayWidgetItem> {
+        match self {
+            Self::Balanced => vec![
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::PendingApprovals,
+                    size: TrayWidgetSize::Small2x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::TodayUsage,
+                    size: TrayWidgetSize::Small2x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::ActiveSessions,
+                    size: TrayWidgetSize::Large4x2,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::SubscriptionQuota,
+                    size: TrayWidgetSize::Wide4x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::QuickActions,
+                    size: TrayWidgetSize::Wide4x1,
+                },
+            ],
+            Self::Compact => vec![
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::PendingApprovals,
+                    size: TrayWidgetSize::Small2x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::TodayUsage,
+                    size: TrayWidgetSize::Small2x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::QuickActions,
+                    size: TrayWidgetSize::Wide4x1,
+                },
+            ],
+            Self::Monitor => vec![
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::ActiveSessions,
+                    size: TrayWidgetSize::Large4x2,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::WorkflowsStatus,
+                    size: TrayWidgetSize::Wide4x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::SubscriptionQuota,
+                    size: TrayWidgetSize::Wide4x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::TodayUsage,
+                    size: TrayWidgetSize::Small2x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::PendingApprovals,
+                    size: TrayWidgetSize::Small2x1,
+                },
+            ],
+        }
+    }
+}
+
+/// Default Bento tray layout when the user has not customized widgets yet.
+pub fn default_tray_widgets() -> Vec<TrayWidgetItem> {
+    TrayPresetId::Balanced.widgets()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopBehaviorUiState {
@@ -2756,6 +2915,10 @@ pub struct DesktopBehaviorUiState {
     pub update_channel: Option<UpdateChannelPreference>,
     #[serde(default)]
     pub agent_updates: vibex_core::AgentUpdateSettings,
+    /// Custom Bento widget layout for the desktop system tray panel. Empty
+    /// means [`default_tray_widgets`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tray_widgets: Vec<TrayWidgetItem>,
 }
 
 impl Default for DesktopBehaviorUiState {
@@ -2772,6 +2935,7 @@ impl Default for DesktopBehaviorUiState {
             auto_update: default_auto_update_enabled(),
             update_channel: None,
             agent_updates: vibex_core::AgentUpdateSettings::default(),
+            tray_widgets: Vec::new(),
         }
     }
 }
@@ -2948,6 +3112,43 @@ impl OnboardingUiState {
         if self.completed_at_ms.is_none() {
             self.completed_at_ms = now_ms;
         }
+    }
+}
+
+const fn default_whats_new_show_after_update() -> bool {
+    true
+}
+
+/// Client-local post-update What's New watermark and preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhatsNewUiState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_version: Option<String>,
+    #[serde(default = "default_whats_new_show_after_update")]
+    pub show_after_update: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dismissed_tip_ids: BTreeSet<String>,
+}
+
+impl Default for WhatsNewUiState {
+    fn default() -> Self {
+        Self {
+            last_seen_version: None,
+            show_after_update: default_whats_new_show_after_update(),
+            dismissed_tip_ids: BTreeSet::new(),
+        }
+    }
+}
+
+impl WhatsNewUiState {
+    pub fn normalize(&mut self) {
+        self.last_seen_version = bounded_optional(self.last_seen_version.take(), 80);
+        self.dismissed_tip_ids = std::mem::take(&mut self.dismissed_tip_ids)
+            .into_iter()
+            .filter_map(|id| bounded_required(&id, 80))
+            .take(WHATS_NEW_DISMISSED_TIP_LIMIT)
+            .collect();
     }
 }
 
@@ -3230,6 +3431,8 @@ pub struct DesktopUiStateV1 {
     #[serde(default = "OnboardingUiState::legacy_missing")]
     pub onboarding: OnboardingUiState,
     #[serde(default)]
+    pub whats_new: WhatsNewUiState,
+    #[serde(default)]
     pub network_proxy: NetworkProxyUiState,
     /// AI Souls progress: the guardians whose encounter this user has won.
     #[serde(default)]
@@ -3330,6 +3533,7 @@ impl Default for DesktopUiStateV1 {
             source_app_version: env!("CARGO_PKG_VERSION").to_string(),
             appearance: AppearanceUiState::default(),
             onboarding: OnboardingUiState::default(),
+            whats_new: WhatsNewUiState::default(),
             network_proxy: NetworkProxyUiState::default(),
             arena: ArenaUiState::default(),
             workbench: WorkbenchUiState::default(),
@@ -3379,6 +3583,7 @@ impl DesktopUiStateV1 {
         self.source_app_version = bounded_required(&self.source_app_version, 80)
             .ok_or(UiStateError::Validation("source app version is empty"))?;
         self.onboarding.normalize();
+        self.whats_new.normalize();
         self.computer.normalize();
         self.speech.normalize();
         self.helper_ai.normalize();
@@ -7674,6 +7879,7 @@ mod tests {
                 SidebarTopNavItem::NewSession,
                 SidebarTopNavItem::ConfigCenter,
                 SidebarTopNavItem::RepoHub,
+                SidebarTopNavItem::Workflows,
             ]
         );
         assert!(SidebarTopNavItem::is_default_order(&[]));
@@ -7687,11 +7893,13 @@ mod tests {
             SidebarTopNavItem::RepoHub,
             SidebarTopNavItem::ConfigCenter,
             SidebarTopNavItem::UsageStatistics,
+            SidebarTopNavItem::Workflows,
         ];
         let visible = vec![
             SidebarTopNavItem::NewSession,
             SidebarTopNavItem::ConfigCenter,
             SidebarTopNavItem::UsageStatistics,
+            SidebarTopNavItem::Workflows,
         ];
         let moved_up = SidebarTopNavItem::move_visible_item(
             &order,
@@ -7706,6 +7914,7 @@ mod tests {
                 SidebarTopNavItem::NewSession,
                 SidebarTopNavItem::RepoHub,
                 SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::Workflows,
             ]
         );
         let moved_bottom = SidebarTopNavItem::move_visible_item(
@@ -7714,6 +7923,7 @@ mod tests {
                 SidebarTopNavItem::ConfigCenter,
                 SidebarTopNavItem::NewSession,
                 SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::Workflows,
             ],
             SidebarTopNavItem::ConfigCenter,
             SidebarTopNavMoveAction::MoveToBottom,
@@ -7724,6 +7934,7 @@ mod tests {
                 SidebarTopNavItem::NewSession,
                 SidebarTopNavItem::RepoHub,
                 SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::Workflows,
                 SidebarTopNavItem::ConfigCenter,
             ]
         );
@@ -7753,6 +7964,7 @@ mod tests {
                 SidebarTopNavItem::ConfigCenter,
                 SidebarTopNavItem::NewSession,
                 SidebarTopNavItem::RepoHub,
+                SidebarTopNavItem::Workflows,
             ]
         );
         assert!(reloaded.sidebar.repo_hub_sidebar_disabled);
@@ -8128,5 +8340,44 @@ mod tests {
             remaining, 17,
             "scanning at most 5 entries with limit 2 removes exactly 3 backups (20 -> 17)"
         );
+    }
+
+    #[test]
+    fn whats_new_state_defaults_decodes_legacy_and_normalizes_bounds() {
+        let defaults = DesktopUiStateV1::default();
+        assert_eq!(defaults.whats_new.last_seen_version, None);
+        assert!(defaults.whats_new.show_after_update);
+        assert!(defaults.whats_new.dismissed_tip_ids.is_empty());
+
+        // A state file serialized before `whatsNew` existed must decode with defaults.
+        let mut legacy_json = serde_json::to_value(&defaults).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("whatsNew");
+        let decoded: DesktopUiStateV1 = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(decoded.whats_new.last_seen_version, None);
+        assert!(decoded.whats_new.show_after_update);
+        assert!(decoded.whats_new.dismissed_tip_ids.is_empty());
+
+        // Round-trip + normalization bounds.
+        let mut state = DesktopUiStateV1::default();
+        state.whats_new.last_seen_version = Some("  0.2.1  ".to_string());
+        state.whats_new.show_after_update = false;
+        state.whats_new.dismissed_tip_ids.insert("   ".to_string());
+        for idx in 0..(WHATS_NEW_DISMISSED_TIP_LIMIT + 20) {
+            state
+                .whats_new
+                .dismissed_tip_ids
+                .insert(format!("tip-{idx:03}"));
+        }
+        state.normalize().unwrap();
+        assert_eq!(state.whats_new.last_seen_version.as_deref(), Some("0.2.1"));
+        assert!(!state.whats_new.show_after_update);
+        assert_eq!(
+            state.whats_new.dismissed_tip_ids.len(),
+            WHATS_NEW_DISMISSED_TIP_LIMIT
+        );
+
+        let serialized = serde_json::to_string(&state).unwrap();
+        let round_trip: DesktopUiStateV1 = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(round_trip.whats_new, state.whats_new);
     }
 }

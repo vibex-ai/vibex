@@ -105,6 +105,7 @@ Client presentation, state reconciliation, and surface-specific contracts:
 - [Mobile Native](surfaces/mobile-native.md) — Native Shell (`nsh`) screens, host seams, theme generation, Android/iOS parity
 
 ### Cross-Surface Standards
+- [Post-Update What's New Surface](surfaces/whats-new.md) — proposal (4-phase): bundled offline per-release highlight catalog in `crates/vibex-ui`, surface-filtered SemVer range state machine, monotonic client-local watermarks, Desktop GPUI Dialog / subtle sidebar card, Mobile `nsh` Bottom Sheet with host-version compatibility hint, and `scripts/release-notes.mjs` CI validation
 - [Type Safety](surfaces/type-safety.md) — shared DTO usage, exhaustive matching, avoiding stringly-typed state
 - [Quality Checklist](surfaces/quality-checklist.md) — pre-commit UI/surface checks and regression verification
 

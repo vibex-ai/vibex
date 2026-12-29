@@ -6,7 +6,7 @@ mod home;
 mod item_detail;
 mod items;
 mod library;
-mod primitives;
+pub(crate) mod primitives;
 mod room;
 mod settings;
 mod workspace_tab;
@@ -484,28 +484,34 @@ pub fn render_bot_inspector(
         .unwrap_or("");
     sig.sync_for_bot(status, current_tag);
 
-    if status.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant {
-        return crate::cloud_assistant::render_cloud_assistant_inspector(
-            snap, status, theme, bridge,
-        )
-        .into_element();
-    }
+    let is_cloud = status.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
 
     match sig.route.get() {
         BotInspectorRoute::SettingsRoot => {
             settings::render_bot_settings_view(snap, status, None, theme, bridge, sig, avatar_clock)
                 .into_element()
         }
-        BotInspectorRoute::SettingsSubpage(page) => settings::render_bot_settings_view(
-            snap,
-            status,
-            Some(page),
-            theme,
-            bridge,
-            sig,
-            avatar_clock,
-        )
-        .into_element(),
+        BotInspectorRoute::SettingsSubpage(page) => {
+            let effective_subpage = if is_cloud
+                && !matches!(
+                    page,
+                    BotSettingsPage::IdentityBehavior | BotSettingsPage::TagGroup
+                ) {
+                None
+            } else {
+                Some(page)
+            };
+            settings::render_bot_settings_view(
+                snap,
+                status,
+                effective_subpage,
+                theme,
+                bridge,
+                sig,
+                avatar_clock,
+            )
+            .into_element()
+        }
         BotInspectorRoute::ItemDetail(item_id) => {
             let now_ms = unix_timestamp_ms();
             let tz_offset = home::local_tz_offset_minutes_at(now_ms);
@@ -515,18 +521,44 @@ pub fn render_bot_inspector(
             .into_element()
         }
         BotInspectorRoute::WorkTabs => {
-            let active_tab = sig.tab.get().min(2);
+            let max_tab = if is_cloud { 1 } else { 2 };
+            let active_tab = sig.tab.get().min(max_tab);
             let hero_avatar = hero::resolve_hero_avatar(status, sig);
             let status_badge = hero::build_hero_status_badge(snap, status, theme);
             let work_scroll_ref = element_ref();
 
-            let body = match active_tab {
-                0 => home::render_bot_activity_tab(snap, status, theme, bridge.clone(), sig)
+            let body = if is_cloud {
+                match active_tab {
+                    0 => crate::cloud_assistant::render_cloud_bot_activity_tab(
+                        snap,
+                        status,
+                        theme,
+                        bridge.clone(),
+                    )
                     .into_element(),
-                1 => library::render_bot_library_tab(snap, status, theme, bridge.clone(), sig)
+                    _ => crate::cloud_assistant::render_cloud_bot_delegation_tab(
+                        snap,
+                        status,
+                        theme,
+                        bridge.clone(),
+                    )
                     .into_element(),
-                _ => workspace_tab::render_bot_access_tab(snap, status, theme, bridge.clone(), sig)
+                }
+            } else {
+                match active_tab {
+                    0 => home::render_bot_activity_tab(snap, status, theme, bridge.clone(), sig)
+                        .into_element(),
+                    1 => library::render_bot_library_tab(snap, status, theme, bridge.clone(), sig)
+                        .into_element(),
+                    _ => workspace_tab::render_bot_access_tab(
+                        snap,
+                        status,
+                        theme,
+                        bridge.clone(),
+                        sig,
+                    )
                     .into_element(),
+                }
             };
 
             let scroll_content = view()
@@ -1127,9 +1159,11 @@ mod tests {
             BotSpaceLocale::ZhTw,
         ] {
             for page in pages {
-                let title = settings_page_title(page, locale);
-                assert!(!title.is_empty());
-                assert!(!title.ends_with('…') && !title.ends_with("..."));
+                for is_cloud in [false, true] {
+                    let title = settings_page_title(page, is_cloud, locale);
+                    assert!(!title.is_empty());
+                    assert!(!title.ends_with('…') && !title.ends_with("..."));
+                }
             }
         }
     }
@@ -2974,6 +3008,187 @@ mod tests {
                 assert_eq!(session_id, asking_sid);
             }
             other => panic!("expected SelectBotTopic routed to asking_sid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cloud_assistant_inspector_unifies_hero_and_trims_local_only_controls() {
+        use vibex_core::{
+            BotBackingKind, CloudAssistantAccountId, CloudAssistantAccountView,
+            CloudAssistantCapabilities, CloudAssistantConnectionState, CloudAssistantConnectorId,
+        };
+
+        let home_sid = VibexSessionId::parse("session_cloud_insp").unwrap();
+        let mut status = make_bot_status(home_sid);
+        status.bot.name = "Muse".to_string();
+        status.bot.backing_kind = BotBackingKind::CloudAssistant;
+        let account_id = CloudAssistantAccountId::parse("ca_acc_muse").unwrap();
+        status.bot.cloud_assistant_account_id = Some(account_id.clone());
+
+        let now = unix_timestamp_ms();
+        let account = CloudAssistantAccountView {
+            account_id: account_id.clone(),
+            connector_id: CloudAssistantConnectorId::plugin("vibex-ai.muse-assistant", "muse")
+                .unwrap(),
+            connector_display_name: "Muse".to_string(),
+            bot_id: status.bot.id.clone(),
+            remote_account_id: "vm_muse_1".to_string(),
+            display_name: Some("Muse".to_string()),
+            account_email: Some("user@example.com".to_string()),
+            accent_color: Some("teal".to_string()),
+            connection_state: CloudAssistantConnectionState::Ready,
+            state_detail: None,
+            receive_proactive: true,
+            last_synced_at_ms: Some(now - 10_000),
+            capabilities: CloudAssistantCapabilities {
+                list_conversations: true,
+                create_conversation: true,
+                image_input: true,
+                attachment_download: true,
+                approvals: true,
+                cancel_turn: true,
+                subtasks: false,
+                asleep_check: true,
+                live_status_stream: true,
+            },
+            service_home_url: Some("https://muse.ai".to_string()),
+            active_handoff_count: 0,
+            pending_approval_count: 0,
+            plugin_id: Some("vibex-ai.muse-assistant".to_string()),
+            plugin_version: Some("0.1.3".to_string()),
+            created_at_ms: now - 60_000,
+            updated_at_ms: now - 10_000,
+        };
+
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        snap.cloud_assistant_accounts.push(account);
+        let (bridge, mut cmd_rx) = BotSpaceBridge::new(snap.clone());
+
+        // 1. WorkTabs: unified Hero + Activity | Delegation tabs (no Library / Access / SOUL / Export / New topic)
+        let snap_work = snap.clone();
+        let status_work = status.clone();
+        let bridge_work = bridge.clone();
+        let mut mounted_work = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            let clock = crate::avatar::use_avatar_clock();
+            Some(view().w(px(340.0)).h(px(720.0)).child(render_bot_inspector(
+                &snap_work,
+                &status_work,
+                theme,
+                bridge_work,
+                sig,
+                clock,
+            )))
+        })
+        .unwrap();
+        let work_texts = mounted_work.all_texts();
+        for expected in [
+            "Muse",
+            "已连接",
+            "动态",
+            "委派授权",
+            "暂停",
+            "同步",
+            "重新登录",
+            "打开",
+        ] {
+            assert!(
+                work_texts.iter().any(|t| t == expected),
+                "expected `{expected}` in unified Cloud Bot WorkTabs, got: {work_texts:?}"
+            );
+        }
+        for forbidden in ["知识库", "设备与权限", "SOUL", "导出", "新对话"] {
+            assert!(
+                !work_texts.iter().any(|t| t == forbidden),
+                "local-only `{forbidden}` must not appear in Cloud Bot WorkTabs: {work_texts:?}"
+            );
+        }
+
+        // Pressing Sync quick tile dispatches RetryCloudAssistantSync
+        mounted_work.press_text("同步");
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(BotSpaceCommand::RetryCloudAssistantSync { account_id: id }) if id == account_id
+        ));
+
+        // 2. SettingsRoot: trimmed to Identity & Appearance, Tag, Active, Cloud Connection, Disconnect
+        let snap_settings = snap.clone();
+        let status_settings = status.clone();
+        let bridge_settings = bridge.clone();
+        let mounted_settings = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            sig.sync_for_bot(&status_settings, "");
+            sig.route.set(BotInspectorRoute::SettingsRoot);
+            let clock = crate::avatar::use_avatar_clock();
+            Some(view().w(px(340.0)).h(px(720.0)).child(render_bot_inspector(
+                &snap_settings,
+                &status_settings,
+                theme,
+                bridge_settings,
+                sig,
+                clock,
+            )))
+        })
+        .unwrap();
+        let settings_texts = mounted_settings.all_texts();
+        for expected in [
+            "形象与资料",
+            "标签",
+            "启用状态",
+            "云端连接",
+            "连接器插件",
+            "断开账号",
+        ] {
+            assert!(
+                settings_texts.iter().any(|t| t == expected),
+                "expected `{expected}` in Cloud Bot SettingsRoot, got: {settings_texts:?}"
+            );
+        }
+        for forbidden in [
+            "Agent 与模型",
+            "主动巡检与例行任务",
+            "记忆整理与性格",
+            "SayGo 与本机环境",
+            "互联与远程",
+            "导出备份",
+            "删除 Bot",
+        ] {
+            assert!(
+                !settings_texts.iter().any(|t| t == forbidden),
+                "local-only `{forbidden}` must not appear in Cloud Bot SettingsRoot: {settings_texts:?}"
+            );
+        }
+
+        // 3. Identity & Appearance subpage hides local Behavior controls
+        let snap_id = snap;
+        let status_id = status;
+        let bridge_id = bridge;
+        let mounted_id = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            sig.sync_for_bot(&status_id, "");
+            sig.route.set(BotInspectorRoute::SettingsSubpage(
+                BotSettingsPage::IdentityBehavior,
+            ));
+            let clock = crate::avatar::use_avatar_clock();
+            Some(view().w(px(340.0)).h(px(720.0)).child(render_bot_inspector(
+                &snap_id, &status_id, theme, bridge_id, sig, clock,
+            )))
+        })
+        .unwrap();
+        let id_texts = mounted_id.all_texts();
+        assert!(id_texts.iter().any(|t| t == "3D 形象与配色"));
+        for forbidden in ["回复与自治", "回复风格", "自治级别", "委派代码任务"] {
+            assert!(
+                !id_texts.iter().any(|t| t == forbidden),
+                "local-only `{forbidden}` must not appear in Cloud Bot Identity subpage: {id_texts:?}"
+            );
         }
     }
 }
