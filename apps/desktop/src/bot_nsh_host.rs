@@ -883,6 +883,8 @@ impl VibexWorkbench {
             content_max_width_px,
             command_enter_to_send,
             message_reactions_enabled: self.ui_state.message_reactions.enabled,
+            intelligent_ui_mode: self.ui_state.session.intelligent_ui_mode,
+            inline_code_highlight_enabled: self.ui_state.session.inline_code_highlight_enabled,
         }
     }
 
@@ -8745,6 +8747,7 @@ fn build_bot_theme_palette<T>(
         t.border
     };
     let composer_focus_border = crate::motion::mix(composer_border, t.ring, 0.6);
+    let (inline_code_fg, inline_code_bg) = crate::markdown::inline_code_tint_colors(t);
     BotSpaceThemePalette {
         dark: is_dark,
         sidebar_bg,
@@ -8776,6 +8779,14 @@ fn build_bot_theme_palette<T>(
         warning: hsla_to_theme_rgba(t.warning),
         danger: hsla_to_theme_rgba(t.danger),
         danger_fg: hsla_to_theme_rgba(t.danger_foreground),
+        info: hsla_to_theme_rgba(t.info),
+        inline_code_fg: hsla_to_theme_rgba(inline_code_fg),
+        inline_code_bg: hsla_to_theme_rgba(inline_code_bg),
+        chart_1: hsla_to_theme_rgba(t.chart_1),
+        chart_2: hsla_to_theme_rgba(t.chart_2),
+        chart_3: hsla_to_theme_rgba(t.chart_3),
+        chart_4: hsla_to_theme_rgba(t.chart_4),
+        chart_5: hsla_to_theme_rgba(t.chart_5),
         bot_bubble_bg: hsla_to_theme_rgba(bot_bubble_bg),
         bot_bubble_border: hsla_to_theme_rgba(t.border.opacity(0.75)),
         user_bubble_bg: hsla_to_theme_rgba(user_bubble_bg),

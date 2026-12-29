@@ -1373,6 +1373,18 @@ pub fn build_user_message_document_with_attachments(
 
 fn transform_block(block: Block, known: &[KnownInlineEntity], streaming: bool) -> Block {
     match block {
+        Block::CodeBlock(code) => {
+            if let Some(meta) = crate::reply_cards::extract_reply_card_fence_meta(
+                code.language.as_deref(),
+                code.meta.as_deref(),
+            ) {
+                Block::Custom(crate::reply_cards::custom_node_for_reply_card(
+                    meta, &code.code, streaming,
+                ))
+            } else {
+                Block::CodeBlock(code)
+            }
+        }
         Block::Paragraph { content, align } => Block::Paragraph {
             content: transform_inlines(content, known, streaming),
             align,
@@ -1573,14 +1585,15 @@ fn inlines_plain_text(inlines: &[Inline]) -> String {
 }
 
 /// Renders Bot Markdown (final or streaming) with interactive colored inline
-/// reference tokens and clickable external links.
+/// reference tokens, inline ```` ```ui <kind> ```` reply cards, and clickable
+/// external links.
 pub fn render_bot_markdown_with_tokens(
     markdown: &str,
     streaming: bool,
     known: &[KnownInlineEntity],
     bots: &[BotTokenVisual],
     theme: SpaceTheme,
-    _appearance: &BotSpaceAppearance,
+    appearance: &BotSpaceAppearance,
     bridge: Arc<BotSpaceBridge>,
 ) -> impl IntoElement {
     let options = MarkdownOptions {
@@ -1591,6 +1604,8 @@ pub fn render_bot_markdown_with_tokens(
     let parsed = Parser::new().options(options).markdown(&normalized);
     let doc = transform_document_inline_tokens(parsed, known, streaming);
     let bots_owned = Arc::new(bots.to_vec());
+    let intelligent_ui_mode = appearance.intelligent_ui_mode;
+    let locale = bridge.latest_snapshot().locale;
     let b_custom = bridge.clone();
     let b_link = bridge;
 
@@ -1604,6 +1619,15 @@ pub fn render_bot_markdown_with_tokens(
         .line_height(px(20.5))
         .text_color(theme.fg)
         .render_custom(move |node: &CustomNode| {
+            if node.name == crate::reply_cards::REPLY_CARD_CUSTOM_NODE {
+                return crate::reply_cards::render_bot_reply_card_node(
+                    node,
+                    theme,
+                    intelligent_ui_mode,
+                    locale,
+                    &b_custom,
+                );
+            }
             render_custom_inline_token(
                 node,
                 &bots_owned,
@@ -2513,5 +2537,103 @@ mod tests {
             image_count, 0,
             "inline @Bot pill must not mount a deferred ViewKind::Image SVG"
         );
+    }
+
+    #[test]
+    fn bot_markdown_transforms_and_mounts_inline_ui_reply_cards() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, Points, Size, TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+        };
+
+        use crate::{
+            bridge::{BotSpaceAppearance, BotSpaceBridge, BotSpaceSnapshot},
+            theme::SpaceTheme,
+        };
+
+        let sample = concat!(
+            "顺便说明一下：\n\n",
+            "```ui steps\n",
+            "title: PR #145 合入与边角修复进度\n",
+            "| Step | State | Detail |\n",
+            "| --- | --- | --- |\n",
+            "| 核对分支 | done | 无冲突 |\n",
+            "| 合入主分支 | doing | 正在合入 |\n",
+            "| 跑检查 | todo | 待执行 |\n",
+            "```\n\n",
+            "完成后我来汇报。"
+        );
+
+        let parsed = Parser::new()
+            .options(MarkdownOptions::default())
+            .markdown(sample);
+        let transformed = transform_document_inline_tokens(parsed, &[], false);
+        assert!(
+            transformed.blocks.iter().any(|block| matches!(
+                block,
+                Block::Custom(node) if node.name == crate::reply_cards::REPLY_CARD_CUSTOM_NODE
+            )),
+            "expected ```ui steps fence to become a vibex-reply-card CustomNode block"
+        );
+        assert!(
+            !transformed
+                .blocks
+                .iter()
+                .any(|block| matches!(block, Block::CodeBlock(_))),
+            "ui card fence must not fall back to a plain CodeBlock"
+        );
+
+        #[derive(Default)]
+        struct NoopTextEngine;
+
+        impl TextEngine for NoopTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points(chars as f32 * 8.0),
+                    height: Points(16.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[component]
+        fn ReplyCardMountRoot() -> impl IntoElement {
+            provide_context(crate::reply_cards::BotReplyCardStore::new());
+            let snap = BotSpaceSnapshot::default();
+            let theme = SpaceTheme::from_snapshot(&snap);
+            let (bridge, _rx) = BotSpaceBridge::new(snap);
+            super::render_bot_markdown_with_tokens(
+                "```ui steps\ntitle: PR #145 进度\n| Step | State | Detail |\n| --- | --- | --- |\n| 核对分支 | done | 无冲突 |\n| 合并 | doing | 进行中 |\n```",
+                false,
+                &[],
+                &[],
+                theme,
+                &BotSpaceAppearance::default(),
+                bridge,
+            )
+            .into_element()
+        }
+
+        let mut core = Core::new(
+            NoopTextEngine,
+            Size {
+                width: Points(560.0),
+                height: Points(400.0),
+            },
+        );
+        let root = Root::new::<ReplyCardMountRoot>(|| ());
+        core.mount_root(&root);
+        let batch = core
+            .commit()
+            .expect("initial mount should produce a commit batch");
+        assert!(!batch.items.is_empty());
     }
 }
