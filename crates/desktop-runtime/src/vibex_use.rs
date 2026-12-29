@@ -7562,6 +7562,7 @@ impl VibexUseService {
             vibex_core::BotItemQuestion {
                 prompt,
                 detail: optional_string(arguments, "questionDetail", 2048),
+                session_id: Some(actor.session_id.clone()),
                 worker_session_id: None,
                 approval_request_id: None,
                 options: question_options,

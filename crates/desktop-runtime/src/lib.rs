@@ -8041,12 +8041,17 @@ impl DesktopRuntime {
                             && (!item.linked_pr_refs.is_empty()
                                 || !item.linked_issue_refs.is_empty()) =>
                     {
-                        let session_id = item.origin_session_id.clone().or_else(|| {
-                            bots_for_im_items
-                                .get_bot(&item.bot_id)
-                                .ok()
-                                .and_then(|bot| bot.home_session_id)
-                        });
+                        let session_id = item
+                            .question
+                            .as_ref()
+                            .and_then(|q| q.session_id.clone())
+                            .or_else(|| item.origin_session_id.clone())
+                            .or_else(|| {
+                                bots_for_im_items
+                                    .get_bot(&item.bot_id)
+                                    .ok()
+                                    .and_then(|bot| bot.home_session_id)
+                            });
                         if let Some(session_id) = session_id {
                             let summary = item
                                 .question

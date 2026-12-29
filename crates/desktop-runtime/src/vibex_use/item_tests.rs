@@ -760,3 +760,133 @@ async fn steward_worker_gets_github_app_git_env_and_scoped_credentials_while_hum
 
     fx.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_item_needs_you_routes_to_asking_topic_and_preserves_origin_session() {
+    let fx = ItemFixture::new().await;
+    let (bot, topic_a_sid, topic_a_actor) = fx.create_bot("RoutingBot").await;
+    let topic_b = fx
+        .bots
+        .create_direct_topic(&bot.id, Some("Execution Topic B".to_string()))
+        .await
+        .expect("create topic B");
+    let topic_b_sid = topic_b.id.clone();
+    let topic_b_actor = fx.actor_for(topic_b_sid.clone());
+
+    // 1. Topic A creates a waiting work item -> origin_session_id = Topic A.
+    let created = fx
+        .service
+        .call(
+            topic_a_actor,
+            VibexUseTool::BotItemUpsert,
+            json!({
+                "title": "Cut v0.1.18 release",
+                "summary": "Waiting for release window",
+                "status": "waiting"
+            }),
+        )
+        .await
+        .expect("create waiting item in Topic A");
+    let item_id_str = created["id"].as_str().expect("item id").to_string();
+    let item_id = vibex_core::BotItemId::parse(item_id_str.clone()).expect("parse item id");
+    assert_eq!(created["originSessionId"], topic_a_sid.as_str());
+
+    // 2. Topic B executes the item and transitions it to needs_you with a question.
+    let escalated = fx
+        .service
+        .call(
+            topic_b_actor,
+            VibexUseTool::BotItemUpsert,
+            json!({
+                "itemId": item_id_str,
+                "title": "Cut v0.1.18 release",
+                "summary": "Release branch ready in Topic B",
+                "status": "needs_you",
+                "questionPrompt": "Tag and publish now?",
+                "questionDetail": "All smoke checks passed.",
+                "questionOptions": ["Tag now", "Wait for tomorrow"]
+            }),
+        )
+        .await
+        .expect("escalate item to needs_you in Topic B");
+
+    // Creation provenance (origin_session_id) remains Topic A, while question.session_id is Topic B.
+    assert_eq!(escalated["originSessionId"], topic_a_sid.as_str());
+    assert_eq!(escalated["question"]["sessionId"], topic_b_sid.as_str());
+
+    // 3. list_needs_you routes the entry to Topic B.
+    let needs_you = fx
+        .bots
+        .list_needs_you(Some(&bot.id))
+        .expect("list needs_you");
+    assert_eq!(needs_you.len(), 1);
+    assert_eq!(needs_you[0].item_id.as_ref(), Some(&item_id));
+    assert_eq!(needs_you[0].session_id, topic_b_sid);
+    assert_eq!(needs_you[0].options, vec!["Tag now", "Wait for tomorrow"]);
+
+    // 4. Direct topic summaries attribute pending_attention_count strictly to Topic B (1) and not Topic A (0).
+    let topics = fx
+        .bots
+        .list_home_sessions(&bot.id)
+        .expect("list direct topics");
+    let summary_a = topics
+        .iter()
+        .find(|t| t.session_id == topic_a_sid)
+        .expect("Topic A summary");
+    let summary_b = topics
+        .iter()
+        .find(|t| t.session_id == topic_b_sid)
+        .expect("Topic B summary");
+    assert_eq!(summary_a.pending_attention_count, 0);
+    assert_eq!(summary_a.unread_count, 0);
+    assert_eq!(summary_b.pending_attention_count, 1);
+    assert_eq!(summary_b.unread_count, 1);
+
+    // 5. Internal upsert_item passing a question with session_id = None also auto-fills from the caller's session
+    //    without clobbering origin_session_id.
+    let topic_c = fx
+        .bots
+        .create_direct_topic(&bot.id, Some("Follow-up Topic C".to_string()))
+        .await
+        .expect("create topic C");
+    let internal_updated = fx
+        .bots
+        .upsert_item(
+            &bot.id,
+            Some(item_id.clone()),
+            "Cut v0.1.18 release".to_string(),
+            Some("Re-asked in Topic C".to_string()),
+            vibex_core::BotItemStatus::NeedsYou,
+            Some(topic_c.id.clone()),
+            Vec::new(),
+            Vec::new(),
+            Some(vibex_core::BotItemQuestion {
+                prompt: "Include hotfix in tag?".to_string(),
+                detail: None,
+                session_id: None,
+                worker_session_id: None,
+                approval_request_id: None,
+                options: vec!["Include".to_string(), "Skip".to_string()],
+            }),
+        )
+        .expect("internal upsert_item from Topic C");
+    assert_eq!(
+        internal_updated.origin_session_id,
+        Some(topic_a_sid.clone())
+    );
+    assert_eq!(
+        internal_updated
+            .question
+            .as_ref()
+            .and_then(|q| q.session_id.clone()),
+        Some(topic_c.id.clone())
+    );
+    let needs_you_after = fx
+        .bots
+        .list_needs_you(Some(&bot.id))
+        .expect("list needs_you after Topic C");
+    assert_eq!(needs_you_after.len(), 1);
+    assert_eq!(needs_you_after[0].session_id, topic_c.id);
+
+    fx.shutdown().await;
+}

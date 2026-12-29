@@ -639,21 +639,26 @@ pub(crate) fn render_bot_item_detail_view(
             .into_element(),
         );
     }
-    // Source topic jump chip
-    if let Some(origin_sid) = item.origin_session_id.as_ref() {
+    // Source/asking topic jump chip (prefer active NeedsYou asking topic over creation origin)
+    if let Some(topic_sid) = item
+        .question
+        .as_ref()
+        .and_then(|q| q.session_id.as_ref())
+        .or(item.origin_session_id.as_ref())
+    {
         let topics = snap.topics_for_bot(&bot.id);
         let topic_label = topics
             .iter()
-            .find(|t| &t.session_id == origin_sid)
+            .find(|t| &t.session_id == topic_sid)
             .map(|t| direct_topic_display_title(t, &bot.name, locale))
             .or_else(|| {
-                (bot.home_session_id.as_ref() == Some(origin_sid))
+                (bot.home_session_id.as_ref() == Some(topic_sid))
                     .then(|| locale.tr("Main", "主话题", "主話題").to_string())
             });
         if let Some(lbl) = topic_label {
             let b_top = bridge.clone();
             let bid_top = bot.id.clone();
-            let sid_top = origin_sid.clone();
+            let sid_top = topic_sid.clone();
             link_chips.push(
                 pill_button(
                     locale.tr_fmt(

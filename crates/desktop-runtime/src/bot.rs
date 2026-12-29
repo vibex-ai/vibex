@@ -8647,8 +8647,10 @@ impl BotService {
                 continue;
             }
             let session_id = item
-                .origin_session_id
-                .clone()
+                .question
+                .as_ref()
+                .and_then(|q| q.session_id.clone())
+                .or_else(|| item.origin_session_id.clone())
                 .or_else(|| bot.home_session_id.clone())
                 .unwrap_or_else(VibexSessionId::new);
             let title_trimmed = item.title.trim();
@@ -9392,6 +9394,12 @@ impl BotService {
                 "request_invalid",
                 "expectedStatus requires itemId because optimistic locking applies only to updates",
             ));
+        }
+        let mut question = question;
+        if let Some(q) = question.as_mut()
+            && q.session_id.is_none()
+        {
+            q.session_id = origin_session_id.clone();
         }
         let mut conn = self.open()?;
         let item = if let Some(id) = item_id {
@@ -10527,10 +10535,14 @@ impl BotService {
                         .iter()
                         .any(|id| delegation_ids.contains(id));
                 if matches_worker
-                    && let Some(origin_sid) = item.origin_session_id
-                    && is_live_bot_session(&origin_sid)
+                    && let Some(target_sid) = item
+                        .question
+                        .as_ref()
+                        .and_then(|q| q.session_id.as_ref())
+                        .or(item.origin_session_id.as_ref())
+                    && is_live_bot_session(target_sid)
                 {
-                    return Some(origin_sid);
+                    return Some(target_sid.clone());
                 }
             }
         }
@@ -11544,6 +11556,7 @@ impl BotService {
                 let question = BotItemQuestion {
                     prompt: reason.clone(),
                     detail: (!detail.trim().is_empty()).then(|| detail.clone()),
+                    session_id: Some(wait.session_id.clone()),
                     worker_session_id: trigger.worker_session_id.clone(),
                     approval_request_id: None,
                     options: Vec::new(),
@@ -14597,6 +14610,7 @@ impl BotService {
                         detail: redaction_warning
                             .clone()
                             .or_else(|| Some(draft_text.clone())),
+                        session_id: Some(peer_consult_session_id.clone()),
                         worker_session_id: None,
                         approval_request_id: None,
                         options: vec![
@@ -14801,6 +14815,7 @@ impl BotService {
             Some(BotItemQuestion {
                 prompt: question_prompt.trim().to_string(),
                 detail: Some(reason.trim().to_string()),
+                session_id: Some(session_id.clone()),
                 worker_session_id: None,
                 approval_request_id: None,
                 options: question_options,
@@ -15544,6 +15559,7 @@ impl BotService {
                         detail: redaction_warning
                             .clone()
                             .or_else(|| Some(draft_text.clone())),
+                        session_id: inbound.peer_consult_session_id.clone(),
                         worker_session_id: None,
                         approval_request_id: None,
                         options: vec![
@@ -15738,6 +15754,7 @@ impl BotService {
                             "Secret detected in consensus proposal for {consensus_peer_label}; review before sending"
                         ),
                         detail: Some(warning.clone()),
+                        session_id: Some(session_id.clone()),
                         worker_session_id: None,
                         approval_request_id: None,
                         options: vec![
@@ -15817,6 +15834,7 @@ impl BotService {
                     inbound.origin_instance_id
                 ),
                 detail: Some(proposal.summary.clone()),
+                session_id: Some(session_id.clone()),
                 worker_session_id: None,
                 approval_request_id: None,
                 options: vec!["Approve consensus".to_string(), "Decline".to_string()],
@@ -16196,6 +16214,7 @@ impl BotService {
                         origin
                     ),
                     detail: Some(synthesized.summary.clone()),
+                    session_id: inbound.peer_consult_session_id.clone(),
                     worker_session_id: None,
                     approval_request_id: None,
                     options: vec!["Approve consensus".to_string(), "Decline".to_string()],
@@ -17977,6 +17996,7 @@ impl BotService {
                         Some(BotItemQuestion {
                             prompt: request.message.trim().to_string(),
                             detail: None,
+                            session_id: None,
                             worker_session_id: None,
                             approval_request_id: None,
                             options: Vec::new(),
@@ -18489,6 +18509,7 @@ impl BotService {
                                 "Claim task handoff from {peer_label}? Work will execute locally under your Bot's authority only."
                             ),
                             detail: Some(request.message.trim().to_string()),
+                            session_id: None,
                             worker_session_id: None,
                             approval_request_id: None,
                             options: vec![
@@ -19185,12 +19206,38 @@ impl BotService {
             return;
         };
         let summary = format_stalled_summary(reason, detail);
-        if let Ok(items) = BotItemRepository::list_by_bot(&conn, &link.bot_id, false)
-            && let Some(active) = items
-                .into_iter()
-                .find(|item| item.status == BotItemStatus::Working)
-        {
-            let _ = self.update_item_status(&active.id, BotItemStatus::NeedsYou, Some(summary));
+        let active = BotItemRepository::list_by_bot(&conn, &link.bot_id, false)
+            .ok()
+            .and_then(|items| {
+                items
+                    .into_iter()
+                    .find(|item| item.status == BotItemStatus::Working)
+            });
+        drop(conn);
+        if let Some(active) = active {
+            let question_session_id = matches!(
+                link.kind,
+                BotSessionKind::Home | BotSessionKind::Thread | BotSessionKind::ImThread
+            )
+            .then(|| session_id.clone());
+            let _ = self.upsert_item(
+                &link.bot_id,
+                Some(active.id),
+                active.title,
+                Some(summary.clone()),
+                BotItemStatus::NeedsYou,
+                question_session_id.clone(),
+                Vec::new(),
+                Vec::new(),
+                Some(BotItemQuestion {
+                    prompt: summary,
+                    detail: None,
+                    session_id: question_session_id,
+                    worker_session_id: None,
+                    approval_request_id: None,
+                    options: Vec::new(),
+                }),
+            );
         }
     }
 
@@ -20752,6 +20799,7 @@ impl BotService {
                     Some(BotItemQuestion {
                         prompt: text.trim().to_string(),
                         detail: None,
+                        session_id: None,
                         worker_session_id: None,
                         approval_request_id: None,
                         options: Vec::new(),
@@ -21042,6 +21090,7 @@ impl BotService {
                         Some(BotItemQuestion {
                             prompt: format!("请在发送至互联群聊「{room_title}」前审阅草稿"),
                             detail: warning.clone().or_else(|| Some(draft_text.clone())),
+                            session_id: Some(target_session_id.clone()),
                             worker_session_id: None,
                             approval_request_id: None,
                             options: Vec::new(),
@@ -22856,6 +22905,7 @@ mod tests {
                 Some(BotItemQuestion {
                     prompt: "Ship to staging?".to_string(),
                     detail: Some("All checks passed.".to_string()),
+                    session_id: created.home_session_id.clone(),
                     worker_session_id: None,
                     approval_request_id: None,
                     options: vec!["Approve".to_string(), "Hold".to_string()],
@@ -28618,6 +28668,7 @@ mod tests {
                 Some(BotItemQuestion {
                     prompt: "Proceed with cutover?".to_string(),
                     detail: None,
+                    session_id: None,
                     worker_session_id: None,
                     approval_request_id: None,
                     options: vec!["Proceed".to_string()],
@@ -35068,6 +35119,7 @@ mod tests {
                 Some(BotItemQuestion {
                     prompt: "PR vibex-ai/vibex#90 CI still failing after 2 attempts".to_string(),
                     detail: Some(huge_log.clone()),
+                    session_id: None,
                     worker_session_id: None,
                     approval_request_id: None,
                     options: Vec::new(),
@@ -35090,6 +35142,7 @@ mod tests {
                 Some(BotItemQuestion {
                     prompt: "PR vibex-ai/vibex#91 CI still failing".to_string(),
                     detail: Some(huge_log),
+                    session_id: None,
                     worker_session_id: None,
                     approval_request_id: None,
                     options: Vec::new(),

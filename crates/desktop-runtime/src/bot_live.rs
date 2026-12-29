@@ -4517,7 +4517,10 @@ fn format_worker_notice(
                     "[From worker · item #{} ({}) · status={} · authority=info_only]",
                     item.number, item.title, status
                 ),
-                item.origin_session_id.clone(),
+                item.question
+                    .as_ref()
+                    .and_then(|q| q.session_id.clone())
+                    .or_else(|| item.origin_session_id.clone()),
             ))
         }
         BotEvent::NeedsYouUpdated {

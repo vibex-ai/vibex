@@ -1081,6 +1081,8 @@ pub struct BotItemQuestion {
     pub prompt: String,
     #[serde(default)]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<VibexSessionId>,
     #[serde(default)]
     pub worker_session_id: Option<VibexSessionId>,
     #[serde(default)]
@@ -3676,5 +3678,43 @@ mod tests {
         let entry_json = serde_json::to_value(&entry).expect("serialize needs_you entry");
         assert!(entry_json.get("questionDetail").is_none());
         assert!(entry_json.get("linkedPrUrl").is_none());
+    }
+
+    #[test]
+    fn bot_item_question_serde_session_id_backward_compat_and_roundtrip() {
+        // Legacy serialized question_json without `sessionId` deserializes cleanly.
+        let legacy_json = serde_json::json!({
+            "prompt": "Proceed with deployment?",
+            "detail": "All checks are green.",
+            "workerSessionId": null,
+            "approvalRequestId": null,
+            "options": ["Proceed", "Hold"]
+        });
+        let legacy: BotItemQuestion =
+            serde_json::from_value(legacy_json).expect("deserialize legacy BotItemQuestion");
+        assert_eq!(legacy.prompt, "Proceed with deployment?");
+        assert_eq!(legacy.detail.as_deref(), Some("All checks are green."));
+        assert_eq!(legacy.session_id, None);
+        assert_eq!(legacy.options, vec!["Proceed", "Hold"]);
+
+        // None `session_id` is omitted from serialized JSON.
+        let legacy_ser = serde_json::to_value(&legacy).expect("serialize legacy BotItemQuestion");
+        assert!(legacy_ser.get("sessionId").is_none());
+
+        // Populated `session_id` round-trips cleanly under camelCase `sessionId`.
+        let asking_sid = VibexSessionId::new();
+        let with_session = BotItemQuestion {
+            prompt: "Choose rollout strategy".to_string(),
+            detail: Some("Canary or full rollout?".to_string()),
+            session_id: Some(asking_sid.clone()),
+            worker_session_id: None,
+            approval_request_id: None,
+            options: vec!["Canary".to_string(), "Full".to_string()],
+        };
+        let encoded = serde_json::to_value(&with_session).expect("serialize BotItemQuestion");
+        assert_eq!(encoded["sessionId"], asking_sid.as_str());
+        let decoded: BotItemQuestion =
+            serde_json::from_value(encoded).expect("deserialize BotItemQuestion with sessionId");
+        assert_eq!(decoded, with_session);
     }
 }

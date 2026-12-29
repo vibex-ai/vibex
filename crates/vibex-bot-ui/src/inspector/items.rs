@@ -274,8 +274,10 @@ pub(crate) fn resolve_item_reply_session_id(
     active_session_id: Option<&VibexSessionId>,
     home_session_id: Option<&VibexSessionId>,
 ) -> Option<VibexSessionId> {
-    item.origin_session_id
-        .clone()
+    item.question
+        .as_ref()
+        .and_then(|q| q.session_id.clone())
+        .or_else(|| item.origin_session_id.clone())
         .or_else(|| linked_needs_you.map(|e| e.session_id.clone()))
         .or_else(|| active_session_id.cloned())
         .or_else(|| home_session_id.cloned())

@@ -2226,6 +2226,7 @@ mod tests {
         item.question = Some(vibex_core::BotItemQuestion {
             prompt: "Should we include the mobile patch?".to_string(),
             detail: Some("All CI checks are green.".to_string()),
+            session_id: None,
             worker_session_id: None,
             approval_request_id: None,
             options: vec!["Include mobile".to_string(), "Desktop only".to_string()],
@@ -2896,5 +2897,83 @@ mod tests {
             cmd_rx.try_recv().ok(),
             Some(BotSpaceCommand::OpenGlobalMemory(bid)) if bid == status.bot.id
         ));
+    }
+
+    #[test]
+    fn item_detail_quick_reply_prefers_question_session_id_over_origin_session_id() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let origin_sid = VibexSessionId::parse("session_origin_topic_a").unwrap();
+        let asking_sid = VibexSessionId::parse("session_asking_topic_b").unwrap();
+        let mut status = make_bot_status(home_sid.clone());
+        let now_ms = 20 * 86_400 * 1000_i64;
+
+        let mut item = make_item(
+            &status.bot.id,
+            "bot_item_42",
+            42,
+            "Ship cross-topic fix",
+            BotItemStatus::NeedsYou,
+            now_ms,
+        );
+        item.origin_session_id = Some(origin_sid.clone());
+        item.question = Some(vibex_core::BotItemQuestion {
+            prompt: "Confirm merge in Topic B?".to_string(),
+            detail: None,
+            session_id: Some(asking_sid.clone()),
+            worker_session_id: None,
+            approval_request_id: None,
+            options: vec!["Merge now".to_string(), "Hold".to_string()],
+        });
+        status.open_items.push(item.clone());
+
+        assert_eq!(
+            items::resolve_item_reply_session_id(&item, None, Some(&origin_sid), Some(&home_sid)),
+            Some(asking_sid.clone())
+        );
+
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        snap.bot_topics.insert(
+            status.bot.id.clone(),
+            vec![
+                make_topic(&status.bot.id, &origin_sid, "Topic A", false),
+                make_topic(&status.bot.id, &asking_sid, "Topic B", false),
+            ],
+        );
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+
+        let mut mounted =
+            mount_item_detail(&snap, &status, &item.id, &bridge, now_ms, 8 * 60, |_| {});
+        let texts = mounted.all_texts();
+        assert!(texts.iter().any(|t| t == "来源话题 · Topic B"));
+
+        mounted.press_text("Merge now");
+        match rx.try_recv().ok() {
+            Some(BotSpaceCommand::ReplyNeedsYouItem {
+                bot_id,
+                item_id,
+                session_id,
+                reply_text,
+                ..
+            }) => {
+                assert_eq!(bot_id, status.bot.id);
+                assert_eq!(item_id, item.id);
+                assert_eq!(session_id, asking_sid);
+                assert_eq!(reply_text, "Merge now");
+            }
+            other => panic!("expected ReplyNeedsYouItem routed to asking_sid, got {other:?}"),
+        }
+
+        mounted.press_text("来源话题 · Topic B");
+        match rx.try_recv().ok() {
+            Some(BotSpaceCommand::SelectBotTopic { bot_id, session_id }) => {
+                assert_eq!(bot_id, status.bot.id);
+                assert_eq!(session_id, asking_sid);
+            }
+            other => panic!("expected SelectBotTopic routed to asking_sid, got {other:?}"),
+        }
     }
 }
