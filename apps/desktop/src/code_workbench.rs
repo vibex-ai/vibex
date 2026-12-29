@@ -9390,7 +9390,7 @@ impl CodeWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = normalized_relative_path(&reveal.path) else {
+        let Some(path) = normalized_preview_path(&reveal.path) else {
             return;
         };
         reveal.path = path.clone();

@@ -876,22 +876,57 @@ impl VibexWorkbench {
         ))
     }
 
-    pub(in crate::app) fn file_hover_workspace_scope(&self, cx: &App) -> String {
-        if let Some(workspace_id) = self.code_workbench.read(cx).workspace_id() {
+    pub(in crate::app) fn file_hover_workspace_scope_for(
+        &self,
+        workspace_id: Option<&vibex_core::WorkspaceId>,
+        workspace_root: Option<&str>,
+        cx: &App,
+    ) -> String {
+        if let Some(workspace_id) = workspace_id
+            .cloned()
+            .or_else(|| {
+                self.view_session()
+                    .map(|session| session.workspace_id.clone())
+            })
+            .or_else(|| self.code_workbench.read(cx).workspace_id())
+        {
             return format!("ws:{}", workspace_id.as_str());
         }
-        self.view_session()
-            .map(|session| format!("root:{}", session.workspace_root))
+        workspace_root
+            .map(str::to_string)
+            .or_else(|| {
+                self.view_session()
+                    .map(|session| session.workspace_root.clone())
+            })
+            .map(|root| format!("root:{root}"))
             .unwrap_or_else(|| "local".to_string())
     }
 
     pub(in crate::app) fn request_file_hover_preview(
         &mut self,
         target: crate::file_hover_preview::FileHoverTarget,
+        workspace_id_override: Option<vibex_core::WorkspaceId>,
+        workspace_root_override: Option<String>,
         force: bool,
         cx: &mut Context<Self>,
     ) {
-        let scope = self.file_hover_workspace_scope(cx);
+        let workspace_id = workspace_id_override
+            .or_else(|| {
+                self.view_session()
+                    .map(|session| session.workspace_id.clone())
+            })
+            .or_else(|| self.code_workbench.read(cx).workspace_id());
+        let workspace_root = workspace_root_override
+            .or_else(|| {
+                self.view_session()
+                    .map(|session| session.workspace_root.clone())
+            })
+            .or_else(|| self.composer_attachment_workspace_root());
+        let scope = self.file_hover_workspace_scope_for(
+            workspace_id.as_ref(),
+            workspace_root.as_deref(),
+            cx,
+        );
         let effective_dir = target.is_directory
             || self
                 .file_hover_preview
@@ -907,12 +942,9 @@ impl VibexWorkbench {
         };
 
         let backend = self.backend_facade();
-        let workspace_id = self.code_workbench.read(cx).workspace_id();
-        let workspace_root = self
-            .view_session()
-            .map(|session| session.workspace_root.clone())
-            .or_else(|| self.composer_attachment_workspace_root());
-        let local_candidate = if Path::new(&effective_target.path).is_absolute() {
+        let is_external_abs = Path::new(&effective_target.path).is_absolute()
+            || vibex_ui::markdown::is_windows_drive_path(&effective_target.path);
+        let local_candidate = if is_external_abs {
             Some(PathBuf::from(&effective_target.path))
         } else {
             workspace_root
@@ -920,7 +952,6 @@ impl VibexWorkbench {
                 .map(|root| PathBuf::from(root).join(&effective_target.path))
         };
 
-        let is_external_abs = Path::new(&effective_target.path).is_absolute();
         if is_external_abs || backend.is_none() || workspace_id.is_none() {
             let local_path =
                 local_candidate.unwrap_or_else(|| PathBuf::from(&effective_target.path));
@@ -928,10 +959,12 @@ impl VibexWorkbench {
                 crate::file_hover_preview::read_local_file_preview(&local_path)
             });
             cx.spawn(async move |weak: WeakEntity<Self>, cx| {
-                let content = runner.await.ok();
+                let content = runner.await.unwrap_or_else(|err| {
+                    crate::file_hover_preview::FileHoverPreviewContent::Error(err.to_string())
+                });
                 let _ = weak.update(cx, |this, cx| {
                     this.file_hover_preview
-                        .finish_load(&cache_key, started_gen, content);
+                        .finish_load(&cache_key, started_gen, Some(content));
                     this.file_hover_preview.notify_active_hover_card(cx);
                     cx.notify();
                 });
@@ -941,6 +974,8 @@ impl VibexWorkbench {
         }
 
         let backend = backend.unwrap();
+        let workspace_id_for_retry = workspace_id.clone();
+        let workspace_root_for_retry = workspace_root.clone();
         let workspace_id = workspace_id.unwrap();
         let rel_path = effective_target.path.clone();
         let scope_for_dir = scope.clone();
@@ -983,7 +1018,8 @@ impl VibexWorkbench {
                         Ok(crate::file_hover_preview::FileHoverPreviewContent::Missing)
                     }
                     Err(err)
-                        if err.code.contains("directory")
+                        if err.code == "file_path_not_file"
+                            || err.code.contains("directory")
                             || err.message.to_ascii_lowercase().contains("directory") =>
                     {
                         Err(true)
@@ -1015,11 +1051,24 @@ impl VibexWorkbench {
                             range: None,
                             is_directory: true,
                         },
+                        workspace_id_for_retry,
+                        workspace_root_for_retry,
                         false,
                         cx,
                     );
                 }
-                _ => {
+                Err(err) => {
+                    this.file_hover_preview.finish_load(
+                        &cache_key,
+                        started_gen,
+                        Some(crate::file_hover_preview::FileHoverPreviewContent::Error(
+                            err.to_string(),
+                        )),
+                    );
+                    this.file_hover_preview.notify_active_hover_card(cx);
+                    cx.notify();
+                }
+                Ok(Err(false)) => {
                     this.file_hover_preview
                         .finish_load(&cache_key, started_gen, None);
                     this.file_hover_preview.notify_active_hover_card(cx);
@@ -1070,7 +1119,21 @@ impl VibexWorkbench {
                 let _ = file_wb.update(cx, |this, cx| {
                     let (clean, range) =
                         vibex_ui::file_preview::parse_file_target_with_range(&path);
-                    this.open_code_file_at_line(clean, range.map(|r| r.start as u32), window, cx);
+                    let decoded = vibex_ui::markdown::normalize_local_file_path(&clean);
+                    let workspace_root = this
+                        .view_session()
+                        .map(|session| session.workspace_root.as_str());
+                    let resolved =
+                        vibex_ui::file_preview::strip_workspace_root(&decoded, workspace_root)
+                            .unwrap_or(decoded);
+                    if !resolved.is_empty() {
+                        this.open_code_file_at_line(
+                            resolved,
+                            range.map(|r| r.start as u32),
+                            window,
+                            cx,
+                        );
+                    }
                 });
             }),
             open_link: Arc::new(move |url, window, cx| {
@@ -1138,26 +1201,45 @@ impl VibexWorkbench {
         let side_chat_parent_titles = self.side_chat_parent_titles_map();
         let locale = self.resolved_locale();
         let workspace_index = self.workspace_file_index(cx);
+        let session_workspace_id = self
+            .view_session()
+            .map(|session| session.workspace_id.clone())
+            .or_else(|| self.code_workbench.read(cx).workspace_id());
+        let session_workspace_root = workspace_index.workspace_root.clone();
         let hover_enabled = self.ui_state.session.file_hover_preview_enabled;
 
         let open_entity = entity.clone();
         let render_entity = entity.clone();
+        let open_ws_id = session_workspace_id.clone();
+        let open_ws_root = session_workspace_root.clone();
+        let render_ws_id = session_workspace_id;
+        let render_ws_root = session_workspace_root;
         let file_hover = Some(inline_tokens::FileHoverProvider {
             enabled: hover_enabled,
             workspace_index,
             on_hover_open: Arc::new(move |target, cx| {
+                let ws_id = open_ws_id.clone();
+                let ws_root = open_ws_root.clone();
                 let _ = open_entity.update(cx, |this, cx| {
-                    this.request_file_hover_preview(target, false, cx);
+                    this.request_file_hover_preview(target, ws_id, ws_root, false, cx);
                 });
             }),
             render_preview: Arc::new(move |target, hover_card, window, cx| {
                 let target_for_retry = target.clone();
                 let open_wb = render_entity.clone();
                 let retry_wb = render_entity.clone();
+                let scope_ws_id = render_ws_id.clone();
+                let scope_ws_root = render_ws_root.clone();
+                let retry_ws_id = render_ws_id.clone();
+                let retry_ws_root = render_ws_root.clone();
                 render_entity
                     .update(cx, |this, cx| {
                         this.file_hover_preview.set_active_hover_card(hover_card);
-                        let scope = this.file_hover_workspace_scope(cx);
+                        let scope = this.file_hover_workspace_scope_for(
+                            scope_ws_id.as_ref(),
+                            scope_ws_root.as_deref(),
+                            cx,
+                        );
                         let locale = this.resolved_locale();
                         crate::file_hover_preview::render_file_hover_preview_card(
                             &target,
@@ -1172,8 +1254,16 @@ impl VibexWorkbench {
                                 }),
                                 on_retry: Arc::new(move |cx| {
                                     let retry_target = target_for_retry.clone();
+                                    let ws_id = retry_ws_id.clone();
+                                    let ws_root = retry_ws_root.clone();
                                     let _ = retry_wb.update(cx, |this, cx| {
-                                        this.request_file_hover_preview(retry_target, true, cx);
+                                        this.request_file_hover_preview(
+                                            retry_target,
+                                            ws_id,
+                                            ws_root,
+                                            true,
+                                            cx,
+                                        );
                                     });
                                 }),
                             },
@@ -1288,7 +1378,14 @@ impl VibexWorkbench {
                     }
                 }
                 if line.is_some() {
-                    self.open_code_file_at_line(path_only, line, window, cx);
+                    let normalized = if vibex_ui::markdown::is_file_url(&path_only) {
+                        vibex_ui::markdown::normalize_local_file_path(&path_only)
+                    } else {
+                        path_only
+                    };
+                    if !normalized.is_empty() {
+                        self.open_code_file_at_line(normalized, line, window, cx);
+                    }
                     return;
                 }
                 self.open_markdown_link(target, "", window, cx);

@@ -219,6 +219,7 @@ struct CachedPreviewEntry {
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct HighlightCacheKey {
     path: String,
+    theme_name: String,
     is_dark: bool,
     code_hash: u64,
 }
@@ -368,6 +369,7 @@ impl FileHoverPreviewStore {
         }
         let cache_key = HighlightCacheKey {
             path: path.to_string(),
+            theme_name: theme.name.clone(),
             is_dark,
             code_hash: hasher.finish(),
         };
