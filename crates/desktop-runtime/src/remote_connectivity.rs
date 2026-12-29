@@ -2848,7 +2848,7 @@ impl RemoteConnectivityController {
             .await;
             return Err(error);
         }
-        if let Err(error) = self.inner.relay.start().await {
+        if let Err(error) = self.inner.relay.reconnect_now().await {
             self.record_method_error(
                 RemoteConnectivityMethod::SelfHostedRelay,
                 &error,
@@ -6652,6 +6652,7 @@ mod tests {
     #[tokio::test]
     async fn http_publication_probes_reuse_pooled_client_and_rebuild_on_proxy_revision_change() {
         let _guard = CONTROLLER_TEST_LOCK.lock().await;
+        let _proxy_lock = crate::network_proxy::test_lock().lock().await;
         let _restore = NetworkProxyRestoreGuard::capture();
 
         crate::network_proxy::configure(&vibex_desktop_model::NetworkProxyUiState {
@@ -6778,6 +6779,7 @@ mod tests {
     #[tokio::test]
     async fn http_publication_probes_recover_poisoned_cache_and_refresh_on_probe() {
         let _guard = CONTROLLER_TEST_LOCK.lock().await;
+        let _proxy_lock = crate::network_proxy::test_lock().lock().await;
         let _restore = NetworkProxyRestoreGuard::capture();
 
         crate::network_proxy::configure(&vibex_desktop_model::NetworkProxyUiState {
