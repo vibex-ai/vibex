@@ -970,6 +970,45 @@ pub fn settings_search_candidates_with_visibility(
         },
         SettingsSearchCandidate {
             section: SettingsSection::About,
+            title: t(
+                "What's new after updates",
+                "更新后显示新功能提示",
+                "更新後顯示新功能提示",
+            ),
+            description: t(
+                "Show a concise highlight summary on first launch after stable updates",
+                "在稳定版更新后首次打开时展示精简新功能亮点与提示",
+                "在穩定版更新後首次開啟時顯示精簡新功能亮點與提示",
+            ),
+            keywords: &[
+                "whats new",
+                "what's new",
+                "highlights",
+                "changelog",
+                "新功能",
+                "更新亮点",
+                "更新提示",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::About,
+            title: t("What's new", "更新亮点", "更新亮點"),
+            description: t(
+                "Review bundled feature highlights and tips for recent releases",
+                "回顾近期版本的内置新功能亮点与提示",
+                "回顧近期版本的內建新功能亮點與提示",
+            ),
+            keywords: &[
+                "whats new",
+                "what's new",
+                "highlights",
+                "release notes",
+                "新功能",
+                "更新亮点",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::About,
             title: t("Agent updates", "Agent 更新", "Agent 更新"),
             description: t(
                 "Check, notify, and automatically update Vibex-managed Agents",

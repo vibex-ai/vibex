@@ -12,7 +12,7 @@ impl VibexWorkbench {
             }
             config
         });
-        let (config, ui_state, persistence_note) = match config {
+        let (config, ui_state, persistence_note, ui_state_existed_on_disk) = match config {
             Ok(config) => {
                 // Before the persisted selection is applied, so a saved user
                 // theme resolves on the first frame.
@@ -28,12 +28,13 @@ impl VibexWorkbench {
                             "Corrupt UI state was detected; recovery is waiting for the runtime lock"
                                 .to_string()
                         });
-                        (Some(config), state, note)
+                        (Some(config), state, note, load.existed_on_disk)
                     }
                     Err(error) => (
                         Some(config),
                         DesktopUiStateV1::default(),
                         Some(format!("UI state load failed: {}", error.stable_code())),
+                        false,
                     ),
                 }
             }
@@ -41,15 +42,43 @@ impl VibexWorkbench {
                 None,
                 DesktopUiStateV1::default(),
                 Some(format!("Preview configuration failed: {}", error.code)),
+                false,
             ),
         };
-        Self::with_initial_state(config, ui_state, persistence_note, window, cx)
+        Self::with_initial_state_and_disk_flag(
+            config,
+            ui_state,
+            persistence_note,
+            ui_state_existed_on_disk,
+            window,
+            cx,
+        )
     }
 
+    #[cfg(test)]
     pub(in crate::app) fn with_initial_state(
+        config: Option<DesktopRuntimeConfig>,
+        ui_state: DesktopUiStateV1,
+        persistence_note: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let existed_on_disk = !ui_state.onboarding.should_show_on_launch();
+        Self::with_initial_state_and_disk_flag(
+            config,
+            ui_state,
+            persistence_note,
+            existed_on_disk,
+            window,
+            cx,
+        )
+    }
+
+    pub(in crate::app) fn with_initial_state_and_disk_flag(
         config: Option<DesktopRuntimeConfig>,
         mut ui_state: DesktopUiStateV1,
         persistence_note: Option<String>,
+        ui_state_existed_on_disk: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -122,6 +151,10 @@ impl VibexWorkbench {
         let onboarding = onboarding::OnboardingState::new(
             onboarding_open,
             ui_state.onboarding.last_step,
+            cx.focus_handle(),
+        );
+        let whats_new = crate::whats_new_dialog::WhatsNewDesktopState::new(
+            ui_state_existed_on_disk,
             cx.focus_handle(),
         );
         let settings_open_on_start = std::env::var_os("VIBEX_FOUNDATION_OPEN_SETTINGS").is_some();
@@ -559,6 +592,7 @@ impl VibexWorkbench {
             settings_snapshot: None,
             open_settings_on_start: settings_open_on_start,
             settings_view,
+            whats_new,
             remote_client: None,
             remote_ui_browser_service: None,
             timeline_inline_attachment_detail_failed: BTreeSet::new(),
@@ -4022,6 +4056,7 @@ impl VibexWorkbench {
         self.startup_loading_indicator_visible = false;
         self.startup_loading_indicator_task = None;
         self.startup_loading_release_task = None;
+        self.evaluate_whats_new_on_launch(cx);
         // Deferred: this can run from the update that constructs the workbench,
         // and a window may only be opened once that update has finished.
         let workbench = cx.weak_entity();

@@ -1885,6 +1885,19 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    pub(in crate::app) fn set_show_whats_new_after_update(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state.whats_new.show_after_update = enabled;
+            this.queue_ui_state();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     pub(in crate::app) fn set_auto_update(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
             this.ui_state.desktop_behavior.auto_update = enabled;
@@ -3920,9 +3933,11 @@ impl FoundationSettings {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn build_about_snapshot(
         &mut self,
         desktop_behavior: &DesktopBehaviorUiState,
+        show_whats_new_after_update: bool,
         installation: Option<vibex_app_update::Installation>,
         update_snapshot: &vibex_app_update::UpdateSnapshot,
         agent_updates_local_available: bool,
@@ -4206,6 +4221,12 @@ impl FoundationSettings {
             update_release_url: release.as_ref().map(|r| r.notes_url.to_string()),
             release_notes_md,
             release_notes_url: active_update_channel.releases_page_url().to_string(),
+            has_whats_new_entries: !vibex_ui::bundled_entries_up_to(
+                vibex_ui::WhatsNewSurface::Desktop,
+                env!("CARGO_PKG_VERSION"),
+            )
+            .is_empty(),
+            show_whats_new_after_update,
             issues_url: "https://github.com/vibex-ai/vibex/issues".to_string(),
             discussions_url: "https://github.com/vibex-ai/vibex/discussions".to_string(),
             website_url: "https://vibex-ai.dev/".to_string(),
@@ -4353,6 +4374,7 @@ impl FoundationSettings {
                     wb.agent_update.snapshot.clone(),
                     wb.active_remote_authority_label(),
                     wb.build_settings_instance_switcher_snapshot(),
+                    wb.ui_state.whats_new.show_after_update,
                 );
                 (
                     appearance,
@@ -4762,6 +4784,7 @@ impl FoundationSettings {
         let im_channels = Arc::new(self.im_channels.to_snapshot(has_backend, &project_names));
         let about = Arc::new(self.build_about_snapshot(
             &desktop_behavior,
+            agent_update_snapshot.4,
             installation,
             &update_snapshot,
             agent_update_snapshot.0,
@@ -6225,6 +6248,18 @@ impl FoundationSettings {
             SettingsCommand::SetShowUpdatePrompts(enabled) => {
                 self.set_show_update_prompts(enabled, cx);
             }
+            SettingsCommand::OpenWhatsNew => {
+                self.close_settings_and_dialogs(window, cx);
+                let workbench = self.workbench.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = workbench.update(cx, |wb, cx| {
+                        wb.open_whats_new_manual(window, cx);
+                    });
+                });
+            }
+            SettingsCommand::SetShowWhatsNewAfterUpdate(enabled) => {
+                self.set_show_whats_new_after_update(enabled, cx);
+            }
             SettingsCommand::SetAgentUpdatesAutoCheck(enabled) => {
                 self.set_agent_updates_auto_check(enabled, cx);
             }
@@ -6970,6 +7005,9 @@ impl Render for VibexWorkbench {
         let attachment_image_preview = (!opaque_cover_active)
             .then(|| self.render_attachment_image_preview(window, cx))
             .flatten();
+        let whats_new_overlay = (!opaque_cover_active)
+            .then(|| crate::whats_new_dialog::render_whats_new_overlay(self, window, cx))
+            .flatten();
         // The developer HUD floats over the middle of the workbench: a
         // full-window layer centres it there, so the HUD needs no measuring and
         // a collapsed HUD stays as centred as an expanded one. The drag offset
@@ -7103,6 +7141,13 @@ impl Render for VibexWorkbench {
             .on_action(cx.listener(Self::on_redo_image_edit))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.onboarding.open {
+                    return;
+                }
+                if this.whats_new.is_modal_open() {
+                    if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                        this.dismiss_whats_new_modal(window, cx);
+                        cx.stop_propagation();
+                    }
                     return;
                 }
                 let modifiers = event.keystroke.modifiers;
@@ -7424,6 +7469,7 @@ impl Render for VibexWorkbench {
                 this.child(preview)
             })
             .when_some(command_palette_overlay, |this, overlay| this.child(overlay))
+            .when_some(whats_new_overlay, |this, overlay| this.child(overlay))
             .when_some(onboarding_overlay, |this, overlay| this.child(overlay))
             .when_some(startup_loading, |this, overlay| this.child(overlay))
     }
@@ -7562,6 +7608,8 @@ impl VibexWorkbench {
     pub(crate) fn dismiss_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.onboarding.reentry {
             self.ui_state.onboarding.mark_dismissed(unix_timestamp_ms());
+            self.stamp_whats_new_seen(env!("CARGO_PKG_VERSION"));
+            self.whats_new.launch_evaluated = true;
             self.queue_ui_state();
         }
         self.onboarding.open = false;
@@ -7582,6 +7630,10 @@ impl VibexWorkbench {
         let was_reentry = self.onboarding.reentry;
         if !was_reentry || self.ui_state.onboarding.should_show_on_launch() {
             self.ui_state.onboarding.mark_completed(unix_timestamp_ms());
+            if !was_reentry {
+                self.stamp_whats_new_seen(env!("CARGO_PKG_VERSION"));
+                self.whats_new.launch_evaluated = true;
+            }
             self.queue_ui_state();
         }
         self.onboarding.open = false;

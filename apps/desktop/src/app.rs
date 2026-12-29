@@ -410,6 +410,7 @@ mod sidebar_render;
 mod timeline_render;
 mod timeline_surface_state;
 pub mod ui_driver;
+mod whats_new_wiring;
 mod workbench_init;
 #[allow(unused_imports)]
 pub(in crate::app) use helpers_layout_composer::*;
@@ -1048,6 +1049,7 @@ pub struct VibexWorkbench {
     settings_snapshot: Option<DesktopUiStateV1>,
     open_settings_on_start: bool,
     settings_view: Entity<FoundationSettings>,
+    pub(crate) whats_new: crate::whats_new_dialog::WhatsNewDesktopState,
     remote_client: Option<DesktopRemoteClient>,
     /// Dedicated lazy local browser service used only to render sandboxed HTML /
     /// MCP App UI surfaces fetched from a paired remote runtime (isolated from

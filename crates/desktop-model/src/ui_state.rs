@@ -51,6 +51,8 @@ pub const PROJECT_DIRECTORY_FAVORITE_LIMIT: usize = 12;
 /// session is selected. Bounded so a long session history cannot grow the
 /// UI-state file without limit.
 pub const SCOPED_LAYOUT_LIMIT: usize = 64;
+/// Maximum number of dismissed What's New tip IDs persisted in desktop UI state.
+pub const WHATS_NEW_DISMISSED_TIP_LIMIT: usize = 128;
 /// How many runtime authorities may keep an ad-hoc split in
 /// [`DesktopUiStateV1::session_split`].
 pub const SESSION_SPLIT_AUTHORITY_LIMIT: usize = 32;
@@ -3113,6 +3115,43 @@ impl OnboardingUiState {
     }
 }
 
+const fn default_whats_new_show_after_update() -> bool {
+    true
+}
+
+/// Client-local post-update What's New watermark and preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhatsNewUiState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_version: Option<String>,
+    #[serde(default = "default_whats_new_show_after_update")]
+    pub show_after_update: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dismissed_tip_ids: BTreeSet<String>,
+}
+
+impl Default for WhatsNewUiState {
+    fn default() -> Self {
+        Self {
+            last_seen_version: None,
+            show_after_update: default_whats_new_show_after_update(),
+            dismissed_tip_ids: BTreeSet::new(),
+        }
+    }
+}
+
+impl WhatsNewUiState {
+    pub fn normalize(&mut self) {
+        self.last_seen_version = bounded_optional(self.last_seen_version.take(), 80);
+        self.dismissed_tip_ids = std::mem::take(&mut self.dismissed_tip_ids)
+            .into_iter()
+            .filter_map(|id| bounded_required(&id, 80))
+            .take(WHATS_NEW_DISMISSED_TIP_LIMIT)
+            .collect();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UiStateMigration {
@@ -3392,6 +3431,8 @@ pub struct DesktopUiStateV1 {
     #[serde(default = "OnboardingUiState::legacy_missing")]
     pub onboarding: OnboardingUiState,
     #[serde(default)]
+    pub whats_new: WhatsNewUiState,
+    #[serde(default)]
     pub network_proxy: NetworkProxyUiState,
     /// AI Souls progress: the guardians whose encounter this user has won.
     #[serde(default)]
@@ -3492,6 +3533,7 @@ impl Default for DesktopUiStateV1 {
             source_app_version: env!("CARGO_PKG_VERSION").to_string(),
             appearance: AppearanceUiState::default(),
             onboarding: OnboardingUiState::default(),
+            whats_new: WhatsNewUiState::default(),
             network_proxy: NetworkProxyUiState::default(),
             arena: ArenaUiState::default(),
             workbench: WorkbenchUiState::default(),
@@ -3541,6 +3583,7 @@ impl DesktopUiStateV1 {
         self.source_app_version = bounded_required(&self.source_app_version, 80)
             .ok_or(UiStateError::Validation("source app version is empty"))?;
         self.onboarding.normalize();
+        self.whats_new.normalize();
         self.computer.normalize();
         self.speech.normalize();
         self.helper_ai.normalize();
@@ -8297,5 +8340,44 @@ mod tests {
             remaining, 17,
             "scanning at most 5 entries with limit 2 removes exactly 3 backups (20 -> 17)"
         );
+    }
+
+    #[test]
+    fn whats_new_state_defaults_decodes_legacy_and_normalizes_bounds() {
+        let defaults = DesktopUiStateV1::default();
+        assert_eq!(defaults.whats_new.last_seen_version, None);
+        assert!(defaults.whats_new.show_after_update);
+        assert!(defaults.whats_new.dismissed_tip_ids.is_empty());
+
+        // A state file serialized before `whatsNew` existed must decode with defaults.
+        let mut legacy_json = serde_json::to_value(&defaults).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("whatsNew");
+        let decoded: DesktopUiStateV1 = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(decoded.whats_new.last_seen_version, None);
+        assert!(decoded.whats_new.show_after_update);
+        assert!(decoded.whats_new.dismissed_tip_ids.is_empty());
+
+        // Round-trip + normalization bounds.
+        let mut state = DesktopUiStateV1::default();
+        state.whats_new.last_seen_version = Some("  0.2.1  ".to_string());
+        state.whats_new.show_after_update = false;
+        state.whats_new.dismissed_tip_ids.insert("   ".to_string());
+        for idx in 0..(WHATS_NEW_DISMISSED_TIP_LIMIT + 20) {
+            state
+                .whats_new
+                .dismissed_tip_ids
+                .insert(format!("tip-{idx:03}"));
+        }
+        state.normalize().unwrap();
+        assert_eq!(state.whats_new.last_seen_version.as_deref(), Some("0.2.1"));
+        assert!(!state.whats_new.show_after_update);
+        assert_eq!(
+            state.whats_new.dismissed_tip_ids.len(),
+            WHATS_NEW_DISMISSED_TIP_LIMIT
+        );
+
+        let serialized = serde_json::to_string(&state).unwrap();
+        let round_trip: DesktopUiStateV1 = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(round_trip.whats_new, state.whats_new);
     }
 }

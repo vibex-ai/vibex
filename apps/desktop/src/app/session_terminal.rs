@@ -2318,7 +2318,11 @@ impl VibexWorkbench {
                             .cached(StyleRefinement::default().size_full()),
                     ),
                 )
-                .children(crate::plugin_theme_visuals::render_sidebar_footer_decorations(is_dark));
+                .children(crate::plugin_theme_visuals::render_sidebar_footer_decorations(is_dark))
+                .when_some(
+                    crate::whats_new_dialog::render_whats_new_floating_sidebar_card(self, cx),
+                    |this, card| this.child(card),
+                );
             if visible {
                 panel = panel.child(self.render_sidebar_resize_handle(
                     visibility,
@@ -2441,6 +2445,10 @@ impl VibexWorkbench {
             .child(
                 self.ensure_sidebar_view(cx)
                     .cached(StyleRefinement::default().size_full()),
+            )
+            .when_some(
+                crate::whats_new_dialog::render_whats_new_floating_sidebar_card(self, cx),
+                |this, card| this.child(card),
             );
         let panel = if !animate
             || (animation_state.animation.from_value == animation_state.animation.target_value
@@ -4115,6 +4123,16 @@ impl VibexWorkbench {
                     })
                     .child(workbench)
                     .when_some(terminal_panel, |this, panel| this.child(panel)),
+            )
+            .when_some(
+                (!sidebar_docked && self.floating_sidebar_presentation(visibility).is_none())
+                    .then(|| {
+                        crate::whats_new_dialog::render_whats_new_collapsed_floating_trigger(
+                            self, cx,
+                        )
+                    })
+                    .flatten(),
+                |this, trigger| this.child(trigger),
             )
             .into_any_element()
     }

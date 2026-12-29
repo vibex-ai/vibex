@@ -82,6 +82,7 @@ pub mod undo_toast;
 pub mod usage;
 mod usage_hover;
 pub mod views;
+pub mod whats_new_dialog;
 pub mod workflow_flowchart;
 
 pub const DEFAULT_WIDTH: u32 = 1200;
