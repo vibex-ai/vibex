@@ -884,8 +884,9 @@ impl LiveActivityTracker {
     }
 }
 
-/// Formats raw Agent ids (such as `"antigravity"`, `"claude-code~work"`, `"codex"`)
-/// into polished display brand names for notifications and Live Update cards.
+/// Formats raw Agent ids (such as `"antigravity"`, `"deepseek-harness"`,
+/// `"claude-code~work"`, `"codex"`) into concise brand names for notifications
+/// and Live Update cards.
 pub fn format_agent_display_name(agent_id: &str, agent_name: &str) -> String {
     let preferred = if !agent_name.trim().is_empty() {
         agent_name.trim()
@@ -897,12 +898,21 @@ pub fn format_agent_display_name(agent_id: &str, agent_name: &str) -> String {
     }
     let base = preferred.split('~').next().unwrap_or(preferred).trim();
     let lower = base.to_ascii_lowercase();
-    let canonical = match lower.as_str() {
+    let stripped = lower
+        .trim_end_matches("-harness")
+        .trim_end_matches("_harness")
+        .trim_end_matches(" harness")
+        .trim_end_matches("-cli")
+        .trim_end_matches("_cli")
+        .trim_end_matches("-agent")
+        .trim_end_matches("_agent")
+        .trim();
+    let canonical = match stripped {
         "antigravity" | "agy" => Some("Antigravity"),
         "claude" | "claude-code" | "claude_code" | "anthropic" => Some("Claude Code"),
         "codex" | "openai-codex" => Some("Codex"),
         "openai" => Some("OpenAI"),
-        "gemini" | "gemini-cli" | "gemini_cli" => Some("Gemini"),
+        "gemini" => Some("Gemini"),
         "opencode" | "open-code" | "open_code" => Some("OpenCode"),
         "qwen" | "qwen-code" | "qwen_code" => Some("Qwen"),
         "copilot" | "github-copilot" | "github_copilot" => Some("Copilot"),
@@ -925,7 +935,8 @@ pub fn format_agent_display_name(agent_id: &str, agent_name: &str) -> String {
     if base.chars().any(char::is_uppercase) {
         return base.to_owned();
     }
-    base.split(['-', '_', ' '])
+    stripped
+        .split(['-', '_', ' '])
         .filter(|part| !part.is_empty())
         .map(|part| {
             let mut chars = part.chars();
@@ -1734,6 +1745,10 @@ mod tests {
         assert_eq!(
             format_agent_display_name("antigravity", "antigravity"),
             "Antigravity"
+        );
+        assert_eq!(
+            format_agent_display_name("deepseek-harness", "deepseek-harness"),
+            "DeepSeek"
         );
         assert_eq!(
             format_agent_display_name("claude-code~work", ""),

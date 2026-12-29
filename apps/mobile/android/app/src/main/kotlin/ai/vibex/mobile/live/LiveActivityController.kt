@@ -422,7 +422,13 @@ object LiveActivityController {
                 )
             }
             null -> {
-                builder.setStyle(Notification.BigTextStyle().bigText(content.expandedBody))
+                // On Android 16 / ColorOS 16 Fluid Cloud, BigTextStyle expands into a
+                // cramped multi-line block. Reserve BigTextStyle for WAITING / FAILED
+                // cards where full command/error context matters; keep RUNNING and
+                // COMPLETED cards on the clean 3-line native Fluid Cloud template.
+                if (state.phase == LiveActivityPhase.WAITING || state.phase == LiveActivityPhase.FAILED) {
+                    builder.setStyle(Notification.BigTextStyle().bigText(content.expandedBody))
+                }
             }
         }
     }

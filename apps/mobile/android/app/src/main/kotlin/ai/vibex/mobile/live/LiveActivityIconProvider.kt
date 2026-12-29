@@ -41,8 +41,8 @@ internal class LiveActivityIconProvider(private val context: Context) {
     private companion object {
         const val SMALL_ICON_PX = 72
         const val SMALL_SINGLE_GLYPH_PX = 54
-        const val SMALL_PAIR_GLYPH_PX = 42
-        const val SMALL_TRIPLE_GLYPH_PX = 36
+        const val SMALL_PAIR_GLYPH_PX = 38
+        const val SMALL_TRIPLE_GLYPH_PX = 34
 
         const val LARGE_ICON_PX = 192
         const val MAX_CACHE_ENTRIES = 160
@@ -212,11 +212,11 @@ internal class LiveActivityIconProvider(private val context: Context) {
         }
 
         // Back-left logo
-        drawFittedBitmap(canvas, backSecond, 23f, 23f, SMALL_PAIR_GLYPH_PX.toFloat())
+        drawFittedBitmap(canvas, backSecond, 21f, 21f, SMALL_PAIR_GLYPH_PX.toFloat())
         // Clean knockout halo behind front-right lead logo so both silhouettes stay sharp
-        canvas.drawCircle(47f, 47f, 22.5f, clearPaint)
+        canvas.drawCircle(49f, 49f, 21.5f, clearPaint)
         // Front-right lead logo
-        drawFittedBitmap(canvas, frontLead, 47f, 47f, SMALL_PAIR_GLYPH_PX.toFloat())
+        drawFittedBitmap(canvas, frontLead, 49f, 49f, SMALL_PAIR_GLYPH_PX.toFloat())
         return out
     }
 
@@ -464,10 +464,10 @@ internal class LiveActivityIconProvider(private val context: Context) {
         bgColor: Int,
         label: String,
     ) {
-        val cx = 156f
-        val cy = 156f
-        val r = 28f
-        canvas.drawCircle(cx, cy, r + 6.5f, clearPaint)
+        val cx = 158f
+        val cy = 158f
+        val r = 24f
+        canvas.drawCircle(cx, cy, r + 6f, clearPaint)
 
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -479,7 +479,7 @@ internal class LiveActivityIconProvider(private val context: Context) {
             color = 0xFFFFFFFF.toInt()
             textAlign = Paint.Align.CENTER
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            textSize = if (label.length > 1) 28f else 33f
+            textSize = if (label.length > 1) 24f else 28f
         }
         val fm = textPaint.fontMetrics
         val baseline = cy - (fm.ascent + fm.descent) / 2f
@@ -491,10 +491,10 @@ internal class LiveActivityIconProvider(private val context: Context) {
         clearPaint: Paint,
         bgColor: Int,
     ) {
-        val cx = 156f
-        val cy = 156f
-        val r = 28f
-        canvas.drawCircle(cx, cy, r + 6.5f, clearPaint)
+        val cx = 158f
+        val cy = 158f
+        val r = 24f
+        canvas.drawCircle(cx, cy, r + 6f, clearPaint)
 
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -503,14 +503,14 @@ internal class LiveActivityIconProvider(private val context: Context) {
         canvas.drawCircle(cx, cy, r, fillPaint)
 
         val checkPath = Path().apply {
-            moveTo(cx - 12f, cy + 1f)
-            lineTo(cx - 3.5f, cy + 10f)
-            lineTo(cx + 13f, cy - 9f)
+            moveTo(cx - 10f, cy + 1f)
+            lineTo(cx - 3f, cy + 8.5f)
+            lineTo(cx + 11f, cy - 7.5f)
         }
         val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             color = 0xFFFFFFFF.toInt()
-            strokeWidth = 6f
+            strokeWidth = 5.2f
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }

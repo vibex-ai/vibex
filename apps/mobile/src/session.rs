@@ -1933,6 +1933,12 @@ impl SessionService {
             ResumeAction::ProbeOnly => {
                 self.probe_now.set(true);
                 self.connection_wake.notify_one();
+                // Even while the app stays backgrounded (lock-screen / home-screen
+                // glance), reconcile stale active Live Updates promptly on wake so
+                // sessions that already finished on desktop do not stay "Running".
+                if !catalog_fresh && self.has_active_live_sessions() {
+                    self.request_refresh(RefreshUrgency::Prompt, false);
+                }
             }
             ResumeAction::ProbeAndRefresh => {
                 self.probe_now.set(true);
@@ -3183,10 +3189,11 @@ impl SessionService {
             }
             let _guard = AbandonWorker(service.refresh.clone());
             while service.alive.get() {
+                let fast_pacing = service.foreground.get() || service.has_active_live_sessions();
                 let step = service
                     .refresh
                     .borrow_mut()
-                    .next_step(std::time::Instant::now(), service.foreground.get());
+                    .next_step(std::time::Instant::now(), fast_pacing);
                 match step {
                     RefreshStep::Exit => break,
                     RefreshStep::Wait(wait) => {
@@ -3719,6 +3726,18 @@ impl SessionService {
                             self.refresh();
                         } else if self.has_pending_unknown_mutations() {
                             self.reconcile_unknown_mutations();
+                        } else if heartbeat_mode == HeartbeatMode::Periodic
+                            && !self.foreground.get()
+                            && self.has_active_live_sessions()
+                            && !self.refresh.borrow().catalog_fresh(
+                                std::time::Instant::now(),
+                                self.connection_generation.get(),
+                            )
+                        {
+                            // Safety net: if a background `sidebar` invalidation was
+                            // missed while Live Updates shows running sessions, reconcile
+                            // on the periodic heartbeat so stale cards never linger.
+                            self.request_refresh(RefreshUrgency::Invalidation, false);
                         }
                         // A scope update that failed earlier is tried again
                         // on a live socket, on its retry schedule.
@@ -4611,6 +4630,75 @@ impl SessionService {
         }
     }
 
+    /// Returns `true` when any tracked workspace or Bot session is currently
+    /// running or waiting for input, meaning Live Updates / Fluid Cloud is active.
+    fn has_active_live_sessions(&self) -> bool {
+        if self.pending.get_untracked().is_some() || self.question.get_untracked().is_some() {
+            return true;
+        }
+        self.sessions.with_untracked(|sessions| {
+            sessions
+                .iter()
+                .any(|s| matches!(s.state, SessionState::Running | SessionState::Waiting))
+        })
+    }
+
+    /// Applies an authoritative notification lifecycle signal (`TurnCompleted`,
+    /// `TurnFailed`, `ApprovalRequired`, `InputRequired`) immediately to local
+    /// session state so Live Updates and sidebar status reflect desktop turn
+    /// completion without waiting for a throttled catalog poll.
+    fn apply_notification_session_state(&self, session_id: &str, kind: &AgentNotificationKind) {
+        let (agent_state, ui_state) = match kind {
+            AgentNotificationKind::TurnCompleted => (AgentSessionState::Idle, SessionState::Idle),
+            AgentNotificationKind::TurnFailed => (AgentSessionState::Error, SessionState::Failed),
+            AgentNotificationKind::ApprovalRequired { .. }
+            | AgentNotificationKind::InputRequired { .. } => {
+                (AgentSessionState::NeedsInput, SessionState::Waiting)
+            }
+        };
+
+        self.session_states
+            .borrow_mut()
+            .insert(session_id.to_owned(), agent_state);
+
+        if matches!(
+            kind,
+            AgentNotificationKind::TurnCompleted | AgentNotificationKind::TurnFailed
+        ) {
+            if self
+                .pending_turn
+                .get_untracked()
+                .is_some_and(|pending| pending.session_id == session_id)
+            {
+                self.pending_turn.set(None);
+                self.sync_bot_optimistic_running_session();
+            }
+            if self
+                .optimistic_continuing_session
+                .get_untracked()
+                .as_deref()
+                == Some(session_id)
+            {
+                self.optimistic_continuing_session.set(None);
+                self.sync_bot_optimistic_running_session();
+            }
+        }
+
+        self.sessions.update(|sessions| {
+            if let Some(row) = sessions.iter_mut().find(|row| row.id == session_id) {
+                row.state = ui_state;
+            }
+        });
+        self.session_records.update(|records| {
+            if let Some(rec) = records.iter_mut().find(|rec| rec.id.as_str() == session_id) {
+                rec.state = agent_state;
+            }
+        });
+        if self.is_bot_session(session_id) {
+            self.bots.sync_sessions_and_unread();
+        }
+    }
+
     /// Presents a notification and keeps its session for a later tap.
     fn present_notification(&self, intent: vibex_core::AgentNotificationIntent) {
         let session_id = intent.session_id.as_str().to_owned();
@@ -4634,6 +4722,12 @@ impl SessionService {
                 (None, false)
             }
         };
+
+        // Always sync local session state and trigger a prompt catalog refresh on
+        // lifecycle notifications — even when OS alerts are muted or foregrounded —
+        // so Live Updates / Fluid Cloud immediately reflects desktop completion.
+        self.apply_notification_session_state(&session_id, &intent.kind);
+        self.request_refresh(RefreshUrgency::Prompt, false);
         let kind = match intent.kind {
             AgentNotificationKind::TurnCompleted => crate::settings::NotificationKind::Completed,
             AgentNotificationKind::ApprovalRequired { .. }
@@ -5272,6 +5366,7 @@ impl SessionService {
             BackendEvent::SessionInterrupted(session_id) => {
                 self.note_online();
                 self.pause_next_auto_continue(session_id.as_str());
+                self.request_refresh(RefreshUrgency::Prompt, false);
             }
             BackendEvent::Disconnected => {
                 self.connection.set(ConnectionState::Connecting);
@@ -7325,7 +7420,12 @@ impl SessionService {
 
     /// Collects the current multi-session snapshot consumed by Android Live Updates.
     pub fn live_activity_input(&self) -> crate::live_activity::LiveActivityInput {
-        let sessions_summary = self.sessions.get_untracked();
+        let offline = self.connection.get_untracked() == ConnectionState::Offline;
+        let sessions_summary = if offline {
+            Vec::new()
+        } else {
+            self.sessions.get_untracked()
+        };
         let records = self.session_records.get_untracked();
         let pending_notices = self.pending_notice_by_session.borrow();
         let record_by_id: BTreeMap<&str, &AgentSession> = records

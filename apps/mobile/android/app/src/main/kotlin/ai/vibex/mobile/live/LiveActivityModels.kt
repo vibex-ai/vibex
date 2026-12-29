@@ -450,19 +450,53 @@ object LiveActivityPresentation {
         return collapsed.take((maxChars - 1).coerceAtLeast(1)).trimEnd() + "…"
     }
 
-    /** Formats raw Agent ids (e.g. `"antigravity"`, `"claude-code~work"`) into clean brand labels. */
+    /** Visual column width where wide CJK / full-width glyphs count as 2 columns. */
+    fun visualWidth(text: String): Int {
+        var width = 0
+        for (ch in text) {
+            width += if (ch.code > 0x024F) 2 else 1
+        }
+        return width
+    }
+
+    /** Truncates a single line by visual display columns so ColorOS Fluid Cloud never wraps. */
+    fun truncateVisual(raw: String?, maxColumns: Int): String {
+        val collapsed = cleanSingleLine(raw, maxColumns * 2)
+        if (collapsed.isEmpty() || visualWidth(collapsed) <= maxColumns) return collapsed
+        val limit = (maxColumns - 2).coerceAtLeast(2)
+        val out = StringBuilder()
+        var cols = 0
+        for (ch in collapsed) {
+            val w = if (ch.code > 0x024F) 2 else 1
+            if (cols + w > limit) break
+            out.append(ch)
+            cols += w
+        }
+        return out.toString().trimEnd() + "…"
+    }
+
+    /** Formats raw Agent ids (e.g. `"antigravity"`, `"deepseek-harness"`, `"claude-code~work"`) into clean brand labels. */
     fun formatAgentDisplayName(agentId: String?, agentName: String?): String {
         val preferred = agentName?.trim()?.takeIf { it.isNotEmpty() }
             ?: agentId?.trim()?.takeIf { it.isNotEmpty() }
             ?: return ""
         val base = preferred.substringBefore('~').trim()
         if (base.isEmpty()) return ""
-        val canonical = when (base.lowercase(Locale.ROOT)) {
+        val stripped = base.lowercase(Locale.ROOT)
+            .removeSuffix("-harness")
+            .removeSuffix("_harness")
+            .removeSuffix(" harness")
+            .removeSuffix("-cli")
+            .removeSuffix("_cli")
+            .removeSuffix("-agent")
+            .removeSuffix("_agent")
+            .trim()
+        val canonical = when (stripped) {
             "antigravity", "agy" -> "Antigravity"
             "claude", "claude-code", "claude_code", "anthropic" -> "Claude Code"
             "codex", "openai-codex" -> "Codex"
             "openai" -> "OpenAI"
-            "gemini", "gemini-cli", "gemini_cli" -> "Gemini"
+            "gemini" -> "Gemini"
             "opencode", "open-code", "open_code" -> "OpenCode"
             "qwen", "qwen-code", "qwen_code" -> "Qwen"
             "copilot", "github-copilot", "github_copilot" -> "Copilot"
@@ -480,7 +514,7 @@ object LiveActivityPresentation {
         }
         if (canonical != null) return canonical
         if (base.any { it.isUpperCase() }) return base
-        return base.split('-', '_', ' ')
+        return stripped.split('-', '_', ' ')
             .filter { it.isNotEmpty() }
             .joinToString(" ") { part ->
                 part.replaceFirstChar { ch -> ch.titlecase(Locale.ROOT) }
@@ -847,62 +881,84 @@ object LiveActivityPresentation {
         sessionTitle: String,
         lang: LiveCopyLang,
     ): String? {
-        val parts = ArrayList<String>(4)
-        val rawHost = cleanSingleLine(state.hostName, 36).takeIf { it.isNotEmpty() }
-        val project = cleanSingleLine(state.leadProjectName, 36).takeIf { it.isNotEmpty() }
-
-        if (participants.size >= 2) {
-            val names = participants.mapNotNull { cleanSingleLine(it.name, 20).takeIf { n -> n.isNotEmpty() } }
-            if (names.isNotEmpty()) {
-                val joined = names.joinToString(" · ")
-                val actorLabel = if (names.size == 3 && joined.length > 26) {
-                    val two = names.take(2).joinToString(" · ")
-                    when (lang) {
-                        LiveCopyLang.ZH_CN -> "$two 等 3 个"
-                        LiveCopyLang.ZH_TW -> "$two 等 3 個"
-                        LiveCopyLang.EN -> "$two +1"
-                    }
-                } else {
-                    joined
-                }
-                parts += actorLabel
-            }
-        } else {
-            val single = participants.firstOrNull()
-            val actorName = cleanSingleLine(
-                single?.name ?: formatAgentDisplayName(state.leadAgentId, state.leadAgentName),
-                32,
-            ).takeIf { it.isNotEmpty() }
-
-            if (single?.isBot == true || state.leadIsBot) {
-                if (actorName != null && !actorName.equals(sessionTitle, ignoreCase = true)) {
-                    parts += actorName
-                } else {
-                    parts += "Bot"
-                }
-            } else if (actorName != null) {
-                parts += actorName
-            }
-
-            if (!state.isMultiSession && project != null &&
-                !parts.any { it.equals(project, ignoreCase = true) } &&
-                !project.equals(sessionTitle, ignoreCase = true)
-            ) {
-                parts += project
-            }
-        }
-
-        if (rawHost != null && !parts.any { it.equals(rawHost, ignoreCase = true) }) {
-            parts += rawHost
-        }
-
-        if (state.isActive && !showsLiveClock(state) && state.elapsedMinutes >= 1) {
-            val elapsedLabel = when (lang) {
-                LiveCopyLang.ZH_CN -> "已运行 ${state.elapsedMinutes} 分钟"
-                LiveCopyLang.ZH_TW -> "已執行 ${state.elapsedMinutes} 分鐘"
+        // Keep subText strictly to at most 2 concise segments so ColorOS 16
+        // Fluid Cloud stays a crisp 3-line card and never wraps onto 4–5 lines.
+        val parts = ArrayList<String>(2)
+        val rawHost = cleanSingleLine(state.hostName, 20).takeIf { it.isNotEmpty() }
+        val project = cleanSingleLine(state.leadProjectName, 20).takeIf { it.isNotEmpty() }
+        val elapsedLabel = if (state.isActive && !showsLiveClock(state) && state.elapsedMinutes >= 1) {
+            when (lang) {
+                LiveCopyLang.ZH_CN -> "${state.elapsedMinutes} 分钟"
+                LiveCopyLang.ZH_TW -> "${state.elapsedMinutes} 分鐘"
                 LiveCopyLang.EN -> "${state.elapsedMinutes}m"
             }
-            parts += elapsedLabel
+        } else {
+            null
+        }
+
+        if (state.isMultiSession) {
+            // In multi-session cards, the left & right icons already identify the
+            // Agent(s)/Bot(s). Keep line 3 calm and scannable: host + elapsed,
+            // or single actor + host before the first minute.
+            if (participants.size >= 2) {
+                if (rawHost != null) parts += rawHost
+                if (elapsedLabel != null) parts += elapsedLabel
+                if (parts.isEmpty()) {
+                    val names = participants.take(2).mapNotNull {
+                        cleanSingleLine(it.name, 14).takeIf { n -> n.isNotEmpty() }
+                    }
+                    if (names.isNotEmpty()) parts += names.joinToString(" · ")
+                }
+            } else {
+                val actorName = cleanSingleLine(
+                    participants.firstOrNull()?.name
+                        ?: formatAgentDisplayName(state.leadAgentId, state.leadAgentName),
+                    18,
+                ).takeIf { it.isNotEmpty() }
+                if (elapsedLabel != null) {
+                    if (rawHost != null) {
+                        parts += rawHost
+                    } else if (actorName != null) {
+                        parts += actorName
+                    }
+                    parts += elapsedLabel
+                } else {
+                    if (actorName != null) parts += actorName
+                    if (rawHost != null && !parts.any { it.equals(rawHost, ignoreCase = true) }) {
+                        parts += rawHost
+                    }
+                }
+            }
+            return parts.joinToString(" · ").ifBlank { null }
+        }
+
+        val single = participants.firstOrNull()
+        val actorName = cleanSingleLine(
+            single?.name ?: formatAgentDisplayName(state.leadAgentId, state.leadAgentName),
+            20,
+        ).takeIf { it.isNotEmpty() }
+
+        if (single?.isBot == true || state.leadIsBot) {
+            if (actorName != null && !actorName.equals(sessionTitle, ignoreCase = true)) {
+                parts += actorName
+            } else {
+                parts += "Bot"
+            }
+        } else if (actorName != null) {
+            parts += actorName
+        }
+
+        // Second slot: prefer project name for workspace sessions, else host name.
+        val secondary = when {
+            project != null &&
+                !parts.any { it.equals(project, ignoreCase = true) } &&
+                !project.equals(sessionTitle, ignoreCase = true) -> project
+            rawHost != null && !parts.any { it.equals(rawHost, ignoreCase = true) } -> rawHost
+            elapsedLabel != null -> elapsedLabel
+            else -> null
+        }
+        if (secondary != null) {
+            parts += secondary
         }
 
         return parts.joinToString(" · ").ifBlank { null }
@@ -921,9 +977,7 @@ object LiveActivityPresentation {
             else -> "${secs}s"
         }
         return when (lang) {
-            LiveCopyLang.ZH_CN -> "用时 $span"
-            LiveCopyLang.ZH_TW -> "耗時 $span"
-            LiveCopyLang.EN -> span
+            LiveCopyLang.ZH_CN, LiveCopyLang.ZH_TW, LiveCopyLang.EN -> span
         }
     }
 
@@ -943,7 +997,7 @@ object LiveActivityPresentation {
     private fun formatActivePlanStep(plan: LivePlanState?, lang: LiveCopyLang): String? {
         if (plan == null || plan.total < 2 || plan.done >= plan.total) return null
         val stepNumber = (plan.currentIndex + 1).coerceIn(1, plan.total)
-        val stepText = cleanSingleLine(plan.currentText, 96)
+        val stepText = truncateVisual(plan.currentText, 24)
         return if (stepText.isNotEmpty()) {
             when (lang) {
                 LiveCopyLang.ZH_CN -> "步骤 $stepNumber/${plan.total} · $stepText"
@@ -993,26 +1047,24 @@ object LiveActivityPresentation {
         fallback: String,
         lang: LiveCopyLang,
     ): String {
-        if (state.activeItems.isEmpty()) return fallback
-        val preview = state.activeItems.take(2).map { item ->
-            cleanSingleLine(item.title, 26).ifBlank {
+        if (state.activeItems.isEmpty()) return truncateVisual(fallback, 28)
+        val titles = state.activeItems.map { item ->
+            cleanSingleLine(item.title, 64).ifBlank {
                 tr(lang, "Untitled session", "未命名会话", "未命名工作階段")
             }
         }
-        val overflow = (maxOf(state.totalActiveCount, state.activeItems.size) - preview.size).coerceAtLeast(0)
-        val parts = buildList {
-            addAll(preview)
-            if (overflow > 0) {
-                add(
-                    when (lang) {
-                        LiveCopyLang.ZH_CN -> "+$overflow 个"
-                        LiveCopyLang.ZH_TW -> "+$overflow 個"
-                        LiveCopyLang.EN -> "+$overflow more"
-                    },
-                )
+        val first = titles[0]
+        if (titles.size >= 2) {
+            val overflow = (maxOf(state.totalActiveCount, titles.size) - 2).coerceAtLeast(0)
+            val suffix = if (overflow > 0) " +$overflow" else ""
+            val combined = "${titles[0]} · ${titles[1]}$suffix"
+            if (visualWidth(combined) <= 30) {
+                return combined
             }
         }
-        return cleanSingleLine(parts.joinToString(" · "), 140)
+        // When the lead title is long, show one clean, un-bulleted line rather than
+        // cramming clipped fragments onto two wrapped lines.
+        return truncateVisual(first, 28)
     }
 
     private fun buildMultiSessionExpandedBody(
@@ -1025,15 +1077,16 @@ object LiveActivityPresentation {
         val overflow = (maxOf(state.totalActiveCount, state.activeItems.size) - visible.size).coerceAtLeast(0)
         val lines = buildList {
             visible.forEach { item ->
-                val title = cleanSingleLine(item.title, 48).ifBlank {
-                    tr(lang, "Untitled session", "未命名会话", "未命名工作階段")
-                }
-                val status = if (item.isWaiting) {
-                    tr(lang, "Waiting for approval", "等待确认", "等待確認")
+                val title = truncateVisual(
+                    item.title.ifBlank { tr(lang, "Untitled session", "未命名会话", "未命名工作階段") },
+                    26,
+                )
+                if (item.isWaiting) {
+                    val tag = tr(lang, "Approval", "待审批", "待核准")
+                    add("$title · $tag")
                 } else {
-                    tr(lang, "Working…", "运行中…", "執行中…")
+                    add(title)
                 }
-                add("• $title · $status")
             }
             if (overflow > 0) {
                 add(
