@@ -512,13 +512,190 @@ pub fn code_surface_adaptive() -> AdaptiveColor {
     }
 }
 
-/// Adaptive subtle wash behind inline Markdown `code` spans and `<kbd>` keys.
+/// Adaptive subtle wash behind `<kbd>` keys and neutral inline code fallbacks.
 pub fn inline_code_bg_adaptive() -> AdaptiveColor {
     let fg = theme().foreground;
     AdaptiveColor {
         light: fg.light.alpha(0.065),
         dark: fg.dark.alpha(0.11),
     }
+}
+
+const INLINE_CODE_MIN_TINT_CHROMA: f32 = 0.08;
+const INLINE_CODE_MIN_CONTRAST: f32 = 5.2;
+
+fn hsla_to_srgb(color: Hsla) -> (f32, f32, f32) {
+    let c = (1.0 - (2.0 * color.l - 1.0).abs()) * color.s;
+    let h_prime = color.h.rem_euclid(1.0) * 6.0;
+    let x = c * (1.0 - (h_prime % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = match h_prime as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = color.l - c * 0.5;
+    (
+        (r1 + m).clamp(0.0, 1.0),
+        (g1 + m).clamp(0.0, 1.0),
+        (b1 + m).clamp(0.0, 1.0),
+    )
+}
+
+fn rgb_chroma(color: Hsla) -> f32 {
+    let (r, g, b) = hsla_to_srgb(color);
+    r.max(g).max(b) - r.min(g).min(b)
+}
+
+fn srgb_luminance(rgb: (f32, f32, f32)) -> f32 {
+    fn linearize(channel: f32) -> f32 {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * linearize(rgb.0) + 0.7152 * linearize(rgb.1) + 0.0722 * linearize(rgb.2)
+}
+
+fn alpha_blend_srgb(base: (f32, f32, f32), over: (f32, f32, f32), alpha: f32) -> (f32, f32, f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    (
+        base.0 * inv + over.0 * a,
+        base.1 * inv + over.1 * a,
+        base.2 * inv + over.2 * a,
+    )
+}
+
+fn wcag_contrast_ratio_srgb(first: (f32, f32, f32), second: (f32, f32, f32)) -> f32 {
+    let (a, b) = (srgb_luminance(first), srgb_luminance(second));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn resolve_inline_code_tint(dark_mode: bool) -> (Hsla, Hsla) {
+    let pick = |adaptive: AdaptiveColor| {
+        if dark_mode {
+            adaptive.dark
+        } else {
+            adaptive.light
+        }
+    };
+    let active = theme();
+    let candidates = [
+        Some(pick(active.primary)),
+        active.color("sidebar-primary").map(pick),
+        active.color("warning").map(pick),
+        active.color("chart-category-1").map(pick),
+    ];
+    let fallback_seed = hsla(32.0 / 360.0, 0.78, if dark_mode { 0.62 } else { 0.45 }, 1.0);
+    let seed = candidates
+        .into_iter()
+        .flatten()
+        .find(|c| c.a > 0.05 && rgb_chroma(*c) >= INLINE_CODE_MIN_TINT_CHROMA)
+        .unwrap_or(fallback_seed);
+
+    let bg = hsla(
+        seed.h,
+        seed.s.clamp(0.28, 0.88),
+        if dark_mode { 0.56 } else { 0.50 },
+        if dark_mode { 0.15 } else { 0.10 },
+    );
+    let page_raw = pick(active.background);
+    let page = if page_raw.a > 0.05 {
+        page_raw
+    } else {
+        hsla(0.0, 0.0, if dark_mode { 0.14 } else { 1.0 }, 1.0)
+    };
+    let pill_surface = alpha_blend_srgb(hsla_to_srgb(page), hsla_to_srgb(bg), bg.a);
+    let fg_s = seed.s.clamp(0.25, 0.82);
+
+    let fg_l = if dark_mode {
+        let mut lo = seed.l.clamp(0.58, 0.84);
+        if wcag_contrast_ratio_srgb(hsla_to_srgb(hsla(seed.h, fg_s, lo, 1.0)), pill_surface)
+            >= INLINE_CODE_MIN_CONTRAST
+        {
+            lo
+        } else {
+            let mut hi = 0.94_f32;
+            for _ in 0..14 {
+                let mid = (lo + hi) * 0.5;
+                if wcag_contrast_ratio_srgb(
+                    hsla_to_srgb(hsla(seed.h, fg_s, mid, 1.0)),
+                    pill_surface,
+                ) >= INLINE_CODE_MIN_CONTRAST
+                {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            hi
+        }
+    } else {
+        let mut hi = seed.l.clamp(0.22, 0.46);
+        if wcag_contrast_ratio_srgb(hsla_to_srgb(hsla(seed.h, fg_s, hi, 1.0)), pill_surface)
+            >= INLINE_CODE_MIN_CONTRAST
+        {
+            hi
+        } else {
+            let mut lo = 0.12_f32;
+            for _ in 0..14 {
+                let mid = (lo + hi) * 0.5;
+                if wcag_contrast_ratio_srgb(
+                    hsla_to_srgb(hsla(seed.h, fg_s, mid, 1.0)),
+                    pill_surface,
+                ) >= INLINE_CODE_MIN_CONTRAST
+                {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        }
+    };
+
+    (hsla(seed.h, fg_s, fg_l, 1.0), bg)
+}
+
+/// Theme-adaptive, WCAG AA+ `(foreground, background)` pair for inline Markdown
+/// `code` pills across both light and dark appearances, matching Desktop's
+/// signature chromatic hue derivation.
+pub fn inline_code_tint_adaptive() -> (AdaptiveColor, AdaptiveColor) {
+    let (light_fg, light_bg) = resolve_inline_code_tint(false);
+    let (dark_fg, dark_bg) = resolve_inline_code_tint(true);
+    (
+        AdaptiveColor {
+            light: light_fg,
+            dark: dark_fg,
+        },
+        AdaptiveColor {
+            light: light_bg,
+            dark: dark_bg,
+        },
+    )
+}
+
+/// Five distinct series colors for inline reply card charts on mobile,
+/// resolved from the active theme with safe fallbacks for minimal test themes.
+pub fn chart_palette() -> [Hsla; 5] {
+    let fallback = |c: Hsla, h_deg: f32| {
+        if c.a > 0.05 {
+            c
+        } else {
+            hsla(h_deg / 360.0, 0.72, if dark() { 0.62 } else { 0.48 }, 1.0)
+        }
+    };
+    [
+        fallback(accent_blue(), 217.0),
+        fallback(accent_success(), 150.0),
+        fallback(accent_yellow(), 42.0),
+        fallback(accent_purple(), 285.0),
+        fallback(accent_red(), 8.0),
+    ]
 }
 
 /// The chosen segment of a track, raised off it: the card surface in the

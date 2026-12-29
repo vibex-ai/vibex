@@ -14,6 +14,7 @@ pub mod field;
 pub mod inline_token;
 pub mod markdown;
 pub mod menu;
+pub mod reply_cards;
 pub mod sheet;
 pub mod smart_card;
 pub mod surface;
