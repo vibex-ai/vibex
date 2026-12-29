@@ -43,6 +43,21 @@ const MAX_SUMMARY_CHARS_EN = 160;
 const MAX_SUMMARY_CHARS_CJK = 85;
 const MAX_ACTION_LABEL_CHARS_EN = 24;
 const MAX_ACTION_LABEL_CHARS_CJK = 10;
+const MAX_DETAIL_BLOCKS_PER_ITEM = 6;
+const MAX_DETAIL_TEXT_CHARS_EN = 1200;
+const MAX_DETAIL_TEXT_CHARS_CJK = 600;
+const MAX_DETAIL_CAPTION_CHARS_EN = 140;
+const MAX_DETAIL_CAPTION_CHARS_CJK = 70;
+const VALID_MEDIA_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"];
+const VALID_DATA_IMAGE_PREFIXES = [
+  "data:image/png;",
+  "data:image/jpeg;",
+  "data:image/jpg;",
+  "data:image/webp;",
+  "data:image/gif;",
+  "data:image/svg+xml;",
+  "data:image/svg+xml,"
+];
 
 const VALID_PRESENTATIONS = new Set(["modal", "subtle", "silent"]);
 const VALID_ITEM_KINDS = new Set(["highlight", "tip", "fix", "breaking"]);
@@ -242,7 +257,137 @@ function validateLocalizedText(problems, value, field, maxEn, maxCjk, forbidTrai
 
 // Mirrors crates/vibex-ui/src/whats_new.rs so CI catches schema, copy, and
 // action drift before a release tag builds desktop or mobile artifacts.
-export function checkWhatsNew(rawJson, expectedVersion) {
+function validateMediaSrc(problems, value, field, whatsNewDir) {
+  if (typeof value !== "string" || value.trim() === "" || value.trim() !== value) {
+    problems.push(`\`${field}\` must be a trimmed non-empty media source`);
+    return;
+  }
+  if (value.startsWith("https://")) {
+    try {
+      const parsed = new URL(value);
+      if (parsed.protocol !== "https:" || !parsed.hostname) {
+        problems.push(`\`${field}\` must use https:// with a valid host`);
+      }
+    } catch {
+      problems.push(`\`${field}\` is not a valid HTTPS URL`);
+    }
+    return;
+  }
+  if (value.startsWith("media/")) {
+    const rel = value.slice("media/".length);
+    if (
+      rel.length === 0 ||
+      rel.startsWith("/") ||
+      rel.includes("\\") ||
+      rel.split("/").some((seg) => seg === "" || seg === "." || seg === "..")
+    ) {
+      problems.push(`\`${field}\` has unsafe bundled media path \`${value}\``);
+      return;
+    }
+    const lower = rel.toLowerCase();
+    if (!VALID_MEDIA_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
+      problems.push(
+        `\`${field}\` \`${value}\` must use a supported image/animation extension (.png, .jpg, .jpeg, .webp, .gif, .svg)`
+      );
+      return;
+    }
+    if (whatsNewDir) {
+      const resolved = resolve(whatsNewDir, value);
+      if (!existsSync(resolved)) {
+        problems.push(`\`${field}\` references missing bundled media \`crates/vibex-ui/whats-new/${value}\``);
+      }
+    }
+    return;
+  }
+  if (value.startsWith("data:image/")) {
+    if (!VALID_DATA_IMAGE_PREFIXES.some((prefix) => value.startsWith(prefix))) {
+      problems.push(`\`${field}\` uses an unsupported image data URI`);
+    }
+    return;
+  }
+  problems.push(`\`${field}\` must start with \`https://\`, \`media/\`, or \`data:image/\``);
+}
+
+function isValidAspectRatioHint(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (trimmed.toLowerCase() === "auto") return true;
+  const parts = trimmed.split(":");
+  if (parts.length !== 2) return false;
+  const w = Number(parts[0].trim());
+  const h = Number(parts[1].trim());
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return false;
+  const ratio = w / h;
+  return ratio >= 0.5 && ratio <= 3.5;
+}
+
+function validateWhatsNewDetail(problems, detail, field, whatsNewDir) {
+  if (!isPlainObject(detail)) {
+    problems.push(`\`${field}\` must be an object`);
+    return;
+  }
+  if (!Array.isArray(detail.blocks) || detail.blocks.length === 0) {
+    problems.push(`\`${field}.blocks\` must be a non-empty array`);
+    return;
+  }
+  if (detail.blocks.length > MAX_DETAIL_BLOCKS_PER_ITEM) {
+    problems.push(`\`${field}.blocks\` has ${detail.blocks.length} blocks (max ${MAX_DETAIL_BLOCKS_PER_ITEM})`);
+  }
+  for (let i = 0; i < detail.blocks.length; i += 1) {
+    const block = detail.blocks[i];
+    const blockField = `${field}.blocks[${i}]`;
+    if (!isPlainObject(block)) {
+      problems.push(`\`${blockField}\` must be an object`);
+      continue;
+    }
+    if (block.type === "text") {
+      validateLocalizedText(
+        problems,
+        block.content,
+        `${blockField}.content`,
+        MAX_DETAIL_TEXT_CHARS_EN,
+        MAX_DETAIL_TEXT_CHARS_CJK,
+        false
+      );
+    } else if (block.type === "image") {
+      validateMediaSrc(problems, block.src, `${blockField}.src`, whatsNewDir);
+      if (block.darkSrc !== undefined && block.darkSrc !== null) {
+        validateMediaSrc(problems, block.darkSrc, `${blockField}.darkSrc`, whatsNewDir);
+      }
+      if (block.animated !== undefined && block.animated !== null && typeof block.animated !== "boolean") {
+        problems.push(`\`${blockField}.animated\` must be a boolean`);
+      }
+      if (block.alt !== undefined && block.alt !== null) {
+        validateLocalizedText(
+          problems,
+          block.alt,
+          `${blockField}.alt`,
+          MAX_DETAIL_CAPTION_CHARS_EN,
+          MAX_DETAIL_CAPTION_CHARS_CJK,
+          false
+        );
+      }
+      if (block.caption !== undefined && block.caption !== null) {
+        validateLocalizedText(
+          problems,
+          block.caption,
+          `${blockField}.caption`,
+          MAX_DETAIL_CAPTION_CHARS_EN,
+          MAX_DETAIL_CAPTION_CHARS_CJK,
+          false
+        );
+      }
+      if (block.aspectRatio !== undefined && block.aspectRatio !== null && !isValidAspectRatioHint(block.aspectRatio)) {
+        problems.push(`\`${blockField}.aspectRatio\` \`${String(block.aspectRatio)}\` must be \`auto\` or \`W:H\` in 0.5..=3.5`);
+      }
+    } else {
+      problems.push(`\`${blockField}.type\` \`${String(block.type)}\` must be \`text\` or \`image\``);
+    }
+  }
+}
+
+export function checkWhatsNew(rawJson, expectedVersion, options = {}) {
+  const whatsNewDir = options?.whatsNewDir;
   let entry;
   try {
     entry = JSON.parse(rawJson);
@@ -316,6 +461,10 @@ export function checkWhatsNew(rawJson, expectedVersion) {
 
     validateLocalizedText(problems, item.title, `${versionLabel}/${itemId}.title`, MAX_TITLE_CHARS_EN, MAX_TITLE_CHARS_CJK, false);
     validateLocalizedText(problems, item.summary, `${versionLabel}/${itemId}.summary`, MAX_SUMMARY_CHARS_EN, MAX_SUMMARY_CHARS_CJK, false);
+
+    if (item.detail !== undefined && item.detail !== null) {
+      validateWhatsNewDetail(problems, item.detail, `${versionLabel}/${itemId}.detail`, whatsNewDir);
+    }
 
     if (item.action !== undefined && item.action !== null) {
       if (!isPlainObject(item.action)) {
@@ -657,7 +806,9 @@ function main(argv) {
       if (!existsSync(summaryPath)) {
         problems.push(`bundled What's New summary is missing: crates/vibex-ui/whats-new/${version}.json`);
       } else {
-        for (const issue of checkWhatsNew(readFileSync(summaryPath, "utf8"), version)) {
+        for (const issue of checkWhatsNew(readFileSync(summaryPath, "utf8"), version, {
+          whatsNewDir: dirname(summaryPath)
+        })) {
           problems.push(`crates/vibex-ui/whats-new/${version}.json: ${issue}`);
         }
       }

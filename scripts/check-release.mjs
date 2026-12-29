@@ -540,7 +540,9 @@ function validatePackaging() {
   assert(whatsNewFiles.length > 0, "crates/vibex-ui/whats-new must contain at least one release summary");
   for (const fileName of whatsNewFiles) {
     const version = fileName.slice(0, -".json".length);
-    const problems = checkWhatsNew(source(`crates/vibex-ui/whats-new/${fileName}`), version);
+    const problems = checkWhatsNew(source(`crates/vibex-ui/whats-new/${fileName}`), version, {
+      whatsNewDir
+    });
     assert(
       problems.length === 0,
       `bundled What's New summary crates/vibex-ui/whats-new/${fileName} is invalid: ${problems.join("; ")}`

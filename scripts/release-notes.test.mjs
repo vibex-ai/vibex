@@ -72,7 +72,9 @@ assert.equal(isNightlyVersion("0.2.1-nightly"), true);
 
 const realSummaryPath = resolve(ROOT, "crates", "vibex-ui", "whats-new", "0.2.1.json");
 assert.deepEqual(
-  checkWhatsNew(readFileSync(realSummaryPath, "utf8"), "0.2.1"),
+  checkWhatsNew(readFileSync(realSummaryPath, "utf8"), "0.2.1", {
+    whatsNewDir: dirname(realSummaryPath)
+  }),
   [],
   "bundled crates/vibex-ui/whats-new/0.2.1.json must pass checkWhatsNew"
 );
@@ -290,6 +292,56 @@ badHostAndFlagEntry.items[0].skipIfFeatureActive = "Bad Key!";
 const metadataIssues = checkWhatsNew(JSON.stringify(badHostAndFlagEntry), "0.2.2");
 assert.ok(metadataIssues.some((msg) => msg.includes("requiresHostMinVersion")));
 assert.ok(metadataIssues.some((msg) => msg.includes("skipIfFeatureActive")));
+
+// --- Rich expandable detail block validation ---
+const richDetailEntry = makeValidEntry();
+richDetailEntry.items[0].detail = {
+  blocks: [
+    {
+      type: "text",
+      content: {
+        en: "Expanded **Markdown** walkthrough.",
+        "zh-CN": "展开后的 **Markdown** 图文说明。"
+      }
+    },
+    {
+      type: "image",
+      src: "https://example.com/demo.gif",
+      darkSrc: "media/0.2.2/demo-dark.webp",
+      animated: true,
+      alt: { en: "Demo preview", "zh-CN": "动图预览" },
+      caption: { en: "Live animation", "zh-CN": "动态效果演示" },
+      aspectRatio: "16:9"
+    }
+  ]
+};
+assert.deepEqual(checkWhatsNew(JSON.stringify(richDetailEntry), "0.2.2"), []);
+
+const badDetailEntry = makeValidEntry();
+badDetailEntry.items[0].detail = {
+  blocks: [
+    {
+      type: "image",
+      src: "http://insecure.example.com/demo.gif",
+      darkSrc: "media/../escape.png",
+      aspectRatio: "10:1"
+    }
+  ]
+};
+const detailIssues = checkWhatsNew(JSON.stringify(badDetailEntry), "0.2.2");
+assert.ok(detailIssues.some((msg) => msg.includes("must start with `https://`")));
+assert.ok(detailIssues.some((msg) => msg.includes("unsafe bundled media path")));
+assert.ok(detailIssues.some((msg) => msg.includes("aspectRatio")));
+
+const missingBundledMediaEntry = makeValidEntry();
+missingBundledMediaEntry.items[0].detail = {
+  blocks: [{ type: "image", src: "media/0.2.2/does-not-exist.png" }]
+};
+assert.ok(
+  checkWhatsNew(JSON.stringify(missingBundledMediaEntry), "0.2.2", {
+    whatsNewDir: dirname(realSummaryPath)
+  }).some((msg) => msg.includes("missing bundled media"))
+);
 
 // --- Non-overwriting scaffold behavior in ~/tmp ---
 

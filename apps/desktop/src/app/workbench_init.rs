@@ -153,10 +153,8 @@ impl VibexWorkbench {
             ui_state.onboarding.last_step,
             cx.focus_handle(),
         );
-        let whats_new = crate::whats_new_dialog::WhatsNewDesktopState::new(
-            ui_state_existed_on_disk,
-            cx.focus_handle(),
-        );
+        let whats_new =
+            crate::whats_new_dialog::WhatsNewDesktopState::new(ui_state_existed_on_disk);
         let settings_open_on_start = std::env::var_os("VIBEX_FOUNDATION_OPEN_SETTINGS").is_some();
         let settings_view = FoundationSettings::new(
             cx.weak_entity(),

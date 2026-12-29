@@ -7150,6 +7150,9 @@ impl Render for VibexWorkbench {
                 }
                 if this.whats_new.is_modal_open() {
                     if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                        if this.whats_new.nsh_view_is_focused(window, cx) {
+                            return;
+                        }
                         this.dismiss_whats_new_modal(window, cx);
                         cx.stop_propagation();
                     }

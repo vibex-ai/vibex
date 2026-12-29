@@ -8,12 +8,13 @@
 //! [`evaluate_bundled_launch_whats_new`] on startup without network access or
 //! runtime/Relay coupling.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::OnceLock;
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 mod bundled_catalog {
     include!(concat!(env!("OUT_DIR"), "/bundled_whats_new.rs"));
@@ -35,6 +36,13 @@ pub const MAX_SUMMARY_CHARS_EN: usize = 160;
 pub const MAX_SUMMARY_CHARS_CJK: usize = 85;
 pub const MAX_ACTION_LABEL_CHARS_EN: usize = 24;
 pub const MAX_ACTION_LABEL_CHARS_CJK: usize = 10;
+/// Maximum number of rich detail blocks attached to a single What's New item.
+pub const MAX_DETAIL_BLOCKS_PER_ITEM: usize = 6;
+/// Character bounds enforced on expandable detail text blocks and media captions.
+pub const MAX_DETAIL_TEXT_CHARS_EN: usize = 1200;
+pub const MAX_DETAIL_TEXT_CHARS_CJK: usize = 600;
+pub const MAX_DETAIL_CAPTION_CHARS_EN: usize = 140;
+pub const MAX_DETAIL_CAPTION_CHARS_CJK: usize = 70;
 
 const OFFICIAL_RELEASES_BASE: &str = "https://github.com/vibex-ai/vibex/releases";
 const OFFICIAL_NIGHTLY_RELEASES_BASE: &str = "https://github.com/vibex-ai/vibex-nightly/releases";
@@ -141,6 +149,104 @@ pub struct WhatsNewAction {
     pub label: LocalizedText,
 }
 
+/// Optional expandable rich detail payload attached to a [`WhatsNewItem`].
+///
+/// Authors may compose ordered blocks mixing localized Markdown/text and
+/// static or animated images (PNG, JPEG, WebP, SVG, animated GIF / WebP).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhatsNewDetail {
+    /// Ordered rich content blocks rendered when the user expands the item.
+    pub blocks: Vec<WhatsNewDetailBlock>,
+}
+
+impl WhatsNewDetail {
+    /// Returns `true` when any detail block contains an image or animation.
+    pub fn has_media(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|block| matches!(block, WhatsNewDetailBlock::Image { .. }))
+    }
+
+    /// Returns `true` when any detail block contains an animated image (GIF / animated WebP).
+    pub fn has_animated_media(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(WhatsNewDetailBlock::is_animated_media)
+    }
+}
+
+/// One rich content block inside an expanded [`WhatsNewItem`] detail drawer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WhatsNewDetailBlock {
+    /// Localized rich text / Markdown block (paragraphs, emphasis, inline code,
+    /// bullet lists, and clickable links).
+    Text { content: LocalizedText },
+    /// Static or animated image (PNG, JPEG, WebP, SVG, animated GIF / WebP).
+    Image {
+        /// Image source: `https://...` URL, bundled `media/<rel-path>` under
+        /// `crates/vibex-ui/whats-new/media/`, or `data:image/...` URI.
+        src: String,
+        /// Optional dark-theme variant source (falls back to `src` when unset).
+        #[serde(rename = "darkSrc", default, skip_serializing_if = "Option::is_none")]
+        dark_src: Option<String>,
+        /// Optional explicit flag marking animated media (GIF / animated WebP)
+        /// for displaying a subtle animated badge; also auto-inferred from
+        /// `.gif` / `image/gif` when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        animated: Option<bool>,
+        /// Optional localized accessibility alt text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alt: Option<LocalizedText>,
+        /// Optional localized caption rendered beneath the media frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<LocalizedText>,
+        /// Optional aspect ratio hint (`"16:9"`, `"16:10"`, `"4:3"`, `"2:1"`,
+        /// `"auto"`, or `"W:H"`). Defaults to `16:9`.
+        #[serde(
+            rename = "aspectRatio",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        aspect_ratio: Option<String>,
+    },
+}
+
+impl WhatsNewDetailBlock {
+    /// Returns `true` when this block represents animated media (explicitly
+    /// flagged or inferred from `.gif` / `data:image/gif`).
+    pub fn is_animated_media(&self) -> bool {
+        match self {
+            Self::Text { .. } => false,
+            Self::Image {
+                src,
+                dark_src,
+                animated,
+                ..
+            } => animated.unwrap_or_else(|| {
+                looks_like_animated_media_src(src)
+                    || dark_src
+                        .as_deref()
+                        .is_some_and(looks_like_animated_media_src)
+            }),
+        }
+    }
+
+    /// Resolves the numeric width/height aspect ratio for an image block
+    /// (defaulting to `16.0 / 9.0` for consistent framing without layout jump).
+    pub fn aspect_ratio_value(&self) -> f32 {
+        match self {
+            Self::Text { .. } => 16.0 / 9.0,
+            Self::Image { aspect_ratio, .. } => aspect_ratio
+                .as_deref()
+                .and_then(parse_aspect_ratio_hint)
+                .flatten()
+                .unwrap_or(16.0 / 9.0),
+        }
+    }
+}
+
 /// One highlight, tip, fix, or breaking-change card inside a release summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,6 +256,8 @@ pub struct WhatsNewItem {
     pub surfaces: Vec<WhatsNewSurface>,
     pub title: LocalizedText,
     pub summary: LocalizedText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<WhatsNewDetail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<WhatsNewAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +270,13 @@ impl WhatsNewItem {
     /// Returns `true` when this item targets `surface`.
     pub fn applies_to(&self, surface: WhatsNewSurface) -> bool {
         self.surfaces.contains(&surface)
+    }
+
+    /// Returns `true` when this item has expandable rich detail blocks.
+    pub fn has_detail(&self) -> bool {
+        self.detail
+            .as_ref()
+            .is_some_and(|detail| !detail.blocks.is_empty())
     }
 
     /// Returns the required minimum host version when `connected_host_version`
@@ -450,6 +565,9 @@ pub fn validate_entry(
             MAX_SUMMARY_CHARS_CJK,
             false,
         )?;
+        if let Some(detail) = &item.detail {
+            validate_detail(detail, &format!("{version}/{}.detail", item.id))?;
+        }
         if let Some(action) = &item.action {
             validate_localized_text(
                 &action.label,
@@ -493,6 +611,92 @@ pub fn bundled_entries() -> &'static [WhatsNewEntry] {
         sort_entries_descending(&mut parsed);
         parsed
     })
+}
+
+/// Looks up a compile-time embedded media asset under `crates/vibex-ui/whats-new/media/`
+/// by its logical `media/<rel-path>` reference, returning `(mime_type, bytes)`.
+pub fn bundled_whats_new_media(path: &str) -> Option<(&'static str, &'static [u8])> {
+    let normalized = path.trim().trim_start_matches("./");
+    bundled_catalog::BUNDLED_WHATS_NEW_MEDIA
+        .iter()
+        .find(|&&(candidate, _, _)| candidate == normalized)
+        .map(|&(_, mime, bytes)| (mime, bytes))
+}
+
+/// Resolves a What's New image source (supporting optional `dark_src`,
+/// compile-time bundled `media/<rel-path>`, `https://` URLs, and inline
+/// `data:image/...` URIs) into a loadable URI for NSH `ImageSrc::from(...)`.
+pub fn resolve_whats_new_media_uri(
+    src: &str,
+    dark_src: Option<&str>,
+    dark_mode: bool,
+) -> Option<String> {
+    let chosen = if dark_mode {
+        dark_src
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| src.trim())
+    } else {
+        src.trim()
+    };
+    if chosen.is_empty() {
+        return None;
+    }
+    if chosen.starts_with("media/") {
+        return bundled_media_data_uri(chosen).map(str::to_string);
+    }
+    if chosen.starts_with("https://") || chosen.starts_with("data:image/") {
+        return Some(chosen.to_string());
+    }
+    None
+}
+
+fn bundled_media_data_uri(path: &str) -> Option<&'static str> {
+    static DATA_URIS: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+    let map = DATA_URIS.get_or_init(|| {
+        let mut out = HashMap::with_capacity(bundled_catalog::BUNDLED_WHATS_NEW_MEDIA.len());
+        for &(rel_path, mime, bytes) in bundled_catalog::BUNDLED_WHATS_NEW_MEDIA {
+            out.insert(rel_path, encode_media_data_uri(mime, bytes));
+        }
+        out
+    });
+    map.get(path.trim().trim_start_matches("./"))
+        .map(String::as_str)
+}
+
+fn encode_media_data_uri(mime: &str, bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(mime.len() + 16 + bytes.len().div_ceil(3) * 4);
+    out.push_str("data:");
+    out.push_str(mime);
+    out.push_str(";base64,");
+
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for &[b0, b1, b2] in chunks {
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+    }
+    match rem {
+        [b0] => {
+            let n = (*b0 as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [b0, b1] => {
+            let n = ((*b0 as u32) << 16) | ((*b1 as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Evaluates whether and what to show on launch using the compile-time bundled catalog.
@@ -846,6 +1050,166 @@ fn contains_placeholder_marker(value: &str) -> bool {
         .any(|token| token == "TODO" || token == "TBD")
 }
 
+fn validate_detail(detail: &WhatsNewDetail, field: &str) -> Result<(), WhatsNewValidationError> {
+    if detail.blocks.is_empty() {
+        return Err(WhatsNewValidationError::new(format!(
+            "`{field}.blocks` must contain at least one block"
+        )));
+    }
+    if detail.blocks.len() > MAX_DETAIL_BLOCKS_PER_ITEM {
+        return Err(WhatsNewValidationError::new(format!(
+            "`{field}.blocks` has {} blocks (max {MAX_DETAIL_BLOCKS_PER_ITEM})",
+            detail.blocks.len()
+        )));
+    }
+    for (idx, block) in detail.blocks.iter().enumerate() {
+        let block_field = format!("{field}.blocks[{idx}]");
+        match block {
+            WhatsNewDetailBlock::Text { content } => {
+                validate_localized_text(
+                    content,
+                    &format!("{block_field}.content"),
+                    MAX_DETAIL_TEXT_CHARS_EN,
+                    MAX_DETAIL_TEXT_CHARS_CJK,
+                    false,
+                )?;
+            }
+            WhatsNewDetailBlock::Image {
+                src,
+                dark_src,
+                alt,
+                caption,
+                aspect_ratio,
+                ..
+            } => {
+                validate_media_src(src, &format!("{block_field}.src"))?;
+                if let Some(dark) = dark_src {
+                    validate_media_src(dark, &format!("{block_field}.darkSrc"))?;
+                }
+                if let Some(alt_text) = alt {
+                    validate_localized_text(
+                        alt_text,
+                        &format!("{block_field}.alt"),
+                        MAX_DETAIL_CAPTION_CHARS_EN,
+                        MAX_DETAIL_CAPTION_CHARS_CJK,
+                        false,
+                    )?;
+                }
+                if let Some(cap) = caption {
+                    validate_localized_text(
+                        cap,
+                        &format!("{block_field}.caption"),
+                        MAX_DETAIL_CAPTION_CHARS_EN,
+                        MAX_DETAIL_CAPTION_CHARS_CJK,
+                        false,
+                    )?;
+                }
+                if let Some(ratio) = aspect_ratio
+                    && parse_aspect_ratio_hint(ratio).is_none()
+                {
+                    return Err(WhatsNewValidationError::new(format!(
+                        "`{block_field}.aspectRatio` `{ratio}` must be `auto` or `W:H` with ratio in 0.5..=3.5"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_media_src(src: &str, field: &str) -> Result<(), WhatsNewValidationError> {
+    let trimmed = src.trim();
+    if trimmed.is_empty() || trimmed != src {
+        return Err(WhatsNewValidationError::new(format!(
+            "`{field}` must be a trimmed non-empty media source"
+        )));
+    }
+    if trimmed.starts_with("https://") {
+        let parsed = Url::parse(trimmed).map_err(|err| {
+            WhatsNewValidationError::new(format!("`{field}` is not a valid HTTPS URL: {err}"))
+        })?;
+        if parsed.scheme() != "https" || parsed.host_str().is_none() {
+            return Err(WhatsNewValidationError::new(format!(
+                "`{field}` must use https:// with a valid host"
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(rel) = trimmed.strip_prefix("media/") {
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains('\\')
+            || rel
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(WhatsNewValidationError::new(format!(
+                "`{field}` has unsafe bundled media path `{trimmed}`"
+            )));
+        }
+        let allowed_ext = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"]
+            .iter()
+            .any(|ext| rel.to_ascii_lowercase().ends_with(ext));
+        if !allowed_ext {
+            return Err(WhatsNewValidationError::new(format!(
+                "`{field}` `{trimmed}` must use a supported image/animation extension (.png, .jpg, .jpeg, .webp, .gif, .svg)"
+            )));
+        }
+        return Ok(());
+    }
+    if trimmed.starts_with("data:image/") {
+        let allowed_prefix = [
+            "data:image/png;",
+            "data:image/jpeg;",
+            "data:image/jpg;",
+            "data:image/webp;",
+            "data:image/gif;",
+            "data:image/svg+xml;",
+            "data:image/svg+xml,",
+        ]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix));
+        if !allowed_prefix {
+            return Err(WhatsNewValidationError::new(format!(
+                "`{field}` uses an unsupported image data URI"
+            )));
+        }
+        return Ok(());
+    }
+    Err(WhatsNewValidationError::new(format!(
+        "`{field}` must start with `https://`, `media/`, or `data:image/`"
+    )))
+}
+
+fn looks_like_animated_media_src(src: &str) -> bool {
+    let lower = src.trim().to_ascii_lowercase();
+    if lower.starts_with("data:image/gif") {
+        return true;
+    }
+    let path_only = lower.split(['?', '#']).next().unwrap_or(&lower);
+    path_only.ends_with(".gif")
+}
+
+/// Parses `"auto"` -> `Some(None)` or `"W:H"` -> `Some(Some(ratio))` if valid.
+/// Returns `None` when invalid.
+fn parse_aspect_ratio_hint(raw: &str) -> Option<Option<f32>> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Some(None);
+    }
+    let (w_str, h_str) = trimmed.split_once(':')?;
+    let w: f32 = w_str.trim().parse().ok()?;
+    let h: f32 = h_str.trim().parse().ok()?;
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let ratio = w / h;
+    if !(0.5..=3.5).contains(&ratio) {
+        return None;
+    }
+    Some(Some(ratio))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -865,6 +1229,7 @@ mod tests {
             surfaces: surfaces.to_vec(),
             title: sample_text("Feature title", "功能标题", Some("功能標題")),
             summary: sample_text("Short summary.", "简短功能说明。", Some("簡短功能說明。")),
+            detail: None,
             action: None,
             requires_host_min_version: None,
             skip_if_feature_active: None,
@@ -1358,5 +1723,105 @@ mod tests {
             release_notes_url("0.2.2-nightly.1.20261229", ReleaseBuildKind::Nightly),
             "https://github.com/vibex-ai/vibex-nightly/releases/tag/v0.2.2-nightly.1.20261229"
         );
+    }
+
+    #[test]
+    fn detail_blocks_validate_text_static_and_animated_images() {
+        let valid_json = r#"{
+            "schema": 1,
+            "version": "0.2.2",
+            "presentation": "modal",
+            "items": [{
+                "id": "rich-feature",
+                "kind": "highlight",
+                "surfaces": ["desktop"],
+                "title": { "en": "Rich preview", "zh-CN": "富媒体预览" },
+                "summary": { "en": "Expand to see text, image, and GIF.", "zh-CN": "点击展开查看图文与动图。" },
+                "detail": {
+                    "blocks": [
+                        {
+                            "type": "text",
+                            "content": {
+                                "en": "Try **live themes** with instant preview.",
+                                "zh-CN": "支持**实时主题试穿**，无需重启即可生效。"
+                            }
+                        },
+                        {
+                            "type": "image",
+                            "src": "https://example.com/demo.gif",
+                            "caption": { "en": "Live switch animation", "zh-CN": "实时切换动图演示" },
+                            "aspectRatio": "16:9"
+                        },
+                        {
+                            "type": "image",
+                            "src": "media/0.2.2/overview.png",
+                            "darkSrc": "media/0.2.2/overview-dark.png",
+                            "animated": false,
+                            "alt": { "en": "Overview", "zh-CN": "总览" },
+                            "aspectRatio": "16:10"
+                        }
+                    ]
+                }
+            }]
+        }"#;
+        let entry = parse_and_validate_entry(Some("0.2.2"), valid_json).expect("valid detail");
+        let item = &entry.items[0];
+        assert!(item.has_detail());
+        let detail = item.detail.as_ref().unwrap();
+        assert!(detail.has_media());
+        assert!(detail.has_animated_media());
+        assert!(detail.blocks[1].is_animated_media());
+        assert!(!detail.blocks[2].is_animated_media());
+        assert!((detail.blocks[1].aspect_ratio_value() - (16.0 / 9.0)).abs() < 1e-4);
+        assert!((detail.blocks[2].aspect_ratio_value() - 1.6).abs() < 1e-4);
+
+        let bad_http_url = valid_json.replace(
+            "https://example.com/demo.gif",
+            "http://example.com/demo.gif",
+        );
+        assert!(parse_and_validate_entry(Some("0.2.2"), &bad_http_url).is_err());
+
+        let bad_traversal = valid_json.replace("media/0.2.2/overview.png", "media/../secret.png");
+        assert!(parse_and_validate_entry(Some("0.2.2"), &bad_traversal).is_err());
+
+        let bad_ratio = valid_json.replace("\"16:10\"", "\"10:1\"");
+        assert!(parse_and_validate_entry(Some("0.2.2"), &bad_ratio).is_err());
+    }
+
+    #[test]
+    fn bundled_catalog_media_references_exist_and_resolve() {
+        for entry in bundled_entries() {
+            for item in &entry.items {
+                let Some(detail) = &item.detail else { continue };
+                for block in &detail.blocks {
+                    if let WhatsNewDetailBlock::Image { src, dark_src, .. } = block {
+                        if src.starts_with("media/") {
+                            assert!(
+                                bundled_whats_new_media(src).is_some(),
+                                "missing bundled media `{src}` referenced by `{}/{}`",
+                                entry.version,
+                                item.id
+                            );
+                            let uri = resolve_whats_new_media_uri(src, dark_src.as_deref(), false)
+                                .expect("bundled light media URI");
+                            assert!(uri.starts_with("data:image/"));
+                        }
+                        if let Some(dark) = dark_src.as_deref()
+                            && dark.starts_with("media/")
+                        {
+                            assert!(
+                                bundled_whats_new_media(dark).is_some(),
+                                "missing bundled dark media `{dark}` referenced by `{}/{}`",
+                                entry.version,
+                                item.id
+                            );
+                            let uri = resolve_whats_new_media_uri(src, Some(dark), true)
+                                .expect("bundled dark media URI");
+                            assert!(uri.starts_with("data:image/"));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -1,10 +1,15 @@
-//! Desktop workbench lifecycle, overlay arbitration, watermark persistence,
-//! and typed CTA routing for post-update What's New notifications.
+//! Desktop workbench lifecycle, NSH modal host synchronization, overlay
+//! arbitration, watermark persistence, and typed CTA routing for post-update
+//! What's New notifications.
 
 use super::*;
+use crate::nsh_host::{NshSurfaceHost, current_nsh_appearance, current_nsh_locale, mount_nsh_view};
 use crate::whats_new_dialog::{
-    WhatsNewModalSession, WhatsNewSubtleSession, can_auto_present_whats_new,
-    configured_preview_mode, map_settings_target,
+    WhatsNewModalSession, WhatsNewSubtleSession, build_whats_new_modal_palette,
+    can_auto_present_whats_new, compute_modal_bounds, configured_preview_mode, map_settings_target,
+};
+use crate::whats_new_nsh::{
+    WhatsNewNshBridge, WhatsNewNshCommand, WhatsNewNshRoot, WhatsNewNshSnapshot,
 };
 use vibex_ui::{
     LaunchWhatsNewDecision, LaunchWhatsNewInput, ReleaseBuildKind, WhatsNewActionKind,
@@ -13,6 +18,125 @@ use vibex_ui::{
 };
 
 impl VibexWorkbench {
+    /// Builds the current immutable NSH snapshot for the open What's New modal.
+    pub(crate) fn build_whats_new_nsh_snapshot(
+        &self,
+        revision: u64,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<WhatsNewNshSnapshot> {
+        let session = self.whats_new.modal.as_ref()?;
+        let (dialog_width_px, max_body_height_px, lightbox_max_width_px, lightbox_max_height_px) =
+            compute_modal_bounds(window.viewport_size());
+        Some(WhatsNewNshSnapshot {
+            revision,
+            locale: current_nsh_locale(),
+            palette: build_whats_new_modal_palette(cx),
+            appearance: current_nsh_appearance(self.ui_state.appearance.reduced_motion, cx),
+            entries: session.entries.clone(),
+            since_version: session.since_version.clone(),
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            dialog_width_px,
+            max_body_height_px,
+            lightbox_max_width_px,
+            lightbox_max_height_px,
+        })
+    }
+
+    /// Lazily mounts or dirty-syncs the NSH host backing the centered What's New
+    /// modal dialog.
+    pub(crate) fn ensure_whats_new_nsh_host(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.whats_new.is_modal_open() {
+            self.whats_new.stop_nsh_host(cx);
+            return;
+        }
+
+        let reduced_motion = self.ui_state.appearance.reduced_motion;
+        if let Some(host) = self.whats_new.nsh_host.as_ref()
+            && host.env.needs_font_table_reset(cx)
+        {
+            self.whats_new.stop_nsh_host(cx);
+        }
+
+        if self.whats_new.nsh_host.is_none() {
+            let Some(initial) = self.build_whats_new_nsh_snapshot(1, window, cx) else {
+                return;
+            };
+            let (bridge, mut cmd_rx) = WhatsNewNshBridge::new(initial.clone());
+            bridge.set_reduced_motion(reduced_motion);
+            let (view, env) = mount_nsh_view::<WhatsNewNshRoot, _, _>(
+                "ai.vibex.whats_new",
+                bridge.clone(),
+                reduced_motion,
+                false,
+                window,
+                cx,
+            );
+            let command_task = cx.spawn_in(window, async move |entity, cx| {
+                use futures_util::StreamExt as _;
+                while let Some(cmd) = cmd_rx.next().await {
+                    let _ = entity.update_in(cx, |this, window, cx| {
+                        this.handle_whats_new_nsh_command(cmd, window, cx);
+                    });
+                }
+            });
+            view.read(cx).focus_handle(cx).focus(window, cx);
+            self.whats_new.nsh_host = Some(NshSurfaceHost {
+                view,
+                bridge,
+                env,
+                last_snapshot: initial,
+                _command_task: command_task,
+            });
+            return;
+        }
+
+        let Some(mut host) = self.whats_new.nsh_host.take() else {
+            return;
+        };
+        let env_changed = host.sync_env(reduced_motion, cx);
+        if let Some(mut next) =
+            self.build_whats_new_nsh_snapshot(host.last_snapshot.revision, window, cx)
+            && (env_changed || next != host.last_snapshot)
+        {
+            next.revision = host.env.next_revision();
+            host.push_if_changed(next, true);
+        }
+        self.whats_new.nsh_host = Some(host);
+    }
+
+    pub(crate) fn handle_whats_new_nsh_command(
+        &mut self,
+        cmd: WhatsNewNshCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.whats_new.is_modal_open() {
+            return;
+        }
+        match cmd {
+            WhatsNewNshCommand::Dismiss => {
+                self.dismiss_whats_new_modal(window, cx);
+            }
+            WhatsNewNshCommand::TriggerAction(action) => {
+                self.trigger_whats_new_action(action, window, cx);
+            }
+            WhatsNewNshCommand::OpenFullReleaseNotes(version) => {
+                self.open_whats_new_full_release_notes(&version, window, cx);
+            }
+            WhatsNewNshCommand::OpenUrl(url) => {
+                let trimmed = url.trim();
+                if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                    cx.open_url(trimmed);
+                }
+            }
+        }
+    }
+
     /// Records `version` monotonically as the user's seen What's New watermark.
     pub(crate) fn stamp_whats_new_seen(&mut self, version: &str) {
         let next = advance_seen_version(
@@ -105,13 +229,12 @@ impl VibexWorkbench {
                 entries,
                 since_version,
             } => {
-                self.whats_new.expanded_all = false;
+                self.whats_new.stop_nsh_host(cx);
                 self.whats_new.modal = Some(WhatsNewModalSession {
                     entries,
                     since_version,
                     preview_or_manual: false,
                 });
-                self.focus_whats_new_dialog_deferred(cx);
                 cx.notify();
             }
         }
@@ -136,19 +259,19 @@ impl VibexWorkbench {
                 since_version,
             } => {
                 self.whats_new.subtle = None;
-                self.whats_new.expanded_all = false;
+                self.whats_new.stop_nsh_host(cx);
                 self.whats_new.modal = Some(WhatsNewModalSession {
                     entries,
                     since_version,
                     preview_or_manual: true,
                 });
-                self.focus_whats_new_dialog_deferred(cx);
             }
             LaunchWhatsNewDecision::ShowSubtle {
                 entries,
                 since_version,
             } => {
                 self.whats_new.modal = None;
+                self.whats_new.stop_nsh_host(cx);
                 self.whats_new.subtle = Some(WhatsNewSubtleSession {
                     entries,
                     since_version,
@@ -157,6 +280,7 @@ impl VibexWorkbench {
             }
             LaunchWhatsNewDecision::Silent { .. } => {
                 self.whats_new.modal = None;
+                self.whats_new.stop_nsh_host(cx);
                 self.whats_new.subtle = None;
             }
         }
@@ -177,17 +301,17 @@ impl VibexWorkbench {
             return;
         }
         self.whats_new.subtle = None;
-        self.whats_new.expanded_all = false;
+        self.whats_new.stop_nsh_host(cx);
         self.whats_new.modal = Some(WhatsNewModalSession {
             entries,
             since_version: None,
             preview_or_manual: true,
         });
-        self.whats_new.focus_handle.focus(window, cx);
+        self.ensure_whats_new_nsh_host(window, cx);
         cx.notify();
     }
 
-    /// Promotes the floating subtle sidebar card into the centered dialog.
+    /// Promotes the floating subtle sidebar card into the centered NSH dialog.
     pub(crate) fn open_whats_new_from_subtle(
         &mut self,
         window: &mut Window,
@@ -196,13 +320,13 @@ impl VibexWorkbench {
         let Some(subtle) = self.whats_new.subtle.take() else {
             return;
         };
-        self.whats_new.expanded_all = false;
+        self.whats_new.stop_nsh_host(cx);
         self.whats_new.modal = Some(WhatsNewModalSession {
             entries: subtle.entries,
             since_version: subtle.since_version,
             preview_or_manual: subtle.preview,
         });
-        self.whats_new.focus_handle.focus(window, cx);
+        self.ensure_whats_new_nsh_host(window, cx);
         cx.notify();
     }
 
@@ -216,15 +340,15 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    /// Dismisses the What's New modal, advances watermark if non-preview, and
-    /// restores focus to the workbench.
+    /// Dismisses the What's New NSH modal, stops its NSH host, advances watermark
+    /// if non-preview, and restores focus to the workbench.
     pub(crate) fn dismiss_whats_new_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = self.whats_new.modal.take()
             && !session.preview_or_manual
         {
             self.stamp_whats_new_seen(env!("CARGO_PKG_VERSION"));
         }
-        self.whats_new.expanded_all = false;
+        self.whats_new.stop_nsh_host(cx);
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -236,8 +360,8 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         let had_modal = self.whats_new.modal.take().is_some();
+        self.whats_new.stop_nsh_host(cx);
         self.whats_new.subtle = None;
-        self.whats_new.expanded_all = false;
         if had_modal {
             self.focus_handle.focus(window, cx);
         }
@@ -298,18 +422,6 @@ impl VibexWorkbench {
             cx.open_url(&url);
         }
     }
-
-    fn focus_whats_new_dialog_deferred(&self, cx: &mut Context<Self>) {
-        let Some(window_handle) = self.window_handle else {
-            return;
-        };
-        let focus_handle = self.whats_new.focus_handle.clone();
-        cx.defer(move |cx| {
-            let _ = cx.update_window(window_handle, |_, window, cx| {
-                focus_handle.focus(window, cx);
-            });
-        });
-    }
 }
 
 #[cfg(test)]
@@ -351,9 +463,10 @@ mod tests {
         );
 
         workbench.update_in(cx, |this, window, cx| {
-            this.dismiss_whats_new_modal(window, cx);
+            this.handle_whats_new_nsh_command(WhatsNewNshCommand::Dismiss, window, cx);
         });
         assert!(!workbench.read_with(cx, |this, _| this.whats_new.is_modal_open()));
+        assert!(workbench.read_with(cx, |this, _| this.whats_new.nsh_host.is_none()));
         assert_eq!(
             workbench.read_with(cx, |this, _| this
                 .ui_state
@@ -419,11 +532,13 @@ mod tests {
             this.open_whats_new_from_subtle(window, cx);
         });
         assert!(workbench.read_with(cx, |this, _| this.whats_new.is_modal_open()));
+        assert!(workbench.read_with(cx, |this, _| this.whats_new.nsh_host.is_some()));
         assert!(!workbench.read_with(cx, |this, _| this.whats_new.is_subtle_visible()));
 
         workbench.update_in(cx, |this, window, cx| {
             this.dismiss_whats_new_modal(window, cx);
         });
+        assert!(workbench.read_with(cx, |this, _| this.whats_new.nsh_host.is_none()));
         assert_eq!(
             workbench.read_with(cx, |this, _| this
                 .ui_state
@@ -453,7 +568,11 @@ mod tests {
         assert!(workbench.read_with(cx, |this, _| this.whats_new.is_modal_open()));
 
         workbench.update_in(cx, |this, window, cx| {
-            this.trigger_whats_new_action(WhatsNewActionKind::OpenPlugins, window, cx);
+            this.handle_whats_new_nsh_command(
+                WhatsNewNshCommand::TriggerAction(WhatsNewActionKind::OpenPlugins),
+                window,
+                cx,
+            );
         });
         assert!(!workbench.read_with(cx, |this, _| this.whats_new.is_modal_open()));
         assert_eq!(

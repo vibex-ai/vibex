@@ -572,6 +572,7 @@ mod tests {
                     zh_cn: Some("原生语音听写与桌面转写兜底。".to_string()),
                     zh_tw: None,
                 },
+                detail: None,
                 action: None,
                 requires_host_min_version: min_host.map(str::to_string),
                 skip_if_feature_active: None,

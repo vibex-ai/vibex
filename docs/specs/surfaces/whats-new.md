@@ -9,7 +9,7 @@
 > - [Desktop Surfaces](desktop-surfaces.md)
 > - [Mobile Native](mobile-native.md)
 
-This specification defines Vibex's client-side post-update notification system ("What's New"): a bundled, localized, surface-aware summary and feature-tip presentation triggered once on first launch after a client upgrades, backed by a shared platform-neutral engine in `crates/vibex-ui` and native presentations on Desktop (GPUI) and Mobile (`nsh`).
+This specification defines Vibex's client-side post-update notification system ("What's New"): a bundled, localized, surface-aware summary and feature-tip presentation triggered once on first launch after a client upgrades, backed by a shared platform-neutral engine in `crates/vibex-ui` and native presentations on Desktop (`nsh` modal dialog + GPUI floating sidebar card) and Mobile (`nsh`).
 
 ---
 
@@ -45,7 +45,7 @@ crates/vibex-ui (default-features = false)
         │
         ├──> crates/desktop-model    # Persisted WhatsNewUiState inside DesktopUiStateV1
         ├──> crates/vibex-settings-ui# About snapshot & SettingsCommand extensions
-        ├──> apps/desktop            # Overlay arbitration, GPUI Dialog, sidebar subtle card, CTA router, UI driver
+        ├──> apps/desktop            # Overlay arbitration, NSH modal dialog, GPUI sidebar subtle card, CTA router, UI driver
         │
         ├──> crates/vibex-mobile-ui  # Native Bottom Sheet, subtle banner, About entry, host-version hint
         ├──> apps/mobile             # StoredSettings fields, fresh-install detection, host version read, back-key wiring
@@ -71,9 +71,17 @@ Each non-nightly release adds one structured JSON file under:
 crates/vibex-ui/whats-new/<version>.json
 ```
 
-For example: `crates/vibex-ui/whats-new/0.2.2.json`.
+Optional offline preview media (PNG, JPEG, WebP, SVG, or animated GIF / WebP, capped at 4 MiB per file) may live alongside it under:
 
-A `crates/vibex-ui/build.rs` script scans `whats-new/*.json`, validates JSON syntax and filename/version parity at compile time, sorts entries in descending SemVer order, retains the newest **15** releases to keep binary size bounded (~20–30 KiB total), and emits a generated Rust module included by `crates/vibex-ui/src/whats_new.rs`.
+```text
+crates/vibex-ui/whats-new/media/<version>/<asset>
+```
+
+For example: `crates/vibex-ui/whats-new/0.2.2.json` and `crates/vibex-ui/whats-new/media/0.2.2/demo.gif`.
+
+A `crates/vibex-ui/build.rs` script scans `whats-new/*.json` and `whats-new/media/**/*`, validates JSON syntax and filename/version parity at compile time, sorts entries in descending SemVer order, retains the newest **15** releases to keep binary size bounded, and emits a generated Rust module (`BUNDLED_WHATS_NEW_FILES` and `BUNDLED_WHATS_NEW_MEDIA`) included by `crates/vibex-ui/src/whats_new.rs`.
+
+Each `WhatsNewItem` may optionally include a `detail: { blocks: [...] }` payload mixing ordered `text` (localized Markdown) and `image` (static PNG/JPEG/WebP/SVG or animated GIF/WebP via `media/...`, `https://...`, or `data:image/...`, with optional `darkSrc`, `animated`, `alt`, `caption`, and `aspectRatio`) blocks rendered on demand when a user clicks to expand the card.
 
 ### 3.2 JSON Format
 
@@ -396,7 +404,7 @@ Expose corresponding signals on `SettingsState`:
 
 ---
 
-## 6. Desktop Surface Specification (GPUI + Settings)
+## 6. Desktop Surface Specification (NSH Modal + GPUI Sidebar Card + Settings)
 
 ### 6.1 Startup Overlay Priority Arbitration
 
@@ -410,29 +418,30 @@ Desktop strictly avoids stacked overlays. The effective startup priority order i
 
 When `onboarding` is open on launch, What's New is not evaluated as a popup; once onboarding completes/skips, the watermark is stamped silently.
 
-### 6.2 Presentation A: Centered Dialog (`apps/desktop/src/whats_new_dialog.rs`)
+### 6.2 Presentation A: Centered NSH Modal Dialog (`apps/desktop/src/whats_new_nsh.rs` + `whats_new_dialog.rs`)
 
-- **Geometry & layout**:
-  - Width: `500px` (clamped to `viewport_width - 32px` on compact windows).
-  - Height: content-fitted up to `min(72% viewport height, 560px)` with a vertically scrollable body and `PinnedScrollbar`.
-  - Semantic tokens only (`cx.theme().popover`, `cx.theme().border`, `cx.theme().foreground`, `cx.theme().muted_foreground`, `cx.theme().accent`, `cx.theme().info`, `cx.theme().success`, `cx.theme().warning`) — zero raw `rgb`/`rgba`/`hsla` literals, compliant with `pnpm check:desktop-ui` WCAG contrast gates (`>= 4.5:1` text, `>= 3.0:1` badges/icons).
-- **Anatomy**:
-  - **Header**: Sparkles icon badge (`icons/vibex/sparkles.svg`) + title (`What's new in Vibex` / `Vibex 更新亮点`) + monospace version pill (`v0.2.2`) + optional subtitle (`Updates since v0.2.0` / `自 v0.2.0 以来的主要更新` when multi-version) + close icon button (`×`).
+- **Rendering Architecture**:
+  - The centered modal dialog is rendered entirely by **Native Shell (`nsh` + `vibex-nsh-ui`)** via `WhatsNewNshRoot`, mounted through `crate::nsh_host::mount_nsh_view` and managed lazily by `NshSurfaceHost` inside `WhatsNewDesktopState` (created on open, live-synced on theme/font/zoom/locale/viewport change, and stopped & dropped immediately on dismiss).
+  - Resolves opaque authored palette colors (`build_whats_new_modal_palette`) so the floating modal remains crisp even when wallpaper translucency is active behind the workbench.
+- **Geometry & Layout**:
+  - Width: `580px` max (clamped to `viewport_width - 32px` on compact windows, min `340px`).
+  - Height: content-fitted scrollable body up to `min(78% viewport height - 152px, 520px)` via native NSH `scroll()`.
+  - Semantic tokens only (`NshTheme` three-tier tonal hierarchy + `1px` hairlines) — zero raw `rgb`/`rgba`/`hsla` literals.
+- **Anatomy & Interactive Rich Details**:
+  - **Hero Header**: Tinted top header wash + sculpted `40px` sparkles emblem (`icons::sparkles()`) + title (`What's new in Vibex` / `Vibex 更新亮点`) + monospace version pill (`v0.2.2`) + subtitle + close icon button (`×`).
   - **Body**:
-    - Grouped by version when `entries.len() > 1`, showing the newest `DEFAULT_EXPANDED_RELEASES` (2) versions expanded.
-    - Older versions collapse under a single ghost row (`Show earlier updates (N)` / `展开更早的 N 个版本`).
-    - Each item renders in a subtle surface card with:
-      - Kind badge (`New` / `新功能`, `Tip` / `小提示`, `Fix` / `修复`, `Breaking` / `变更`)
-      - Bold single-line title + 1–2 line muted summary
-      - Optional right-aligned compact outline `Button` for `item.action` (no trailing ellipsis).
+    - Grouped by version when `entries.len() > 1`, showing the newest `DEFAULT_EXPANDED_RELEASES` (2) versions expanded with older releases collapsible under `Show earlier updates (N)`.
+    - Each item renders in an elevated tonal card (`rounded(12px)`) with kind badge (`New` / `Tip` / `Fix` / `Change`), bold title, readable summary, optional right-aligned compact outline CTA button (isolated press handling so clicking CTA does not toggle expansion), and expand chevron when `item.detail` is configured.
+    - Clicking an expandable card reveals its rich detail drawer with smooth NSH entrance motion (`page_enter_motion_spec`), rendering ordered `text` blocks (localized Markdown with clickable links) and `image` blocks (static PNG/JPEG/WebP/SVG and animated GIF/WebP with `GIF` pill badge, loading/offline fallback states, theme-aware `darkSrc`, and optional caption).
+    - Clicking any expanded image or GIF opens an integrated in-modal **Media Lightbox** (`overlay()`) for zoomed inspection (`Escape` or click outside closes the lightbox first without dismissing the What's New dialog).
   - **Footer**:
     - Left: ghost button `Full release notes` / `完整发布说明` (navigates to `Settings → About` release notes section, or opens the official release URL if offline notes are absent).
     - Right: primary button `Got it` / `知道了`.
 - **Keyboard, Focus & Animation**:
-  - `Escape` dismisses the dialog, advances the watermark, and returns focus to the previously focused workbench handle.
-  - Entering close transition freezes the currently displayed `WhatsNewDialogModel` snapshot so saving state never clears visible text mid-dismissal.
+  - Smooth native NSH entrance motion (`modal_scrim_motion_spec` + `modal_card_motion_spec`), honoring `reduced_motion`.
+  - `Escape` closes the media lightbox first if open; otherwise dismisses the dialog, stops the NSH host, advances the watermark (for non-preview sessions), and returns focus to the workbench.
 
-### 6.3 Presentation B: Floating Subtle Sidebar Card (Patch Releases)
+### 6.3 Presentation B: Floating Subtle Sidebar Card (GPUI, Patch Releases)
 
 - Rendered as a **floating overlay card pinned to the bottom of the left sidebar column, hovering above the sidebar surface/footer** (visible only when `decision == ShowSubtle` and not dismissed).
 - Positioned absolutely over the bottom inset of the left sidebar with subtle border elevation and backdrop separation so it never shifts sidebar tree layout or jumps scroll position, and clears cleanly once dismissed.
@@ -440,12 +449,12 @@ When `onboarding` is open on launch, What's New is not evaluated as a popup; onc
   - Line 1: status dot + `Updated to v0.2.2` / `已更新到 v0.2.2`
   - Line 2: muted `See what changed` / `查看更新内容`
   - Top-right `×` close button (stops click propagation, dismisses card, and advances watermark).
-- Clicking the card body opens the full `WhatsNewDialog` for the pending range and clears the floating card.
+- Clicking the card body opens the centered NSH What's New dialog (`WhatsNewNshRoot`) for the pending range and clears the floating card.
 - In collapsed/rail-only sidebar widths, degrades to a floating compact dot-badged icon button pinned at the bottom of the rail with tooltip `Updated to v0.2.2` that opens the dialog on click.
 
 ### 6.4 Typed Action Routing (`apps/desktop`)
 
-Activating an item CTA inside `WhatsNewDialog` closes the dialog, advances the watermark, and dispatches:
+Activating an item CTA inside `WhatsNewNshRoot` closes the dialog, advances the watermark, and dispatches:
 
 | `WhatsNewActionKind` | Desktop Behavior |
 | --- | --- |
