@@ -88,9 +88,9 @@ impl VibexWorkbench {
     }
 
     pub(in crate::app) fn reset_sidebar_top_nav_order(&mut self, cx: &mut Context<Self>) {
-        if !self.ui_state.sidebar.top_nav_order.is_empty() {
-            self.ui_state.sidebar.top_nav_order.clear();
+        if self.ui_state.sidebar.reset_top_nav_customization() {
             self.queue_ui_state();
+            self.publish_sidebar_invalidation();
             cx.notify();
         }
     }
@@ -100,17 +100,7 @@ impl VibexWorkbench {
         disabled: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.ui_state.sidebar.repo_hub_sidebar_disabled == disabled {
-            return;
-        }
-        self.ui_state.sidebar.repo_hub_sidebar_disabled = disabled;
-        if disabled && self.ui_state.workbench.active_tab == "forge" {
-            self.ui_state.workbench.active_tab = "agent".to_string();
-            self.sync_agent_streaming_surface_visibility();
-        }
-        self.queue_ui_state();
-        self.publish_sidebar_invalidation();
-        cx.notify();
+        self.set_sidebar_top_nav_item_hidden(SidebarTopNavItem::RepoHub, disabled, cx);
     }
 
     pub(in crate::app) fn set_repo_hub_composer_references(
@@ -363,27 +353,41 @@ impl VibexWorkbench {
                 .disabled(is_default_order)
                 .on_click(move |_, _, cx| {
                     let _ = reset_entity.update(cx, |this, cx| {
-                        this.move_sidebar_top_nav_item(
-                            item,
-                            SidebarTopNavMoveAction::ResetDefault,
-                            cx,
-                        )
+                        this.reset_sidebar_top_nav_order(cx);
                     });
                 }),
             );
 
-        if item == SidebarTopNavItem::RepoHub {
-            let disable_entity = entity;
-            menu = menu.separator().item(
-                PopupMenuItem::new(locale::text("Disable", "禁用", "停用"))
-                    .icon(sidebar_icon("icons/vibex/circle-slash.svg"))
-                    .on_click(move |_, _, cx| {
-                        let _ = disable_entity.update(cx, |this, cx| {
-                            this.set_repo_hub_sidebar_disabled(true, cx);
+        let hide_entity = entity.clone();
+        let layout_settings_entity = entity;
+        menu = menu
+            .separator()
+            .item(
+                PopupMenuItem::new(locale::text(
+                    "Hide from sidebar",
+                    "从侧栏隐藏",
+                    "從側邊欄隱藏",
+                ))
+                .icon(sidebar_icon("icons/vibex/circle-slash.svg"))
+                .on_click(move |_, _, cx| {
+                    let _ = hide_entity.update(cx, |this, cx| {
+                        this.set_sidebar_top_nav_item_hidden(item, true, cx);
+                    });
+                }),
+            )
+            .item(
+                PopupMenuItem::new(locale::text("Customize layout", "布局设置", "佈局設定"))
+                    .icon(Icon::new(IconName::LayoutDashboard))
+                    .on_click(move |_, window, cx| {
+                        let _ = layout_settings_entity.update(cx, |this, cx| {
+                            this.open_settings_section(
+                                vibex_settings_ui::SettingsSection::Layout,
+                                window,
+                                cx,
+                            );
                         });
                     }),
             );
-        }
 
         menu
     }
@@ -394,8 +398,61 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (AnyElement, Option<AnyElement>) {
+        let layout_style = self.ui_state.sidebar.layout_style;
+        if layout_style.is_activity_rail() {
+            let has_multi_instances = !self.runtime_registry.runtimes.is_empty();
+            let top_nav = if has_multi_instances {
+                div()
+                    .flex_none()
+                    .px_4()
+                    .pt_2()
+                    .child(self.render_sidebar_instance_switcher(window, cx))
+                    .into_any_element()
+            } else {
+                Empty.into_any_element()
+            };
+            let mode_tabs = self
+                .render_sidebar_instance_tabs_strip_if_active(cx)
+                .map(|strip| {
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .child(strip)
+                        .into_any_element()
+                });
+            return (top_nav, mode_tabs);
+        }
+        if layout_style.is_compact_dock() {
+            let top_nav = self.render_compact_sidebar_top_dock(bot_mode, window, cx);
+            let instance_tabs_strip = self.render_sidebar_instance_tabs_strip_if_active(cx);
+            let has_instance_tabs = instance_tabs_strip.is_some();
+            let bot_tabs_visible = self.ui_state.bot_sidebar.enabled;
+            let mode_tabs = (has_instance_tabs || bot_tabs_visible).then(|| {
+                v_flex()
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .when_some(instance_tabs_strip, |this, strip| this.child(strip))
+                    .when(bot_tabs_visible, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .px_4()
+                                .pt(if has_instance_tabs { px(6.0) } else { px(8.0) })
+                                .pb_1()
+                                .child(self.render_sidebar_mode_tabs(cx)),
+                        )
+                    })
+                    .into_any_element()
+            });
+            return (top_nav, mode_tabs);
+        }
         let strings = self.strings();
-        let show_repo_hub = !self.ui_state.sidebar.repo_hub_sidebar_disabled;
+        let show_repo_hub = !self
+            .ui_state
+            .sidebar
+            .is_top_nav_item_hidden(SidebarTopNavItem::RepoHub);
         let management_selected = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_selected = !bot_mode && self.ui_state.workbench.active_tab == "usage";
         let forge_selected =
@@ -416,8 +473,7 @@ impl VibexWorkbench {
         }
         let visible_items = self.visible_sidebar_top_nav_items();
         let visible_count = visible_items.len();
-        let is_default_order =
-            SidebarTopNavItem::is_default_order(&self.ui_state.sidebar.top_nav_order);
+        let is_default_order = self.ui_state.sidebar.is_top_nav_default();
         let active_drop_target = has_drag
             .then_some(self.sidebar_top_nav_drop_target)
             .flatten();
@@ -503,8 +559,8 @@ impl VibexWorkbench {
                     let drag = SidebarTopNavDrag {
                         item,
                         label: label.clone(),
-                        icon_name: Some(IconName::Settings),
-                        icon_path: None,
+                        icon_name: None,
+                        icon_path: Some("icons/vibex/extensions.svg"),
                     };
                     let btn = Button::new("sidebar-config-center")
                         .small()
@@ -514,7 +570,12 @@ impl VibexWorkbench {
                         .justify_start()
                         .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
                         .selected(management_selected)
-                        .icon(Icon::new(IconName::Settings).mr_2())
+                        .icon(
+                            Icon::default()
+                                .path("icons/vibex/extensions.svg")
+                                .size(px(16.0))
+                                .mr_2(),
+                        )
                         .label(strings.sidebar_providers)
                         .child(div().flex_1())
                         .when(
@@ -553,7 +614,7 @@ impl VibexWorkbench {
                         item,
                         label: label.clone(),
                         icon_name: None,
-                        icon_path: Some("icons/vibex/activity.svg"),
+                        icon_path: Some("icons/vibex/speedometer.svg"),
                     };
                     let btn = Button::new("sidebar-usage-statistics")
                         .small()
@@ -565,7 +626,7 @@ impl VibexWorkbench {
                         .selected(usage_selected)
                         .icon(
                             Icon::default()
-                                .path("icons/vibex/activity.svg")
+                                .path("icons/vibex/speedometer.svg")
                                 .size(px(16.0))
                                 .mr_2(),
                         )
@@ -3972,13 +4033,15 @@ impl VibexWorkbench {
                 locale::text("Lead and workers", "主 Agent 与协作者", "主 Agent 與協作者")
             }
         });
+        let multi_pane_sheets =
+            self.is_floating_sheets_style() && live_panes.len() > 1 && maximized.is_none();
         v_flex()
             .id("session-group-workspace")
             .debug_selector(|| "session-group-workspace".to_string())
             .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(cx.theme().background)
+            .when(!multi_pane_sheets, |this| this.bg(cx.theme().background))
             // The group's name, live count and merge action ride the title bar
             // instead of a header here: the band above this workspace was already
             // naming the session, and two headers stacked on top of each other
@@ -4099,6 +4162,18 @@ impl VibexWorkbench {
     ) -> AnyElement {
         match node {
             PaneTree::Pane { pane } => {
+                let multi_pane_sheets = self.is_floating_sheets_style()
+                    && self
+                        .pane_layout(host)
+                        .is_some_and(|l| l.tree.pane_count() > 1 && l.maximized_pane_id.is_none());
+                let (at_top, at_bottom, at_left, at_right) = if multi_pane_sheets {
+                    self.pane_layout(host)
+                        .map(|l| pane_outer_edges(&l.tree, &pane.id))
+                        .unwrap_or((true, true, true, true))
+                } else {
+                    (true, true, true, true)
+                };
+                let half_gap = FLOATING_SHEET_GAP * 0.5;
                 let pane_view = self.session_group_pane_view(host, &pane.id, cx);
                 // Keep `SessionGroupPaneView` as a regular retained view rather
                 // than `.cached()` so `gpui-fast`'s `splice_layout` can splice
@@ -4109,6 +4184,12 @@ impl VibexWorkbench {
                     .size_full()
                     .min_w_0()
                     .min_h_0()
+                    .when(multi_pane_sheets, |this| {
+                        this.pt(px(if at_top { 0.0 } else { half_gap }))
+                            .pb(px(if at_bottom { 0.0 } else { half_gap }))
+                            .pl(px(if at_left { 0.0 } else { half_gap }))
+                            .pr(px(if at_right { 0.0 } else { half_gap }))
+                    })
                     .child(pane_view)
                     .into_any_element()
             }
@@ -4211,6 +4292,8 @@ impl VibexWorkbench {
         };
         let at_pane_limit =
             layout.tree.pane_count() >= vibex_desktop_model::SESSION_GROUP_PANE_LIMIT;
+        let has_multiple_unmaximized_panes =
+            layout.tree.pane_count() > 1 && layout.maximized_pane_id.is_none();
         // The focused pane is the one whose *active* session the sidebar
         // selected. Deriving it from the pane's whole tab list would light up a
         // pane whose visible conversation is a different tab.
@@ -4704,6 +4787,9 @@ impl VibexWorkbench {
                 .into_any_element(),
         };
 
+        let multi_pane_sheets = self.is_floating_sheets_style() && has_multiple_unmaximized_panes;
+        let is_dark = cx.theme().is_dark();
+        let sheet_border = theme::sheet_border_color(&self.ui_state.appearance, focused, is_dark);
         let mut pane_element = v_flex()
             .id(format!("session-group-pane-{pane_id}"))
             .size_full()
@@ -4719,15 +4805,22 @@ impl VibexWorkbench {
             // goes — a composer wears the focus ring, a terminal its own
             // window's frame — so this frame only answers the pointer.
             .border_1()
-            .border_color(session_group_pane_frame(
-                cx.theme().border,
-                SESSION_GROUP_PANE_FRAME_REST_WEIGHT,
-            ))
-            .hover(|this| {
-                this.border_color(session_group_pane_frame(
-                    cx.theme().border,
-                    SESSION_GROUP_PANE_FRAME_HOVER_WEIGHT,
-                ))
+            .border_color(if multi_pane_sheets {
+                sheet_border
+            } else {
+                session_group_pane_frame(cx.theme().border, SESSION_GROUP_PANE_FRAME_REST_WEIGHT)
+            })
+            .when(multi_pane_sheets, |this| {
+                this.rounded(px(FLOATING_SHEET_RADIUS))
+                    .when(!is_dark, |card| card.shadow_xs())
+            })
+            .when(!multi_pane_sheets, |this| {
+                this.hover(|style| {
+                    style.border_color(session_group_pane_frame(
+                        cx.theme().border,
+                        SESSION_GROUP_PANE_FRAME_HOVER_WEIGHT,
+                    ))
+                })
             })
             .when(!focused, |this| {
                 // Focus the pane on the way down. The event keeps propagating so
@@ -9344,7 +9437,9 @@ impl VibexWorkbench {
                     state_label.is_none()
                         && !has_unread_completion
                         && !has_error
-                        && !auto_continue_paused,
+                        && !auto_continue_paused
+                        && (scheduled_at_ms.is_some()
+                            || self.ui_state.sidebar.show_session_activity_time),
                     |this| this.child(time_label),
                 )
             })

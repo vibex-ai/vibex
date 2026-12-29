@@ -10443,6 +10443,7 @@ impl SettingsSectionScopeExt for SettingsSection {
         match self {
             Self::General
             | Self::Appearance
+            | Self::Layout
             | Self::Workbench
             | Self::Bot
             | Self::RepoHub
@@ -11306,6 +11307,7 @@ pub(in crate::app) fn settings_section_label(section: SettingsSection) -> &'stat
     match section {
         SettingsSection::General => locale::text("General", "常规", "一般"),
         SettingsSection::Appearance => locale::text("Appearance", "外观", "外觀"),
+        SettingsSection::Layout => locale::text("Layout", "布局", "佈局"),
         SettingsSection::Workbench => locale::text("Workbench", "工作台", "工作台"),
         SettingsSection::Connections => {
             locale::text("Remote instances", "远程实例", "遠端執行個體")

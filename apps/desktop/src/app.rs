@@ -405,6 +405,9 @@ mod composer_actions;
 mod composer_render;
 mod delegation_and_stall;
 mod helpers_layout_composer;
+mod layout_shell;
+#[allow(unused_imports)]
+pub(in crate::app) use layout_shell::*;
 mod new_session_actions;
 mod new_session_render;
 mod remote_events_and_catalog;
@@ -1444,6 +1447,20 @@ pub struct VibexWorkbench {
     /// `code_workbench` so `VibexWorkbench::render_right_rail_activity_bar`
     /// never calls `code_workbench.read(cx)`.
     code_active_side_chat_session_ids: crate::code_workbench::SharedActiveSideChatSessionIds,
+    /// Shared read-only mirror of active right-rail tool tab IDs inside
+    /// `code_workbench` (`RightWorkbenchStyle::UnifiedPanel`).
+    code_active_right_rail_tool_ids: crate::code_workbench::SharedActiveRightRailToolIds,
+    /// Shared snapshot pushed from `VibexWorkbench` to `CodeWorkbench` so the
+    /// unified panel's initial view lists all right-rail entries without
+    /// cross-entity `.read(cx)` dependencies during `render`.
+    unified_right_workbench_snapshot: crate::code_workbench::SharedUnifiedRightWorkbenchSnapshot,
+    /// Dedicated `CodeRightRail` locked to `RightRailMode::Git` for the unified
+    /// panel's `Git` tab so `Files` (or pinned file tree) and `Git` can render
+    /// side-by-side without sharing one entity's mode.
+    code_git_rail: Option<Entity<CodeRightRail>>,
+    /// Whether the inner sidebar was automatically collapsed when entering a
+    /// stage page in `SidebarLayoutStyle::ActivityRail` mode.
+    sidebar_auto_collapsed_for_stage: bool,
     /// Tracks pointer-down window drag state for the client-decorated title bar
     /// without creating a `window.use_state` entity observed by the workbench.
     title_bar_drag_move: Rc<Cell<bool>>,

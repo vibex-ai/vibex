@@ -1173,10 +1173,18 @@ impl VibexWorkbench {
             self.composer_terminal_height
                 .clamp(min_terminal_height, max_terminal_height)
         };
-        // The panel sits on the window's bottom edge, so its height is the
-        // terminal plus the resize strip above it.
-        let panel_height = terminal_height + COMPOSER_TERMINAL_RESIZE_HANDLE_HEIGHT_PX;
-        let resize_handle = if expanded {
+        let floating_sheets = self.is_floating_sheets_style();
+        let top_gutter = if floating_sheets {
+            0.0
+        } else {
+            COMPOSER_TERMINAL_RESIZE_HANDLE_HEIGHT_PX
+        };
+        // The panel sits on the window's bottom edge in Tiled mode, so its
+        // height includes the resize strip above it; in FloatingSheets mode the
+        // tab strip sits flush against the top of the rounded Sheet card and
+        // the resize handle lives in the external inter-sheet gap.
+        let panel_height = terminal_height + top_gutter;
+        let resize_handle = if expanded || floating_sheets {
             None
         } else {
             Some(self.render_composer_terminal_resize_handle(cx))
@@ -1189,8 +1197,10 @@ impl VibexWorkbench {
             .min_w_0()
             .flex_none()
             .overflow_hidden()
-            .bg(cx.theme().background)
-            .pt(px(COMPOSER_TERMINAL_RESIZE_HANDLE_HEIGHT_PX))
+            .when(!floating_sheets, |this| {
+                this.bg(cx.theme().background)
+                    .pt(px(COMPOSER_TERMINAL_RESIZE_HANDLE_HEIGHT_PX))
+            })
             .when_some(resize_handle, |this, handle| this.child(handle))
             .child(
                 v_flex()
@@ -1356,12 +1366,14 @@ impl VibexWorkbench {
             .when(chrome == ComposerTerminalChrome::Composer, |this| {
                 this.rounded(px(8.0)).border_1().border_color(card_border)
             })
-            // The panel is docked to the window's bottom edge: a top hairline
-            // separates it from the Composer without drawing a card the width
-            // of the page.
-            .when(chrome == ComposerTerminalChrome::Panel, |this| {
-                this.border_t_1().border_color(card_border)
-            })
+            // The panel is docked to the window's bottom edge in Tiled mode: a
+            // top hairline separates it from the Composer without drawing a
+            // card the width of the page. FloatingSheets mode already frames
+            // the outer rounded card with a 1 px specular border.
+            .when(
+                chrome == ComposerTerminalChrome::Panel && !self.is_floating_sheets_style(),
+                |this| this.border_t_1().border_color(card_border),
+            )
             .bg(card_color)
             .child(
                 h_flex()

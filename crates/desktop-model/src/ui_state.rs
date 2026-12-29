@@ -577,6 +577,36 @@ pub struct AppearanceUiState {
     /// instead of a rectangle pasted onto it.
     #[serde(default = "default_terminal_opacity_percent")]
     pub terminal_opacity_percent: u16,
+    /// Spatial surface hierarchy of the main workbench window: elevated rounded
+    /// Sheet cards over a continuous Desk baseplate (default), or flush
+    /// edge-to-edge tiled panes.
+    #[serde(default, skip_serializing_if = "WorkspaceSurfaceStyle::is_default")]
+    pub surface_style: WorkspaceSurfaceStyle,
+}
+
+/// Spatial surface hierarchy of the desktop workbench window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceSurfaceStyle {
+    /// Flush edge-to-edge panes separated by 1 px hairlines.
+    Tiled,
+    /// Continuous Desk baseplate with elevated rounded Sheet cards.
+    #[default]
+    FloatingSheets,
+}
+
+impl WorkspaceSurfaceStyle {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::FloatingSheets)
+    }
+
+    pub const fn is_floating_sheets(self) -> bool {
+        matches!(self, Self::FloatingSheets)
+    }
+
+    pub const fn is_tiled(self) -> bool {
+        matches!(self, Self::Tiled)
+    }
 }
 
 pub const SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT: u16 = 20;
@@ -924,6 +954,7 @@ impl Default for AppearanceUiState {
             sidebar_frosted_glass_opacity_percent: default_sidebar_frosted_glass_opacity_percent(),
             terminal_ligatures: false,
             terminal_opacity_percent: default_terminal_opacity_percent(),
+            surface_style: WorkspaceSurfaceStyle::default(),
         }
     }
 }
@@ -985,6 +1016,37 @@ pub struct WorkbenchUiState {
     /// sidebar when Bot mode is enabled.
     #[serde(default, skip_serializing_if = "SidebarModeTabOrder::is_default")]
     pub sidebar_mode_tab_order: SidebarModeTabOrder,
+    /// Horizontal span of the docked bottom terminal panel.
+    #[serde(default, skip_serializing_if = "BottomTerminalSpan::is_default")]
+    pub bottom_terminal_span: BottomTerminalSpan,
+    /// Whether Back / Forward history navigation buttons are shown in the top bar.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub topbar_show_history_buttons: bool,
+    /// Whether active session capability pills (browser, computer, phone) are
+    /// shown beside the title in the top bar.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub topbar_show_capability_pills: bool,
+}
+
+/// Horizontal span of the docked bottom terminal panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BottomTerminalSpan {
+    /// Spans across the entire workspace to the right of the left sidebar.
+    #[default]
+    FullWorkspace,
+    /// Docks beneath the main conversation column only, leaving right panels full-height.
+    ConversationOnly,
+}
+
+impl BottomTerminalSpan {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::FullWorkspace)
+    }
+
+    pub const fn is_conversation_only(self) -> bool {
+        matches!(self, Self::ConversationOnly)
+    }
 }
 
 /// Display order of the `Projects | Bots` tab switcher at the top of the left
@@ -1074,6 +1136,9 @@ impl Default for WorkbenchUiState {
             repo_hub_default_tab: RepoHubDefaultTab::default(),
             repo_hub_workspace_id: None,
             sidebar_mode_tab_order: SidebarModeTabOrder::default(),
+            bottom_terminal_span: BottomTerminalSpan::default(),
+            topbar_show_history_buttons: true,
+            topbar_show_capability_pills: true,
         }
     }
 }
@@ -1172,14 +1237,18 @@ impl SidebarRuntimeScope {
 #[serde(rename_all = "snake_case")]
 pub enum SidebarMultiInstanceLayout {
     /// Stack every visible instance vertically as collapsible sections.
-    #[default]
     Grouped,
     /// Show a horizontal scrollable instance switcher strip above one
     /// instance's full project/session tree at a time.
+    #[default]
     Tabs,
 }
 
 impl SidebarMultiInstanceLayout {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Tabs)
+    }
+
     pub const fn is_grouped(&self) -> bool {
         matches!(self, Self::Grouped)
     }
@@ -1309,7 +1378,36 @@ impl SidebarTopNavItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Organization of global navigation entries and directory trees in the left
+/// sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarLayoutStyle {
+    /// Labeled navigation rows stacked above the Projects / Bots tree.
+    #[default]
+    Classic,
+    /// Narrow vertical icon rail on the far left beside an independently
+    /// collapsible directory tree panel.
+    ActivityRail,
+    /// Single-column sidebar with a compact horizontal icon dock at the top.
+    CompactDock,
+}
+
+impl SidebarLayoutStyle {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Classic)
+    }
+
+    pub const fn is_activity_rail(self) -> bool {
+        matches!(self, Self::ActivityRail)
+    }
+
+    pub const fn is_compact_dock(self) -> bool {
+        matches!(self, Self::CompactDock)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarUiState {
     pub project_order: Vec<String>,
@@ -1369,7 +1467,7 @@ pub struct SidebarUiState {
     /// horizontal instance switcher strip above a single tree.
     #[serde(
         default,
-        skip_serializing_if = "SidebarMultiInstanceLayout::is_grouped"
+        skip_serializing_if = "SidebarMultiInstanceLayout::is_default"
     )]
     pub multi_instance_layout: SidebarMultiInstanceLayout,
     /// User-customized display order of instances in aggregated sidebar mode.
@@ -1380,14 +1478,72 @@ pub struct SidebarUiState {
     /// Runtime ids collapsed in aggregated sidebar mode.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub collapsed_runtime_ids: BTreeSet<String>,
+    /// Layout organization of the left sidebar (`Classic`, `ActivityRail`, or `CompactDock`).
+    #[serde(default, skip_serializing_if = "SidebarLayoutStyle::is_default")]
+    pub layout_style: SidebarLayoutStyle,
     /// User-customized order of the top navigation rows below the instance
     /// switcher. Empty means [`SidebarTopNavItem::DEFAULT_ORDER`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub top_nav_order: Vec<SidebarTopNavItem>,
+    /// Navigation entries hidden from the left sidebar / activity rail.
+    /// Synchronized bidirectionally with `repo_hub_sidebar_disabled` for
+    /// [`SidebarTopNavItem::RepoHub`].
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub top_nav_hidden: BTreeSet<SidebarTopNavItem>,
     /// Whether the user hid the Repo Hub navigation item from the left sidebar
-    /// (re-enableable in Settings -> Workspace -> Repo Hub).
+    /// (re-enableable in Settings -> Layout or Workspace -> Repo Hub).
     #[serde(default, skip_serializing_if = "is_false")]
     pub repo_hub_sidebar_disabled: bool,
+    /// Whether hovering the sidebar toggle (or activity rail domain icons)
+    /// while the sidebar is collapsed reveals a floating peek panel.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub hover_peek_enabled: bool,
+    /// Automatically reveal and scroll to the active session in the sidebar
+    /// when switching sessions or focused split panes.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub auto_follow_active_session: bool,
+    /// Display relative / recent activity timestamps on idle session rows.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub show_session_activity_time: bool,
+    /// Automatically collapse the inner directory panel in `ActivityRail` mode
+    /// while viewing full-stage pages (Config Center, Usage, Repo Hub, Workflows).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_collapse_on_stage_page: bool,
+}
+
+impl Default for SidebarUiState {
+    fn default() -> Self {
+        Self {
+            project_order: Vec::new(),
+            session_order: Vec::new(),
+            session_order_anchored_at_ms: 0,
+            session_sort: SidebarSessionSort::default(),
+            workspace_order: BTreeMap::new(),
+            pinned_session_ids: BTreeSet::new(),
+            collapsed_delegated_session_ids: BTreeSet::new(),
+            collapsed_project_ids: BTreeSet::new(),
+            collapsed_workspace_ids: BTreeSet::new(),
+            hierarchy_mode: SidebarHierarchyMode::default(),
+            project_location_preferences: BTreeMap::new(),
+            project_appearances: BTreeMap::new(),
+            worktree_titles: BTreeMap::new(),
+            organization: SidebarOrganizationState::default(),
+            arrangement_authority: None,
+            authority_arrangements: BTreeMap::new(),
+            runtime_scope: SidebarRuntimeScope::default(),
+            multi_instance_layout: SidebarMultiInstanceLayout::default(),
+            runtime_order: Vec::new(),
+            collapsed_runtime_ids: BTreeSet::new(),
+            layout_style: SidebarLayoutStyle::default(),
+            top_nav_order: Vec::new(),
+            top_nav_hidden: BTreeSet::new(),
+            repo_hub_sidebar_disabled: false,
+            hover_peek_enabled: true,
+            auto_follow_active_session: true,
+            show_session_activity_time: true,
+            auto_collapse_on_stage_page: false,
+        }
+    }
 }
 
 /// The sidebar arrangement owned by one runtime authority.
@@ -1603,6 +1759,43 @@ impl SidebarUiState {
         } else {
             self.top_nav_order = SidebarTopNavItem::normalize_order(&self.top_nav_order);
         }
+        if self.repo_hub_sidebar_disabled {
+            self.top_nav_hidden.insert(SidebarTopNavItem::RepoHub);
+        } else if self.top_nav_hidden.contains(&SidebarTopNavItem::RepoHub) {
+            self.repo_hub_sidebar_disabled = true;
+        }
+    }
+
+    pub fn is_top_nav_item_hidden(&self, item: SidebarTopNavItem) -> bool {
+        self.top_nav_hidden.contains(&item)
+            || (item == SidebarTopNavItem::RepoHub && self.repo_hub_sidebar_disabled)
+    }
+
+    pub fn set_top_nav_item_hidden(&mut self, item: SidebarTopNavItem, hidden: bool) -> bool {
+        let was_hidden = self.is_top_nav_item_hidden(item);
+        if hidden {
+            self.top_nav_hidden.insert(item);
+        } else {
+            self.top_nav_hidden.remove(&item);
+        }
+        if item == SidebarTopNavItem::RepoHub {
+            self.repo_hub_sidebar_disabled = hidden;
+        }
+        was_hidden != hidden
+    }
+
+    pub fn is_top_nav_default(&self) -> bool {
+        SidebarTopNavItem::is_default_order(&self.top_nav_order)
+            && self.top_nav_hidden.is_empty()
+            && !self.repo_hub_sidebar_disabled
+    }
+
+    pub fn reset_top_nav_customization(&mut self) -> bool {
+        let changed = !self.is_top_nav_default();
+        self.top_nav_order.clear();
+        self.top_nav_hidden.clear();
+        self.repo_hub_sidebar_disabled = false;
+        changed
     }
 
     /// Authority whose arrangement is currently loaded into the live fields.
@@ -1930,11 +2123,69 @@ pub struct TerminalUiState {
     pub selected_terminal_id: Option<String>,
 }
 
+/// Presentation mode of the right-hand workbench and inspector tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightWorkbenchStyle {
+    /// Persistent vertical icon rail on the far right edge.
+    #[default]
+    ActivityRail,
+    /// Rail-less unified right workbench panel toggled from the top bar with a
+    /// visual tool launcher.
+    UnifiedPanel,
+}
+
+impl RightWorkbenchStyle {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::ActivityRail)
+    }
+
+    pub const fn is_unified_panel(self) -> bool {
+        matches!(self, Self::UnifiedPanel)
+    }
+}
+
+/// Column docking behavior when both editor tabs and inspector panels are
+/// active in `ActivityRail` right workbench mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightPanelSplitPolicy {
+    /// Dock the editor and inspector panels side by side.
+    #[default]
+    SideBySide,
+    /// Share a single right-hand column slot between editor and inspector views.
+    SingleColumn,
+}
+
+impl RightPanelSplitPolicy {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::SideBySide)
+    }
+
+    pub const fn is_single_column(self) -> bool {
+        matches!(self, Self::SingleColumn)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RightRailUiState {
     pub activity_order: Vec<String>,
     pub selected_activity_id: Option<String>,
+    /// Visual and docking architecture of the right workbench.
+    #[serde(default, skip_serializing_if = "RightWorkbenchStyle::is_default")]
+    pub style: RightWorkbenchStyle,
+    /// Whether editor and inspector columns open side by side or reuse one slot
+    /// in `ActivityRail` mode.
+    #[serde(default, skip_serializing_if = "RightPanelSplitPolicy::is_default")]
+    pub split_policy: RightPanelSplitPolicy,
+    /// Whether the workspace file tree stays pinned as a split column alongside
+    /// open editor/preview tabs inside `UnifiedPanel` mode.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unified_pin_file_tree: bool,
+    /// Built-in or plugin right-rail tool IDs hidden from the icon rail / launcher.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub activity_hidden: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -3958,6 +4209,7 @@ impl DesktopUiStateV1 {
         self.terminal.selected_terminal_id =
             bounded_optional(self.terminal.selected_terminal_id.take(), 256);
         normalize_ids(&mut self.right_rail.activity_order, 200);
+        normalize_set(&mut self.right_rail.activity_hidden, 200);
         normalize_ids(&mut self.computer_panel_session_ids, 200);
         self.phone_panel_session_devices = std::mem::take(&mut self.phone_panel_session_devices)
             .into_iter()
@@ -4102,6 +4354,7 @@ impl DesktopUiStateV1 {
         self.preview.layout.tabs.retain(|_, tab| {
             !matches!(&tab.target, crate::PreviewTarget::Terminal { terminal_id } if !references.terminal_ids.contains(terminal_id))
                 && !matches!(&tab.target, crate::PreviewTarget::SideChat { session_id } if !references.session_ids.contains(session_id))
+                && !matches!(&tab.target, crate::PreviewTarget::RightRailTool { tool_id, .. } if matches!(tool_id.as_str(), "child-agents" | "computer" | "phone"))
         });
         self.preview.layout.normalize();
         self.preview.layout_scopes.retain(|owner, _| {
@@ -4849,6 +5102,9 @@ fn normalize_preview_layouts(
                     !matches!(&tab.target, crate::PreviewTarget::SideChat { session_id } if !session_ids.contains(session_id))
                 });
             }
+            layout.tabs.retain(|_, tab| {
+                !matches!(&tab.target, crate::PreviewTarget::RightRailTool { tool_id, .. } if matches!(tool_id.as_str(), "child-agents" | "computer" | "phone"))
+            });
             layout.normalize();
             (!layout.is_empty()).then_some((owner, layout))
         })
@@ -9046,4 +9302,96 @@ mod tests {
         assert_eq!(undo_evicted.len(), 1);
     }
 
+    #[test]
+    fn desktop_layout_surface_sidebar_and_right_workbench_models_round_trip() {
+        let defaults = DesktopUiStateV1::default();
+        assert_eq!(
+            defaults.appearance.surface_style,
+            WorkspaceSurfaceStyle::FloatingSheets
+        );
+        assert!(defaults.appearance.sidebar_frosted_glass);
+        assert_eq!(defaults.sidebar.layout_style, SidebarLayoutStyle::Classic);
+        assert_eq!(
+            defaults.sidebar.multi_instance_layout,
+            SidebarMultiInstanceLayout::Tabs
+        );
+        assert!(defaults.sidebar.hover_peek_enabled);
+        assert!(defaults.sidebar.auto_follow_active_session);
+        assert!(defaults.sidebar.show_session_activity_time);
+        assert!(!defaults.sidebar.auto_collapse_on_stage_page);
+        assert_eq!(defaults.right_rail.style, RightWorkbenchStyle::ActivityRail);
+        assert_eq!(
+            defaults.right_rail.split_policy,
+            RightPanelSplitPolicy::SideBySide
+        );
+        assert!(!defaults.right_rail.unified_pin_file_tree);
+        assert_eq!(
+            defaults.workbench.bottom_terminal_span,
+            BottomTerminalSpan::FullWorkspace
+        );
+        assert!(defaults.workbench.topbar_show_history_buttons);
+        assert!(defaults.workbench.topbar_show_capability_pills);
+
+        let mut custom = defaults;
+        custom.appearance.surface_style = WorkspaceSurfaceStyle::Tiled;
+        custom.sidebar.layout_style = SidebarLayoutStyle::ActivityRail;
+        custom.sidebar.hover_peek_enabled = false;
+        custom.sidebar.auto_collapse_on_stage_page = true;
+        assert!(
+            custom
+                .sidebar
+                .set_top_nav_item_hidden(SidebarTopNavItem::RepoHub, true)
+        );
+        assert!(custom.sidebar.repo_hub_sidebar_disabled);
+        assert!(
+            custom
+                .sidebar
+                .set_top_nav_item_hidden(SidebarTopNavItem::Workflows, true)
+        );
+        custom.right_rail.style = RightWorkbenchStyle::UnifiedPanel;
+        custom.right_rail.split_policy = RightPanelSplitPolicy::SingleColumn;
+        custom.right_rail.unified_pin_file_tree = true;
+        custom.workbench.bottom_terminal_span = BottomTerminalSpan::ConversationOnly;
+        custom.workbench.topbar_show_history_buttons = false;
+
+        let json = serde_json::to_string(&custom).unwrap();
+        let mut loaded: DesktopUiStateV1 = serde_json::from_str(&json).unwrap();
+        loaded.normalize().unwrap();
+
+        assert_eq!(
+            loaded.appearance.surface_style,
+            WorkspaceSurfaceStyle::Tiled
+        );
+        assert_eq!(
+            loaded.sidebar.layout_style,
+            SidebarLayoutStyle::ActivityRail
+        );
+        assert!(!loaded.sidebar.hover_peek_enabled);
+        assert!(loaded.sidebar.auto_collapse_on_stage_page);
+        assert!(
+            loaded
+                .sidebar
+                .is_top_nav_item_hidden(SidebarTopNavItem::RepoHub)
+        );
+        assert!(
+            loaded
+                .sidebar
+                .is_top_nav_item_hidden(SidebarTopNavItem::Workflows)
+        );
+        assert_eq!(loaded.right_rail.style, RightWorkbenchStyle::UnifiedPanel);
+        assert_eq!(
+            loaded.right_rail.split_policy,
+            RightPanelSplitPolicy::SingleColumn
+        );
+        assert!(loaded.right_rail.unified_pin_file_tree);
+        assert_eq!(
+            loaded.workbench.bottom_terminal_span,
+            BottomTerminalSpan::ConversationOnly
+        );
+        assert!(!loaded.workbench.topbar_show_history_buttons);
+
+        assert!(loaded.sidebar.reset_top_nav_customization());
+        assert!(loaded.sidebar.is_top_nav_default());
+        assert!(!loaded.sidebar.repo_hub_sidebar_disabled);
+    }
 }

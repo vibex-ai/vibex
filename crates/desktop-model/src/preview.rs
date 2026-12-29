@@ -62,6 +62,12 @@ pub enum PreviewTarget {
         #[serde(alias = "sessionId")]
         session_id: String,
     },
+    RightRailTool {
+        #[serde(alias = "toolId")]
+        tool_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
 }
 
 impl PreviewTarget {
@@ -109,6 +115,10 @@ impl PreviewTarget {
             Self::SideChat { session_id } => {
                 *session_id = normalized_text(session_id)?;
             }
+            Self::RightRailTool { tool_id, label } => {
+                *tool_id = normalized_text(tool_id)?;
+                *label = label.take().and_then(|value| normalized_text(&value));
+            }
         }
         Some(self)
     }
@@ -124,6 +134,7 @@ impl PreviewTarget {
             Self::GitCommit { commit_hash, .. } => format!("git-commit:{commit_hash}"),
             Self::GitStash { oid, .. } => format!("git-stash:{oid}"),
             Self::SideChat { session_id } => format!("side-chat:{session_id}"),
+            Self::RightRailTool { tool_id, .. } => format!("right-rail:{tool_id}"),
         }
     }
 

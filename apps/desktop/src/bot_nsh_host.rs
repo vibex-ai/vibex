@@ -640,7 +640,7 @@ impl VibexWorkbench {
             (host.sidebar_view.clone(), host.bridge.clone())
         };
 
-        let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
+        let transparent_plate = self.sidebar_uses_transparent_desk_plate();
 
         div()
             .id("bot-nsh-sidebar")
@@ -649,7 +649,7 @@ impl VibexWorkbench {
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .when(!frosted_glass, |this| this.bg(cx.theme().sidebar))
+            .when(!transparent_plate, |this| this.bg(cx.theme().sidebar))
             .child(
                 gpui::canvas(
                     move |bounds, _window, _cx| {

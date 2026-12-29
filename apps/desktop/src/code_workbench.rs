@@ -732,6 +732,17 @@ pub(crate) enum CodeWorkbenchEvent {
     OpenRemoteLocalhostUrl {
         url: String,
     },
+    /// Open an integrated right-rail tool surface (`Files`, `Git`,
+    /// `ChildAgents`, `Computer`, `Phone`, or `RightRail` plugin) as an
+    /// on-demand tab inside `CodeWorkbench`.
+    OpenUnifiedRightRailToolRequested {
+        tool_id: String,
+        label: Option<String>,
+        pane_id: Option<String>,
+    },
+    /// Toggle the optional pinned workspace file-tree split inside the
+    /// integrated right workbench panel.
+    ToggleUnifiedPinnedFileTreeRequested,
 }
 
 struct AbortOnDropTask(tokio::task::JoinHandle<()>);
@@ -854,10 +865,11 @@ pub(crate) fn plugin_file_menu_matches_when(
     true
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum PreviewEmptyTrailing {
     None,
     Shortcut(&'static str),
+    Badge(SharedString),
     Hint(&'static str),
 }
 
@@ -2419,6 +2431,45 @@ pub(crate) type SharedGitStatusSnapshot =
 
 pub(crate) type SharedActiveSideChatSessionIds = std::rc::Rc<std::cell::RefCell<BTreeSet<String>>>;
 
+pub(crate) type SharedActiveRightRailToolIds = std::rc::Rc<std::cell::RefCell<BTreeSet<String>>>;
+
+#[derive(Clone)]
+pub(crate) struct UnifiedRightRailEntrySnapshot {
+    pub tool_id: String,
+    pub label: String,
+    pub plugin_name: Option<String>,
+    pub custom_icon: Option<crate::plugin_slots::PluginSlotIcon>,
+    pub icon_fingerprint: u64,
+    pub badge_count: Option<usize>,
+    pub disabled_hint: Option<&'static str>,
+    pub enabled: bool,
+}
+
+impl PartialEq for UnifiedRightRailEntrySnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.tool_id == other.tool_id
+            && self.label == other.label
+            && self.plugin_name == other.plugin_name
+            && self.icon_fingerprint == other.icon_fingerprint
+            && self.badge_count == other.badge_count
+            && self.disabled_hint == other.disabled_hint
+            && self.enabled == other.enabled
+    }
+}
+
+impl Eq for UnifiedRightRailEntrySnapshot {}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct UnifiedRightWorkbenchSnapshot {
+    pub enabled: bool,
+    pub pin_file_tree: bool,
+    pub side_chat_hidden: bool,
+    pub entries: Vec<UnifiedRightRailEntrySnapshot>,
+}
+
+pub(crate) type SharedUnifiedRightWorkbenchSnapshot =
+    std::rc::Rc<std::cell::RefCell<UnifiedRightWorkbenchSnapshot>>;
+
 pub struct CodeWorkbench {
     parent: Option<WeakEntity<VibexWorkbench>>,
     backend: Option<BackendFacade>,
@@ -2566,6 +2617,9 @@ pub struct CodeWorkbench {
     /// active Side Chat button without calling `code_workbench.read(cx)`
     /// (which would pull `CodeWorkbench` into `VibexWorkbench::own_dependencies`).
     active_side_chat_session_ids: SharedActiveSideChatSessionIds,
+    active_right_rail_tool_ids: SharedActiveRightRailToolIds,
+    unified_right_workbench_snapshot: SharedUnifiedRightWorkbenchSnapshot,
+    unified_new_tab_panes: BTreeSet<String>,
     /// Whether the active view supports Side Chat (false on the New Session
     /// home or whenever no main session is selected). When false, every Side
     /// Chat entry point in the editor header, "+" menu, and empty state is
@@ -2900,6 +2954,9 @@ impl CodeWorkbench {
             browser_texture_orphans: OrphanTextures::default(),
             git_status_snapshot: SharedGitStatusSnapshot::default(),
             active_side_chat_session_ids: SharedActiveSideChatSessionIds::default(),
+            active_right_rail_tool_ids: SharedActiveRightRailToolIds::default(),
+            unified_right_workbench_snapshot: SharedUnifiedRightWorkbenchSnapshot::default(),
+            unified_new_tab_panes: BTreeSet::new(),
             side_chat_supported: true,
             active_browser_surface_ids: BTreeSet::new(),
             selected_file_path,
@@ -5935,6 +5992,7 @@ impl CodeWorkbench {
 
     fn persist(&mut self, cx: &mut Context<Self>) {
         self.sync_active_side_chat_session_ids(cx);
+        self.sync_active_right_rail_tool_ids(cx);
         let state = self.persisted_state();
         self.send_persisted_state(state, cx);
     }
@@ -7100,6 +7158,63 @@ impl CodeWorkbench {
         self.active_side_chat_session_ids.clone()
     }
 
+    pub(crate) fn active_right_rail_tool_ids(&self) -> SharedActiveRightRailToolIds {
+        self.active_right_rail_tool_ids.clone()
+    }
+
+    pub(crate) fn unified_right_workbench_snapshot(&self) -> SharedUnifiedRightWorkbenchSnapshot {
+        self.unified_right_workbench_snapshot.clone()
+    }
+
+    pub(crate) fn open_right_rail_tool_tab(
+        &mut self,
+        tool_id: String,
+        label: Option<String>,
+        pane_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pid) = pane_id.as_deref() {
+            self.unified_new_tab_panes.remove(pid);
+        } else {
+            self.unified_new_tab_panes
+                .remove(&self.preview.focused_pane_id);
+        }
+        let id = self.preview.open(
+            PreviewTarget::RightRailTool { tool_id, label },
+            pane_id.as_deref(),
+            unix_timestamp_ms(),
+        );
+        if let Some(id) = id {
+            self.activate_tab(&id, cx);
+            self.persist(cx);
+            self.request_preview_panel(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn on_unified_right_workbench_updated(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.unified_right_workbench_snapshot.borrow().enabled;
+        if !enabled {
+            self.unified_new_tab_panes.clear();
+            let tool_tab_ids: Vec<String> = self
+                .preview
+                .tabs
+                .values()
+                .filter(|tab| matches!(tab.target, PreviewTarget::RightRailTool { .. }))
+                .map(|tab| tab.id.clone())
+                .collect();
+            let mut closed = false;
+            for tab_id in tool_tab_ids {
+                closed |= self.preview.close(&tab_id, true);
+            }
+            if closed {
+                self.persist(cx);
+            }
+        }
+        self.sync_active_right_rail_tool_ids(cx);
+        cx.notify();
+    }
+
     fn sync_active_side_chat_session_ids(&self, cx: &mut Context<Self>) {
         let mut next = BTreeSet::new();
         for pane_id in self.preview.pane_ids() {
@@ -7112,6 +7227,35 @@ impl CodeWorkbench {
         }
         let changed = {
             let mut current = self.active_side_chat_session_ids.borrow_mut();
+            if *current == next {
+                false
+            } else {
+                *current = next;
+                true
+            }
+        };
+        if changed && let Some(parent) = self.parent.clone() {
+            cx.defer(move |cx| {
+                let _ = parent.update(cx, |_, cx| cx.notify());
+            });
+        }
+    }
+
+    fn sync_active_right_rail_tool_ids(&self, cx: &mut Context<Self>) {
+        let mut next = BTreeSet::new();
+        for pane_id in self.preview.pane_ids() {
+            if self.unified_new_tab_panes.contains(pane_id) {
+                continue;
+            }
+            if let Some(tab_id) = self.preview.active_tab_id(pane_id)
+                && let Some(tab) = self.preview.tabs.get(tab_id)
+                && let PreviewTarget::RightRailTool { tool_id, .. } = &tab.target
+            {
+                next.insert(tool_id.clone());
+            }
+        }
+        let changed = {
+            let mut current = self.active_right_rail_tool_ids.borrow_mut();
             if *current == next {
                 false
             } else {
@@ -12543,6 +12687,15 @@ impl CodeWorkbench {
     }
 
     fn activate_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        self.unified_new_tab_panes
+            .remove(&self.preview.focused_pane_id);
+        for pid in self.preview.pane_ids() {
+            if pane_tab_ids(&self.preview.root, pid)
+                .is_some_and(|ids| ids.iter().any(|id| id == tab_id))
+            {
+                self.unified_new_tab_panes.remove(pid);
+            }
+        }
         self.activation_generation = self.activation_generation.saturating_add(1).max(1);
         let generation = self.activation_generation;
         for lifecycle in self.lifecycles.values_mut() {
@@ -12748,7 +12901,15 @@ impl CodeWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.preview.focus(&tab_id) {
+        let mut cleared_new_tab = false;
+        for pid in self.preview.pane_ids() {
+            if pane_tab_ids(&self.preview.root, pid)
+                .is_some_and(|ids| ids.iter().any(|id| id == &tab_id))
+            {
+                cleared_new_tab |= self.unified_new_tab_panes.remove(pid);
+            }
+        }
+        if self.preview.focus(&tab_id) || cleared_new_tab {
             let mut auto_reveal_path = None;
             match self.preview.tabs.get(&tab_id).map(|tab| &tab.target) {
                 Some(PreviewTarget::Terminal { terminal_id }) => {
@@ -18316,7 +18477,20 @@ impl CodeWorkbench {
             .iter()
             .filter_map(|id| self.preview.tabs.get(id).cloned())
             .collect::<Vec<_>>();
-        let can_close_other_tabs = active
+        if tabs.is_empty() {
+            self.unified_new_tab_panes.remove(&pane_id);
+        }
+        let unified_snap = self.unified_right_workbench_snapshot.borrow().clone();
+        let unified_mode = unified_snap.enabled && !self.preview_detached;
+        let unified_pin_file_tree = unified_snap.pin_file_tree;
+        let unified_new_tab_open =
+            unified_mode && !tabs.is_empty() && self.unified_new_tab_panes.contains(&pane_id);
+        let effective_active = if unified_new_tab_open {
+            None
+        } else {
+            active.clone()
+        };
+        let can_close_other_tabs = effective_active
             .as_deref()
             .is_some_and(|active| tabs.iter().any(|tab| tab.id != active && !tab.pinned));
         let can_close_all_tabs = tabs.iter().any(|tab| !tab.pinned);
@@ -18325,7 +18499,7 @@ impl CodeWorkbench {
             .entry(pane_id.clone())
             .or_default()
             .clone();
-        if let Some(active_tab_id) = active.as_ref() {
+        if let Some(active_tab_id) = effective_active.as_ref() {
             if self.preview_revealed_tab_ids.get(&pane_id) != Some(active_tab_id)
                 && let Some(index) = tabs.iter().position(|tab| &tab.id == active_tab_id)
             {
@@ -18341,9 +18515,13 @@ impl CodeWorkbench {
         // and the two trailing buttons. It draws no hairline under the bar:
         // the selected tab already takes the page color, and a line there
         // would cut the tab off from the pane it opens into.
-        let active_index = active
-            .as_deref()
-            .and_then(|active| tabs.iter().position(|tab| tab.id == active));
+        let active_index = if unified_new_tab_open {
+            Some(tabs.len())
+        } else {
+            effective_active
+                .as_deref()
+                .and_then(|active| tabs.iter().position(|tab| tab.id == active))
+        };
         let tab_strip = h_flex();
         let drop_pane_id = pane_id.clone();
         let tab_strip_pane_id = pane_id.clone();
@@ -18528,11 +18706,40 @@ impl CodeWorkbench {
                             .bg(cx.theme().transparent)
                             .track_scroll(&tab_scroll)
                             .when_some(active_index, |bar, index| bar.selected_index(index))
-                            .children(tabs.into_iter().map(|tab| {
-                                self.render_preview_tab(&pane_id, tab, active.as_deref(), cx)
-                            })),
+                            .children(tabs.iter().cloned().map(|tab| {
+                                self.render_preview_tab(
+                                    &pane_id,
+                                    tab,
+                                    effective_active.as_deref(),
+                                    cx,
+                                )
+                            }))
+                            .when(unified_new_tab_open, |bar| {
+                                bar.child(self.render_unified_new_tab(&pane_id, cx))
+                            }),
                     )
-                    .child(
+                    .child(if unified_mode {
+                        let new_tab_pane_id = pane_id.clone();
+                        let has_open_tabs = !tabs.is_empty();
+                        Button::new(format!("preview-pane-new:{pane_id}"))
+                            .small()
+                            .ghost()
+                            .compact()
+                            .ml_1()
+                            .flex_none()
+                            .icon(IconName::Plus)
+                            .text_color(cx.theme().muted_foreground)
+                            .tooltip(locale::text("New tab", "新建标签页", "新增分頁"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if has_open_tabs {
+                                    this.preview.focused_pane_id = new_tab_pane_id.clone();
+                                    this.unified_new_tab_panes.insert(new_tab_pane_id.clone());
+                                    this.sync_active_right_rail_tool_ids(cx);
+                                    cx.notify();
+                                }
+                            }))
+                            .into_any_element()
+                    } else {
                         Button::new(format!("preview-pane-new:{pane_id}"))
                             .small()
                             .ghost()
@@ -18640,8 +18847,9 @@ impl CodeWorkbench {
                                         },
                                     ),
                                 )
-                            }),
-                    )
+                            })
+                            .into_any_element()
+                    })
                     // The strip's own actions stay pinned to its end, so the
                     // "new tab" button can sit with the tabs and these do not.
                     .child(div().flex_1())
@@ -18844,6 +19052,37 @@ impl CodeWorkbench {
                                         })),
                                 )
                                 .child(div().mx_0p5().h(px(16.0)).w(px(1.0)).bg(cx.theme().border))
+                                .when(unified_mode && self.workspace.is_some(), |this| {
+                                    this.child(
+                                        Button::new("unified-pin-file-tree")
+                                            .xsmall()
+                                            .ghost()
+                                            .compact()
+                                            .size(px(26.0))
+                                            .selected(unified_pin_file_tree)
+                                            .icon(
+                                                Icon::default().path("icons/vibex/columns-2.svg"),
+                                            )
+                                            .tooltip(if unified_pin_file_tree {
+                                                locale::text(
+                                                    "Unpin file tree split",
+                                                    "取消固定文件树分栏",
+                                                    "取消固定檔案樹分欄",
+                                                )
+                                            } else {
+                                                locale::text(
+                                                    "Pin file tree split",
+                                                    "并排固定文件树",
+                                                    "並排固定檔案樹",
+                                                )
+                                            })
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(
+                                                    CodeWorkbenchEvent::ToggleUnifiedPinnedFileTreeRequested,
+                                                );
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new("toggle-preview-window")
                                         .xsmall()
@@ -18933,7 +19172,7 @@ impl CodeWorkbench {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(match active {
+                    .child(match effective_active {
                         Some(tab_id) => self.render_tab_content(&tab_id, window, cx),
                         None => self.render_preview_empty_state(&pane_id, cx),
                     })
@@ -19013,6 +19252,9 @@ impl CodeWorkbench {
         let file_browser_available = self.local_workspace_root.is_some();
         let git_available = workspace_available && self.git_repository_available;
         let is_detached = self.preview_detached;
+        let unified_snap = self.unified_right_workbench_snapshot.borrow().clone();
+        let unified_mode = unified_snap.enabled && !is_detached;
+        let show_side_chat_row = show_side_chat && !(unified_mode && unified_snap.side_chat_hidden);
 
         let quick_open_shortcut = if cfg!(target_os = "macos") {
             "⌘P"
@@ -19042,7 +19284,7 @@ impl CodeWorkbench {
         let mut actions = v_flex()
             .w_full()
             .gap_2()
-            .when(show_side_chat, |this| {
+            .when(show_side_chat_row, |this| {
                 this.child(Self::render_preview_empty_action_row(
                     format!("preview-empty-side-chat:{pane_id}"),
                     Icon::default().path("icons/vibex/message-square.svg"),
@@ -19134,7 +19376,87 @@ impl CodeWorkbench {
             ));
         }
 
-        if !is_detached {
+        if unified_mode {
+            for entry in unified_snap.entries {
+                let row_entity = cx.weak_entity();
+                let row_pane_id = pane_id.to_string();
+                let tool_id = entry.tool_id.clone();
+                let label = entry.label.clone();
+                let label_for_tab = entry.plugin_name.is_some().then(|| entry.label.clone());
+                let trailing = if !entry.enabled {
+                    entry
+                        .disabled_hint
+                        .map_or(PreviewEmptyTrailing::None, PreviewEmptyTrailing::Hint)
+                } else if let Some(count) = entry.badge_count.filter(|&c| c > 0) {
+                    PreviewEmptyTrailing::Badge(SharedString::from(count.to_string()))
+                } else if let Some(plugin_name) = entry
+                    .plugin_name
+                    .as_deref()
+                    .filter(|name| !name.is_empty() && *name != entry.label)
+                {
+                    PreviewEmptyTrailing::Badge(SharedString::from(plugin_name.to_string()))
+                } else {
+                    PreviewEmptyTrailing::None
+                };
+                let icon_el = if entry.plugin_name.is_some() {
+                    crate::plugin_slots::render_slot_icon_or_puzzle(
+                        entry.custom_icon,
+                        15.0,
+                        3.5,
+                        cx.theme(),
+                    )
+                } else {
+                    let icon = match entry.tool_id.as_str() {
+                        "files" => Icon::new(IconName::Folder),
+                        "git" => Icon::default().path("icons/vibex/git-branch.svg"),
+                        "child-agents" => Icon::new(IconName::Bot),
+                        "computer" => Icon::default().path("icons/vibex/monitor.svg"),
+                        "phone" => Icon::default().path("icons/vibex/smartphone.svg"),
+                        _ => Icon::default().path("icons/vibex/puzzle.svg"),
+                    };
+                    let icon_color = if entry.enabled {
+                        cx.theme().muted_foreground
+                    } else {
+                        cx.theme().muted_foreground.opacity(0.45)
+                    };
+                    icon.size(px(15.0))
+                        .flex_none()
+                        .text_color(icon_color)
+                        .into_any_element()
+                };
+                actions = actions.child(Self::render_preview_empty_custom_action_row(
+                    format!("preview-empty-unified-{}:{pane_id}", entry.tool_id),
+                    icon_el,
+                    SharedString::from(label),
+                    trailing,
+                    entry.enabled,
+                    Rc::new(move |_, cx| {
+                        let _ = row_entity.update(cx, |this, cx| {
+                            this.unified_new_tab_panes.remove(&row_pane_id);
+                            cx.emit(CodeWorkbenchEvent::OpenUnifiedRightRailToolRequested {
+                                tool_id: tool_id.clone(),
+                                label: label_for_tab.clone(),
+                                pane_id: Some(row_pane_id.clone()),
+                            });
+                        });
+                    }),
+                    cx,
+                ));
+            }
+            actions = actions.child(Self::render_preview_empty_action_row(
+                format!("preview-empty-command-palette:{pane_id}"),
+                Icon::new(IconName::Search),
+                locale::text("Global search", "全局搜索", "全域搜尋"),
+                PreviewEmptyTrailing::Shortcut(command_palette_shortcut),
+                true,
+                Rc::new(move |_, cx| {
+                    let _ = palette_entity.update(cx, |_, cx| {
+                        cx.emit(CodeWorkbenchEvent::OpenCommandPaletteRequested);
+                    });
+                }),
+                cx,
+            ));
+        } else if !is_detached {
             actions = actions
                 .child(Self::render_preview_empty_action_row(
                     format!("preview-empty-open-files:{pane_id}"),
@@ -19193,42 +19515,158 @@ impl CodeWorkbench {
                 ));
         }
 
-        EmptyState::new()
+        div()
+            .id(format!("preview-empty-scroll:{pane_id}"))
             .size_full()
-            .px_5()
-            .py_6()
-            .header(
-                EmptyHeader::new()
-                    .max_w(px(280.0))
-                    .gap_2()
-                    .media(
-                        EmptyMedia::new().mb_0().child(
-                            Icon::default()
-                                .path("icons/vibex/sidebar-right.svg")
-                                .size(px(22.0))
-                                .text_color(cx.theme().muted_foreground),
-                        ),
+            .overflow_y_scrollbar()
+            .child(
+                EmptyState::new()
+                    .w_full()
+                    .min_h_full()
+                    .px_5()
+                    .py_6()
+                    .header(
+                        EmptyHeader::new()
+                            .max_w(px(280.0))
+                            .gap_2()
+                            .media(
+                                EmptyMedia::new().mb_0().child(
+                                    Icon::default()
+                                        .path("icons/vibex/sidebar-right.svg")
+                                        .size(px(22.0))
+                                        .text_color(cx.theme().muted_foreground),
+                                ),
+                            )
+                            .title(
+                                EmptyTitle::new()
+                                    .text_size(px(15.0))
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(locale::text(
+                                        "Open in editor",
+                                        "在编辑器里打开",
+                                        "在編輯器中開啟",
+                                    )),
+                            ),
                     )
-                    .title(
-                        EmptyTitle::new()
-                            .text_size(px(15.0))
-                            .font_medium()
-                            .text_color(cx.theme().foreground)
-                            .child(locale::text(
-                                "Open in editor",
-                                "在编辑器里打开",
-                                "在編輯器中開啟",
-                            )),
+                    .content(EmptyContent::new().w_full().max_w(px(300.0)).child(actions)),
+            )
+            .into_any_element()
+    }
+
+    fn render_unified_new_tab(&self, pane_id: &str, cx: &mut Context<Self>) -> Tab {
+        let label = locale::text("New tab", "新标签页", "新分頁");
+        let close_pane_id = pane_id.to_string();
+        let key_close_pane_id = pane_id.to_string();
+        let middle_close_pane_id = pane_id.to_string();
+        let tab_group = format!("preview-tab:unified-new-tab:{pane_id}");
+        let close_group = tab_group.clone();
+        Tab::new()
+            .group(tab_group)
+            .selected(true)
+            .aria_label(label)
+            .text_xs()
+            .cursor_default()
+            .focusable()
+            .tab_stop(true)
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| {
+                    this.unified_new_tab_panes.remove(&middle_close_pane_id);
+                    this.sync_active_right_rail_tool_ids(cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                h_flex()
+                    .id(format!("preview-tab-body:unified-new-tab:{pane_id}"))
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::Plus)
+                            .size(px(13.0))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(div().min_w_0().whitespace_nowrap().child(label))
+                    .child(
+                        div()
+                            .id(format!("close-unified-new-tab:{pane_id}"))
+                            .ml_1()
+                            .size(px(16.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_default()
+                            .focusable()
+                            .tab_stop(true)
+                            .role(Role::Button)
+                            .aria_label(locale::text("Close tab", "关闭标签", "關閉標籤"))
+                            .hover(|style| style.bg(cx.theme().muted))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.unified_new_tab_panes.remove(&close_pane_id);
+                                this.sync_active_right_rail_tool_ids(cx);
+                                cx.notify();
+                                cx.stop_propagation();
+                            }))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.key == "enter" || event.keystroke.key == "space"
+                                {
+                                    this.unified_new_tab_panes.remove(&key_close_pane_id);
+                                    this.sync_active_right_rail_tool_ids(cx);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .size_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(0.65)
+                                    .group_hover(close_group, |style| style.opacity(1.0))
+                                    .child(Icon::new(IconName::Close).size(px(12.0))),
+                            ),
                     ),
             )
-            .content(EmptyContent::new().w_full().max_w(px(300.0)).child(actions))
-            .into_any_element()
     }
 
     fn render_preview_empty_action_row(
         id: impl Into<gpui::ElementId>,
         icon: Icon,
         label: &'static str,
+        trailing: PreviewEmptyTrailing,
+        enabled: bool,
+        on_activate: PreviewEmptyActivateHandler,
+        cx: &App,
+    ) -> AnyElement {
+        let icon_color = if enabled {
+            cx.theme().muted_foreground
+        } else {
+            cx.theme().muted_foreground.opacity(0.45)
+        };
+        Self::render_preview_empty_custom_action_row(
+            id,
+            icon.size(px(15.0))
+                .flex_none()
+                .text_color(icon_color)
+                .into_any_element(),
+            SharedString::from(label),
+            trailing,
+            enabled,
+            on_activate,
+            cx,
+        )
+    }
+
+    fn render_preview_empty_custom_action_row(
+        id: impl Into<gpui::ElementId>,
+        icon: AnyElement,
+        label: SharedString,
         trailing: PreviewEmptyTrailing,
         enabled: bool,
         on_activate: PreviewEmptyActivateHandler,
@@ -19244,11 +19682,6 @@ impl CodeWorkbench {
             .foreground
             .opacity(if is_dark { 0.08 } else { 0.06 });
         let pill_bg = row_bg.blend(pill_tint);
-        let icon_color = if enabled {
-            cx.theme().muted_foreground
-        } else {
-            cx.theme().muted_foreground.opacity(0.45)
-        };
         let label_color = if enabled {
             cx.theme().foreground
         } else {
@@ -19260,7 +19693,7 @@ impl CodeWorkbench {
         h_flex()
             .id(id.into())
             .role(Role::Button)
-            .aria_label(label)
+            .aria_label(label.clone())
             .w_full()
             .h(px(40.0))
             .px_3p5()
@@ -19302,7 +19735,7 @@ impl CodeWorkbench {
                     .min_w_0()
                     .items_center()
                     .gap_2p5()
-                    .child(icon.size(px(15.0)).flex_none().text_color(icon_color))
+                    .child(icon)
                     .child(
                         div()
                             .min_w_0()
@@ -19327,6 +19760,20 @@ impl CodeWorkbench {
                         .text_size(px(11.5))
                         .text_color(cx.theme().muted_foreground)
                         .child(keycap),
+                ),
+                PreviewEmptyTrailing::Badge(badge) => row.child(
+                    h_flex()
+                        .flex_none()
+                        .h(px(22.0))
+                        .px_2p5()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(pill_bg)
+                        .font_features(crate::typography::tabular_numerals())
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(badge),
                 ),
                 PreviewEmptyTrailing::Hint(hint) => row.child(
                     div()
@@ -19426,7 +19873,27 @@ impl CodeWorkbench {
                 None,
             )
         });
-        let target_icon = preview_target_icon(&tab.target, browser_favicon, cx);
+        let target_icon = if let PreviewTarget::RightRailTool { tool_id, .. } = &tab.target {
+            let custom_plugin_icon = self
+                .unified_right_workbench_snapshot
+                .borrow()
+                .entries
+                .iter()
+                .find(|entry| entry.tool_id == *tool_id && entry.plugin_name.is_some())
+                .and_then(|entry| entry.custom_icon.clone());
+            if custom_plugin_icon.is_some() || tool_id.starts_with("plugin:") {
+                crate::plugin_slots::render_slot_icon_or_puzzle(
+                    custom_plugin_icon,
+                    14.0,
+                    3.0,
+                    cx.theme(),
+                )
+            } else {
+                preview_target_icon(&tab.target, browser_favicon, cx)
+            }
+        } else {
+            preview_target_icon(&tab.target, browser_favicon, cx)
+        };
         let file_path = match &tab.target {
             PreviewTarget::File { path } | PreviewTarget::GitDiff { path, .. } => {
                 Some(path.clone())
@@ -20455,6 +20922,21 @@ impl CodeWorkbench {
                         )
                     })
             }
+            PreviewTarget::RightRailTool { tool_id, .. } => self
+                .parent
+                .as_ref()
+                .and_then(|parent| parent.upgrade())
+                .map(|parent| {
+                    parent.update(cx, |workbench, cx| {
+                        workbench.render_unified_right_rail_tool_tab(&tool_id, window, cx)
+                    })
+                })
+                .unwrap_or_else(|| {
+                    self.render_empty(
+                        locale::text("Panel is unavailable", "面板不可用", "面板無法使用"),
+                        cx,
+                    )
+                }),
         };
         let entity = cx.entity().clone();
         let lifecycle_tab_id = tab_id.to_string();
@@ -26781,6 +27263,7 @@ impl Render for CodeWorkbench {
         // whenever tabs open, switch, split, or close without requiring
         // `VibexWorkbench::render` to read `CodeWorkbench`.
         self.sync_active_side_chat_session_ids(cx);
+        self.sync_active_right_rail_tool_ids(cx);
         // Release every texture a closed browser tab left behind. The sprite
         // atlas has no eviction, so an image whose surface is gone still holds
         // its tile until the window is told to drop it.
@@ -37681,6 +38164,16 @@ fn tab_label(target: &PreviewTarget) -> String {
             .map(|summary| truncate_label(&summary, COMMIT_TAB_LABEL_MAX_CHARS))
             .unwrap_or_else(|| stash_ref.clone()),
         PreviewTarget::SideChat { .. } => locale::text("Side Chat", "侧聊", "側聊").to_string(),
+        PreviewTarget::RightRailTool { tool_id, label } => match tool_id.as_str() {
+            "files" => locale::text("Files", "文件", "檔案").to_string(),
+            "git" => "Git".to_string(),
+            "child-agents" => locale::text("Subagents", "子 Agent", "子 Agent").to_string(),
+            "computer" => locale::text("Computer", "电脑", "電腦").to_string(),
+            "phone" => locale::text("Phone", "手机", "手機").to_string(),
+            _ => label
+                .clone()
+                .unwrap_or_else(|| locale::text("Tool", "工具", "工具").to_string()),
+        },
     }
 }
 
@@ -38200,6 +38693,28 @@ fn preview_target_icon(
             .path("icons/vibex/message-square.svg")
             .size(px(14.0))
             .into_any_element(),
+        PreviewTarget::RightRailTool { tool_id, .. } => match tool_id.as_str() {
+            "files" => Icon::new(IconName::Folder)
+                .size(px(14.0))
+                .into_any_element(),
+            "git" => Icon::default()
+                .path("icons/vibex/git-branch.svg")
+                .size(px(14.0))
+                .into_any_element(),
+            "child-agents" => Icon::new(IconName::Bot).size(px(14.0)).into_any_element(),
+            "computer" => Icon::default()
+                .path("icons/vibex/monitor.svg")
+                .size(px(14.0))
+                .into_any_element(),
+            "phone" => Icon::default()
+                .path("icons/vibex/smartphone.svg")
+                .size(px(14.0))
+                .into_any_element(),
+            _ => Icon::default()
+                .path("icons/vibex/puzzle.svg")
+                .size(px(14.0))
+                .into_any_element(),
+        },
     }
 }
 
@@ -38243,7 +38758,8 @@ fn preview_tab_visual_status(
         | PreviewTarget::GitStash { .. }
         | PreviewTarget::Terminal { .. }
         | PreviewTarget::Browser { .. }
-        | PreviewTarget::SideChat { .. } => None,
+        | PreviewTarget::SideChat { .. }
+        | PreviewTarget::RightRailTool { .. } => None,
     }
 }
 
@@ -38747,6 +39263,7 @@ fn surface_kind(target: &PreviewTarget) -> ContentSurfaceKind {
         PreviewTarget::GitDiff { .. } => ContentSurfaceKind::GitDiff,
         PreviewTarget::GitCommit { .. } => ContentSurfaceKind::GitCommit,
         PreviewTarget::GitStash { .. } => ContentSurfaceKind::GitStash,
+        PreviewTarget::RightRailTool { .. } => ContentSurfaceKind::Text,
     }
 }
 
@@ -40918,7 +41435,9 @@ fn preview_target_references_path(target: &PreviewTarget, path: &str) -> bool {
             .is_some_and(|target| path_is_equal_or_descendant(target, path)),
         PreviewTarget::Terminal { .. } => false,
         // A browser or side-chat tab names no workspace file, so no path operation owns it.
-        PreviewTarget::Browser { .. } | PreviewTarget::SideChat { .. } => false,
+        PreviewTarget::Browser { .. }
+        | PreviewTarget::SideChat { .. }
+        | PreviewTarget::RightRailTool { .. } => false,
     }
 }
 

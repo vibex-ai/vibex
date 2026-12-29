@@ -4255,13 +4255,13 @@ impl FoundationSettings {
             .workbench
             .read_with(cx, |wb, cx| {
                 let appearance = wb.ui_state.appearance.clone();
+                let layout_snap = wb.build_layout_settings_snapshot();
                 let mut desktop_behavior = wb.ui_state.desktop_behavior.clone();
                 desktop_behavior.agent_updates = wb.effective_agent_update_settings();
                 let network_proxy = wb.effective_network_proxy();
                 let workbench_state = wb.ui_state.workbench.clone();
                 let sidebar_hierarchy = wb.ui_state.sidebar.hierarchy_mode;
-                let sidebar_top_nav_customized =
-                    !SidebarTopNavItem::is_default_order(&wb.ui_state.sidebar.top_nav_order);
+                let sidebar_top_nav_customized = !wb.ui_state.sidebar.is_top_nav_default();
                 let repo_hub_sidebar_disabled = wb.ui_state.sidebar.repo_hub_sidebar_disabled;
                 let bot_workspace_enabled = wb.ui_state.bot_sidebar.enabled;
                 let show_bot_created_worktrees =
@@ -4382,7 +4382,7 @@ impl FoundationSettings {
                     wb.ui_state.whats_new.show_after_update,
                 );
                 (
-                    appearance,
+                    (appearance, layout_snap),
                     desktop_behavior,
                     network_proxy,
                     workbench_state,
@@ -4439,7 +4439,7 @@ impl FoundationSettings {
             .ok();
 
         let Some((
-            appearance,
+            (appearance, layout_snap),
             desktop_behavior,
             network_proxy,
             workbench_state,
@@ -4812,6 +4812,7 @@ impl FoundationSettings {
             scroll_to_target: self.scroll_to_target.clone(),
             now_ms: 0,
             appearance,
+            layout: layout_snap,
             desktop_behavior,
             network_proxy,
             workbench: workbench_state,
@@ -5289,6 +5290,193 @@ impl FoundationSettings {
             SettingsCommand::SetTerminalOpacityPercent(percent) => {
                 let _ = self.workbench.update(cx, |wb, cx| {
                     wb.set_terminal_opacity_percent(percent, cx);
+                });
+                cx.notify();
+            }
+
+            // Layout
+            SettingsCommand::SetWorkspaceSurfaceStyle(style) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.appearance.surface_style != style {
+                        wb.ui_state.appearance.surface_style = style;
+                        wb.appearance_reload_pending = true;
+                        wb.queue_ui_state();
+                        wb.publish_sidebar_invalidation();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarLayoutStyle(style) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.sidebar.layout_style != style {
+                        wb.ui_state.sidebar.layout_style = style;
+                        if !style.is_activity_rail() && wb.sidebar_auto_collapsed_for_stage {
+                            wb.sidebar_auto_collapsed_for_stage = false;
+                            wb.ui_state.workbench.sidebar_visible = true;
+                        }
+                        wb.queue_ui_state();
+                        wb.publish_sidebar_invalidation();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarMultiInstanceLayout(layout) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.sidebar.multi_instance_layout != layout {
+                        wb.ui_state.sidebar.multi_instance_layout = layout;
+                        wb.queue_ui_state();
+                        wb.publish_sidebar_invalidation();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::MoveSidebarTopNavItem { item, move_up } => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.move_sidebar_top_nav_item_in_full_order(item, move_up, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarTopNavItemVisible { item, visible } => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_sidebar_top_nav_item_hidden(item, !visible, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarHoverPeekEnabled(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.sidebar.hover_peek_enabled != enabled {
+                        wb.ui_state.sidebar.hover_peek_enabled = enabled;
+                        if !enabled {
+                            wb.close_sidebar_hover_preview();
+                        }
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarAutoFollowSession(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.sidebar.auto_follow_active_session != enabled {
+                        wb.ui_state.sidebar.auto_follow_active_session = enabled;
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarShowActivityTime(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.sidebar.show_session_activity_time != enabled {
+                        wb.ui_state.sidebar.show_session_activity_time = enabled;
+                        wb.queue_ui_state();
+                        wb.publish_sidebar_invalidation();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarAutoCollapseOnStage(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.sidebar.auto_collapse_on_stage_page != enabled {
+                        wb.ui_state.sidebar.auto_collapse_on_stage_page = enabled;
+                        if !enabled && wb.sidebar_auto_collapsed_for_stage {
+                            wb.sidebar_auto_collapsed_for_stage = false;
+                            wb.ui_state.workbench.sidebar_visible = true;
+                        }
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetRightWorkbenchStyle(style) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.right_rail.style != style {
+                        wb.ui_state.right_rail.style = style;
+                        if style.is_unified_panel() && wb.right_rail_panel_open() {
+                            let _ = wb.set_preview_visible_flag(true);
+                            wb.close_right_rail(cx);
+                        }
+                        wb.sync_unified_right_workbench_snapshot(cx);
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetRightPanelSplitPolicy(policy) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.right_rail.split_policy != policy {
+                        wb.ui_state.right_rail.split_policy = policy;
+                        if policy.is_single_column()
+                            && wb.preview_panel_open()
+                            && wb.right_rail_panel_open()
+                        {
+                            wb.close_right_rail(cx);
+                        }
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetRightUnifiedPinFileTree(pinned) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.right_rail.unified_pin_file_tree != pinned {
+                        wb.toggle_unified_pinned_file_tree(cx);
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::MoveRightWorkbenchTool { id, move_up } => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.move_right_workbench_tool(&id, move_up, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetRightWorkbenchToolVisible { id, visible } => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_right_workbench_tool_visible(id, visible, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::ResetRightWorkbenchTools => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.reset_right_workbench_tools(cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetBottomTerminalSpan(span) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.workbench.bottom_terminal_span != span {
+                        wb.ui_state.workbench.bottom_terminal_span = span;
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetTopbarShowHistoryButtons(show) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.workbench.topbar_show_history_buttons != show {
+                        wb.ui_state.workbench.topbar_show_history_buttons = show;
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetTopbarShowCapabilityPills(show) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.workbench.topbar_show_capability_pills != show {
+                        wb.ui_state.workbench.topbar_show_capability_pills = show;
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
                 });
                 cx.notify();
             }
@@ -6800,12 +6988,14 @@ impl Render for VibexWorkbench {
         }
         if self.pending_sidebar_locate_selected {
             self.pending_sidebar_locate_selected = false;
-            let workbench = cx.weak_entity();
-            window.defer(cx, move |window, cx| {
-                let _ = workbench.update(cx, |this, cx| {
-                    this.locate_selected_session(window, cx);
+            if self.ui_state.sidebar.auto_follow_active_session {
+                let workbench = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    let _ = workbench.update(cx, |this, cx| {
+                        this.locate_selected_session(window, cx);
+                    });
                 });
-            });
+            }
         }
         if self.pending_sidebar_tab_scroll {
             self.pending_sidebar_tab_scroll = false;
@@ -6909,15 +7099,36 @@ impl Render for VibexWorkbench {
             self.close_sidebar_hover_preview();
         }
         self.last_visibility = visibility;
+        let unified_right_style = self.is_unified_right_panel_style();
+        self.sync_unified_right_workbench_snapshot(cx);
+        let unified_open = agent_open && unified_right_style && self.unified_right_panel_open();
         let preview_visible = agent_open
-            && (self.preview_fullscreen_active
-                || (visibility.preview_docked && self.preview_visible_flag())
-                || (!visibility.preview_docked && self.preview_overlay_open));
+            && if unified_right_style {
+                unified_open
+            } else {
+                self.preview_fullscreen_active
+                    || (visibility.preview_docked && self.preview_visible_flag())
+                    || (!visibility.preview_docked && self.preview_overlay_open)
+            };
         self.set_code_preview_visible(preview_visible, cx);
-        let right_rail_visible = !right_rail_suppressed && self.right_rail_panel_open();
+        let right_rail_visible =
+            !right_rail_suppressed && !unified_right_style && self.right_rail_panel_open();
+        let unified_pinned_files = unified_open && self.ui_state.right_rail.unified_pin_file_tree;
+        let unified_files_tab = unified_open
+            && self
+                .code_active_right_rail_tool_ids
+                .borrow()
+                .contains("files");
+        let unified_git_tab = unified_open
+            && self
+                .code_active_right_rail_tool_ids
+                .borrow()
+                .contains("git");
         self.set_code_workspace_surface_visibility(
-            right_rail_visible && self.right_rail_mode == RightRailMode::Files,
-            right_rail_visible && self.right_rail_mode == RightRailMode::Git,
+            unified_pinned_files
+                || unified_files_tab
+                || (right_rail_visible && self.right_rail_mode == RightRailMode::Files),
+            unified_git_tab || (right_rail_visible && self.right_rail_mode == RightRailMode::Git),
             cx,
         );
         self.set_code_side_chat_supported(
@@ -7095,12 +7306,21 @@ impl Render for VibexWorkbench {
         // translucent to whatever sits behind it. A `Contain` fit's letterbox
         // lands on that plate, which is the same color the veil is mixed from.
         let is_dark = cx.theme().is_dark();
+        let floating_sheets = self.is_floating_sheets_style();
         let wallpaper_layer = (!opaque_cover_active)
             .then(|| self.effective_wallpaper(is_dark))
             .flatten()
             .map(|(original_path, wp_state)| {
-                let render_path = if wp_state.file.is_some() && wp_state.blur_percent > 0 {
-                    self.resolve_blurred_wallpaper_path(wp_state.blur_percent, cx)
+                let effective_blur = if floating_sheets {
+                    appearance_background::effective_sidebar_blur_percent(
+                        &wp_state,
+                        self.ui_state.appearance.sidebar_frosted_glass,
+                    )
+                } else {
+                    wp_state.blur_percent
+                };
+                let render_path = if wp_state.file.is_some() && effective_blur > 0 {
+                    self.resolve_blurred_wallpaper_path(effective_blur, cx)
                         .unwrap_or(original_path)
                 } else {
                     original_path
@@ -7117,18 +7337,44 @@ impl Render for VibexWorkbench {
                 )
             })
             .flatten();
+        let has_wallpaper_layer = wallpaper_layer.is_some();
         let frosted_window_shell =
-            theme::sidebar_window_blur_active(&self.ui_state.appearance, wallpaper_layer.is_some())
+            theme::sidebar_window_blur_active(&self.ui_state.appearance, has_wallpaper_layer)
                 && !opaque_cover_active
                 && matches!(
                     self.runtime_status,
                     RuntimeStatus::Starting | RuntimeStatus::Ready
                 );
         let window_radii = gpui_component::window_corner_radii(window, cx);
+        let desk_backdrop_layer = (floating_sheets
+            && !opaque_cover_active
+            && (frosted_window_shell || has_wallpaper_layer)
+            && matches!(
+                self.runtime_status,
+                RuntimeStatus::Starting | RuntimeStatus::Ready
+            ))
+        .then(|| {
+            div()
+                .id("vibex-desk-backdrop")
+                .absolute()
+                .inset_0()
+                .rounded_tl(window_radii.top_left)
+                .rounded_tr(window_radii.top_right)
+                .rounded_bl(window_radii.bottom_left)
+                .rounded_br(window_radii.bottom_right)
+                .bg(theme::desk_surface(
+                    &self.ui_state.appearance,
+                    has_wallpaper_layer,
+                    is_dark,
+                ))
+                .into_any_element()
+        });
         let page_background = if frosted_window_shell {
             gpui::transparent_black()
-        } else if wallpaper_layer.is_some() || opaque_cover_active {
-            theme::page_plate(cx.theme().is_dark())
+        } else if has_wallpaper_layer || opaque_cover_active {
+            theme::page_plate(is_dark)
+        } else if floating_sheets {
+            theme::desk_surface(&self.ui_state.appearance, false, is_dark)
         } else {
             cx.theme().background
         };
@@ -7460,6 +7706,7 @@ impl Render for VibexWorkbench {
                 self.ui_state.appearance.interface_font.weight as f32,
             ))
             .when_some(wallpaper_layer, |this, layer| this.child(layer))
+            .when_some(desk_backdrop_layer, |this, layer| this.child(layer))
             .when_some(ambient_effect_layer, |this, layer| this.child(layer))
             .when(!opaque_cover_active, |this| {
                 this.children(

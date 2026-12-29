@@ -2267,7 +2267,7 @@ pub(crate) fn render_launchpad_step(
                 ),
                 SegmentItem::with_icon(
                     OnboardingLaunchTarget::ConfigCenter.label(locale),
-                    icons::extension_puzzle(),
+                    icons::codicon_extensions(),
                 ),
             ],
             snap.launch_target.index(),

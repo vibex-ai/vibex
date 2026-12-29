@@ -13,16 +13,17 @@ use vibex_core::{
     IntelligentUiMode,
 };
 use vibex_desktop_model::{
-    AppearanceUiState, BackgroundImageFit, BrowserLinkOpenMode, BrowserSearchEngine,
-    BrowserStartPage, BrowserUiState, CloseBehavior, ComposerQueueSendMode, ComputerPanelMode,
-    ComputerUiState, DesktopBehaviorUiState, DeveloperUiState, EditorAutosaveMode, HelperAiSource,
-    HelperAiUiState, LocaleMode, MessageSendKey, NetworkProxyMode, NetworkProxyUiState,
-    NewSessionLocation, PhoneLivePreviewRoute, PhoneUiState, PreviewWindowMode,
-    ReasoningDisplayMode, ReasoningExpansionMode, RepoHubDefaultTab, SessionContentWidthMode,
-    SessionUiState, SidebarHierarchyMode, SidebarModeTabOrder, SpeechAcceleration, SpeechSttSource,
-    SpeechUiState, StartupDestination, TerminalOpenMode, TerminalPreferencesUiState,
-    TerminalWorkingDirectory, ThemeMode, UpdateChannelPreference, WorkbenchUiState,
-    WorkspaceStateScope,
+    AppearanceUiState, BackgroundImageFit, BottomTerminalSpan, BrowserLinkOpenMode,
+    BrowserSearchEngine, BrowserStartPage, BrowserUiState, CloseBehavior, ComposerQueueSendMode,
+    ComputerPanelMode, ComputerUiState, DesktopBehaviorUiState, DeveloperUiState,
+    EditorAutosaveMode, HelperAiSource, HelperAiUiState, LocaleMode, MessageSendKey,
+    NetworkProxyMode, NetworkProxyUiState, NewSessionLocation, PhoneLivePreviewRoute, PhoneUiState,
+    PreviewWindowMode, ReasoningDisplayMode, ReasoningExpansionMode, RepoHubDefaultTab,
+    RightPanelSplitPolicy, RightWorkbenchStyle, SessionContentWidthMode, SessionUiState,
+    SidebarHierarchyMode, SidebarLayoutStyle, SidebarModeTabOrder, SidebarMultiInstanceLayout,
+    SidebarTopNavItem, SpeechAcceleration, SpeechSttSource, SpeechUiState, StartupDestination,
+    TerminalOpenMode, TerminalPreferencesUiState, TerminalWorkingDirectory, ThemeMode,
+    UpdateChannelPreference, WorkbenchUiState, WorkspaceStateScope, WorkspaceSurfaceStyle,
 };
 
 use crate::theme::{SettingsThemePalette, ThemeRgba};
@@ -42,6 +43,7 @@ pub enum SettingsSection {
     #[default]
     General,
     Appearance,
+    Layout,
     Workbench,
     Connections,
     OperatorAccess,
@@ -64,9 +66,10 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::General,
         Self::Appearance,
+        Self::Layout,
         Self::Shortcuts,
         Self::Workbench,
         Self::Session,
@@ -92,6 +95,7 @@ impl SettingsSection {
         match self {
             Self::General => locale.tr("General", "通用", "一般"),
             Self::Appearance => locale.tr("Appearance", "外观", "外觀"),
+            Self::Layout => locale.tr("Layout", "布局", "佈局"),
             Self::Shortcuts => locale.tr("Shortcuts", "快捷键", "快捷鍵"),
             Self::Workbench => locale.tr("Workbench", "工作台", "工作台"),
             Self::Session => locale.tr("Session", "会话", "工作階段"),
@@ -127,6 +131,7 @@ pub const NAV_GROUPS: [NavGroupSpec; 5] = [
         sections: &[
             SettingsSection::General,
             SettingsSection::Appearance,
+            SettingsSection::Layout,
             SettingsSection::Shortcuts,
         ],
     },
@@ -1101,6 +1106,57 @@ pub struct SettingsInstanceOption {
     pub is_connecting: bool,
 }
 
+/// One reorderable/toggleable tool row for the right workbench settings list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RightWorkbenchToolRowSnapshot {
+    pub id: String,
+    pub label: String,
+    pub plugin_name: Option<String>,
+    pub visible: bool,
+}
+
+/// Snapshot slice powering `SettingsSection::Layout`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutSettingsSnapshot {
+    pub sidebar_layout_style: SidebarLayoutStyle,
+    pub multi_instance_layout: SidebarMultiInstanceLayout,
+    pub paired_instance_count: usize,
+    pub top_nav_order: Vec<SidebarTopNavItem>,
+    pub top_nav_hidden: BTreeSet<SidebarTopNavItem>,
+    pub top_nav_customized: bool,
+    pub hover_peek_enabled: bool,
+    pub auto_follow_active_session: bool,
+    pub show_session_activity_time: bool,
+    pub auto_collapse_on_stage_page: bool,
+    pub right_workbench_style: RightWorkbenchStyle,
+    pub right_panel_split_policy: RightPanelSplitPolicy,
+    pub right_unified_pin_file_tree: bool,
+    pub right_tools: Vec<RightWorkbenchToolRowSnapshot>,
+    pub right_tools_customized: bool,
+}
+
+impl Default for LayoutSettingsSnapshot {
+    fn default() -> Self {
+        Self {
+            sidebar_layout_style: SidebarLayoutStyle::default(),
+            multi_instance_layout: SidebarMultiInstanceLayout::default(),
+            paired_instance_count: 0,
+            top_nav_order: Vec::new(),
+            top_nav_hidden: BTreeSet::new(),
+            top_nav_customized: false,
+            hover_peek_enabled: true,
+            auto_follow_active_session: true,
+            show_session_activity_time: true,
+            auto_collapse_on_stage_page: false,
+            right_workbench_style: RightWorkbenchStyle::default(),
+            right_panel_split_policy: RightPanelSplitPolicy::default(),
+            right_unified_pin_file_tree: false,
+            right_tools: Vec::new(),
+            right_tools_customized: false,
+        }
+    }
+}
+
 /// Snapshot of the multi-instance switcher in the Settings header bar.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SettingsInstanceSwitcherSnapshot {
@@ -1139,6 +1195,7 @@ pub struct SettingsSnapshot {
 
     // Persisted settings state slices
     pub appearance: AppearanceUiState,
+    pub layout: LayoutSettingsSnapshot,
     pub desktop_behavior: DesktopBehaviorUiState,
     pub network_proxy: NetworkProxyUiState,
     pub workbench: WorkbenchUiState,
@@ -1220,6 +1277,7 @@ impl Default for SettingsSnapshot {
             scroll_to_target: None,
             now_ms: 0,
             appearance: AppearanceUiState::default(),
+            layout: LayoutSettingsSnapshot::default(),
             desktop_behavior: DesktopBehaviorUiState::default(),
             network_proxy: NetworkProxyUiState::default(),
             workbench: WorkbenchUiState::default(),
@@ -1355,6 +1413,38 @@ pub enum SettingsCommand {
     SetCodeFontWeight(u16),
     SetTerminalLigatures(bool),
     SetTerminalOpacityPercent(u16),
+
+    // Layout
+    SetWorkspaceSurfaceStyle(WorkspaceSurfaceStyle),
+    SetSidebarLayoutStyle(SidebarLayoutStyle),
+    SetSidebarMultiInstanceLayout(SidebarMultiInstanceLayout),
+    MoveSidebarTopNavItem {
+        item: SidebarTopNavItem,
+        move_up: bool,
+    },
+    SetSidebarTopNavItemVisible {
+        item: SidebarTopNavItem,
+        visible: bool,
+    },
+    SetSidebarHoverPeekEnabled(bool),
+    SetSidebarAutoFollowSession(bool),
+    SetSidebarShowActivityTime(bool),
+    SetSidebarAutoCollapseOnStage(bool),
+    SetRightWorkbenchStyle(RightWorkbenchStyle),
+    SetRightPanelSplitPolicy(RightPanelSplitPolicy),
+    SetRightUnifiedPinFileTree(bool),
+    MoveRightWorkbenchTool {
+        id: String,
+        move_up: bool,
+    },
+    SetRightWorkbenchToolVisible {
+        id: String,
+        visible: bool,
+    },
+    ResetRightWorkbenchTools,
+    SetBottomTerminalSpan(BottomTerminalSpan),
+    SetTopbarShowHistoryButtons(bool),
+    SetTopbarShowCapabilityPills(bool),
 
     // Workbench
     SetSidebarHierarchy(SidebarHierarchyMode),

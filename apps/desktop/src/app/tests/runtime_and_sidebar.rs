@@ -10119,6 +10119,7 @@ fn settings_navigation_keeps_grouped_large_targets() {
     let order = [
         "SettingsSection::General",
         "SettingsSection::Appearance",
+        "SettingsSection::Layout",
         "SettingsSection::Shortcuts",
         "SettingsSection::Workbench",
         "SettingsSection::Session",

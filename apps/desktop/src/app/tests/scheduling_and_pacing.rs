@@ -987,7 +987,9 @@ fn preview_fullscreen_keeps_the_sidebar_and_the_right_rail() {
         "the docked rail must survive preview full screen"
     );
     assert!(
-        shell.contains("if agent_open {\n            shell = shell.child(self.render_right_rail_activity_bar(cx));"),
+        shell.contains(
+            "if agent_open && !unified_right_style {\n            shell = shell.child(self.render_right_rail_activity_bar("
+        ),
         "the activity bar must survive preview full screen"
     );
 

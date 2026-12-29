@@ -14008,7 +14008,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                         .relative()
                                         .child(
                                             surface::round_button(
-                                                icon!("sliders-horizontal"),
+                                                icon!("extensions"),
                                                 copy::text("Config Center", "配置中心", "配置中心"),
                                                 move || {
                                                     dismiss_keyboard();
@@ -14099,7 +14099,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 ))
                                 .child(
                                     surface::round_button(
-                                        icon!("chart-column"),
+                                        icon!("speedometer"),
                                         copy::text("Usage Statistics", "用量统计", "用量統計"),
                                         move || {
                                             dismiss_keyboard();
