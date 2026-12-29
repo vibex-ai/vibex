@@ -206,8 +206,27 @@ public final class NativeHost {
     public static native byte[] nativeRenderAgentIconPng(
             String agentId, String agentName, int sizePx, boolean monoWhite, boolean darkMode);
 
+    /** Rasterizes a Bot's dynamic 3D volumetric avatar keyframe to PNG bytes, or null. */
+    public static native byte[] nativeRenderBotAvatarPng(
+            String botId,
+            String expression,
+            int frameIndex,
+            int sizePx,
+            boolean monoWhite,
+            boolean darkMode);
+
     /** Invoked by Rust via JNI whenever the Live Updates snapshot changes. */
     public static void updateLiveActivity(String payloadJson) {
         ai.vibex.mobile.live.LiveActivityController.onSnapshotJson(payloadJson);
+    }
+
+    /** Invoked by Rust via JNI to present a rich native Agent or Bot notification. */
+    public static void showAgentNotification(String payloadJson) {
+        ai.vibex.mobile.live.AgentNotificationController.onPayloadJson(payloadJson);
+    }
+
+    /** Invoked by Rust via JNI to clear regular notifications for an opened/resolved session. */
+    public static void cancelAgentNotificationsForSession(String sessionId) {
+        ai.vibex.mobile.live.AgentNotificationController.cancelForSession(sessionId);
     }
 }

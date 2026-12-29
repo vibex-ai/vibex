@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import androidx.annotation.RequiresApi
 import com.longbridge.nsh.ConnectionService
@@ -26,8 +27,8 @@ import com.longbridge.nsh.MainActivity
  * banners, notification shade cards, and lock-screen live cards stay in sync
  * without OEM SDKs.
  *
- * On Android 9–15 (API 28–35), gracefully renders the same rich ongoing live
- * chronometer card on the notification shade and lock screen.
+ * Also drives low-frequency cached 3D volumetric keyframe animation when an
+ * active Bot session is featured on the Live Update card while the screen is on.
  *
  * Shares notification ID [LIVE_ACTIVITY_NOTIFICATION_ID] with
  * [ConnectionService] for single-card foreground attachment.
@@ -46,6 +47,10 @@ object LiveActivityController {
     private const val REQ_CODE_ALLOW = 91003
     private const val REQ_CODE_DENY = 91004
     private const val REQ_CODE_DISMISS = 91005
+
+    // Low-frequency Bot 3D volumetric keyframe animation while screen is interactive.
+    private const val BOT_ANIMATION_FRAMES = 6
+    private const val BOT_ANIMATION_INTERVAL_MS = 2_500L
 
     // ProgressStyle segment colors
     private const val COLOR_SEG_COMPLETED = 0xFF16A34A.toInt()
@@ -71,11 +76,30 @@ object LiveActivityController {
     private var activeNotification: Notification? = null
     private var activeIsOngoing: Boolean = false
     private var lastPostedAtMs: Long = 0L
+    private var botFrameIndex: Int = 0
 
-    private val leaseRenewRunnable = Runnable {
+    private val leaseRenewRunnable: Runnable = Runnable {
         val snapshot = synchronized(lock) { lastState } ?: return@Runnable
         if (snapshot.isActive) {
             render(snapshot, forceRepost = true)
+        }
+    }
+
+    private val botFrameRunnable: Runnable = Runnable {
+        val (ctx, snapshot) = synchronized(lock) { appContext to lastState }
+        if (ctx == null || snapshot == null || !LiveActivityPresentation.hasAnimatedBotParticipant(snapshot)) {
+            return@Runnable
+        }
+        if (isScreenInteractive(ctx)) {
+            synchronized(lock) {
+                botFrameIndex = (botFrameIndex + 1) % BOT_ANIMATION_FRAMES
+            }
+            render(snapshot, forceRepost = true)
+        } else {
+            // Pause gently while screen is off; onScreenWake() resumes immediately when lit.
+            synchronized(lock) {
+                mainHandler.removeCallbacks(botFrameRunnable)
+            }
         }
     }
 
@@ -92,6 +116,12 @@ object LiveActivityController {
         LiveActivityPlatform.reportSystemStatus(app)
     }
 
+    /** Shares the singleton icon/3D-avatar cache with [AgentNotificationController]. */
+    internal fun sharedIconProvider(context: Context): LiveActivityIconProvider = synchronized(lock) {
+        val app = appContext ?: context.applicationContext.also { appContext = it }
+        iconProvider ?: LiveActivityIconProvider(app).also { iconProvider = it }
+    }
+
     @JvmStatic
     fun currentActiveNotification(): ActiveLiveCard? = synchronized(lock) {
         val notif = activeNotification ?: return@synchronized null
@@ -106,15 +136,30 @@ object LiveActivityController {
         render(state, forceRepost = false)
     }
 
+    /** Resumes the low-frequency Bot 3D keyframe loop when the display wakes. */
+    @JvmStatic
+    fun onScreenWake() {
+        val (ctx, snapshot) = synchronized(lock) { appContext to lastState }
+        if (ctx == null || snapshot == null) return
+        if (LiveActivityPresentation.hasAnimatedBotParticipant(snapshot) && isScreenInteractive(ctx)) {
+            synchronized(lock) {
+                mainHandler.removeCallbacks(botFrameRunnable)
+                mainHandler.postDelayed(botFrameRunnable, BOT_ANIMATION_INTERVAL_MS)
+            }
+        }
+    }
+
     @JvmStatic
     fun cancel() {
         val ctx = synchronized(lock) {
             mainHandler.removeCallbacks(leaseRenewRunnable)
+            mainHandler.removeCallbacks(botFrameRunnable)
             lastState = null
             lastRenderFingerprint = null
             activeNotification = null
             activeIsOngoing = false
             lastPostedAtMs = 0L
+            botFrameIndex = 0
             appContext
         } ?: return
 
@@ -139,10 +184,26 @@ object LiveActivityController {
         ensureChannel(ctx)
         val nowMs = System.currentTimeMillis()
         val isDark = isNightMode(ctx)
+        val participants = LiveActivityPresentation.resolveParticipants(state)
         val content = LiveActivityPresentation.buildRenderedContent(state)
         val progressSpec = LiveActivityPresentation.resolveProgressBarSpec(state)
         val actionsSpec = LiveActivityPresentation.resolveActions(state)
-        val fingerprint = buildFingerprint(state, content, progressSpec, actionsSpec, isDark)
+        val hasAnimatedBot = LiveActivityPresentation.hasAnimatedBotParticipant(state)
+        val frameIdx = synchronized(lock) {
+            if (!hasAnimatedBot) {
+                botFrameIndex = 0
+            }
+            botFrameIndex
+        }
+        val fingerprint = buildFingerprint(
+            state = state,
+            participants = participants,
+            content = content,
+            progressSpec = progressSpec,
+            actionsSpec = actionsSpec,
+            isDark = isDark,
+            botFrameIdx = frameIdx,
+        )
 
         val shouldPost = synchronized(lock) {
             val changed = fingerprint != lastRenderFingerprint || activeNotification == null
@@ -163,10 +224,12 @@ object LiveActivityController {
             context = ctx,
             icons = icons,
             state = state,
+            participants = participants,
             content = content,
             progressSpec = progressSpec,
             actionsSpec = actionsSpec,
             isDark = isDark,
+            botFrameIdx = frameIdx,
             nowMs = nowMs,
         )
 
@@ -181,8 +244,12 @@ object LiveActivityController {
             activeIsOngoing = state.isActive
             lastPostedAtMs = nowMs
             mainHandler.removeCallbacks(leaseRenewRunnable)
+            mainHandler.removeCallbacks(botFrameRunnable)
             if (state.isActive) {
                 mainHandler.postDelayed(leaseRenewRunnable, LiveActivityPresentation.ACTIVE_RENEW_INTERVAL_MS)
+            }
+            if (hasAnimatedBot && isScreenInteractive(ctx)) {
+                mainHandler.postDelayed(botFrameRunnable, BOT_ANIMATION_INTERVAL_MS)
             }
         }
 
@@ -202,15 +269,22 @@ object LiveActivityController {
         context: Context,
         icons: LiveActivityIconProvider,
         state: LiveActivityState,
+        participants: List<LiveParticipant>,
         content: LiveRenderedContent,
         progressSpec: LiveProgressBarSpec?,
         actionsSpec: LiveActionsSpec,
         isDark: Boolean,
+        botFrameIdx: Int,
         nowMs: Long,
     ): Notification {
-        val useBrandFallback = LiveActivityPresentation.shouldUseBrandFallbackIcon(state)
-        val smallIcon = icons.smallIcon(state.leadAgentId, state.leadAgentName, useBrandFallback)
-        val largeIcon = icons.largeIcon(state.leadAgentId, state.leadAgentName, useBrandFallback, isDark)
+        val smallIcon = icons.smallIcon(participants, botFrameIdx)
+        val largeIcon = icons.largeIcon(
+            participants = participants,
+            phase = state.phase,
+            totalActiveCount = state.totalActiveCount,
+            isDark = isDark,
+            botFrameIndex = botFrameIdx,
+        )
         val accentColor = LiveActivityPresentation.accentColorArgb(state.phase)
         val contentIntent = openSessionPendingIntent(context, state.leadSessionId, REQ_CODE_OPEN)
 
@@ -234,7 +308,7 @@ object LiveActivityController {
             .setCategory(if (progressSpec != null) Notification.CATEGORY_PROGRESS else Notification.CATEGORY_STATUS)
             .setContentIntent(contentIntent)
             .setWhen(timestamp)
-            .setShowWhen(true)
+            .setShowWhen(liveClock || !state.isActive)
             .setUsesChronometer(liveClock)
 
         if (!content.subText.isNullOrBlank()) {
@@ -270,7 +344,7 @@ object LiveActivityController {
                 .setColorized(false)
                 .setContentIntent(contentIntent)
                 .setWhen(timestamp)
-                .setShowWhen(true)
+                .setShowWhen(liveClock || !state.isActive)
                 .setUsesChronometer(liveClock)
                 .build()
             builder
@@ -406,9 +480,11 @@ object LiveActivityController {
                 val openPi = openSessionPendingIntent(context, spec.sessionId, REQ_CODE_OPEN_ACTION)
                 builder.addAction(Notification.Action.Builder(null, spec.label, openPi).build())
             }
-            is LiveActionsSpec.Dismiss -> {
+            is LiveActionsSpec.Terminal -> {
+                val openPi = openSessionPendingIntent(context, spec.sessionId, REQ_CODE_OPEN_ACTION)
+                builder.addAction(Notification.Action.Builder(null, spec.openLabel, openPi).build())
                 val dismissPi = dismissPendingIntent(context, spec.leadKey)
-                builder.addAction(Notification.Action.Builder(null, spec.label, dismissPi).build())
+                builder.addAction(Notification.Action.Builder(null, spec.dismissLabel, dismissPi).build())
             }
         }
     }
@@ -499,9 +575,9 @@ object LiveActivityController {
     private fun channelDescription(context: Context): String {
         val lang = LiveCopyLang.fromLocale(context.resources.configuration.locales[0].toLanguageTag())
         return when (lang) {
-            LiveCopyLang.ZH_CN -> "在顶部状态胶囊、通知栏与锁屏实时展示运行中的 Agent 会话与待审批请求"
-            LiveCopyLang.ZH_TW -> "在頂部狀態膠囊、通知列與鎖定畫面即時顯示執行中的 Agent 工作階段與待核准請求"
-            LiveCopyLang.EN -> "Shows active Agent sessions, elapsed timer, and pending approvals in the status capsule and lock screen"
+            LiveCopyLang.ZH_CN -> "在顶部状态胶囊、通知栏与锁屏实时展示运行中的 Agent / Bot 会话与待审批请求"
+            LiveCopyLang.ZH_TW -> "在頂部狀態膠囊、通知列與鎖定畫面即時顯示執行中的 Agent / Bot 工作階段與待核准請求"
+            LiveCopyLang.EN -> "Shows active Agent and Bot sessions, progress, and pending approvals in the status capsule and lock screen"
         }
     }
 
@@ -510,25 +586,40 @@ object LiveActivityController {
         return nightMask == Configuration.UI_MODE_NIGHT_YES
     }
 
+    private fun isScreenInteractive(context: Context): Boolean {
+        val pm = context.getSystemService(PowerManager::class.java) ?: return true
+        return pm.isInteractive
+    }
+
     private fun buildFingerprint(
         state: LiveActivityState,
+        participants: List<LiveParticipant>,
         content: LiveRenderedContent,
         progressSpec: LiveProgressBarSpec?,
         actionsSpec: LiveActionsSpec,
         isDark: Boolean,
+        botFrameIdx: Int,
     ): String = listOf(
         state.phase.wireValue,
         state.leadKey,
         state.leadSessionId.orEmpty(),
         state.leadAgentId,
         state.leadAgentName,
+        state.leadProjectName,
+        state.leadIsBot.toString(),
+        state.leadBotId.orEmpty(),
+        state.leadBotExpression.orEmpty(),
+        state.leadBotAvatarRevision.toString(),
         state.isHeterogeneous.toString(),
         state.lockScreenDetails.toString(),
         state.startedAtMs.toString(),
         state.endedAtMs.toString(),
+        state.elapsedMinutes.toString(),
+        participants.toString(),
         content.toString(),
         progressSpec.toString(),
         actionsSpec.toString(),
         isDark.toString(),
+        botFrameIdx.toString(),
     ).joinToString("|")
 }

@@ -72,12 +72,13 @@ class LiveActivityTests {
             phase = LiveActivityPhase.RUNNING,
             enabled = true,
             locale = "zh-CN",
-            hostName = "dev",
+            hostName = "公司",
             leadKey = "running:s1",
             leadSessionId = "s1",
             leadTitle = "排查移动端构建问题",
             leadAgentId = "antigravity",
-            leadAgentName = "Antigravity",
+            leadAgentName = "antigravity",
+            leadProjectName = "vibex",
             runningCount = 1,
             totalActiveCount = 1,
             startedAtMs = 1_000_000L,
@@ -86,16 +87,50 @@ class LiveActivityTests {
         val content = LiveActivityPresentation.buildRenderedContent(state)
         assertEquals("排查移动端构建问题", content.title)
         assertEquals("处理中…", content.body)
-        assertEquals("Antigravity · dev", content.subText)
+        assertEquals("Antigravity · vibex · 公司", content.subText)
         assertNull(content.chipText)
         assertTrue(LiveActivityPresentation.showsLiveClock(state))
-        assertFalse(LiveActivityPresentation.shouldUseBrandFallbackIcon(state))
+        val participants = LiveActivityPresentation.resolveParticipants(state)
+        assertEquals(1, participants.size)
+        assertEquals("agent", participants[0].kind)
+        assertEquals("Antigravity", participants[0].name)
         assertNull(LiveActivityPresentation.resolveProgressBarSpec(state))
         assertEquals(LiveActionsSpec.None, LiveActivityPresentation.resolveActions(state))
     }
 
     @Test
-    fun singleRunningSessionWithMultiStepPlanShowsStepChipAndSegmentedProgress() {
+    fun multiSessionSameAgentDisablesLiveClockSoColorOsShowsSessionTitles() {
+        val state = LiveActivityState(
+            phase = LiveActivityPhase.RUNNING,
+            enabled = true,
+            locale = "zh-CN",
+            hostName = "公司",
+            leadKey = "running:s1",
+            leadSessionId = "s1",
+            leadTitle = "移动端通知优化",
+            leadAgentId = "antigravity",
+            leadAgentName = "antigravity",
+            runningCount = 3,
+            totalActiveCount = 3,
+            elapsedMinutes = 4,
+            activeItems = listOf(
+                LiveActiveItem("s1", "移动端通知优化", "antigravity", "Antigravity", isWaiting = false, startedAtMs = 1L),
+                LiveActiveItem("s2", "重构路由", "antigravity", "Antigravity", isWaiting = false, startedAtMs = 2L),
+                LiveActiveItem("s3", "修复构建", "antigravity", "Antigravity", isWaiting = false, startedAtMs = 3L),
+            ),
+        )
+
+        val content = LiveActivityPresentation.buildRenderedContent(state)
+        assertEquals("3 个会话运行中", content.title)
+        assertEquals("3 运行中", content.chipText)
+        assertEquals("移动端通知优化 · 重构路由 · +1 个", content.body)
+        assertEquals("Antigravity · 公司 · 已运行 4 分钟", content.subText)
+        assertFalse(LiveActivityPresentation.showsLiveClock(state))
+        assertEquals(1, LiveActivityPresentation.resolveParticipants(state).size)
+    }
+
+    @Test
+    fun singleRunningSessionWithMultiStepPlanShowsStepChipAndDisablesLiveClock() {
         val plan = LivePlanState(
             done = 2,
             total = 4,
@@ -116,18 +151,21 @@ class LiveActivityTests {
             leadKey = "running:s1",
             leadSessionId = "s1",
             leadTitle = "Ship live updates",
-            leadAgentId = "claude",
-            leadAgentName = "Claude Code",
+            leadAgentId = "claude-code",
+            leadAgentName = "claude-code",
+            leadProjectName = "vibex",
             runningCount = 1,
             totalActiveCount = 1,
             startedAtMs = 500_000L,
+            elapsedMinutes = 3,
             plan = plan,
         )
 
         val content = LiveActivityPresentation.buildRenderedContent(state)
         assertEquals("3/4", content.chipText)
         assertEquals("Step 3/4 · Run verification suite", content.body)
-        assertEquals("Claude Code · MacBook Pro", content.subText)
+        assertEquals("Claude Code · vibex · MacBook Pro · 3m", content.subText)
+        assertFalse(LiveActivityPresentation.showsLiveClock(state))
 
         val spec = LiveActivityPresentation.resolveProgressBarSpec(state)
         assertTrue(spec is LiveProgressBarSpec.Segmented)
@@ -145,7 +183,7 @@ class LiveActivityTests {
     }
 
     @Test
-    fun waitingApprovalProducesActionsAndSuppressesProgressBar() {
+    fun waitingApprovalProducesActionsDisablesLiveClockAndSuppressesProgressBar() {
         val state = LiveActivityState(
             phase = LiveActivityPhase.WAITING,
             enabled = true,
@@ -157,6 +195,7 @@ class LiveActivityTests {
             leadTitle = "修复构建脚本",
             leadAgentId = "codex",
             leadAgentName = "Codex",
+            leadProjectName = "vibex",
             waitingCount = 1,
             totalActiveCount = 1,
             startedAtMs = 900_000L,
@@ -177,9 +216,11 @@ class LiveActivityTests {
         )
 
         val content = LiveActivityPresentation.buildRenderedContent(state)
-        assertEquals("待确认", content.chipText)
-        assertEquals("修复构建脚本", content.title)
+        assertEquals("待审批", content.chipText)
+        assertEquals("需你批准 · 修复构建脚本", content.title)
         assertEquals("执行终端命令 · cargo test -p vibex-mobile", content.body)
+        assertEquals("Codex · vibex · dev", content.subText)
+        assertFalse(LiveActivityPresentation.showsLiveClock(state))
         // Lock-screen redacted text never leaks session title or command details.
         assertEquals("1 项待处理", content.redactedTitle)
         assertEquals("解锁后在 Vibex 中处理", content.redactedBody)
@@ -197,7 +238,7 @@ class LiveActivityTests {
     }
 
     @Test
-    fun heterogeneousMultiSessionAggregatesTitlesAndUsesBrandFallback() {
+    fun heterogeneousMultiSessionCapsParticipantsAtThreeInsteadOfVibexFallback() {
         val state = LiveActivityState(
             phase = LiveActivityPhase.WAITING,
             enabled = true,
@@ -207,23 +248,27 @@ class LiveActivityTests {
             leadSessionId = "s1",
             leadTitle = "Session A",
             leadAgentId = "claude",
-            leadAgentName = "Claude",
+            leadAgentName = "Claude Code",
             isHeterogeneous = true,
             waitingCount = 1,
             runningCount = 3,
             totalActiveCount = 4,
             activeItems = listOf(
-                LiveActiveItem("s1", "Session A", "claude", "Claude", isWaiting = true, startedAtMs = 1L),
+                LiveActiveItem("s1", "Session A", "claude", "Claude Code", isWaiting = true, startedAtMs = 1L),
                 LiveActiveItem("s2", "Session B", "codex", "Codex", isWaiting = false, startedAtMs = 2L),
                 LiveActiveItem("s3", "Session C", "gemini", "Gemini", isWaiting = false, startedAtMs = 3L),
                 LiveActiveItem("s4", "Session D", "opencode", "OpenCode", isWaiting = false, startedAtMs = 4L),
             ),
         )
 
+        val participants = LiveActivityPresentation.resolveParticipants(state)
+        assertEquals(3, participants.size)
+        assertEquals(listOf("Claude Code", "Codex", "Gemini"), participants.map { it.name })
+
         val content = LiveActivityPresentation.buildRenderedContent(state)
-        assertEquals("1 项待处理 · 3 个运行中", content.title)
-        assertEquals("studio", content.subText)
-        assertTrue(LiveActivityPresentation.shouldUseBrandFallbackIcon(state))
+        assertEquals("1 项待审批 · 3 个运行中", content.title)
+        assertTrue(content.subText!!.contains("Claude Code"))
+        assertTrue(content.subText!!.contains("studio"))
         assertTrue(content.body.contains("Session A"))
         assertTrue(content.body.contains("+2 个"))
         assertTrue(content.expandedBody.contains("• Session A · 等待确认"))
@@ -231,7 +276,40 @@ class LiveActivityTests {
     }
 
     @Test
-    fun completedAndFailedStatesProvideDismissActionAndFullSuccessBarWhenPlanned() {
+    fun botSessionEnables3DAvatarAnimationAndCleanSubText() {
+        val state = LiveActivityState(
+            phase = LiveActivityPhase.RUNNING,
+            enabled = true,
+            locale = "zh-CN",
+            hostName = "公司",
+            leadKey = "running:s_bot",
+            leadSessionId = "s_bot",
+            leadTitle = "Nova",
+            leadAgentId = "claude",
+            leadAgentName = "Nova",
+            leadIsBot = true,
+            leadBotId = "bot_nova",
+            leadBotExpression = "working",
+            leadBotAvatarRevision = 3L,
+            runningCount = 1,
+            totalActiveCount = 1,
+            startedAtMs = 100_000L,
+        )
+
+        val participants = LiveActivityPresentation.resolveParticipants(state)
+        assertEquals(1, participants.size)
+        assertTrue(participants[0].isBot)
+        assertEquals("bot_nova", participants[0].id)
+        assertEquals("working", participants[0].expression)
+        assertTrue(LiveActivityPresentation.hasAnimatedBotParticipant(state))
+
+        val content = LiveActivityPresentation.buildRenderedContent(state)
+        assertEquals("Nova", content.title)
+        assertEquals("Bot · 公司", content.subText)
+    }
+
+    @Test
+    fun completedAndFailedStatesProvideOpenAndDismissActionsWithDuration() {
         val completed = LiveActivityState(
             phase = LiveActivityPhase.COMPLETED,
             enabled = true,
@@ -241,21 +319,84 @@ class LiveActivityTests {
             leadSessionId = "s1",
             leadTitle = "Release notes",
             leadAgentId = "claude",
-            leadAgentName = "Claude",
-            endedAtMs = 200_000L,
-            expiresAtMs = 320_000L,
+            leadAgentName = "Claude Code",
+            leadProjectName = "vibex",
+            startedAtMs = 100_000L,
+            endedAtMs = 371_000L,
+            expiresAtMs = 491_000L,
             plan = LivePlanState(done = 3, total = 3, currentIndex = 2, currentText = null, steps = emptyList()),
         )
 
         val content = LiveActivityPresentation.buildRenderedContent(completed)
         assertEquals("Done", content.chipText)
-        assertEquals("Completed 3/3 steps", content.body)
+        assertEquals("Completed · Release notes", content.title)
+        assertEquals("Completed 3/3 steps · 4m 31s", content.body)
+        assertEquals("Claude Code · vibex · dev", content.subText)
         assertFalse(LiveActivityPresentation.showsLiveClock(completed))
         assertEquals(LiveProgressBarSpec.FullSuccess, LiveActivityPresentation.resolveProgressBarSpec(completed))
-        assertEquals(120_000L, LiveActivityPresentation.resolveTimeoutMs(completed, nowMs = 200_000L))
-        val dismiss = LiveActivityPresentation.resolveActions(completed)
-        assertTrue(dismiss is LiveActionsSpec.Dismiss)
-        assertNotNull(dismiss)
+        assertEquals(120_000L, LiveActivityPresentation.resolveTimeoutMs(completed, nowMs = 371_000L))
+
+        val actions = LiveActivityPresentation.resolveActions(completed)
+        assertTrue(actions is LiveActionsSpec.Terminal)
+        val terminal = actions as LiveActionsSpec.Terminal
+        assertEquals("Open", terminal.openLabel)
+        assertEquals("Got it", terminal.dismissLabel)
+        assertNotNull(terminal)
+    }
+
+    @Test
+    fun resolvesRichAgentAndBotNotificationVisualMetadata() {
+        val botNotif = AgentNotificationState(
+            notificationId = "turn-completed.s_bot.1",
+            sessionId = "s_bot",
+            kind = "completed",
+            locale = "zh-CN",
+            lockScreenDetails = true,
+            title = "已完成 · 发布周报",
+            body = "修改 3 个文件 · 已生成本周变更摘要",
+            expandedBody = "修改 3 个文件 · 已生成本周变更摘要",
+            subText = "Nova · 公司",
+            agentId = "claude",
+            agentName = "Nova",
+            isBot = true,
+            botId = "bot_nova",
+            botExpression = "celebration",
+            botAvatarRevision = 5L,
+            approval = null,
+        )
+
+        assertFalse(botNotif.isHighPriority)
+        val botParticipant = botNotif.toParticipant()
+        assertTrue(botParticipant.isBot)
+        assertEquals("bot_nova", botParticipant.id)
+        assertEquals("celebration", botParticipant.expression)
+        assertEquals(5L, botParticipant.avatarRevision)
+        assertEquals(LiveActivityPhase.COMPLETED, botNotif.toVisualPhase())
+
+        val agentApproval = AgentNotificationState(
+            notificationId = "approval.s1.req1",
+            sessionId = "s1",
+            kind = "approval",
+            locale = "zh-CN",
+            lockScreenDetails = true,
+            title = "需你批准 · 修复构建脚本",
+            body = "执行终端命令 · cargo test",
+            expandedBody = "执行终端命令 · cargo test",
+            subText = "Antigravity · vibex · 公司",
+            agentId = "antigravity",
+            agentName = "antigravity",
+            isBot = false,
+            botId = null,
+            botExpression = "",
+            botAvatarRevision = 0L,
+            approval = null,
+        )
+
+        assertTrue(agentApproval.isHighPriority)
+        val agentParticipant = agentApproval.toParticipant()
+        assertFalse(agentParticipant.isBot)
+        assertEquals("Antigravity", agentParticipant.name)
+        assertEquals(LiveActivityPhase.WAITING, agentApproval.toVisualPhase())
     }
 
     @Test

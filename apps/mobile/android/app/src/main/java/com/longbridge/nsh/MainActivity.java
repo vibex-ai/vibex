@@ -136,6 +136,7 @@ public final class MainActivity extends Activity {
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.attachActivity(this);
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.init(getApplicationContext());
         ai.vibex.mobile.live.LiveActivityController.init(getApplicationContext());
+        ai.vibex.mobile.live.AgentNotificationController.init(getApplicationContext());
         lanDiscovery = new LanDiscovery(this, NativeHost::nativeDiscoveryEvent);
         // Made again for a configuration change it does not take as it runs —
         // an overlay changing its resources, such as the navigation mode or
@@ -875,6 +876,7 @@ public final class MainActivity extends Activity {
         String sessionId = intent.getStringExtra(
                 ai.vibex.mobile.live.LiveActivityController.EXTRA_OPEN_SESSION_ID);
         if (sessionId != null && !sessionId.trim().isEmpty()) {
+            ai.vibex.mobile.live.AgentNotificationController.cancelForSession(sessionId);
             NativeHost.nativeLiveActivityOpenSession(sessionId);
         }
     }

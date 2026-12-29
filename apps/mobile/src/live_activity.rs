@@ -1,16 +1,19 @@
-//! Android Live Updates & lock-screen real-time status aggregator and bridge.
+//! Android Live Updates, native Agent/Bot notifications, and brand/3D-avatar rasterizer.
 //!
-//! Aggregates active sessions, pending approvals/questions, multi-step plan
-//! progress, and short-lived terminal states (completed / failed) into a single
-//! compact snapshot serialized to the Android host (`LiveActivityController`).
+//! Aggregates active workspace and Bot sessions, pending approvals/questions,
+//! multi-step plan progress, and short-lived terminal states (completed / failed)
+//! into a single compact snapshot serialized to the Android host
+//! (`LiveActivityController`), and bridges rich event notifications to
+//! `AgentNotificationController`.
 //!
-//! Also provides on-demand PNG rasterization of bundled Agent brand marks so
-//! Android promoted notifications and status-bar capsules display crisp
-//! monochrome glyphs and colored circular badges without duplicating SVG assets
-//! in the Android resource bundle.
+//! Also provides on-demand PNG rasterization of bundled Agent brand marks and
+//! live volumetric 3D Bot avatars so Android promoted notifications, status-bar
+//! capsules, and regular notification cards display crisp icons without
+//! duplicating vector assets in the Android resource bundle.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt::Write as _,
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -19,19 +22,28 @@ use std::{
 
 use image::ImageEncoder as _;
 use serde::Serialize;
+use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState};
 use vibex_mobile_ui::screens::{
     session::{
         PendingPermission, PendingQuestion, PermissionChoice, PlanStepState, PlanView, SessionState,
     },
     settings::LiveUpdatesSystemStatus,
 };
+use vibex_ui::bot_avatar::{
+    AvatarMood, ProjectedEye, SliceFillRule, hash_seed, loops_to_svg_path,
+    project_bot_avatar_frame, render_bot_avatar_svg, render_frame_svg,
+};
 
 /// How long a completed turn card remains visible before auto-dismissing (2 minutes).
 pub const COMPLETED_WINDOW_MS: i64 = 2 * 60_000;
 /// How long a failed turn card remains visible before auto-dismissing (15 minutes).
 pub const FAILED_WINDOW_MS: i64 = 15 * 60_000;
+/// Number of distinct volumetric 3D keyframes cycled for active Bot notifications.
+pub const BOT_AVATAR_KEYFRAME_COUNT: u32 = 6;
 /// Maximum active session items included in the multi-session summary list.
 const MAX_ACTIVE_ITEMS: usize = 6;
+/// Maximum distinct Agent/Bot logos surfaced in multi-participant capsules and badges.
+const MAX_PARTICIPANTS: usize = 3;
 /// Maximum plan steps forwarded to Android `ProgressStyle`.
 const MAX_PLAN_STEPS: usize = 12;
 /// Maximum queued notification actions retained if the UI loop lags.
@@ -58,6 +70,22 @@ pub struct LiveActivityPlan {
     pub steps: Vec<LiveActivityPlanStep>,
 }
 
+/// One distinct visual participant (Agent or Bot) shown in capsules and badge clusters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveActivityParticipant {
+    /// `"agent"` or `"bot"`.
+    pub kind: &'static str,
+    /// Agent id (for `"agent"`) or Bot id (for `"bot"`).
+    pub id: String,
+    /// Formatted display name (`"Antigravity"`, `"Claude Code"`, or Bot name).
+    pub name: String,
+    /// Bot 3D expression wire value (`"working"`, `"needs_you"`, `"celebration"`, ...).
+    pub expression: String,
+    /// Avatar revision for cache busting when a Bot customizes its 3D avatar.
+    pub avatar_revision: u64,
+}
+
 /// One active (waiting or running) session row for multi-session cards.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,6 +94,10 @@ pub struct LiveActivityItem {
     pub title: String,
     pub agent_id: String,
     pub agent_name: String,
+    pub project_name: String,
+    pub is_bot: bool,
+    pub bot_id: Option<String>,
+    pub bot_expression: Option<String>,
     pub is_waiting: bool,
     pub started_at_ms: i64,
 }
@@ -106,6 +138,11 @@ pub struct LiveActivitySnapshot {
     pub lead_title: String,
     pub lead_agent_id: String,
     pub lead_agent_name: String,
+    pub lead_project_name: String,
+    pub lead_is_bot: bool,
+    pub lead_bot_id: Option<String>,
+    pub lead_bot_expression: Option<String>,
+    pub lead_bot_avatar_revision: u64,
     pub lead_detail: String,
     pub is_heterogeneous: bool,
     pub waiting_count: usize,
@@ -114,8 +151,11 @@ pub struct LiveActivitySnapshot {
     pub started_at_ms: i64,
     pub ended_at_ms: i64,
     pub expires_at_ms: i64,
+    /// Coarse elapsed minutes for non-chronometer active states (0 when live clock is shown).
+    pub elapsed_minutes: u32,
     pub plan: Option<LiveActivityPlan>,
     pub approval: Option<LiveActivityApproval>,
+    pub participants: Vec<LiveActivityParticipant>,
     pub active_items: Vec<LiveActivityItem>,
 }
 
@@ -132,6 +172,30 @@ impl LiveActivitySnapshot {
     }
 }
 
+/// Rich regular notification payload serialized across JNI to Android
+/// `AgentNotificationController`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentNotificationPayload {
+    pub notification_id: String,
+    pub session_id: String,
+    /// `"completed"`, `"failed"`, `"approval"`, `"input"`, or `"quota"`.
+    pub kind: &'static str,
+    pub locale: String,
+    pub lock_screen_details: bool,
+    pub title: String,
+    pub body: String,
+    pub expanded_body: String,
+    pub sub_text: Option<String>,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub is_bot: bool,
+    pub bot_id: Option<String>,
+    pub bot_expression: String,
+    pub bot_avatar_revision: u64,
+    pub approval: Option<LiveActivityApproval>,
+}
+
 /// Session descriptor gathered from `SessionService` on each sync pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveActivitySessionInput {
@@ -139,10 +203,82 @@ pub struct LiveActivitySessionInput {
     pub title: String,
     pub agent_id: String,
     pub agent_name: String,
+    pub project_name: String,
+    pub bot_id: Option<String>,
+    pub bot_name: Option<String>,
+    pub bot_avatar_revision: u64,
+    pub bot_expression: Option<BotExpressionState>,
+    pub summary_detail: Option<String>,
     pub state: SessionState,
     pub updated_at_ms: i64,
     pub pending_request_id: Option<String>,
     pub pending_is_question: bool,
+}
+
+impl LiveActivitySessionInput {
+    fn is_bot(&self) -> bool {
+        self.bot_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+    }
+
+    fn display_actor_name(&self) -> String {
+        if let Some(bot_name) = self
+            .bot_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            return bot_name.to_owned();
+        }
+        format_agent_display_name(&self.agent_id, &self.agent_name)
+    }
+
+    fn participant_key(&self) -> String {
+        if let Some(bot_id) = self
+            .bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            format!("bot:{}", bot_id.to_ascii_lowercase())
+        } else {
+            format!(
+                "agent:{}",
+                normalize_agent_key(&self.agent_id, &self.agent_name)
+            )
+        }
+    }
+
+    fn participant(&self, fallback_expr: &'static str) -> LiveActivityParticipant {
+        if let Some(bot_id) = self
+            .bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let expr = self
+                .bot_expression
+                .map(bot_expression_wire)
+                .filter(|wire| !wire.is_empty() && *wire != "idle")
+                .unwrap_or(fallback_expr);
+            LiveActivityParticipant {
+                kind: "bot",
+                id: bot_id.to_owned(),
+                name: self.display_actor_name(),
+                expression: expr.to_owned(),
+                avatar_revision: self.bot_avatar_revision,
+            }
+        } else {
+            LiveActivityParticipant {
+                kind: "agent",
+                id: self.agent_id.trim().to_owned(),
+                name: self.display_actor_name(),
+                expression: String::new(),
+                avatar_revision: 0,
+            }
+        }
+    }
 }
 
 /// Full input consumed by [`LiveActivityTracker::evaluate`].
@@ -171,6 +307,10 @@ struct TerminalCard {
     title: String,
     agent_id: String,
     agent_name: String,
+    project_name: String,
+    bot_id: Option<String>,
+    bot_expression: Option<String>,
+    bot_avatar_revision: u64,
     detail: String,
     started_at_ms: i64,
     ended_at_ms: i64,
@@ -183,6 +323,9 @@ struct TrackedActive {
     title: String,
     agent_id: String,
     agent_name: String,
+    project_name: String,
+    bot_id: Option<String>,
+    bot_avatar_revision: u64,
     started_at_ms: i64,
     plan_completed_total: Option<(usize, usize)>,
 }
@@ -287,6 +430,27 @@ impl LiveActivityTracker {
                 .filter(|t| !t.is_empty())
                 .unwrap_or(prev_meta.title.as_str())
                 .to_owned();
+            let detail = current_session
+                .and_then(|s| s.summary_detail.as_deref())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            let bot_id = current_session
+                .and_then(|s| s.bot_id.clone())
+                .or_else(|| prev_meta.bot_id.clone());
+            let bot_avatar_revision = current_session
+                .map(|s| s.bot_avatar_revision)
+                .filter(|rev| *rev > 0)
+                .unwrap_or(prev_meta.bot_avatar_revision);
+            let agent_name = current_session
+                .map(LiveActivitySessionInput::display_actor_name)
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| prev_meta.agent_name.clone());
+            let project_name = current_session
+                .map(|s| s.project_name.trim())
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| prev_meta.project_name.clone());
             let viewing_this_in_foreground =
                 input.in_foreground && active_id == Some(prev_id.as_str());
 
@@ -300,8 +464,12 @@ impl LiveActivityTracker {
                             session_id: prev_id.clone(),
                             title,
                             agent_id: prev_meta.agent_id.clone(),
-                            agent_name: prev_meta.agent_name.clone(),
-                            detail: String::new(),
+                            agent_name,
+                            project_name,
+                            bot_expression: bot_id.as_ref().map(|_| "needs_you".to_owned()),
+                            bot_id,
+                            bot_avatar_revision,
+                            detail,
                             started_at_ms: prev_meta.started_at_ms,
                             ended_at_ms: ended_at,
                             expires_at_ms: ended_at.saturating_add(FAILED_WINDOW_MS),
@@ -320,8 +488,12 @@ impl LiveActivityTracker {
                             session_id: prev_id.clone(),
                             title,
                             agent_id: prev_meta.agent_id.clone(),
-                            agent_name: prev_meta.agent_name.clone(),
-                            detail: String::new(),
+                            agent_name,
+                            project_name,
+                            bot_expression: bot_id.as_ref().map(|_| "celebration".to_owned()),
+                            bot_id,
+                            bot_avatar_revision,
+                            detail,
                             started_at_ms: prev_meta.started_at_ms,
                             ended_at_ms: ended_at,
                             expires_at_ms: ended_at.saturating_add(COMPLETED_WINDOW_MS),
@@ -358,8 +530,12 @@ impl LiveActivityTracker {
                     session_id: failed.id.clone(),
                     title: failed.title.clone(),
                     agent_id: failed.agent_id.clone(),
-                    agent_name: failed.agent_name.clone(),
-                    detail: String::new(),
+                    agent_name: failed.display_actor_name(),
+                    project_name: failed.project_name.clone(),
+                    bot_expression: failed.bot_id.as_ref().map(|_| "needs_you".to_owned()),
+                    bot_id: failed.bot_id.clone(),
+                    bot_avatar_revision: failed.bot_avatar_revision,
+                    detail: failed.summary_detail.clone().unwrap_or_default(),
                     started_at_ms: failed.updated_at_ms,
                     ended_at_ms: failed.updated_at_ms,
                     expires_at_ms: failed.updated_at_ms.saturating_add(FAILED_WINDOW_MS),
@@ -405,7 +581,10 @@ impl LiveActivityTracker {
                 TrackedActive {
                     title: session.title.clone(),
                     agent_id: session.agent_id.clone(),
-                    agent_name: session.agent_name.clone(),
+                    agent_name: session.display_actor_name(),
+                    project_name: session.project_name.clone(),
+                    bot_id: session.bot_id.clone(),
+                    bot_avatar_revision: session.bot_avatar_revision,
                     started_at_ms,
                     plan_completed_total,
                 },
@@ -445,6 +624,30 @@ impl LiveActivityTracker {
                     current_text: None,
                     steps: Vec::new(),
                 });
+            let lead_is_bot = card
+                .bot_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty());
+            let participant = if lead_is_bot {
+                LiveActivityParticipant {
+                    kind: "bot",
+                    id: card.bot_id.clone().unwrap_or_default(),
+                    name: card.agent_name.clone(),
+                    expression: card
+                        .bot_expression
+                        .clone()
+                        .unwrap_or_else(|| "celebration".to_owned()),
+                    avatar_revision: card.bot_avatar_revision,
+                }
+            } else {
+                LiveActivityParticipant {
+                    kind: "agent",
+                    id: card.agent_id.clone(),
+                    name: card.agent_name.clone(),
+                    expression: String::new(),
+                    avatar_revision: 0,
+                }
+            };
             return LiveActivitySnapshot {
                 phase: card.phase,
                 enabled: true,
@@ -456,6 +659,11 @@ impl LiveActivityTracker {
                 lead_title: card.title.clone(),
                 lead_agent_id: card.agent_id.clone(),
                 lead_agent_name: card.agent_name.clone(),
+                lead_project_name: card.project_name.clone(),
+                lead_is_bot,
+                lead_bot_id: card.bot_id.clone(),
+                lead_bot_expression: card.bot_expression.clone(),
+                lead_bot_avatar_revision: card.bot_avatar_revision,
                 lead_detail: card.detail.clone(),
                 is_heterogeneous: false,
                 waiting_count: 0,
@@ -464,8 +672,10 @@ impl LiveActivityTracker {
                 started_at_ms: card.started_at_ms,
                 ended_at_ms: card.ended_at_ms,
                 expires_at_ms: card.expires_at_ms,
+                elapsed_minutes: 0,
                 plan,
                 approval: None,
+                participants: vec![participant],
                 active_items: Vec::new(),
             };
         }
@@ -502,15 +712,42 @@ impl LiveActivityTracker {
 
         let total_active_count = waiting.len() + running.len();
 
-        // Check whether multiple distinct agents are active concurrently.
-        let mut distinct_agents: BTreeSet<String> = BTreeSet::new();
-        for s in waiting.iter().chain(running.iter()) {
-            let norm = normalize_agent_key(&s.agent_id, &s.agent_name);
-            if !norm.is_empty() {
-                distinct_agents.insert(norm);
+        // Build ordered active sessions: lead first, then remaining waiting, then remaining running.
+        let mut ordered: Vec<(&LiveActivitySessionInput, bool)> = Vec::new();
+        ordered.push((lead, phase == "waiting"));
+        for s in waiting {
+            if s.id != lead.id {
+                ordered.push((s, true));
             }
         }
-        let is_heterogeneous = distinct_agents.len() > 1;
+        for s in running {
+            if s.id != lead.id {
+                ordered.push((s, false));
+            }
+        }
+
+        // Collect up to 3 distinct visual participants (Agents and/or Bots) in priority order.
+        let mut seen_participants: BTreeSet<String> = BTreeSet::new();
+        let mut participants: Vec<LiveActivityParticipant> = Vec::new();
+        for &(session, is_waiting) in &ordered {
+            let key = session.participant_key();
+            if key == "agent:" || !seen_participants.insert(key) {
+                continue;
+            }
+            if participants.len() < MAX_PARTICIPANTS {
+                let fallback_expr = if is_waiting { "needs_you" } else { "working" };
+                participants.push(session.participant(fallback_expr));
+            }
+        }
+        if participants.is_empty() {
+            let fallback_expr = if phase == "waiting" {
+                "needs_you"
+            } else {
+                "working"
+            };
+            participants.push(lead.participant(fallback_expr));
+        }
+        let is_heterogeneous = seen_participants.len() > 1;
 
         let started_at_ms = self
             .turn_started_at
@@ -546,22 +783,29 @@ impl LiveActivityTracker {
         } else if let Some(p) = &plan {
             p.current_text.clone().unwrap_or_default()
         } else {
-            String::new()
+            lead.summary_detail
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned()
         };
 
-        // Build ordered active items: waiting first (lead first), then running.
-        let mut ordered: Vec<(&LiveActivitySessionInput, bool)> = Vec::new();
-        ordered.push((lead, phase == "waiting"));
-        for s in waiting {
-            if s.id != lead.id {
-                ordered.push((s, true));
-            }
-        }
-        for s in running {
-            if s.id != lead.id {
-                ordered.push((s, false));
-            }
-        }
+        let has_active_plan = plan
+            .as_ref()
+            .is_some_and(|p| p.total >= 2 && p.done < p.total);
+        // Only compute coarse elapsed minutes when the Android card hides the live chronometer
+        // (multi-session or active plan/detail), so single-session live chronometer cards never
+        // trigger unnecessary minute-boundary JNI reposts.
+        let shows_live_clock = phase == "running"
+            && total_active_count == 1
+            && !has_active_plan
+            && lead_detail.is_empty();
+        let elapsed_minutes = if shows_live_clock {
+            0
+        } else {
+            (input.now_ms.saturating_sub(started_at_ms).max(0) / 60_000).min(u32::MAX as i64) as u32
+        };
+
         let active_items = ordered
             .into_iter()
             .take(MAX_ACTIVE_ITEMS)
@@ -569,7 +813,17 @@ impl LiveActivityTracker {
                 session_id: s.id.clone(),
                 title: s.title.clone(),
                 agent_id: s.agent_id.clone(),
-                agent_name: s.agent_name.clone(),
+                agent_name: s.display_actor_name(),
+                project_name: s.project_name.clone(),
+                is_bot: s.is_bot(),
+                bot_id: s.bot_id.clone(),
+                bot_expression: s.bot_id.as_ref().map(|_| {
+                    s.bot_expression
+                        .map(bot_expression_wire)
+                        .filter(|w| !w.is_empty() && *w != "idle")
+                        .unwrap_or(if is_waiting { "needs_you" } else { "working" })
+                        .to_owned()
+                }),
                 is_waiting,
                 started_at_ms: self
                     .turn_started_at
@@ -580,6 +834,22 @@ impl LiveActivityTracker {
             .collect();
 
         let lead_key = format!("{phase}:{}", lead.id);
+        let lead_is_bot = lead.is_bot();
+        let lead_bot_expression = if lead_is_bot {
+            Some(
+                lead.bot_expression
+                    .map(bot_expression_wire)
+                    .filter(|w| !w.is_empty() && *w != "idle")
+                    .unwrap_or(if phase == "waiting" {
+                        "needs_you"
+                    } else {
+                        "working"
+                    })
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
 
         LiveActivitySnapshot {
             phase,
@@ -591,7 +861,12 @@ impl LiveActivityTracker {
             lead_session_id: Some(lead.id.clone()),
             lead_title: lead.title.clone(),
             lead_agent_id: lead.agent_id.clone(),
-            lead_agent_name: lead.agent_name.clone(),
+            lead_agent_name: lead.display_actor_name(),
+            lead_project_name: lead.project_name.clone(),
+            lead_is_bot,
+            lead_bot_id: lead.bot_id.clone(),
+            lead_bot_expression,
+            lead_bot_avatar_revision: lead.bot_avatar_revision,
             lead_detail,
             is_heterogeneous,
             waiting_count: waiting.len(),
@@ -600,10 +875,89 @@ impl LiveActivityTracker {
             started_at_ms,
             ended_at_ms: 0,
             expires_at_ms: 0,
+            elapsed_minutes,
             plan,
             approval,
+            participants,
             active_items,
         }
+    }
+}
+
+/// Formats raw Agent ids (such as `"antigravity"`, `"claude-code~work"`, `"codex"`)
+/// into polished display brand names for notifications and Live Update cards.
+pub fn format_agent_display_name(agent_id: &str, agent_name: &str) -> String {
+    let preferred = if !agent_name.trim().is_empty() {
+        agent_name.trim()
+    } else {
+        agent_id.trim()
+    };
+    if preferred.is_empty() {
+        return String::new();
+    }
+    let base = preferred.split('~').next().unwrap_or(preferred).trim();
+    let lower = base.to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "antigravity" | "agy" => Some("Antigravity"),
+        "claude" | "claude-code" | "claude_code" | "anthropic" => Some("Claude Code"),
+        "codex" | "openai-codex" => Some("Codex"),
+        "openai" => Some("OpenAI"),
+        "gemini" | "gemini-cli" | "gemini_cli" => Some("Gemini"),
+        "opencode" | "open-code" | "open_code" => Some("OpenCode"),
+        "qwen" | "qwen-code" | "qwen_code" => Some("Qwen"),
+        "copilot" | "github-copilot" | "github_copilot" => Some("Copilot"),
+        "cursor" => Some("Cursor"),
+        "cline" => Some("Cline"),
+        "aider" => Some("Aider"),
+        "kimi" => Some("Kimi"),
+        "deepseek" => Some("DeepSeek"),
+        "manus" => Some("Manus"),
+        "windsurf" => Some("Windsurf"),
+        "amp" => Some("Amp"),
+        "goose" => Some("Goose"),
+        "devin" => Some("Devin"),
+        _ => None,
+    };
+    if let Some(name) = canonical {
+        return name.to_owned();
+    }
+    // Preserve custom mixed-case display names; Title-Case raw lowercase slugs.
+    if base.chars().any(char::is_uppercase) {
+        return base.to_owned();
+    }
+    base.split(['-', '_', ' '])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Converts [`BotExpressionState`] into its wire string representation.
+pub fn bot_expression_wire(expr: BotExpressionState) -> &'static str {
+    match expr {
+        BotExpressionState::Idle => "idle",
+        BotExpressionState::Working => "working",
+        BotExpressionState::NeedsYou => "needs_you",
+        BotExpressionState::Waiting => "waiting",
+        BotExpressionState::Paused => "paused",
+        BotExpressionState::Celebration => "celebration",
+    }
+}
+
+fn parse_bot_expression(raw: &str) -> BotExpressionState {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "working" => BotExpressionState::Working,
+        "needs_you" | "needsyou" | "blocked" => BotExpressionState::NeedsYou,
+        "waiting" => BotExpressionState::Waiting,
+        "paused" => BotExpressionState::Paused,
+        "celebration" | "celebrating" | "done" => BotExpressionState::Celebration,
+        _ => BotExpressionState::Idle,
     }
 }
 
@@ -656,8 +1010,12 @@ fn convert_plan_view(plan: &PlanView) -> Option<LiveActivityPlan> {
     })
 }
 
-fn build_approval_payload(
-    lead: &LiveActivitySessionInput,
+/// Builds a [`LiveActivityApproval`] payload from the active session's pending
+/// permission or question state (also reused by native approval notifications).
+pub fn build_approval_payload_from_state(
+    session_id: &str,
+    pending_request_id: Option<&str>,
+    pending_is_question: bool,
     is_active_session: bool,
     active_pending: Option<&PendingPermission>,
     active_question: Option<&PendingQuestion>,
@@ -687,7 +1045,7 @@ fn build_approval_payload(
             .collect::<Vec<_>>()
             .join(" · ");
         return Some(LiveActivityApproval {
-            session_id: lead.id.clone(),
+            session_id: session_id.to_owned(),
             request_id: pending.request_id.clone(),
             title: pending.title.trim().to_owned(),
             summary,
@@ -713,7 +1071,7 @@ fn build_approval_payload(
             question.message.trim().to_owned()
         };
         return Some(LiveActivityApproval {
-            session_id: lead.id.clone(),
+            session_id: session_id.to_owned(),
             request_id: question.request_id.clone(),
             title,
             summary,
@@ -727,33 +1085,76 @@ fn build_approval_payload(
         });
     }
 
-    lead.pending_request_id
-        .as_ref()
-        .map(|request_id| LiveActivityApproval {
-            session_id: lead.id.clone(),
-            request_id: request_id.clone(),
-            title: String::new(),
-            summary: String::new(),
-            allow_provider_id: None,
-            allow_label: None,
-            allow_once_available: false,
-            deny_provider_id: None,
-            deny_label: None,
-            deny_available: false,
-            is_question: lead.pending_is_question,
-        })
+    pending_request_id.map(|request_id| LiveActivityApproval {
+        session_id: session_id.to_owned(),
+        request_id: request_id.to_owned(),
+        title: String::new(),
+        summary: String::new(),
+        allow_provider_id: None,
+        allow_label: None,
+        allow_once_available: false,
+        deny_provider_id: None,
+        deny_label: None,
+        deny_available: false,
+        is_question: pending_is_question,
+    })
+}
+
+fn build_approval_payload(
+    lead: &LiveActivitySessionInput,
+    is_active_session: bool,
+    active_pending: Option<&PendingPermission>,
+    active_question: Option<&PendingQuestion>,
+) -> Option<LiveActivityApproval> {
+    build_approval_payload_from_state(
+        &lead.id,
+        lead.pending_request_id.as_deref(),
+        lead.pending_is_question,
+        is_active_session,
+        active_pending,
+        active_question,
+    )
 }
 
 // -----------------------------------------------------------------------------
-// Brand icon PNG rasterization (for Android status bar & large badge icons)
+// Brand icon & volumetric 3D Bot avatar PNG rasterization
 // -----------------------------------------------------------------------------
+
+static BOT_AVATARS: OnceLock<Mutex<BTreeMap<String, BotAvatar>>> = OnceLock::new();
+
+/// Registers or refreshes a Bot's [`BotAvatar`] so Android can rasterize its
+/// volumetric 3D keyframes over JNI without shipping full silhouette JSON on
+/// every tick.
+pub fn register_bot_avatar(bot_id: &str, avatar: BotAvatar) {
+    let key = bot_id.trim();
+    if key.is_empty() {
+        return;
+    }
+    let store = BOT_AVATARS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = store.lock().unwrap_or_else(|error| error.into_inner());
+    guard.insert(key.to_owned(), avatar);
+}
+
+fn lookup_bot_avatar(bot_id: &str) -> BotAvatar {
+    let key = bot_id.trim();
+    BOT_AVATARS
+        .get()
+        .and_then(|store| {
+            store
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(key)
+                .cloned()
+        })
+        .unwrap_or_default()
+}
 
 /// Rasterizes the matching Agent SVG mark from `vibex-brands` into PNG bytes.
 ///
 /// - When `mono_white` is `true`, outputs a pure white alpha silhouette suited
 ///   for Android status bar icons and status-bar capsules. Marks that fill >88%
-///   of the square (opaque badge tiles) return `None` so Android falls back to
-///   the crisp monochrome Vibex `V` vector mark instead of a solid white box.
+///   of the square (opaque badge tiles) return `None` so Android falls back
+///   gracefully instead of rendering a solid white box.
 /// - When `mono_white` is `false`, resolves `currentColor` against `dark_mode`
 ///   and outputs straight RGBA8 PNG bytes preserving brand colors.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -777,7 +1178,127 @@ pub fn render_agent_icon_png(
         svg_source.to_owned()
     };
 
-    let raster = nsh_core::svg::rasterize(resolved_svg.as_bytes(), clamped_size).ok()?;
+    rasterize_svg_to_png(&resolved_svg, clamped_size, mono_white, false)
+}
+
+/// Rasterizes a Bot's dynamic volumetric 3D avatar frame into PNG bytes.
+///
+/// - When `mono_white` is `false`, projects the Bot's 3D silhouette, shading,
+///   expressive eyes, and orbiting ribbons at `frame_index` (`0..6`).
+/// - When `mono_white` is `true`, renders a crisp pure-white 3D silhouette with
+///   anti-aliased transparent eye cutouts so the Bot character stays unmistakably
+///   legible inside the monochrome status bar and Dynamic Island capsule.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn render_bot_avatar_png(
+    bot_id: &str,
+    expression: &str,
+    frame_index: u32,
+    size_px: u32,
+    mono_white: bool,
+    dark_mode: bool,
+) -> Option<Vec<u8>> {
+    let clamped_size = size_px.clamp(16, 256);
+    let avatar = lookup_bot_avatar(bot_id);
+    let expr = parse_bot_expression(expression);
+    let idx = frame_index % BOT_AVATAR_KEYFRAME_COUNT;
+    let seed = hash_seed(if bot_id.trim().is_empty() {
+        "vibex-bot"
+    } else {
+        bot_id.trim()
+    });
+    let (mood, time_secs) = match expr {
+        BotExpressionState::Working => (AvatarMood::Eager, idx as f32 * 0.68 + 0.25),
+        BotExpressionState::Celebration => (AvatarMood::Happy, idx as f32 * 0.60 + 0.20),
+        BotExpressionState::NeedsYou | BotExpressionState::Waiting => {
+            (AvatarMood::Neutral, idx as f32 * 0.55 + 0.15)
+        }
+        BotExpressionState::Idle | BotExpressionState::Paused => {
+            (AvatarMood::Neutral, idx as f32 * 0.80 + 0.20)
+        }
+    };
+
+    if !mono_white && matches!(avatar.kind, BotAvatarKind::Emoji { .. }) {
+        let svg = render_bot_avatar_svg(&avatar, expr, dark_mode, clamped_size);
+        return rasterize_svg_to_png(&svg, clamped_size, false, false);
+    }
+
+    let frame =
+        project_bot_avatar_frame(&avatar, expr, time_secs, seed, mood, None, dark_mode, false);
+
+    if mono_white {
+        let svg = render_bot_mono_cutout_svg(&frame, clamped_size);
+        rasterize_svg_to_png(&svg, clamped_size, true, true)
+    } else {
+        let svg = render_frame_svg(&frame, clamped_size, false);
+        rasterize_svg_to_png(&svg, clamped_size, false, false)
+    }
+}
+
+fn render_bot_mono_cutout_svg(frame: &vibex_ui::bot_avatar::AvatarFrame, size_px: u32) -> String {
+    let mut svg = String::with_capacity(2048);
+    let _ = write!(
+        svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size_px}\" height=\"{size_px}\" viewBox=\"0 0 100 100\" fill=\"none\">"
+    );
+    for slice in &frame.slices {
+        let d = loops_to_svg_path(&slice.loops);
+        if d.is_empty() {
+            continue;
+        }
+        let rule = match slice.fill_rule {
+            SliceFillRule::NonZero => "nonzero",
+            SliceFillRule::EvenOdd => "evenodd",
+        };
+        let _ = write!(
+            svg,
+            "<path d=\"{d}\" fill=\"#FFFFFF\" fill-rule=\"{rule}\"/>"
+        );
+    }
+    // Paint expressive eyes in pure black so the raster post-pass punches them
+    // cleanly out of the white silhouette's alpha channel.
+    for eye in &frame.eyes {
+        match eye {
+            ProjectedEye::Filled { polygon, .. } => {
+                if polygon.len() >= 3 {
+                    svg.push_str("<path d=\"");
+                    for (i, pt) in polygon.iter().enumerate() {
+                        let cmd = if i == 0 { 'M' } else { 'L' };
+                        let _ = write!(svg, "{cmd}{:.2} {:.2}", pt[0], pt[1]);
+                    }
+                    svg.push_str("Z\" fill=\"#000000\"/>");
+                }
+            }
+            ProjectedEye::Stroked {
+                points,
+                stroke_width,
+                ..
+            } => {
+                if points.len() >= 2 {
+                    svg.push_str("<path d=\"");
+                    for (i, pt) in points.iter().enumerate() {
+                        let cmd = if i == 0 { 'M' } else { 'L' };
+                        let _ = write!(svg, "{cmd}{:.2} {:.2}", pt[0], pt[1]);
+                    }
+                    let _ = write!(
+                        svg,
+                        "\" stroke=\"#000000\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>",
+                        (stroke_width + 0.9).max(3.4)
+                    );
+                }
+            }
+        }
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
+fn rasterize_svg_to_png(
+    svg_source: &str,
+    size_px: u32,
+    mono_white: bool,
+    punch_dark_luma: bool,
+) -> Option<Vec<u8>> {
+    let raster = nsh_core::svg::rasterize(svg_source.as_bytes(), size_px).ok()?;
     if raster.width == 0 || raster.height == 0 {
         return None;
     }
@@ -794,18 +1315,33 @@ pub fn render_agent_icon_png(
         let mut solid_pixels = 0usize;
         for (src, dst) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
             let a = src[3];
-            if a > 200 {
-                solid_pixels += 1;
-            }
             if a == 0 {
                 *dst = [0, 0, 0, 0];
+                continue;
+            }
+            let out_a = if punch_dark_luma {
+                let a32 = u32::from(a);
+                let half = a32 / 2;
+                let ur = ((u32::from(src[0]) * 255 + half) / a32).min(255);
+                let ug = ((u32::from(src[1]) * 255 + half) / a32).min(255);
+                let ub = ((u32::from(src[2]) * 255 + half) / a32).min(255);
+                let luma = (ur + ug + ub) / 3;
+                ((a32 * luma + 127) / 255).min(255) as u8
             } else {
-                *dst = [255, 255, 255, a];
+                a
+            };
+            if out_a > 200 {
+                solid_pixels += 1;
+            }
+            if out_a == 0 {
+                *dst = [0, 0, 0, 0];
+            } else {
+                *dst = [255, 255, 255, out_a];
             }
         }
         // Reject opaque square tiles for monochrome status icons so the system
         // does not render a solid white square in the status bar pill.
-        if pixel_count > 0 && solid_pixels * 100 / pixel_count > 88 {
+        if !punch_dark_luma && pixel_count > 0 && solid_pixels * 100 / pixel_count > 88 {
             return None;
         }
     } else {
@@ -1019,6 +1555,40 @@ pub fn push_snapshot(snapshot: &LiveActivitySnapshot) {
     }
 }
 
+/// Dispatches a rich native Android Agent/Bot notification over JNI.
+///
+/// Returns `true` when Android handled the notification directly; callers on
+/// other platforms (or before JNI attach) fall back to `nsh_core::notifications`.
+pub fn push_agent_notification(payload: &AgentNotificationPayload) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(json) = serde_json::to_string(payload) {
+            return android_jni::show_agent_notification(&json);
+        }
+        false
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = payload;
+        false
+    }
+}
+
+/// Cancels any posted regular Android notifications belonging to `session_id`.
+pub fn cancel_session_notifications(session_id: &str) {
+    #[cfg(target_os = "android")]
+    {
+        let trimmed = session_id.trim();
+        if !trimmed.is_empty() {
+            android_jni::cancel_agent_notifications_for_session(trimmed);
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = session_id;
+    }
+}
+
 #[cfg(target_os = "android")]
 pub mod android_jni {
     use std::sync::{Mutex, OnceLock};
@@ -1065,11 +1635,56 @@ pub mod android_jni {
             log::debug!("JNI updateLiveActivity skipped: {err}");
         }
     }
+
+    pub fn show_agent_notification(payload_json: &str) -> bool {
+        let guard = slot().lock().unwrap_or_else(|error| error.into_inner());
+        let Some(handle) = guard.as_ref() else {
+            return false;
+        };
+        let result: jni::errors::Result<()> = handle.vm.attach_current_thread(|env| {
+            let j_payload = env.new_string(payload_json)?;
+            env.call_static_method(
+                &handle.native_host_class,
+                jni_str!("showAgentNotification"),
+                jni_sig!("(Ljava/lang/String;)V"),
+                &[JValue::Object(&j_payload)],
+            )?;
+            Ok(())
+        });
+        match result {
+            Ok(()) => true,
+            Err(err) => {
+                log::debug!("JNI showAgentNotification skipped: {err}");
+                false
+            }
+        }
+    }
+
+    pub fn cancel_agent_notifications_for_session(session_id: &str) {
+        let guard = slot().lock().unwrap_or_else(|error| error.into_inner());
+        let Some(handle) = guard.as_ref() else {
+            return;
+        };
+        let result: jni::errors::Result<()> = handle.vm.attach_current_thread(|env| {
+            let j_sid = env.new_string(session_id)?;
+            env.call_static_method(
+                &handle.native_host_class,
+                jni_str!("cancelAgentNotificationsForSession"),
+                jni_sig!("(Ljava/lang/String;)V"),
+                &[JValue::Object(&j_sid)],
+            )?;
+            Ok(())
+        });
+        if let Err(err) = result {
+            log::debug!("JNI cancelAgentNotificationsForSession skipped: {err}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vibex_core::BotAvatarColor;
     use vibex_mobile_ui::screens::session::{PermissionOption, PlanStepView};
 
     fn sample_session(
@@ -1083,6 +1698,12 @@ mod tests {
             title: title.to_owned(),
             agent_id: agent_id.to_owned(),
             agent_name: agent_id.to_owned(),
+            project_name: "vibex".to_owned(),
+            bot_id: None,
+            bot_name: None,
+            bot_avatar_revision: 0,
+            bot_expression: None,
+            summary_detail: None,
             state,
             updated_at_ms: 100_000,
             pending_request_id: None,
@@ -1109,7 +1730,26 @@ mod tests {
     }
 
     #[test]
-    fn prioritizes_waiting_over_running_and_preserves_monotonic_turn_clock() {
+    fn formats_agent_display_names_consistently() {
+        assert_eq!(
+            format_agent_display_name("antigravity", "antigravity"),
+            "Antigravity"
+        );
+        assert_eq!(
+            format_agent_display_name("claude-code~work", ""),
+            "Claude Code"
+        );
+        assert_eq!(format_agent_display_name("codex", "codex"), "Codex");
+        assert_eq!(format_agent_display_name("opencode", ""), "OpenCode");
+        assert_eq!(
+            format_agent_display_name("custom_runner", ""),
+            "Custom Runner"
+        );
+        assert_eq!(format_agent_display_name("my-bot", "AlphaBot"), "AlphaBot");
+    }
+
+    #[test]
+    fn prioritizes_waiting_over_running_and_collects_up_to_three_distinct_participants() {
         let mut tracker = LiveActivityTracker::default();
 
         // 1. Session starts running at t=105_000 (server updated_at_ms=100_000).
@@ -1124,26 +1764,34 @@ mod tests {
         assert_eq!(snap1.phase, "running");
         assert_eq!(snap1.started_at_ms, 100_000);
         assert_eq!(snap1.lead_title, "Refactor parser");
+        assert_eq!(snap1.lead_agent_name, "Claude Code");
         assert_eq!(snap1.running_count, 1);
         assert!(!snap1.is_heterogeneous);
+        assert_eq!(snap1.participants.len(), 1);
+        assert_eq!(snap1.participants[0].kind, "agent");
+        assert_eq!(snap1.participants[0].name, "Claude Code");
 
-        // 2. Second session requests approval while first keeps running.
-        let mut input2 = base_input(120_000);
+        // 2. Four distinct agents active concurrently -> participants deduplicated & capped at 3, waiting lead first.
+        let mut input2 = base_input(220_000);
         input2.sessions = vec![
             sample_session("s1", "Refactor parser", "claude", SessionState::Running),
             sample_session("s2", "Run migration", "codex", SessionState::Waiting),
+            sample_session("s3", "Fix layout", "antigravity", SessionState::Running),
+            sample_session("s4", "Check docs", "gemini", SessionState::Running),
         ];
         let snap2 = tracker.evaluate(&input2);
         assert_eq!(snap2.phase, "waiting");
         assert_eq!(snap2.lead_session_id.as_deref(), Some("s2"));
         assert_eq!(snap2.waiting_count, 1);
-        assert_eq!(snap2.running_count, 1);
-        assert_eq!(snap2.total_active_count, 2);
+        assert_eq!(snap2.running_count, 3);
+        assert_eq!(snap2.total_active_count, 4);
         assert!(snap2.is_heterogeneous);
-        assert_eq!(snap2.active_items.len(), 2);
+        assert_eq!(snap2.participants.len(), 3);
+        assert_eq!(snap2.participants[0].id, "codex");
+        assert_eq!(snap2.active_items.len(), 4);
 
         // 3. s2 finishes, s1 still running -> s1 keeps original started_at_ms = 100_000.
-        let mut input3 = base_input(140_000);
+        let mut input3 = base_input(240_000);
         input3.sessions = vec![
             sample_session("s1", "Refactor parser", "claude", SessionState::Running),
             sample_session("s2", "Run migration", "codex", SessionState::Idle),
@@ -1152,6 +1800,45 @@ mod tests {
         assert_eq!(snap3.phase, "running");
         assert_eq!(snap3.lead_session_id.as_deref(), Some("s1"));
         assert_eq!(snap3.started_at_ms, 100_000);
+    }
+
+    #[test]
+    fn bot_sessions_surface_bot_identity_and_3d_expression_phases() {
+        let mut tracker = LiveActivityTracker::default();
+        let mut bot_session =
+            sample_session("s_bot", "Daily Digest", "claude", SessionState::Running);
+        bot_session.bot_id = Some("bot_alpha".to_owned());
+        bot_session.bot_name = Some("Nova".to_owned());
+        bot_session.bot_avatar_revision = 7;
+        bot_session.bot_expression = Some(BotExpressionState::Working);
+
+        let mut running = base_input(200_000);
+        running.active_session_id = Some("other".to_owned());
+        running.sessions = vec![bot_session.clone()];
+        let snap_run = tracker.evaluate(&running);
+        assert!(snap_run.lead_is_bot);
+        assert_eq!(snap_run.lead_bot_id.as_deref(), Some("bot_alpha"));
+        assert_eq!(snap_run.lead_agent_name, "Nova");
+        assert_eq!(snap_run.lead_bot_expression.as_deref(), Some("working"));
+        assert_eq!(snap_run.participants.len(), 1);
+        assert_eq!(snap_run.participants[0].kind, "bot");
+        assert_eq!(snap_run.participants[0].id, "bot_alpha");
+        assert_eq!(snap_run.participants[0].avatar_revision, 7);
+
+        // Transition to Idle -> completed card celebrates with 3D celebration expression.
+        bot_session.state = SessionState::Idle;
+        bot_session.summary_detail = Some("Updated 3 release items".to_owned());
+        let mut done = base_input(265_000);
+        done.active_session_id = Some("other".to_owned());
+        done.sessions = vec![bot_session];
+        let snap_done = tracker.evaluate(&done);
+        assert_eq!(snap_done.phase, "completed");
+        assert!(snap_done.lead_is_bot);
+        assert_eq!(
+            snap_done.lead_bot_expression.as_deref(),
+            Some("celebration")
+        );
+        assert_eq!(snap_done.lead_detail, "Updated 3 release items");
     }
 
     #[test]
@@ -1298,15 +1985,28 @@ mod tests {
     }
 
     #[test]
-    fn rasterizes_antigravity_and_claude_agent_icons_to_valid_png() {
-        // Test only checks when nsh_core::svg renderer feature is enabled; if the
-        // headless test profile disables SVG rasterization, skip gracefully.
+    fn rasterizes_agent_icons_and_bot_3d_avatars_to_valid_png() {
         if let Some(colored) = render_agent_icon_png("antigravity", "Antigravity", 72, false, true)
         {
             assert!(colored.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
         }
         if let Some(mono) = render_agent_icon_png("antigravity", "Antigravity", 48, true, true) {
             assert!(mono.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+        }
+
+        register_bot_avatar(
+            "bot_test_3d",
+            BotAvatar {
+                tile_color: BotAvatarColor::Teal,
+                ..BotAvatar::default()
+            },
+        );
+        if let Some(bot_3d) = render_bot_avatar_png("bot_test_3d", "working", 2, 128, false, true) {
+            assert!(bot_3d.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+        }
+        if let Some(bot_mono) = render_bot_avatar_png("bot_test_3d", "needs_you", 1, 64, true, true)
+        {
+            assert!(bot_mono.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
         }
     }
 }
