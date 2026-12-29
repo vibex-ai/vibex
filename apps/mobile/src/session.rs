@@ -4803,6 +4803,7 @@ impl SessionService {
                 .unwrap_or("");
             let title = resolve_bot_notification_title(
                 &meta.bot_name,
+                meta.is_home,
                 meta.topic_title.as_deref(),
                 raw_title,
             );
@@ -7474,6 +7475,7 @@ impl SessionService {
                     crate::live_activity::register_bot_avatar(&meta.bot_id, meta.avatar.clone());
                     let title = resolve_bot_notification_title(
                         &meta.bot_name,
+                        meta.is_home,
                         meta.topic_title.as_deref(),
                         &summary.title,
                     );
@@ -7561,6 +7563,20 @@ impl SessionService {
         }
     }
 
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    fn capsule_display_title(&self, summary: &SessionSummary) -> String {
+        if let Some(meta) = self.bots.live_metadata_for_session(&summary.id) {
+            resolve_bot_notification_title(
+                &meta.bot_name,
+                meta.is_home,
+                meta.topic_title.as_deref(),
+                &summary.title,
+            )
+        } else {
+            summary.title.clone()
+        }
+    }
+
     /// Summarizes the current Agent/session state, title, and target session id
     /// for the floating status capsule.
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
@@ -7571,9 +7587,9 @@ impl SessionService {
             .as_deref()
             .and_then(|id| sessions.iter().find(|s| s.id == id));
         let active_title = active
-            .map(|s| s.title.trim())
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned);
+            .map(|s| self.capsule_display_title(s))
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
 
         if let Some(pending) = self.pending.get_untracked() {
             let summary = active_title.unwrap_or(pending.title);
@@ -7598,7 +7614,7 @@ impl SessionService {
             };
         }
         if let Some(active) = active {
-            let title = active.title.clone();
+            let title = self.capsule_display_title(active);
             match active.state {
                 SessionState::Running => {
                     return CapsuleStatusSnapshot {
@@ -7625,10 +7641,11 @@ impl SessionService {
                     if let Some(running) =
                         sessions.iter().find(|s| s.state == SessionState::Running)
                     {
-                        let summary = if running.title.trim().is_empty() {
+                        let running_title = self.capsule_display_title(running);
+                        let summary = if running_title.trim().is_empty() {
                             active_title.unwrap_or_default()
                         } else {
-                            running.title.clone()
+                            running_title
                         };
                         return CapsuleStatusSnapshot {
                             state: "running",
@@ -7639,10 +7656,11 @@ impl SessionService {
                     if let Some(waiting) =
                         sessions.iter().find(|s| s.state == SessionState::Waiting)
                     {
-                        let summary = if waiting.title.trim().is_empty() {
+                        let waiting_title = self.capsule_display_title(waiting);
+                        let summary = if waiting_title.trim().is_empty() {
                             active_title.unwrap_or_default()
                         } else {
-                            waiting.title.clone()
+                            waiting_title
                         };
                         return CapsuleStatusSnapshot {
                             state: "approval_needed",
@@ -7661,14 +7679,14 @@ impl SessionService {
         if let Some(running) = sessions.iter().find(|s| s.state == SessionState::Running) {
             return CapsuleStatusSnapshot {
                 state: "running",
-                summary: running.title.clone(),
+                summary: self.capsule_display_title(running),
                 session_id: Some(running.id.clone()),
             };
         }
         if let Some(waiting) = sessions.iter().find(|s| s.state == SessionState::Waiting) {
             return CapsuleStatusSnapshot {
                 state: "approval_needed",
-                summary: waiting.title.clone(),
+                summary: self.capsule_display_title(waiting),
                 session_id: Some(waiting.id.clone()),
             };
         }
@@ -21571,29 +21589,37 @@ fn is_placeholder_session_title(session: &AgentSession) -> bool {
 
 fn resolve_bot_notification_title(
     bot_name: &str,
+    is_home: bool,
     topic_title: Option<&str>,
     raw_session_title: &str,
 ) -> String {
-    if let Some(topic) = topic_title.map(str::trim).filter(|t| !t.is_empty()) {
+    let fallback_bot = || {
+        let fallback = bot_name.trim();
+        if fallback.is_empty() {
+            copy::text("Bot session", "Bot 会话", "Bot 工作階段").to_owned()
+        } else {
+            fallback.to_owned()
+        }
+    };
+    if is_home {
+        // Bot Home sessions keep a locked placeholder DB title (`"{bot_name} Home"`,
+        // even after renames). Always surface the Bot's live display name cleanly.
+        return fallback_bot();
+    }
+    if let Some(topic) = topic_title.map(str::trim).filter(|t| {
+        !t.is_empty()
+            && !crate::bot::is_default_bot_topic_title(t, bot_name)
+            && !vibex_core::is_internal_provenance_envelope_text(t)
+    }) {
         return topic.to_owned();
     }
     let raw = raw_session_title.trim();
-    let is_generic = raw.is_empty()
-        || raw.eq_ignore_ascii_case("new session")
-        || raw == "新会话"
-        || raw == "新工作階段"
-        || raw.eq_ignore_ascii_case("home")
-        || raw == "主会话"
-        || raw == "主工作階段";
-    if !is_generic {
+    if !crate::bot::is_default_bot_topic_title(raw, bot_name)
+        && !vibex_core::is_internal_provenance_envelope_text(raw)
+    {
         return raw.to_owned();
     }
-    let fallback = bot_name.trim();
-    if fallback.is_empty() {
-        copy::text("Bot session", "Bot 会话", "Bot 工作階段").to_owned()
-    } else {
-        fallback.to_owned()
-    }
+    fallback_bot()
 }
 
 fn clean_notification_excerpt(raw: &str, max_chars: usize) -> String {
@@ -35697,6 +35723,35 @@ mod background_send_reconciliation_tests {
         // System recognition available -> always show button regardless of desktop STT.
         assert!(super::effective_voice_available(true, false, false, false));
         assert!(super::effective_voice_available(true, true, true, false));
+    }
+
+    #[test]
+    fn resolve_bot_notification_title_hides_home_and_topic_placeholders() {
+        // Home sessions always resolve to the Bot's live name, even if the DB
+        // title carries "{bot_name} Home" or an older pre-rename Home title.
+        assert_eq!(
+            super::resolve_bot_notification_title("小猫", true, None, "小猫 Home"),
+            "小猫"
+        );
+        assert_eq!(
+            super::resolve_bot_notification_title("橘猫", true, None, "小猫 Home"),
+            "橘猫"
+        );
+        // Even when is_home is unknown/false, default "{bot_name} Home/Topic"
+        // placeholders still collapse back to the Bot name.
+        assert_eq!(
+            super::resolve_bot_notification_title("小猫", false, None, "小猫 Home"),
+            "小猫"
+        );
+        assert_eq!(
+            super::resolve_bot_notification_title("小猫", false, Some("小猫 Topic"), "小猫 Topic"),
+            "小猫"
+        );
+        // Named sub-topics preserve their topic title cleanly.
+        assert_eq!(
+            super::resolve_bot_notification_title("小猫", false, Some("发布周报"), "发布周报"),
+            "发布周报"
+        );
     }
 
     #[test]

@@ -365,6 +365,64 @@ class LiveActivityTests {
     }
 
     @Test
+    fun botHomePlaceholderTitlesCollapseToBotNameInSingleAndMultiSessionCards() {
+        val singleHome = LiveActivityState(
+            phase = LiveActivityPhase.RUNNING,
+            enabled = true,
+            locale = "zh-CN",
+            hostName = "公司",
+            leadKey = "running:s_cat",
+            leadSessionId = "s_cat",
+            leadTitle = "小猫 Home",
+            leadAgentId = "claude",
+            leadAgentName = "小猫",
+            leadIsBot = true,
+            leadBotId = "bot_cat",
+            leadBotExpression = "working",
+            runningCount = 1,
+            totalActiveCount = 1,
+            startedAtMs = 100_000L,
+        )
+        val singleContent = LiveActivityPresentation.buildRenderedContent(singleHome)
+        assertEquals("小猫", singleContent.title)
+        assertEquals("Bot · 公司", singleContent.subText)
+
+        val multiMixed = singleHome.copy(
+            isHeterogeneous = true,
+            runningCount = 2,
+            totalActiveCount = 2,
+            activeItems = listOf(
+                LiveActiveItem(
+                    sessionId = "s_cat",
+                    title = "小猫 Home",
+                    agentId = "claude",
+                    agentName = "小猫",
+                    isBot = true,
+                    botId = "bot_cat",
+                    botExpression = "working",
+                    isWaiting = false,
+                    startedAtMs = 100_000L,
+                ),
+                LiveActiveItem(
+                    sessionId = "s_agent",
+                    title = "修复构建",
+                    agentId = "antigravity",
+                    agentName = "Antigravity",
+                    isBot = false,
+                    isWaiting = false,
+                    startedAtMs = 101_000L,
+                ),
+            ),
+        )
+        val multiContent = LiveActivityPresentation.buildRenderedContent(multiMixed)
+        assertEquals("2 个会话运行中", multiContent.title)
+        assertEquals("小猫 · 修复构建", multiContent.body)
+        assertFalse(multiContent.body.contains("Home"))
+        assertFalse(multiContent.expandedBody.contains("Home"))
+        assertEquals("公司", multiContent.subText)
+    }
+
+    @Test
     fun completedAndFailedStatesProvideOpenAndDismissActionsWithDuration() {
         val completed = LiveActivityState(
             phase = LiveActivityPhase.COMPLETED,

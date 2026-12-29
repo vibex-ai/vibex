@@ -145,6 +145,7 @@ pub(crate) struct BotLiveMetadata {
     pub bot_name: String,
     pub avatar: BotAvatar,
     pub expression: BotExpressionState,
+    pub is_home: bool,
     pub topic_title: Option<String>,
     pub topic_preview: Option<String>,
 }
@@ -1154,11 +1155,24 @@ impl BotController {
             .topics_by_bot
             .get(bot_id)
             .and_then(|topics| topics.iter().find(|t| t.session_id.as_str() == session_id));
-        let topic_title = topic
-            .filter(|t| !t.is_home)
-            .map(|t| t.title.trim())
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned);
+        let is_home = status
+            .bot
+            .home_session_id
+            .as_ref()
+            .is_some_and(|home_id| home_id.as_str() == session_id)
+            || topic.is_some_and(|t| t.is_home);
+        let topic_title = if is_home {
+            None
+        } else {
+            topic
+                .map(|t| t.title.trim())
+                .filter(|t| {
+                    !t.is_empty()
+                        && !is_default_bot_topic_title(t, &status.bot.name)
+                        && !vibex_core::is_internal_provenance_envelope_text(t)
+                })
+                .map(str::to_owned)
+        };
         let topic_preview = topic
             .and_then(|t| t.preview.as_deref())
             .map(str::trim)
@@ -1169,6 +1183,7 @@ impl BotController {
             bot_name: status.bot.name.clone(),
             avatar: status.bot.avatar.clone(),
             expression: status.expression,
+            is_home,
             topic_title,
             topic_preview,
         })
@@ -5997,7 +6012,7 @@ fn current_local_snooze_presets(
     build_local_snooze_presets(now_utc_ms, offset_minutes, locale)
 }
 
-fn is_default_bot_topic_title(title: &str, bot_name: &str) -> bool {
+pub(crate) fn is_default_bot_topic_title(title: &str, bot_name: &str) -> bool {
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return true;
@@ -6012,7 +6027,19 @@ fn is_default_bot_topic_title(title: &str, bot_name: &str) -> bool {
             return true;
         }
     }
-    trimmed.eq_ignore_ascii_case("home") || trimmed.eq_ignore_ascii_case("topic")
+    trimmed.eq_ignore_ascii_case("home")
+        || trimmed.eq_ignore_ascii_case("topic")
+        || trimmed.eq_ignore_ascii_case("main")
+        || trimmed.eq_ignore_ascii_case("main chat")
+        || trimmed.eq_ignore_ascii_case("new session")
+        || trimmed == "新会话"
+        || trimmed == "新工作階段"
+        || trimmed == "主会话"
+        || trimmed == "主工作階段"
+        || trimmed == "主对话"
+        || trimmed == "主對話"
+        || trimmed == "主话题"
+        || trimmed == "主話題"
 }
 
 #[allow(clippy::too_many_arguments)]

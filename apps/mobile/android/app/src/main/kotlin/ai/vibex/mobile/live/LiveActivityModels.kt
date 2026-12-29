@@ -771,11 +771,48 @@ object LiveActivityPresentation {
         }
     }
 
+    /**
+     * Normalizes a session title for display, stripping locked Bot Home/Topic
+     * placeholder titles (`"{botName} Home"`, `"{botName} Topic"`, `"Home"`,
+     * `"Topic"`) back to the Bot's clean display name.
+     */
+    internal fun resolveSessionTitle(
+        rawTitle: String?,
+        isBot: Boolean,
+        actorName: String?,
+        lang: LiveCopyLang,
+    ): String {
+        val cleaned = cleanSingleLine(rawTitle, 120)
+        if (!isBot) {
+            return cleaned.ifBlank { tr(lang, "Untitled session", "未命名会话", "未命名工作階段") }
+        }
+        val botLabel = cleanSingleLine(actorName, 64)
+        val isPlaceholder = cleaned.isEmpty() ||
+            cleaned.equals("home", ignoreCase = true) ||
+            cleaned.equals("topic", ignoreCase = true) ||
+            cleaned.equals("main", ignoreCase = true) ||
+            cleaned.equals("main chat", ignoreCase = true) ||
+            cleaned.equals("new session", ignoreCase = true) ||
+            cleaned == "新会话" ||
+            cleaned == "新工作階段" ||
+            cleaned == "主会话" ||
+            cleaned == "主工作階段" ||
+            cleaned == "主对话" ||
+            cleaned == "主對話" ||
+            cleaned == "主话题" ||
+            cleaned == "主話題" ||
+            (botLabel.isNotEmpty() && (
+                cleaned.equals("$botLabel Home", ignoreCase = true) ||
+                    cleaned.equals("$botLabel Topic", ignoreCase = true)
+                ))
+        if (!isPlaceholder) return cleaned
+        return botLabel.ifBlank { tr(lang, "Bot session", "Bot 会话", "Bot 工作階段") }
+    }
+
     fun buildRenderedContent(state: LiveActivityState): LiveRenderedContent {
         val lang = LiveCopyLang.fromLocale(state.locale)
         val hostName = cleanSingleLine(state.hostName, 48).ifBlank { "Vibex" }
-        val sessionTitle = cleanSingleLine(state.leadTitle, 120)
-            .ifBlank { tr(lang, "Untitled session", "未命名会话", "未命名工作階段") }
+        val sessionTitle = resolveSessionTitle(state.leadTitle, state.leadIsBot, state.leadAgentName, lang)
         val participants = resolveParticipants(state)
 
         val subText = buildSubText(state, participants, sessionTitle, lang)
@@ -1045,9 +1082,10 @@ object LiveActivityPresentation {
     ): String {
         if (state.activeItems.isEmpty()) return truncateVisual(fallback, 28)
         val titles = state.activeItems.map { item ->
-            cleanSingleLine(item.title, 64).ifBlank {
-                tr(lang, "Untitled session", "未命名会话", "未命名工作階段")
-            }
+            cleanSingleLine(
+                resolveSessionTitle(item.title, item.isBot, item.agentName, lang),
+                64,
+            )
         }
         val first = titles[0]
         if (titles.size >= 2) {
@@ -1074,7 +1112,7 @@ object LiveActivityPresentation {
         val lines = buildList {
             visible.forEach { item ->
                 val title = truncateVisual(
-                    item.title.ifBlank { tr(lang, "Untitled session", "未命名会话", "未命名工作階段") },
+                    resolveSessionTitle(item.title, item.isBot, item.agentName, lang),
                     26,
                 )
                 if (item.isWaiting) {
