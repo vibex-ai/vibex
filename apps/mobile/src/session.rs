@@ -3014,6 +3014,7 @@ impl SessionService {
             },
             #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
             phone_control: None,
+            notification_setup: None,
             voice: Some(VoiceComposerHost {
                 available: self.voice_available,
                 listening: self.voice_listening,

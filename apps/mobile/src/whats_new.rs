@@ -127,6 +127,10 @@ impl WhatsNewController {
         self.sheet_open.get_untracked()
     }
 
+    pub fn sheet_open(&self) -> Signal<bool> {
+        self.sheet_open
+    }
+
     /// Evaluates whether this launch should display a What's New sheet or
     /// subtle banner once the paired workspace settles.
     pub fn evaluate_on_boot(&self, settings: &SettingsState, has_saved_hosts: bool) {

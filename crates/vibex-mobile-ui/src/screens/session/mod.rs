@@ -1143,6 +1143,8 @@ pub struct SessionHost {
     /// Optional Android virtual-screen active control banner state & actions.
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     pub phone_control: Option<PhoneControlBannerHost>,
+    /// Optional contextual banner and sidebar attention dot for missing OS notification / live update permissions.
+    pub notification_setup: Option<NotificationSetupBannerHost>,
     /// Optional hold-to-talk voice input host state & actions.
     pub voice: Option<VoiceComposerHost>,
     /// Persistent Vibex Bot host bindings (sidebar list, chat banner, activity, and Needs you inbox).
@@ -1153,6 +1155,22 @@ pub struct SessionHost {
     pub management: crate::screens::management::ManagementHost,
     /// Native mobile Usage Statistics host bindings.
     pub usage: crate::screens::usage::UsageHost,
+}
+
+/// Contextual session banner & sidebar settings badge for missing OS
+/// notification, Fluid Cloud / Live Updates, or background sync permissions.
+#[derive(Clone)]
+pub struct NotificationSetupBannerHost {
+    /// Whether the single-line contextual banner is currently visible.
+    pub banner_visible: Signal<bool>,
+    /// True when base OS notifications themselves are blocked (vs only Fluid Cloud / background sync).
+    pub missing_base_notifications: Signal<bool>,
+    /// True when the device supports Android 16+ promoted Live Updates / Fluid Cloud capsules.
+    pub supports_promoted: Signal<bool>,
+    /// Whether the sidebar Settings gear button shows a subtle amber attention dot.
+    pub settings_badge: Signal<bool>,
+    pub on_open_setup: Action,
+    pub on_dismiss_banner: Action,
 }
 
 /// Active Android virtual-screen banner controls rendered below the session top bar.
@@ -2180,8 +2198,18 @@ fn shell(
     };
     #[cfg(not(all(feature = "phone-control", not(target_os = "ios"))))]
     let phone_control_above = computed(|| false);
+    let notification_banner_above = {
+        let notif_visible = host.notification_setup.as_ref().map(|n| n.banner_visible);
+        computed(move || {
+            !connection_banner_visible.get()
+                && !phone_control_above.get()
+                && notif_visible.is_some_and(|v| v.get())
+        })
+    };
+    let alert_banner_above =
+        computed(move || phone_control_above.get() || notification_banner_above.get());
     let strip_above_bot_banner =
-        computed(move || sibling_strip_above.get() || phone_control_above.get());
+        computed(move || sibling_strip_above.get() || alert_banner_above.get());
     let bot_chat_host = host.bot.chat.clone();
     let bot_banner_signal = bot_chat_host.banner;
     let bot_chat_active =
@@ -2426,6 +2454,12 @@ fn shell(
                 phone_control_above,
                 sibling_strip_above,
             ));
+            let column = column.child(notification_setup_banner(
+                host.notification_setup.clone(),
+                notification_banner_above,
+                sibling_strip_above,
+                bot_chat_active,
+            ));
             let column = column.child(when(
                 move || bot_notices_visible.get(),
                 move || {
@@ -2511,7 +2545,7 @@ fn shell(
                                         pager,
                                         tab,
                                         smart_card_sheet_model,
-                                        phone_control_above,
+                                        alert_banner_above,
                                         connection_banner_visible,
                                     )
                                 }
@@ -3450,6 +3484,115 @@ fn connection_banner(
                         .disabled(move || connection.get() == ConnectionState::Connecting),
                 ),
         )
+}
+
+fn notification_setup_banner(
+    host: Option<NotificationSetupBannerHost>,
+    visible: Memo<bool>,
+    strip_above: Memo<bool>,
+    bot_chat_active: Memo<bool>,
+) -> AnyElement {
+    let Some(notif) = host else {
+        return view().into_element();
+    };
+    let missing_base = notif.missing_base_notifications;
+    let supports_promoted = notif.supports_promoted;
+    let on_open_setup = notif.on_open_setup;
+    let on_dismiss = notif.on_dismiss_banner;
+    when(
+        move || visible.get(),
+        move || {
+            let on_open = on_open_setup.clone();
+            let on_close = on_dismiss.clone();
+            view()
+                .test_id("notification-setup-banner")
+                .z_index(2)
+                .w_full()
+                .flex_shrink_0()
+                .pt(move || {
+                    if strip_above.get() {
+                        px(0.0)
+                    } else {
+                        px(top_bar_inset_for(bot_chat_active.get()))
+                    }
+                })
+                .px(px(theme::SPACING_MD))
+                .pb(px(theme::SPACING_XS))
+                .child(
+                    view()
+                        .w_full()
+                        .min_h(px(theme::ROUND_CONTROL))
+                        .pl(px(surface::ROW_INSET))
+                        .pr(px(theme::SPACING_XS))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .rounded(px(theme::RADIUS_BUTTON))
+                        .bg(theme::fill)
+                        .child(surface::status_dot(theme::accent_yellow))
+                        .child(
+                            text(move || {
+                                if missing_base.get() {
+                                    copy::text(
+                                        "Notifications are blocked — background approvals will not alert",
+                                        "系统通知未授权，后台将收不到审批与完成提醒",
+                                        "系統通知未授權，背景將收不到核准與完成提醒",
+                                    )
+                                } else if supports_promoted.get() {
+                                    copy::text(
+                                        "Enable Fluid Cloud & background sync to track live progress",
+                                        "开启流体云与后台同步，息屏也能实时看 Agent 进度",
+                                        "開啟流體雲與背景同步，息屏也能即時看 Agent 進度",
+                                    )
+                                } else {
+                                    copy::text(
+                                        "Allow background sync so lock screen live status stays updated",
+                                        "开启后台实时同步，避免息屏后锁屏卡片滞后",
+                                        "開啟背景即時同步，避免息屏後鎖定畫面卡片延遲",
+                                    )
+                                }
+                            })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(theme::font_caption()))
+                            .text_color(theme::text_secondary),
+                        )
+                        .child(
+                            action::link(
+                                move || {
+                                    if missing_base.get() {
+                                        copy::text("Enable", "去开启", "去開啟")
+                                    } else {
+                                        copy::text("Setup", "去配置", "去設定")
+                                    }
+                                },
+                                move || on_open(),
+                            )
+                            .test_id("notification-setup-banner-action"),
+                        )
+                        .child(
+                            button()
+                                .test_id("notification-setup-banner-dismiss")
+                                .size(px(28.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .items_center()
+                                .justify_center()
+                                .hit_slop(px(6.0))
+                                .active(|style| style.opacity(0.6))
+                                .accessibility_label(copy::text("Dismiss", "关闭提示", "關閉提示"))
+                                .on_press(move || on_close())
+                                .child(
+                                    svg(icon!("x"))
+                                        .size(px(13.0))
+                                        .text_color(theme::text_muted),
+                                ),
+                        ),
+                )
+        },
+    )
+    .into_element()
 }
 
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
@@ -13528,6 +13671,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
     };
     let on_switch_runtime = host.on_switch_runtime.clone();
     let on_open_settings = host.on_open_settings.clone();
+    let settings_attention_badge = host.notification_setup.as_ref().map(|n| n.settings_badge);
     let connection = host.connection;
     let rows = computed({
         let rows = host.sidebar.rows.clone();
@@ -15556,9 +15700,12 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         // known, directly to the left of Settings.
                         .child(update::drawer_button())
                         // The way into settings, as the round block the
-                        // page's own controls wear: the icon alone.
+                        // page's own controls wear: the icon alone, with an
+                        // optional amber attention dot when OS notifications
+                        // are blocked.
                         .child(
                             button()
+                                .relative()
                                 .size(px(theme::TOUCH_TARGET))
                                 .flex_shrink_0()
                                 .rounded_full()
@@ -15575,7 +15722,20 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                     svg(icon!("settings"))
                                         .size(px(theme::ICON_MD))
                                         .text_color(theme::text_secondary),
-                                ),
+                                )
+                                .child(when(
+                                    move || settings_attention_badge.is_some_and(|b| b.get()),
+                                    move || {
+                                        view()
+                                            .test_id("sidebar-settings-attention-dot")
+                                            .absolute()
+                                            .top(px(7.0))
+                                            .right(px(7.0))
+                                            .size(px(8.0))
+                                            .rounded_full()
+                                            .bg(theme::accent_yellow)
+                                    },
+                                )),
                         )
                 }
             }),

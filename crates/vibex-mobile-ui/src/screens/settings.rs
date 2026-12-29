@@ -204,6 +204,14 @@ const ROW_MIN: f32 = 60.0;
 const TILE: f32 = 30.0;
 const TILE_ICON: f32 = 20.0;
 
+/// The next missing Android system permission step to fulfill in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationPermissionStep {
+    SystemNotifications,
+    PromotedLiveUpdates,
+    BackgroundSync,
+}
+
 /// System capability and permission snapshot for Android Live Updates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveUpdatesSystemStatus {
@@ -222,6 +230,72 @@ pub struct LiveUpdatesSystemStatus {
     pub oem_brand: String,
     /// Human-readable ROM badge when detected (e.g. `"ColorOS 16"`), empty otherwise.
     pub rom_badge: String,
+}
+
+impl LiveUpdatesSystemStatus {
+    /// Returns `true` once the Android host has reported live OS status.
+    pub const fn is_android_reported(&self) -> bool {
+        self.sdk_int > 0
+    }
+
+    /// Returns `true` on ColorOS, OxygenOS, or realme UI firmware.
+    pub fn is_oplus_family(&self) -> bool {
+        matches!(
+            self.oem_brand.as_str(),
+            "color_os" | "oxygen_os" | "realme_ui"
+        )
+    }
+
+    /// Returns `true` when base OS notifications are blocked/ungranted on Android.
+    pub const fn needs_notifications(&self) -> bool {
+        self.is_android_reported() && !self.notifications_granted
+    }
+
+    /// Returns `true` when Android 16+ promoted Live Updates / Fluid Cloud is ungranted.
+    pub const fn needs_promoted(&self) -> bool {
+        self.is_android_reported() && self.supports_promoted && !self.promoted_granted
+    }
+
+    /// Returns `true` when Android battery optimization still restricts background sync.
+    pub const fn needs_battery_unrestricted(&self) -> bool {
+        self.is_android_reported() && !self.battery_unrestricted
+    }
+
+    /// Number of missing OS permissions relevant to the current device and settings.
+    pub const fn missing_permission_count(&self, live_updates_enabled: bool) -> usize {
+        let mut count = 0;
+        if self.needs_notifications() {
+            count += 1;
+        }
+        if live_updates_enabled && self.needs_promoted() {
+            count += 1;
+        }
+        if live_updates_enabled && self.needs_battery_unrestricted() {
+            count += 1;
+        }
+        count
+    }
+
+    /// Highest-priority missing permission step to guide the user through next.
+    pub const fn next_missing_action(
+        &self,
+        live_updates_enabled: bool,
+    ) -> Option<NotificationPermissionStep> {
+        if self.needs_notifications() {
+            Some(NotificationPermissionStep::SystemNotifications)
+        } else if live_updates_enabled && self.needs_promoted() {
+            Some(NotificationPermissionStep::PromotedLiveUpdates)
+        } else if live_updates_enabled && self.needs_battery_unrestricted() {
+            Some(NotificationPermissionStep::BackgroundSync)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when Android reported status and every required permission is granted.
+    pub const fn all_ready(&self, live_updates_enabled: bool) -> bool {
+        self.is_android_reported() && self.missing_permission_count(live_updates_enabled) == 0
+    }
 }
 
 impl Default for LiveUpdatesSystemStatus {
@@ -244,10 +318,15 @@ pub struct LiveUpdatesSettingsHost {
     pub enabled: Signal<bool>,
     pub lock_screen_details: Signal<bool>,
     pub system_status: Signal<LiveUpdatesSystemStatus>,
+    /// Remaining seconds for the 10-second test live status & notification preview (`0` when idle).
+    pub test_remaining_secs: Signal<u8>,
     pub on_set_enabled: Rc<dyn Fn(bool)>,
     pub on_set_lock_screen_details: Rc<dyn Fn(bool)>,
+    pub on_request_notifications: Rc<dyn Fn()>,
     pub on_open_promotion_settings: Rc<dyn Fn()>,
     pub on_open_battery_settings: Rc<dyn Fn()>,
+    pub on_open_setup_guide: Rc<dyn Fn()>,
+    pub on_send_test: Rc<dyn Fn()>,
 }
 
 /// What the settings centre may do, and the state it shows.
@@ -786,8 +865,11 @@ fn root_page(host: SettingsHost, confirm_clear: Signal<bool>) -> impl IntoElemen
     let language = host.language;
     let notifications = host.notifications;
     let saved = host.saved;
-    let mut app_rows: Vec<AnyElement> = Vec::new();
-    app_rows.push(
+    let live_signals = host
+        .live_updates
+        .as_ref()
+        .map(|live| (live.enabled, live.system_status));
+    let app_rows: Vec<AnyElement> = vec![
         index_row(
             icon(include_str!("../../assets/icons/palette.svg")),
             copy::text("Appearance", "外观", "外觀"),
@@ -795,9 +877,7 @@ fn root_page(host: SettingsHost, confirm_clear: Signal<bool>) -> impl IntoElemen
             navigate(host.page, SettingsPage::Appearance),
         )
         .into_element(),
-    );
-    app_rows.push(divider_from(60.0).into_element());
-    app_rows.push(
+        divider_from(60.0).into_element(),
         index_row(
             icon(include_str!("../../assets/icons/globe.svg")),
             copy::text("Language", "语言", "語言"),
@@ -805,9 +885,7 @@ fn root_page(host: SettingsHost, confirm_clear: Signal<bool>) -> impl IntoElemen
             navigate(host.page, SettingsPage::Language),
         )
         .into_element(),
-    );
-    app_rows.push(divider_from(60.0).into_element());
-    app_rows.push(
+        divider_from(60.0).into_element(),
         index_row(
             icon(include_str!("../../assets/icons/message-square.svg")),
             copy::text("Conversation", "会话", "工作階段"),
@@ -815,23 +893,48 @@ fn root_page(host: SettingsHost, confirm_clear: Signal<bool>) -> impl IntoElemen
             navigate(host.page, SettingsPage::Conversation),
         )
         .into_element(),
-    );
-    app_rows.push(divider_from(60.0).into_element());
-    app_rows.push(
-        index_row(
+        divider_from(60.0).into_element(),
+        index_row_with_tone(
             icon(include_str!("../../assets/icons/activity.svg")),
             copy::text("Notifications", "通知", "通知"),
             move || {
-                if notifications.get() {
-                    copy::text("On", "开", "開").to_owned()
-                } else {
-                    copy::text("Off", "关", "關").to_owned()
+                if !notifications.get() {
+                    return copy::text("Off", "关", "關").to_owned();
                 }
+                if let Some((live_enabled, sys)) = live_signals {
+                    let live_on = live_enabled.get();
+                    let status = sys.get();
+                    if status.needs_notifications() {
+                        return copy::text("Blocked", "未授权", "未授權").to_owned();
+                    }
+                    let missing = status.missing_permission_count(live_on);
+                    if missing > 0 {
+                        return match copy::language() {
+                            copy::Language::SimplifiedChinese => {
+                                format!("待开启 ({missing} 项)")
+                            }
+                            copy::Language::TraditionalChinese => {
+                                format!("待開啟 ({missing} 項)")
+                            }
+                            _ => format!("{missing} to enable"),
+                        };
+                    }
+                }
+                copy::text("On", "开", "開").to_owned()
+            },
+            move || {
+                if !notifications.get() {
+                    return false;
+                }
+                live_signals.is_some_and(|(live_enabled, sys)| {
+                    let live_on = live_enabled.get();
+                    sys.with(|s| s.missing_permission_count(live_on) > 0)
+                })
             },
             navigate(host.page, SettingsPage::Notifications),
         )
         .into_element(),
-    );
+    ];
     let device_row = index_row(
         icon(include_str!("../../assets/icons/settings.svg")),
         copy::text("This device", "本机", "本機"),
@@ -1568,10 +1671,164 @@ fn notifications_page(host: SettingsHost) -> impl IntoElement {
         )
         .into_element(),
     );
-    let mut container = view()
-        .w_full()
-        .flex_col()
-        .gap(px(CARD_GAP))
+    let mut container = view().w_full().flex_col().gap(px(CARD_GAP));
+
+    if let Some(live) = host.live_updates.clone() {
+        let sys = live.system_status;
+        let live_enabled = live.enabled;
+        let on_req_notif = live.on_request_notifications.clone();
+        let on_open_promo = live.on_open_promotion_settings.clone();
+        let on_open_battery = live.on_open_battery_settings.clone();
+        let on_open_guide = live.on_open_setup_guide.clone();
+
+        container = container.child(dynamic(move || {
+            if !master.get() {
+                return view().into_element();
+            }
+            let status = sys.get();
+            let live_on = live_enabled.get();
+            let missing = status.missing_permission_count(live_on);
+            let Some(next_step) = status.next_missing_action(live_on) else {
+                return view().into_element();
+            };
+
+            let headline = match copy::language() {
+                copy::Language::SimplifiedChinese => format!("还差 {missing} 项系统权限未开启"),
+                copy::Language::TraditionalChinese => format!("還差 {missing} 項系統權限未開啟"),
+                _ if missing == 1 => "1 system permission needed".to_owned(),
+                _ => format!("{missing} system permissions needed"),
+            };
+
+            let cta_label = match next_step {
+                NotificationPermissionStep::SystemNotifications => {
+                    copy::text("Allow notifications", "开启系统通知", "開啟系統通知")
+                }
+                NotificationPermissionStep::PromotedLiveUpdates => {
+                    if status.is_oplus_family() {
+                        copy::text("Enable Fluid Cloud", "去开启流体云", "去開啟流體雲")
+                    } else {
+                        copy::text("Enable live updates", "去开启实时更新", "去開啟即時更新")
+                    }
+                }
+                NotificationPermissionStep::BackgroundSync => {
+                    copy::text("Allow background sync", "开启后台同步", "開啟背景同步")
+                }
+            };
+
+            let mut pills: Vec<AnyElement> = vec![
+                permission_status_pill(
+                    copy::text("Notifications", "系统通知", "系統通知"),
+                    status.notifications_granted,
+                )
+                .into_element(),
+            ];
+            if status.supports_promoted && live_on {
+                let promo_label = if status.is_oplus_family() {
+                    copy::text("Fluid Cloud", "流体云", "流體雲")
+                } else {
+                    copy::text("Live updates", "实时更新", "即時更新")
+                };
+                pills.push(permission_status_pill(promo_label, status.promoted_granted).into_element());
+            }
+            if live_on {
+                pills.push(
+                    permission_status_pill(
+                        copy::text("Background sync", "后台同步", "背景同步"),
+                        status.battery_unrestricted,
+                    )
+                    .into_element(),
+                );
+            }
+
+            let on_req = on_req_notif.clone();
+            let on_promo = on_open_promo.clone();
+            let on_bat = on_open_battery.clone();
+            let on_guide = on_open_guide.clone();
+
+            view()
+                .test_id("notifications-readiness-card")
+                .w_full()
+                .mb(px(12.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(theme::block_surface)
+                .border_1()
+                .border_color(move || theme::accent_yellow().opacity(0.4))
+                .p(px(theme::SPACING_MD))
+                .flex_col()
+                .gap(px(theme::SPACING_SM))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(theme::SPACING_SM))
+                        .child(
+                            svg(icon(include_str!("../../assets/icons/triangle-alert.svg")))
+                                .size(px(18.0))
+                                .mt(px(2.0))
+                                .flex_shrink_0()
+                                .text_color(theme::accent_yellow),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    text(headline)
+                                        .text_size(px(theme::font_detail()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::foreground),
+                                )
+                                .child(
+                                    text(copy::text(
+                                        "In-app live status and lock screen details are on by default. Grant the system permissions below so alerts and capsules appear.",
+                                        "应用内实时状态卡片与锁屏详情已默认开启，补齐系统权限后即可正常收到提醒与顶部胶囊。",
+                                        "應用內即時狀態卡片與鎖定畫面詳情已預設開啟，補齊系統權限後即可正常收到提醒與頂部膠囊。",
+                                    ))
+                                    .text_size(px(theme::font_hint()))
+                                    .text_color(subtitle_text),
+                                ),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .children(pills),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::SPACING_SM))
+                        .child(
+                            action::solid(cta_label, move || match next_step {
+                                NotificationPermissionStep::SystemNotifications => on_req(),
+                                NotificationPermissionStep::PromotedLiveUpdates => on_promo(),
+                                NotificationPermissionStep::BackgroundSync => on_bat(),
+                            })
+                            .test_id("notifications-readiness-next-btn")
+                            .h(px(36.0))
+                            .px(px(theme::SPACING_MD)),
+                        )
+                        .child(
+                            action::link(
+                                copy::text("Setup guide", "查看引导", "查看引導"),
+                                move || on_guide(),
+                            )
+                            .test_id("notifications-readiness-guide-btn"),
+                        ),
+                )
+                .into_element()
+        }));
+    }
+
+    container = container
         .child(section_label(copy::text("Alerts", "提醒", "提醒")))
         .child(plain_card(rows))
         .child(footer_note(copy::text(
@@ -1655,6 +1912,7 @@ fn notifications_page(host: SettingsHost) -> impl IntoElement {
             .into_element(),
         ];
 
+        let on_req_notif = live.on_request_notifications.clone();
         let on_open_perm = live.on_open_promotion_settings.clone();
         live_rows.push(divider().into_element());
         live_rows.push(
@@ -1667,7 +1925,13 @@ fn notifications_page(host: SettingsHost) -> impl IntoElement {
                 .items_center()
                 .gap(px(12.0))
                 .active(|style| style.opacity(0.8))
-                .on_press(move || on_open_perm())
+                .on_press(move || {
+                    if sys.with_untracked(|s| s.needs_notifications()) {
+                        on_req_notif();
+                    } else {
+                        on_open_perm();
+                    }
+                })
                 .child(
                     view()
                         .flex_1()
@@ -1883,6 +2147,89 @@ fn notifications_page(host: SettingsHost) -> impl IntoElement {
                 .into_element(),
         );
 
+        let on_send_test = live.on_send_test.clone();
+        let test_secs = live.test_remaining_secs;
+        let troubleshoot_open = signal(false);
+        live_rows.push(divider().into_element());
+        live_rows.push(
+            button()
+                .test_id("notifications-send-test-row")
+                .w_full()
+                .min_h(px(ROW_MIN))
+                .px(px(16.0))
+                .py(px(9.0))
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .active(|style| style.opacity(0.8))
+                .on_press(move || on_send_test())
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            text(copy::text(
+                                "Test live status & notification",
+                                "测试实时状态与通知",
+                                "測試即時狀態與通知",
+                            ))
+                            .text_size(px(theme::font_body()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::foreground),
+                        )
+                        .child(
+                            text(move || {
+                                let remaining = test_secs.get();
+                                if remaining > 0 {
+                                    match copy::language() {
+                                        copy::Language::SimplifiedChinese => format!(
+                                            "测试胶囊与提醒展示中（剩余 {remaining} 秒），切回桌面或下拉通知栏即可查看"
+                                        ),
+                                        copy::Language::TraditionalChinese => format!(
+                                            "測試膠囊與提醒顯示中（剩餘 {remaining} 秒），切回桌面或下拉通知列即可查看"
+                                        ),
+                                        _ => format!(
+                                            "Test card active ({remaining}s left) — switch to Home or pull down the shade to inspect"
+                                        ),
+                                    }
+                                } else {
+                                    copy::text(
+                                        "Send a 10s simulated live capsule and test alert to verify system permissions",
+                                        "发送 10 秒模拟运行胶囊与测试提醒，立即验证权限是否生效",
+                                        "傳送 10 秒模擬執行膠囊與測試提醒，立即驗證權限是否生效",
+                                    )
+                                    .to_owned()
+                                }
+                            })
+                            .text_size(px(theme::font_micro()))
+                            .text_color(subtitle_text),
+                        ),
+                )
+                .child(
+                    text(move || {
+                        let remaining = test_secs.get();
+                        if remaining > 0 {
+                            format!("{remaining}s")
+                        } else {
+                            copy::text("Test", "发送测试", "傳送測試").to_owned()
+                        }
+                    })
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_caption()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if test_secs.get() > 0 {
+                            theme::accent_success()
+                        } else {
+                            theme::primary()
+                        }
+                    }),
+                )
+                .into_element(),
+        );
+
         container = container
             .child(
                 text(section_title)
@@ -1894,6 +2241,102 @@ fn notifications_page(host: SettingsHost) -> impl IntoElement {
                     .text_color(subtle_text),
             )
             .child(plain_card(live_rows))
+            .child(
+                view()
+                    .w_full()
+                    .pt(px(6.0))
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        button()
+                            .test_id("notifications-troubleshoot-toggle")
+                            .w_full()
+                            .min_h(px(32.0))
+                            .px(px(4.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .active(|style| style.opacity(0.65))
+                            .on_press(move || troubleshoot_open.update(|open| *open = !*open))
+                            .child(
+                                svg(icon(include_str!(
+                                    "../../assets/icons/circle-question-mark.svg"
+                                )))
+                                .size(px(14.0))
+                                .text_color(subtle_icon),
+                            )
+                            .child(
+                                text(copy::text(
+                                    "Not seeing the live capsule or notifications?",
+                                    "没看到流体云胶囊或收不到通知？查看排查步骤",
+                                    "沒看到即時膠囊或收不到通知？查看排查步驟",
+                                ))
+                                .text_size(px(theme::font_hint()))
+                                .text_color(subtitle_text),
+                            ),
+                    )
+                    .child(when(
+                        move || troubleshoot_open.get(),
+                        move || {
+                            view()
+                                .test_id("notifications-troubleshoot-tips")
+                                .w_full()
+                                .rounded(px(theme::RADIUS_CONTROL))
+                                .bg(theme::block_surface)
+                                .p(px(theme::SPACING_MD))
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    text(move || {
+                                        sys.with(|s| {
+                                            if s.supports_promoted && s.is_oplus_family() {
+                                                copy::text(
+                                                    "1. Check System Settings -> Notifications & status bar -> Fluid Cloud -> Vibex is enabled.",
+                                                    "1. 检查「系统设置 → 通知与状态栏 → 流体云」中已开启 Vibex。",
+                                                    "1. 檢查「系統設定 → 通知與狀態列 → 流體雲」中已開啟 Vibex。",
+                                                )
+                                            } else if s.supports_promoted {
+                                                copy::text(
+                                                    "1. Check System Settings -> App notifications -> Live updates allows Vibex.",
+                                                    "1. 检查「系统设置 → 应用通知 → 实时更新」中已允许 Vibex 置顶显示。",
+                                                    "1. 檢查「系統設定 → 應用通知 → 即時更新」中已允許 Vibex 置頂顯示。",
+                                                )
+                                            } else {
+                                                copy::text(
+                                                    "1. Pull down the notification shade or check the lock screen (top status pill requires Android 16+).",
+                                                    "1. 下拉通知栏或锁屏查看实时状态卡片（顶部胶囊需要 Android 16+ 系统支持）。",
+                                                    "1. 下拉通知列或鎖定螢幕查看即時狀態卡片（頂部膠囊需要 Android 16+ 系統支援）。",
+                                                )
+                                            }
+                                        })
+                                    })
+                                    .text_size(px(theme::font_hint()))
+                                    .text_color(subtitle_text),
+                                )
+                                .child(
+                                    text(move || {
+                                        sys.with(|s| {
+                                            if s.is_oplus_family() {
+                                                copy::text(
+                                                    "2. In App Battery usage, enable Allow background activity so sleep does not freeze sync.",
+                                                    "2. 在系统应用耗电管理中开启「允许完全后台行为」，避免息屏后后台连接被冻结。",
+                                                    "2. 在系統應用耗電管理中開啟「允許完全背景行為」，避免息屏後背景連線被凍結。",
+                                                )
+                                            } else {
+                                                copy::text(
+                                                    "2. Verify Do Not Disturb and lock screen notification privacy settings are not hiding alerts.",
+                                                    "2. 检查系统勿扰模式与锁屏通知显示设置，避免提醒被系统折叠隐藏。",
+                                                    "2. 檢查系統勿擾模式與鎖定畫面通知顯示設定，避免提醒被系統折疊隱藏。",
+                                                )
+                                            }
+                                        })
+                                    })
+                                    .text_size(px(theme::font_hint()))
+                                    .text_color(subtitle_text),
+                                )
+                        },
+                    )),
+            )
             .child(footer_note(copy::text(
                 "While sessions run in the background, Vibex merges its connection service into the live status card so only one card is shown.",
                 "后台运行时会将保活连接与实时状态合并为单张卡片，避免重复通知。",
@@ -4525,10 +4968,64 @@ fn plain_card(rows: Vec<AnyElement>) -> impl IntoElement {
         .child(view().w_full().flex_col().children(rows))
 }
 
+fn permission_status_pill(label: &'static str, ready: bool) -> impl IntoElement {
+    view()
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded_full()
+        .bg(move || {
+            if ready {
+                theme::accent_success().opacity(0.14)
+            } else {
+                theme::accent_yellow().opacity(0.16)
+            }
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            svg(icon(if ready {
+                include_str!("../../assets/icons/check.svg")
+            } else {
+                include_str!("../../assets/icons/triangle-alert.svg")
+            }))
+            .size(px(11.0))
+            .text_color(move || {
+                if ready {
+                    theme::accent_success()
+                } else {
+                    theme::accent_yellow()
+                }
+            }),
+        )
+        .child(
+            text(label)
+                .text_size(px(theme::font_hint()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if ready {
+                        theme::accent_success()
+                    } else {
+                        theme::foreground()
+                    }
+                }),
+        )
+}
+
 fn index_row(
     leading: ImageSrc,
     title: &'static str,
     value: impl Fn() -> String + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    index_row_with_tone(leading, title, value, || false, on_press)
+}
+
+fn index_row_with_tone(
+    leading: ImageSrc,
+    title: &'static str,
+    value: impl Fn() -> String + 'static,
+    attention: impl Fn() -> bool + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
@@ -4555,7 +5052,13 @@ fn index_row(
             text(value)
                 .flex_shrink_0()
                 .text_size(px(theme::font_body()))
-                .text_color(subtle_text),
+                .text_color(move || {
+                    if attention() {
+                        theme::accent_yellow()
+                    } else {
+                        subtle_text()
+                    }
+                }),
         )
         .child(
             svg(icon(include_str!("../../assets/icons/chevron-right.svg")))
@@ -5467,5 +5970,153 @@ mod tablet_tests {
             1194.0,
             834.0,
         );
+    }
+
+    #[test]
+    fn live_updates_system_status_computes_missing_counts_and_next_step() {
+        let unreported = LiveUpdatesSystemStatus::default();
+        assert!(!unreported.is_android_reported());
+        assert_eq!(unreported.missing_permission_count(true), 0);
+        assert_eq!(unreported.next_missing_action(true), None);
+        assert!(!unreported.all_ready(true));
+
+        let color_os_all_missing = LiveUpdatesSystemStatus {
+            sdk_int: 36,
+            supports_promoted: true,
+            notifications_granted: false,
+            promoted_granted: false,
+            battery_unrestricted: false,
+            oem_brand: "color_os".to_owned(),
+            rom_badge: "ColorOS 16".to_owned(),
+        };
+        assert!(color_os_all_missing.is_oplus_family());
+        assert_eq!(color_os_all_missing.missing_permission_count(true), 3);
+        assert_eq!(
+            color_os_all_missing.next_missing_action(true),
+            Some(NotificationPermissionStep::SystemNotifications)
+        );
+        assert_eq!(color_os_all_missing.missing_permission_count(false), 1);
+
+        let only_promo_and_battery = LiveUpdatesSystemStatus {
+            notifications_granted: true,
+            ..color_os_all_missing.clone()
+        };
+        assert_eq!(only_promo_and_battery.missing_permission_count(true), 2);
+        assert_eq!(
+            only_promo_and_battery.next_missing_action(true),
+            Some(NotificationPermissionStep::PromotedLiveUpdates)
+        );
+
+        let only_battery = LiveUpdatesSystemStatus {
+            promoted_granted: true,
+            ..only_promo_and_battery
+        };
+        assert_eq!(only_battery.missing_permission_count(true), 1);
+        assert_eq!(
+            only_battery.next_missing_action(true),
+            Some(NotificationPermissionStep::BackgroundSync)
+        );
+
+        let legacy_android = LiveUpdatesSystemStatus {
+            sdk_int: 34,
+            supports_promoted: false,
+            notifications_granted: true,
+            promoted_granted: false,
+            battery_unrestricted: false,
+            oem_brand: "standard".to_owned(),
+            rom_badge: String::new(),
+        };
+        assert_eq!(legacy_android.missing_permission_count(true), 1);
+        assert_eq!(
+            legacy_android.next_missing_action(true),
+            Some(NotificationPermissionStep::BackgroundSync)
+        );
+        let ready = LiveUpdatesSystemStatus {
+            battery_unrestricted: true,
+            ..legacy_android
+        };
+        assert!(ready.all_ready(true));
+    }
+
+    #[component]
+    fn NotificationsReadinessHarness() -> impl IntoElement {
+        let open = signal(true);
+        let page = signal(SettingsPage::Root);
+        let status = signal(LiveUpdatesSystemStatus {
+            sdk_int: 36,
+            supports_promoted: true,
+            notifications_granted: false,
+            promoted_granted: false,
+            battery_unrestricted: false,
+            oem_brand: "color_os".to_owned(),
+            rom_badge: "ColorOS 16".to_owned(),
+        });
+        let test_secs = signal(0u8);
+        let guide_opens = signal(0u32);
+        let test_clicks = signal(0u32);
+        let mut host = test_settings_host(open, page);
+        host.live_updates = Some(LiveUpdatesSettingsHost {
+            enabled: signal(true),
+            lock_screen_details: signal(true),
+            system_status: status,
+            test_remaining_secs: test_secs,
+            on_set_enabled: Rc::new(|_| {}),
+            on_set_lock_screen_details: Rc::new(|_| {}),
+            on_request_notifications: Rc::new(move || {
+                status.update(|s| s.notifications_granted = true);
+            }),
+            on_open_promotion_settings: Rc::new(move || {
+                status.update(|s| s.promoted_granted = true);
+            }),
+            on_open_battery_settings: Rc::new(move || {
+                status.update(|s| s.battery_unrestricted = true);
+            }),
+            on_open_setup_guide: Rc::new(move || guide_opens.update(|n| *n += 1)),
+            on_send_test: Rc::new(move || {
+                test_clicks.update(|n| *n += 1);
+                test_secs.set(10);
+            }),
+        });
+        view()
+            .size_full()
+            .child(settings(host))
+            .child(text(move || {
+                format!("guide={},test={}", guide_opens.get(), test_clicks.get())
+            }))
+    }
+
+    #[test]
+    fn settings_root_and_notifications_page_reflect_missing_android_permissions() {
+        let mut phone = EngineConfig::new(Root::of::<NotificationsReadinessHarness>());
+        phone.viewport = Size::new(px(390.0), px(844.0));
+        let mut app = Headless::start(phone).unwrap();
+
+        // Root page shows "Blocked" rather than misleading "On" when OS notifications are off.
+        app.wait_for("text:Blocked").unwrap();
+        app.press("text:Notifications").unwrap();
+
+        // Top readiness card advances through missing permissions and disappears once all ready.
+        app.wait_for("id:notifications-readiness-card").unwrap();
+        app.wait_for("text:3 system permissions needed").unwrap();
+        app.press("id:notifications-readiness-guide-btn").unwrap();
+        app.wait_for("guide=1,test=0").unwrap();
+
+        app.press("id:notifications-readiness-next-btn").unwrap();
+        app.wait_for("text:2 system permissions needed").unwrap();
+        app.press("id:notifications-readiness-next-btn").unwrap();
+        app.wait_for("text:1 system permission needed").unwrap();
+        app.press("id:notifications-readiness-next-btn").unwrap();
+        app.wait_for_gone(
+            "id:notifications-readiness-card",
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+
+        // Test row triggers 10s preview and troubleshooting toggle reveals ROM tips.
+        app.press("id:notifications-send-test-row").unwrap();
+        app.wait_for("guide=1,test=1").unwrap();
+        app.wait_for("text:10s").unwrap();
+        app.press("id:notifications-troubleshoot-toggle").unwrap();
+        app.wait_for("id:notifications-troubleshoot-tips").unwrap();
     }
 }

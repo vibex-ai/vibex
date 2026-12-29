@@ -565,4 +565,53 @@ class LiveActivityTests {
         )
         assertFalse(restrictedStandard.any { it.componentPackage == "com.oplus.battery" })
     }
+
+    @Test
+    fun decidesNotificationPermissionActionAcrossAndroidVersionsAndStates() {
+        assertEquals(
+            NotificationPermissionAction.ALREADY_GRANTED,
+            LiveActivityPlatform.decideNotificationPermissionAction(
+                sdkInt = 36,
+                notificationsGranted = true,
+                hasAskedBefore = false,
+                shouldShowRationale = false,
+            ),
+        )
+        assertEquals(
+            NotificationPermissionAction.REQUEST_RUNTIME_DIALOG,
+            LiveActivityPlatform.decideNotificationPermissionAction(
+                sdkInt = 36,
+                notificationsGranted = false,
+                hasAskedBefore = false,
+                shouldShowRationale = false,
+            ),
+        )
+        assertEquals(
+            NotificationPermissionAction.REQUEST_RUNTIME_DIALOG,
+            LiveActivityPlatform.decideNotificationPermissionAction(
+                sdkInt = 33,
+                notificationsGranted = false,
+                hasAskedBefore = true,
+                shouldShowRationale = true,
+            ),
+        )
+        assertEquals(
+            NotificationPermissionAction.OPEN_SYSTEM_SETTINGS,
+            LiveActivityPlatform.decideNotificationPermissionAction(
+                sdkInt = 36,
+                notificationsGranted = false,
+                hasAskedBefore = true,
+                shouldShowRationale = false,
+            ),
+        )
+        assertEquals(
+            NotificationPermissionAction.OPEN_SYSTEM_SETTINGS,
+            LiveActivityPlatform.decideNotificationPermissionAction(
+                sdkInt = 32,
+                notificationsGranted = false,
+                hasAskedBefore = false,
+                shouldShowRationale = false,
+            ),
+        )
+    }
 }
