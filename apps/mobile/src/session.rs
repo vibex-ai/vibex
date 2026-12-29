@@ -21525,11 +21525,10 @@ fn side_chat_badge_state(
             .get(child_id.as_str())
             .map(|session| session.state)
         {
-            Some(AgentSessionState::Running | AgentSessionState::Initializing) => {
-                SidebarSideChatBadgeState::Running
-            }
+            Some(AgentSessionState::Running) => SidebarSideChatBadgeState::Running,
             Some(AgentSessionState::NeedsInput) => SidebarSideChatBadgeState::NeedsInput,
             Some(AgentSessionState::Error) => SidebarSideChatBadgeState::Error,
+            Some(AgentSessionState::Initializing) => SidebarSideChatBadgeState::Idle,
             _ if unread_session_ids.contains(child_id) => SidebarSideChatBadgeState::Unread,
             _ => SidebarSideChatBadgeState::Idle,
         };
@@ -35684,6 +35683,50 @@ mod background_send_reconciliation_tests {
         // System recognition available -> always show button regardless of desktop STT.
         assert!(super::effective_voice_available(true, false, false, false));
         assert!(super::effective_voice_available(true, true, true, false));
+    }
+
+    #[test]
+    fn side_chat_badge_state_treats_initializing_as_idle_until_running() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let sid = VibexSessionId::new();
+        let sid_str = sid.as_str().to_owned();
+        let make_session = |state| AgentSession {
+            id: sid.clone(),
+            project_id: vibex_core::ProjectId::new(),
+            workspace_id: vibex_core::WorkspaceId::new(),
+            agent_id: AgentId::parse("codex").unwrap(),
+            title: "Side Chat".to_owned(),
+            state,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            workspace_root: "/work".to_owned(),
+            workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            last_message_at_ms: 1,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: Default::default(),
+            terminal: None,
+        };
+        let ids = vec![sid_str.clone()];
+        let unread = BTreeSet::from([sid_str.clone()]);
+
+        let init = make_session(AgentSessionState::Initializing);
+        let init_map = BTreeMap::from([(sid_str.as_str(), &init)]);
+        assert_eq!(
+            super::side_chat_badge_state(&ids, &init_map, &unread),
+            super::SidebarSideChatBadgeState::Idle,
+            "freshly opened side chat still initializing must not show Running or Unread"
+        );
+
+        let running = make_session(AgentSessionState::Running);
+        let running_map = BTreeMap::from([(sid_str.as_str(), &running)]);
+        assert_eq!(
+            super::side_chat_badge_state(&ids, &running_map, &unread),
+            super::SidebarSideChatBadgeState::Running
+        );
     }
 }
 

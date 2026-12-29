@@ -7514,7 +7514,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> bool {
         let selected = self.selected_session_id.as_ref() == Some(session_id);
-        let changed = if selected {
+        let mut changed = if selected {
             if self.runtime_selection.as_ref() == Some(&state) {
                 false
             } else {
@@ -7535,6 +7535,23 @@ impl VibexWorkbench {
         } else {
             false
         };
+        // Deferred session creation returns `Initializing` before the initial
+        // runtime switch commits and converges SQLite to `Idle` without
+        // emitting a separate `SessionUpdated` snapshot. Mirror that
+        // convergence once the authoritative runtime selection reports `Ready`
+        // with a committed binding so cached snapshots (especially side chats)
+        // never stay stuck in `Initializing`.
+        if state.status == SessionRuntimeSelectionStatus::Ready
+            && state.pending_switch_id.is_none()
+            && state.current_binding_id.is_some()
+            && state.desired == state.effective
+            && let Some(session) = self.registered_session_mut(session_id.as_str())
+            && session.state == AgentSessionState::Initializing
+        {
+            session.state = AgentSessionState::Idle;
+            self.invalidate_sidebar_projection_cache();
+            changed = true;
+        }
         self.reconcile_optimistic_runtime_selection(session_id, &state, cx);
         if selected
             && state.status == SessionRuntimeSelectionStatus::Ready
@@ -10788,7 +10805,12 @@ impl VibexWorkbench {
                 agent_projection_should_repaint(&self.ui_state.workbench.active_tab, changed)
             }
             DesktopEvent::RuntimeSelection(event) => {
-                let changed = if self.selected_session_id.as_ref() == Some(&event.session_id) {
+                let changed = if self.selected_session_id.as_ref() == Some(&event.session_id)
+                    || self.session_view_exists(&event.session_id)
+                    || self
+                        .side_chat_sessions_by_id
+                        .contains_key(event.session_id.as_str())
+                {
                     let session_id = event.session_id.clone();
                     self.apply_runtime_selection_state(&session_id, event.state, cx)
                 } else {
