@@ -84,6 +84,7 @@ mod usage_hover;
 pub mod views;
 pub mod whats_new_dialog;
 pub mod workflow_flowchart;
+pub mod workflow_nsh;
 
 pub const DEFAULT_WIDTH: u32 = 1200;
 pub const DEFAULT_HEIGHT: u32 = 780;

@@ -27,9 +27,10 @@
 
 use std::{
     any::TypeId,
+    collections::HashMap,
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -369,8 +370,52 @@ impl RootPlugin for HintLayer {}
 /// `gpui_base`'s toast manager, the same machinery the kit's notification list
 /// runs on. The presentation is [`HintCard`], so the card can be a plain message
 /// that dismisses anywhere.
+/// Tracks live countdown progress for action-bearing hints (such as Undo bars)
+/// so the bottom bar animates smoothly from 100% -> 0% and pauses while hovered.
+#[derive(Debug, Clone, Copy)]
+struct HintCountdown {
+    total: Duration,
+    elapsed: Duration,
+    last_tick: Instant,
+}
+
+impl HintCountdown {
+    fn new(total: Duration, now: Instant) -> Self {
+        Self {
+            total,
+            elapsed: Duration::ZERO,
+            last_tick: now,
+        }
+    }
+
+    fn tick(&mut self, now: Instant, paused: bool) -> bool {
+        let delta = now.saturating_duration_since(self.last_tick);
+        self.last_tick = now;
+        if paused || delta.is_zero() {
+            return false;
+        }
+        let next = self.elapsed.saturating_add(delta).min(self.total);
+        if next != self.elapsed {
+            self.elapsed = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remaining_fraction(&self) -> f32 {
+        let total_secs = self.total.as_secs_f32();
+        if total_secs <= 0.0 {
+            return 0.0;
+        }
+        (1.0 - (self.elapsed.as_secs_f32() / total_secs)).clamp(0.0, 1.0)
+    }
+}
+
 pub struct HintList {
     hints: ToastManager<HintId, Hint>,
+    /// Live countdown state for autohiding hints that render an inline action.
+    countdowns: HashMap<HintId, HintCountdown>,
     /// Hover and focus state of the stack. An expanded stack pauses the autohide
     /// countdown, so a hint the pointer rests on does not vanish under it.
     stack_state: ToastStackState,
@@ -383,6 +428,7 @@ impl HintList {
     fn new(cx: &mut Context<Self>) -> Self {
         Self {
             hints: ToastManager::new(hint_motion()),
+            countdowns: HashMap::new(),
             stack_state: ToastStackState::default(),
             focus_handle: cx.focus_handle().tab_stop(true),
             is_advancing: false,
@@ -414,12 +460,17 @@ impl HintList {
         let timeout = hint
             .autohide
             .then_some(hint.custom_timeout.unwrap_or(HINT_AUTOHIDE));
-        self.hints.push(
-            hint.id.clone(),
-            hint,
-            ToastOptions { timeout },
-            cx.background_executor().now(),
-        );
+        let now = cx.background_executor().now();
+        if hint.action.is_some()
+            && let Some(total) = timeout
+        {
+            self.countdowns
+                .insert(hint.id.clone(), HintCountdown::new(total, now));
+        } else {
+            self.countdowns.remove(&hint.id);
+        }
+        self.hints
+            .push(hint.id.clone(), hint, ToastOptions { timeout }, now);
         self.start_advancing(window, cx);
         cx.notify();
     }
@@ -428,6 +479,7 @@ impl HintList {
     ///
     /// The manager unmounts it once the transition's clock has run out.
     fn dismiss(&mut self, id: &HintId, window: &mut Window, cx: &mut Context<Self>) {
+        self.countdowns.remove(id);
         if self.hints.dismiss(id, cx.background_executor().now()) {
             self.start_advancing(window, cx);
         }
@@ -492,13 +544,16 @@ impl HintList {
         // A card reads its phase straight off the manager while the list
         // renders, so a phase change only has to re-render the list. There is no
         // per-hint entity to keep in sync.
-        let changed = self
-            .hints
-            .advance(
-                cx.background_executor().now(),
-                self.stack_state.is_expanded(),
-            )
-            .changed;
+        let now = cx.background_executor().now();
+        let paused = self.stack_state.is_expanded();
+        let mut changed = self.hints.advance(now, paused).changed;
+        let mounted_ids: Vec<HintId> = self.hints.iter().map(|(id, _, _)| id.clone()).collect();
+        self.countdowns.retain(|id, _| mounted_ids.contains(id));
+        for countdown in self.countdowns.values_mut() {
+            if countdown.tick(now, paused) {
+                changed = true;
+            }
+        }
         if changed {
             cx.notify();
         }
@@ -521,9 +576,14 @@ impl Render for HintList {
             .hints
             .visible(max_items)
             .map(|(id, hint, status)| {
+                let countdown_fraction = self
+                    .countdowns
+                    .get(id)
+                    .map(HintCountdown::remaining_fraction);
                 (
                     ElementId::from(format!("{id:?}")),
-                    hint_card(hint.clone(), status, list.clone(), cx).into_any_element(),
+                    hint_card(hint.clone(), status, countdown_fraction, list.clone(), cx)
+                        .into_any_element(),
                 )
             })
             .collect::<Vec<_>>();
@@ -624,20 +684,23 @@ fn hint_motion() -> ToastMotion {
 fn hint_card(
     hint: Hint,
     status: ToastTransitionStatus,
+    countdown_fraction: Option<f32>,
     list: WeakEntity<HintList>,
     cx: &mut App,
 ) -> impl IntoElement {
     let closing = status == ToastTransitionStatus::Ending;
     let placement = cx.theme().notification.placement;
+    let tone_color = match hint.tone {
+        NotificationType::Info => cx.theme().info,
+        NotificationType::Success => cx.theme().success,
+        NotificationType::Warning => cx.theme().warning,
+        NotificationType::Error => cx.theme().danger,
+    };
     let icon = match hint.tone {
-        NotificationType::Info => Icon::new(IconName::Info).text_color(cx.theme().info),
-        NotificationType::Success => {
-            Icon::new(IconName::CircleCheck).text_color(cx.theme().success)
-        }
-        NotificationType::Warning => {
-            Icon::new(IconName::TriangleAlert).text_color(cx.theme().warning)
-        }
-        NotificationType::Error => Icon::new(IconName::CircleX).text_color(cx.theme().danger),
+        NotificationType::Info => Icon::new(IconName::Info).text_color(tone_color),
+        NotificationType::Success => Icon::new(IconName::CircleCheck).text_color(tone_color),
+        NotificationType::Warning => Icon::new(IconName::TriangleAlert).text_color(tone_color),
+        NotificationType::Error => Icon::new(IconName::CircleX).text_color(tone_color),
     };
     let copy_label = if hint.copy_text.is_some() {
         locale::text("Copy details", "复制详情", "複製詳情")
@@ -706,15 +769,23 @@ fn hint_card(
                 }),
         );
     }
-    if has_action {
+    if has_action && let Some(fraction) = countdown_fraction {
+        let clamped = fraction.clamp(0.0, 1.0);
         card = card.overflow_hidden().child(
             div()
                 .absolute()
                 .bottom_0()
                 .left_0()
                 .right_0()
-                .h(px(2.0))
-                .bg(cx.theme().primary.opacity(0.55)),
+                .h(px(2.5))
+                .bg(cx.theme().border.opacity(0.28))
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(clamped))
+                        .rounded_r_full()
+                        .bg(tone_color.opacity(0.55)),
+                ),
         );
     }
     card.child(

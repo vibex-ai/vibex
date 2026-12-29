@@ -8308,6 +8308,175 @@ impl VibexWorkbench {
         )
     }
 
+    fn render_user_message_artifact_pin_card(
+        &self,
+        row_id: &str,
+        batch: vibex_ui::ParsedArtifactPinBatch,
+        body_max_width: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rev_label = match batch.to_revision {
+            Some(next) => format!("v{} → v{next}", batch.from_revision),
+            None => format!("v{}", batch.from_revision),
+        };
+        let surface_id = batch.surface_id.clone();
+        let pin_count = batch.pins.len();
+
+        let mut pin_rows = v_flex().w_full().min_w_0().gap_1p5();
+        for (idx, pin) in batch.pins.iter().enumerate() {
+            pin_rows = pin_rows.child(
+                h_flex()
+                    .id(ElementId::Name(
+                        format!("user-msg-artifact-pin:{row_id}:{idx}").into(),
+                    ))
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.55))
+                    .bg(cx.theme().background.opacity(if cx.theme().is_dark() {
+                        0.45
+                    } else {
+                        0.78
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .mt(px(1.0))
+                            .size(px(18.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(cx.theme().primary)
+                            .text_color(cx.theme().primary_foreground)
+                            .text_size(px(10.5))
+                            .font_semibold()
+                            .child(pin.number.to_string()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .whitespace_normal()
+                            .text_sm()
+                            .line_height(relative(1.45))
+                            .text_color(cx.theme().foreground)
+                            .child(pin.comment.clone()),
+                    )
+                    .when(!pin.location.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .mt(px(2.0))
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(px(5.0))
+                                .bg(cx.theme().secondary.opacity(0.75))
+                                .text_size(px(10.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(pin.location.clone()),
+                        )
+                    }),
+            );
+        }
+
+        v_flex()
+            .id(ElementId::Name(
+                format!("user-msg-artifact-review-card:{row_id}").into(),
+            ))
+            .min_w(px(260.0))
+            .max_w_full()
+            .when_some(body_max_width, |this, width| this.max_w(px(width)))
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::default()
+                                    .path("icons/vibex/pin-filled.svg")
+                                    .size(px(14.0))
+                                    .flex_none()
+                                    .text_color(cx.theme().primary),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(batch.title),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(cx.theme().primary.opacity(0.14))
+                                    .text_size(px(10.5))
+                                    .font_medium()
+                                    .text_color(cx.theme().primary)
+                                    .child(rev_label),
+                            ),
+                    )
+                    .child(
+                        Button::new(format!("user-msg-artifact-jump:{row_id}"))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .px_1p5()
+                            .label(locale::text("View", "定位卡片", "定位卡片"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.reveal_ui_surface_in_timeline(&surface_id, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "{} · {pin_count}",
+                        locale::text(
+                            "Spatial review annotations",
+                            "画面图钉改稿批注",
+                            "畫面圖釘改稿批註",
+                        )
+                    )),
+            )
+            .child(pin_rows)
+            .when_some(batch.trailing_note, |this, note| {
+                this.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pt_1()
+                        .whitespace_normal()
+                        .text_sm()
+                        .line_height(relative(1.45))
+                        .text_color(cx.theme().foreground)
+                        .child(note),
+                )
+            })
+            .into_any_element()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn render_user_message_inline_content(
         &mut self,
@@ -8318,6 +8487,9 @@ impl VibexWorkbench {
         body_max_width: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(batch) = vibex_ui::parse_artifact_pin_batch_prompt(&text) {
+            return self.render_user_message_artifact_pin_card(&row.id, batch, body_max_width, cx);
+        }
         let id = format!("user-message-text:{}", row.id);
         let known = self.known_inline_entities();
         let has_inline_tokens = !mentions.is_empty()

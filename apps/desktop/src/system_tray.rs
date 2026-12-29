@@ -352,7 +352,7 @@ impl SystemTray {
             let view = cx.new(|cx| {
                 cx.observe_window_activation(window, |this: &mut TrayPanelView, window, cx| {
                     if !window.is_window_active() {
-                        this.request_hide(cx);
+                        this.handle_window_deactivated(cx);
                     }
                 })
                 .detach();

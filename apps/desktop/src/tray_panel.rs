@@ -193,6 +193,10 @@ pub struct TrayPanelView {
     widgets: Vec<TrayWidgetItem>,
     edit_mode: bool,
     add_drawer_open: bool,
+    /// When `true`, losing window focus does not auto-close the Bento panel.
+    /// Defaults to `true` on Linux (where tiling compositors like Hyprland use
+    /// focus-follows-mouse) and `false` on macOS/Windows.
+    pinned: bool,
     scroll: ScrollHandle,
     dispatch: TrayActionDispatcher,
 }
@@ -220,8 +224,19 @@ impl TrayPanelView {
             widgets,
             edit_mode: false,
             add_drawer_open: false,
+            pinned: cfg!(target_os = "linux"),
             scroll: ScrollHandle::new(),
             dispatch: Box::new(dispatch),
+        }
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    pub fn handle_window_deactivated(&self, cx: &mut Context<Self>) {
+        if !self.pinned {
+            self.request_hide(cx);
         }
     }
 
@@ -434,6 +449,48 @@ impl TrayPanelView {
                             .tooltip(locale::text("Open Vibex", "打开主窗口", "開啟主視窗"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.emit(TrayPanelAction::OpenMain, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("tray-bento-pin-toggle")
+                            .xsmall()
+                            .when(self.pinned, Button::secondary)
+                            .when(!self.pinned, Button::ghost)
+                            .icon(
+                                Icon::default()
+                                    .path(if self.pinned {
+                                        "icons/vibex/pin-filled.svg"
+                                    } else {
+                                        "icons/vibex/pin.svg"
+                                    })
+                                    .size(px(13.0)),
+                            )
+                            .tooltip(if self.pinned {
+                                locale::text(
+                                    "Pinned (stays open when focus moves)",
+                                    "已固定（移开鼠标或失焦不自动收起）",
+                                    "已釘選（移開滑鼠或失焦不自動收起）",
+                                )
+                            } else {
+                                locale::text(
+                                    "Auto-hide on focus loss (click to pin)",
+                                    "失焦自动收起（点击固定面板）",
+                                    "失焦自動收起（點擊釘選面板）",
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pinned = !this.pinned;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("tray-bento-close")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .tooltip(locale::text("Close panel", "关闭面板", "關閉面板"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emit(TrayPanelAction::HidePanel, cx);
                             })),
                     ),
             )

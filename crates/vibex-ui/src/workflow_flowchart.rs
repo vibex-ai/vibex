@@ -230,16 +230,30 @@ pub fn layout_workflow_flowchart(
         .map(|step| (step.node_id.as_str(), step))
         .collect();
 
-    let node_index: BTreeMap<&str, usize> = graph
-        .nodes
+    // Order nodes stably before topological layering so DB ordering (such as
+    // alphabetical UUID sorting) never flips forward edges into bogus loops.
+    let mut ordered_nodes: Vec<&AutomationNode> = graph.nodes.iter().collect();
+    ordered_nodes.sort_by(|a, b| {
+        let pos_key = |node: &AutomationNode| match &node.position {
+            Some(pos) => (0u8, pos.y, pos.x),
+            None => (1u8, i32::MAX, i32::MAX),
+        };
+        pos_key(a)
+            .cmp(&pos_key(b))
+            .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+    });
+
+    let node_count = ordered_nodes.len();
+    let node_index: BTreeMap<&str, usize> = ordered_nodes
         .iter()
         .enumerate()
         .map(|(idx, node)| (node.id.as_str(), idx))
         .collect();
 
-    // Build adjacency while identifying natural declaration order so cycle
-    // edges pointing backwards in the workflow never collapse the DAG.
-    let mut forward_edges: Vec<&AutomationEdge> = Vec::new();
+    // Separate explicit retry/failure loopback edges first so forward flow is
+    // derived purely from primary edges, independent of raw DB node order.
+    let mut non_failure_edges: Vec<(usize, usize, &AutomationEdge)> = Vec::new();
     let mut loopback_edge_ids: BTreeSet<&str> = BTreeSet::new();
     let mut incoming_providers: BTreeMap<&str, Vec<ProviderKind>> = BTreeMap::new();
 
@@ -250,33 +264,82 @@ pub fn layout_workflow_flowchart(
         let Some(&dst_idx) = node_index.get(edge.target_node_id.as_str()) else {
             continue;
         };
+        if edge.condition.kind == AutomationEdgeConditionKind::OnFailure {
+            loopback_edge_ids.insert(edge.id.as_str());
+            continue;
+        }
         if let Some(src_provider) =
-            effective_node_provider(&graph.nodes[src_idx], graph.provider_kind)
+            effective_node_provider(ordered_nodes[src_idx], graph.provider_kind)
         {
             incoming_providers
                 .entry(edge.target_node_id.as_str())
                 .or_default()
                 .push(src_provider);
         }
-        if dst_idx <= src_idx {
-            loopback_edge_ids.insert(edge.id.as_str());
-        } else {
-            forward_edges.push(edge);
+        non_failure_edges.push((src_idx, dst_idx, edge));
+    }
+
+    // Detect any remaining cycle back-edges via deterministic DFS from graph roots.
+    let mut non_fail_in_deg = vec![0usize; node_count];
+    let mut non_fail_adj: Vec<Vec<(usize, &AutomationEdge)>> = vec![Vec::new(); node_count];
+    for &(u, v, edge) in &non_failure_edges {
+        non_fail_adj[u].push((v, edge));
+        non_fail_in_deg[v] += 1;
+    }
+
+    let mut visit_state = vec![0u8; node_count]; // 0 = unvisited, 1 = on-stack, 2 = done
+    let mut forward_edges: Vec<(usize, usize, &AutomationEdge)> = Vec::new();
+
+    fn dfs_classify<'a>(
+        u: usize,
+        adj: &[Vec<(usize, &'a AutomationEdge)>],
+        state: &mut [u8],
+        loopback: &mut BTreeSet<&'a str>,
+        forward: &mut Vec<(usize, usize, &'a AutomationEdge)>,
+    ) {
+        state[u] = 1;
+        for &(v, edge) in &adj[u] {
+            if u == v || state[v] == 1 {
+                loopback.insert(edge.id.as_str());
+            } else {
+                forward.push((u, v, edge));
+                if state[v] == 0 {
+                    dfs_classify(v, adj, state, loopback, forward);
+                }
+            }
+        }
+        state[u] = 2;
+    }
+
+    for root in 0..node_count {
+        if non_fail_in_deg[root] == 0 && visit_state[root] == 0 {
+            dfs_classify(
+                root,
+                &non_fail_adj,
+                &mut visit_state,
+                &mut loopback_edge_ids,
+                &mut forward_edges,
+            );
+        }
+    }
+    for idx in 0..node_count {
+        if visit_state[idx] == 0 {
+            dfs_classify(
+                idx,
+                &non_fail_adj,
+                &mut visit_state,
+                &mut loopback_edge_ids,
+                &mut forward_edges,
+            );
         }
     }
 
-    // Topological longest-path layer assignment over forward edges.
-    let node_count = graph.nodes.len();
+    // Topological longest-path layer assignment over acyclic forward edges.
     let mut in_degree = vec![0usize; node_count];
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); node_count];
-    for edge in &forward_edges {
-        if let (Some(&u), Some(&v)) = (
-            node_index.get(edge.source_node_id.as_str()),
-            node_index.get(edge.target_node_id.as_str()),
-        ) {
-            adj[u].push(v);
-            in_degree[v] += 1;
-        }
+    for &(u, v, _) in &forward_edges {
+        adj[u].push(v);
+        in_degree[v] += 1;
     }
 
     let mut queue: VecDeque<usize> = in_degree
@@ -296,7 +359,6 @@ pub fn layout_workflow_flowchart(
             }
         }
     }
-    // Fallback for any disconnected/cyclic residual node.
     if visited < node_count {
         for (idx, layer) in layers.iter_mut().enumerate() {
             if in_degree[idx] > 0 {
@@ -333,7 +395,7 @@ pub fn layout_workflow_flowchart(
         let y = FLOWCHART_PADDING_Y + (*layer as f32) * (FLOWCHART_NODE_HEIGHT + FLOWCHART_V_GAP);
 
         for (col, &idx) in indices.iter().enumerate() {
-            let node = &graph.nodes[idx];
+            let node = ordered_nodes[idx];
             let x = start_x + (col as f32) * (FLOWCHART_NODE_WIDTH + FLOWCHART_H_GAP);
             node_coords.insert(node.id.as_str(), (x, y, *layer));
 
@@ -920,6 +982,44 @@ mod tests {
         assert_eq!(loopbacks.len(), 2);
         assert!(loopbacks.iter().all(|e| e.gutter_x.is_some()));
         assert_ne!(loopbacks[0].gutter_x, loopbacks[1].gutter_x);
+    }
+
+    #[test]
+    fn layout_preserves_top_to_bottom_dag_order_even_when_db_shuffles_nodes() {
+        let req = build_workflow_template_request(
+            WorkflowTemplateKind::FeatureDevelopment,
+            "/workspace/app".to_string(),
+            WorkspaceMode::CurrentCheckout,
+            None,
+            None,
+        );
+        let mut graph = materialize_graph(req);
+        // Simulate SQLite returning nodes in arbitrary UUID order (not creation order).
+        graph.nodes.reverse();
+        graph.nodes.swap(0, 3);
+
+        let layout = layout_workflow_flowchart(&graph, &[], 5_000);
+        let layer_of = |title: &str| {
+            layout
+                .nodes
+                .iter()
+                .find(|n| n.title == title)
+                .expect("node exists")
+                .layer
+        };
+        assert_eq!(layer_of("Research"), 0);
+        assert_eq!(layer_of("Design"), 1);
+        assert_eq!(layer_of("Plan"), 2);
+        assert_eq!(layer_of("Build"), 3);
+        assert_eq!(layer_of("Code review"), 4);
+        assert_eq!(layer_of("Ship"), 5);
+
+        let loopbacks: Vec<_> = layout
+            .edges
+            .iter()
+            .filter(|e| matches!(e.kind, WorkflowEdgeVisualKind::Loopback { .. }))
+            .collect();
+        assert_eq!(loopbacks.len(), 2);
     }
 
     #[test]
