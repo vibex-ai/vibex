@@ -1895,6 +1895,15 @@ impl SessionService {
         (*self.bundle_host_id).clone()
     }
 
+    /// SemVer string reported by the connected Desktop or Server runtime
+    /// during the Remote v2 handshake, when available.
+    pub fn host_server_version(&self) -> Option<String> {
+        self.web
+            .transport()
+            .server_info()
+            .map(|info| info.desktop_version)
+    }
+
     /// Updates the displayed runtime label (for example after a local rename
     /// or when a local custom name overrides the server's published name).
     pub fn set_runtime_label(&self, label: &str) {

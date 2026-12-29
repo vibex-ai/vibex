@@ -281,6 +281,8 @@ pub struct SettingsHost {
     pub auto_continue: Signal<bool>,
     /// The release channel the phone checks for updates (`Stable` or `Nightly`).
     pub update_channel: Signal<update::UpdateChannel>,
+    /// Whether What's New opens automatically after stable updates.
+    pub show_whats_new_after_update: Signal<bool>,
     /// The connected runtime's label, when there is one.
     pub runtime: Signal<Option<SharedString>>,
     /// The runtimes this phone saved.
@@ -306,6 +308,8 @@ pub struct SettingsHost {
     pub on_show_reasoning: Rc<dyn Fn(bool)>,
     pub on_auto_continue: Rc<dyn Fn(bool)>,
     pub on_update_channel: Rc<dyn Fn(update::UpdateChannel)>,
+    pub on_show_whats_new_after_update: Rc<dyn Fn(bool)>,
+    pub on_open_whats_new: Rc<dyn Fn()>,
     pub on_install_update: Rc<dyn Fn(&str)>,
     pub on_disconnect: Rc<dyn Fn()>,
     pub on_reconnect: Rc<dyn Fn()>,
@@ -4078,6 +4082,9 @@ fn about_page(host: SettingsHost) -> impl IntoElement {
     let on_install = host.on_install_update.clone();
     let update_channel = host.update_channel;
     let on_update_channel = host.on_update_channel.clone();
+    let show_whats_new_after_update = host.show_whats_new_after_update;
+    let on_show_whats_new_after_update = host.on_show_whats_new_after_update.clone();
+    let on_open_whats_new = host.on_open_whats_new.clone();
     let nightly_enabled = signal(update_channel.get_untracked() == update::UpdateChannel::Nightly);
     let confirm_nightly = signal(false);
     effect(move || {
@@ -4293,10 +4300,27 @@ fn about_page(host: SettingsHost) -> impl IntoElement {
             })
             .into_element(),
             divider().into_element(),
+            toggle_row(
+                copy::text(
+                    "What's new after updates",
+                    "更新后显示新功能提示",
+                    "更新後顯示新功能提示",
+                ),
+                copy::text(
+                    "Show a concise highlight summary on first launch after stable updates.",
+                    "在稳定版更新后首次打开时展示精简新功能亮点与提示。",
+                    "在穩定版更新後首次開啟時顯示精簡新功能亮點與提示。",
+                ),
+                show_whats_new_after_update,
+                on_show_whats_new_after_update,
+                None,
+            )
+            .into_element(),
+            divider().into_element(),
             nav_row(
-                copy::text("Release notes", "发布说明", "發佈說明"),
+                copy::text("Release notes", "更新亮点与发布说明", "更新亮點與發佈說明"),
                 icon(include_str!("../../assets/icons/history.svg")),
-                || open_url(update::releases_page()),
+                move || on_open_whats_new(),
             )
             .into_element(),
         ]))
@@ -5134,6 +5158,7 @@ mod tablet_tests {
             show_reasoning: signal(true),
             auto_continue: signal(false),
             update_channel: signal(update::UpdateChannel::Stable),
+            show_whats_new_after_update: signal(true),
             runtime: signal(None),
             saved: signal(Vec::new()),
             #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
@@ -5155,6 +5180,8 @@ mod tablet_tests {
             on_show_reasoning: Rc::new(|_| {}),
             on_auto_continue: Rc::new(|_| {}),
             on_update_channel: Rc::new(|_| {}),
+            on_show_whats_new_after_update: Rc::new(|_| {}),
+            on_open_whats_new: noop.clone(),
             on_install_update: Rc::new(|_| {}),
             on_disconnect: noop.clone(),
             on_reconnect: noop.clone(),

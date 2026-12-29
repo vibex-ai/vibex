@@ -57,7 +57,7 @@ crates/vibex-ui (default-features = false)
 
 1. **Client-local state only**: `DesktopRuntime`, SQLite, Remote Protocol v2, `SidebarOrganizationState`, and `apps/relay-server` do not store, transmit, or arbitrate What's New state.
 2. **Framework-neutral core**: `crates/vibex-ui/src/whats_new.rs` compiles under `default-features = false` with zero GPUI, `nsh`, filesystem, or network dependencies (adds `semver.workspace = true` to `crates/vibex-ui/Cargo.toml`).
-3. **No remote protocol additions**: Mobile reads the connected host's version from `RemoteServerInfoV2::server_version` already negotiated during handshake (`WebRemoteBackend::transport().server_info()`).
+3. **No remote protocol additions**: Mobile reads the connected host's version from `RemoteServerInfoV2::desktop_version` already negotiated during handshake (`WebRemoteBackend::transport().server_info()`).
 
 ---
 
@@ -506,7 +506,7 @@ Built strictly on existing `nsh` primitives (`ui::sheet::bottom_sheet`, `sheet_h
     - Multi-version folding identical to Desktop (`DEFAULT_EXPANDED_RELEASES = 2`).
     - Each item in a `sheet_card()` (`RADIUS_CARD = 10 pt`) with kind pill, bold title (`font_detail()`), concise summary (`font_micro()`), optional inline action row (for mobile-supported actions such as `OpenSettingsSection`, `OpenBotLink`, `OpenPairing`).
     - **Host version compatibility hint** (when `item.requires_host_min_version` is set):
-      - Reads `connected_host_version: Option<String>` from `SessionService` (backed by `RemoteServerInfoV2::server_version`).
+      - Reads `connected_host_version: Option<String>` from `SessionService` (backed by `RemoteServerInfoV2::desktop_version`).
       - If connected and `Version::parse(host) < Version::parse(required)`, renders a compact warning strip inside the card:
         - EN: `Update your paired Desktop/Server to v{required} to use this feature.`
         - ZH: `当前连接的主机为 v{host}，将其同步更新至 v{required} 后即可使用。`
@@ -575,7 +575,7 @@ In `crates/vibex-mobile-ui/src/screens/settings.rs`:
 
 ### Phase 3 — Mobile Persistence & Native Sheet (`apps/mobile`, `crates/vibex-mobile-ui`)
 - Extend `StoredSettings` & `SettingsState` (`apps/mobile/src/settings.rs`) with fresh-install detection and watermark persistence.
-- Expose `SessionService::host_server_version()` from `RemoteServerInfoV2::server_version`.
+- Expose `SessionService::host_server_version()` from `RemoteServerInfoV2::desktop_version`.
 - Implement `crates/vibex-mobile-ui/src/ui/whats_new_sheet.rs`, compact subtle banner, host-version mismatch chip, and wire into `apps/mobile/src/lib.rs` (including back-key/Escape handling and About screen entry).
 - **Gates**:
   - `pnpm check:mobile-native`

@@ -48,6 +48,27 @@ impl Language {
             Self::Russian => Locale::Ru,
         }
     }
+
+    /// Canonical BCP-47 tag for the active UI language.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::SimplifiedChinese => "zh-CN",
+            Self::TraditionalChinese => "zh-TW",
+            Self::Japanese => "ja",
+            Self::Korean => "ko",
+            Self::German => "de",
+            Self::French => "fr",
+            Self::Spanish => "es",
+            Self::BrazilianPortuguese => "pt-BR",
+            Self::Russian => "ru",
+        }
+    }
+}
+
+/// BCP-47 tag for the language the mobile UI is currently rendering in.
+pub fn active_tag() -> &'static str {
+    language().tag()
 }
 
 /// What the reader chose on the Settings page.

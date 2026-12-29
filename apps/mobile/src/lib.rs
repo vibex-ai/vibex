@@ -39,6 +39,7 @@ mod sidebar;
 pub mod theme_gen;
 mod timeline_image_cache;
 mod usage;
+mod whats_new;
 
 use std::{
     ffi::OsStr,
@@ -68,6 +69,8 @@ use vibex_mobile_ui::screens::{
     pairing as pairing_screen, session as session_screen,
     settings::{self as settings_screen, SettingsHost},
 };
+use vibex_mobile_ui::ui::whats_new_sheet::{self, WhatsNewSheetHost, WhatsNewSubtleBannerHost};
+use whats_new::WhatsNewController;
 
 /// The root a custom phone host mounts: the app with its packaged theme and
 /// id.
@@ -176,6 +179,9 @@ pub fn App() -> impl IntoElement {
     let service_error = signal(None::<SharedString>);
     let boot_connection = signal(ConnectionState::Connecting);
     let attempt = signal(0u64);
+    let whats_new = WhatsNewController::new();
+    whats_new.evaluate_on_boot(&settings, !pairing.saved().get_untracked().is_empty());
+    whats_new.install_presentation_effect(services, settings_open);
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     let phone_control_state = signal(phone_control::snapshot());
     let live_updates_system_status = signal(live_activity::system_status());
@@ -199,8 +205,12 @@ pub fn App() -> impl IntoElement {
     );
     let handle_back_action: Rc<dyn Fn() -> bool> = {
         let pairing = pairing.clone();
+        let whats_new = whats_new.clone();
+        let settings_for_back = settings.clone();
         Rc::new(move || {
-            if settings_open.get_untracked() {
+            if whats_new.is_sheet_open() {
+                whats_new.dismiss_sheet(&settings_for_back);
+            } else if settings_open.get_untracked() {
                 let wide = untracked(vibex_mobile_ui::layout::is_wide);
                 match settings_page.get_untracked().back_target(wide) {
                     None => settings_open.set(false),
@@ -256,6 +266,7 @@ pub fn App() -> impl IntoElement {
     let settings_host = settings_host(
         &pairing,
         &settings,
+        &whats_new,
         settings_open,
         settings_page,
         services,
@@ -263,6 +274,9 @@ pub fn App() -> impl IntoElement {
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         phone_control_state,
     );
+    let whats_new_sheet_host =
+        whats_new.sheet_host(&settings, &pairing, settings_open, settings_page);
+    let whats_new_subtle_host = whats_new.subtle_banner_host(&settings, services);
 
     // A screen is what carries a status-bar setting, and a screen lives in a
     // stack. The bar's glyphs follow the appearance the app is drawn in rather
@@ -291,6 +305,8 @@ pub fn App() -> impl IntoElement {
                 let pairing = pairing.clone();
                 let settings = settings.clone();
                 let open_settings = open_settings.clone();
+                let whats_new_sheet_host = whats_new_sheet_host.clone();
+                let whats_new_subtle_host = whats_new_subtle_host.clone();
                 move || {
                     // The copy is read while the tree is built, so the language is
                     // a rebuild of the surface rather than a value looked up per
@@ -304,6 +320,8 @@ pub fn App() -> impl IntoElement {
                         boot_connection,
                         attempt,
                         settings_host.clone(),
+                        whats_new_sheet_host.clone(),
+                        whats_new_subtle_host.clone(),
                         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
                         phone_control_state,
                     )
@@ -322,6 +340,8 @@ fn root_view(
     boot_connection: Signal<ConnectionState>,
     attempt: Signal<u64>,
     settings_host: SettingsHost,
+    whats_new_sheet_host: WhatsNewSheetHost,
+    whats_new_subtle_host: WhatsNewSubtleBannerHost,
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))] phone_control_state: Signal<
         PhoneControlUiState,
     >,
@@ -416,13 +436,19 @@ fn root_view(
             }
         }))
         .child(settings_screen::settings(settings_host))
+        .child(whats_new_sheet::whats_new_subtle_banner(
+            whats_new_subtle_host,
+        ))
+        .child(whats_new_sheet::whats_new_sheet(whats_new_sheet_host))
         .into_element()
 }
 
 /// Builds the settings sheet's host from the app's stores.
+#[allow(clippy::too_many_arguments)]
 fn settings_host(
     pairing: &PairingService,
     settings: &SettingsState,
+    whats_new: &WhatsNewController,
     open: Signal<bool>,
     page: Signal<SettingsPage>,
     services: Signal<Option<Rc<SessionService>>>,
@@ -447,6 +473,7 @@ fn settings_host(
     let show_reasoning = settings.show_reasoning;
     let auto_continue = settings.auto_continue;
     let update_channel = settings.update_channel;
+    let show_whats_new_after_update = settings.show_whats_new_after_update;
     let settings_for_appearance = settings.clone();
     let settings_for_language = settings.clone();
     let settings_for_haptics = settings.clone();
@@ -463,6 +490,9 @@ fn settings_host(
     let settings_for_reasoning = settings.clone();
     let settings_for_auto_continue = settings.clone();
     let settings_for_update_channel = settings.clone();
+    let settings_for_whats_new = settings.clone();
+    let whats_new_for_open = whats_new.clone();
+    let services_for_whats_new = services;
     let services_for_token = services;
     let services_for_plan = services;
     let services_for_generation = services;
@@ -597,6 +627,7 @@ fn settings_host(
         show_reasoning,
         auto_continue,
         update_channel,
+        show_whats_new_after_update,
         runtime: pairing.connected_label(),
         saved: pairing.saved(),
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
@@ -658,6 +689,13 @@ fn settings_host(
         }),
         on_update_channel: Rc::new(move |channel| {
             settings_for_update_channel.set_update_channel(channel);
+        }),
+        on_show_whats_new_after_update: Rc::new(move |enabled| {
+            settings_for_whats_new.set_show_whats_new_after_update(enabled);
+        }),
+        on_open_whats_new: Rc::new(move || {
+            open.set(false);
+            whats_new_for_open.open_manual(services_for_whats_new);
         }),
         on_install_update: Rc::new(crate::host::request_update_install),
         on_auto_continue: Rc::new(move |enabled| {

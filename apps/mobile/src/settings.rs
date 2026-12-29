@@ -7,6 +7,7 @@
 //! share.
 
 use std::{
+    collections::BTreeSet,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -178,6 +179,12 @@ struct StoredSettings {
     tablet_sidebar_width: Option<f32>,
     #[serde(default)]
     tablet_workbench_width: Option<f32>,
+    #[serde(default)]
+    whats_new_seen_version: Option<String>,
+    #[serde(default = "default_true")]
+    show_whats_new_after_update: bool,
+    #[serde(default)]
+    whats_new_dismissed_tips: Vec<String>,
 }
 
 impl Default for StoredSettings {
@@ -203,6 +210,9 @@ impl Default for StoredSettings {
             update_channel: String::new(),
             tablet_sidebar_width: None,
             tablet_workbench_width: None,
+            whats_new_seen_version: None,
+            show_whats_new_after_update: true,
+            whats_new_dismissed_tips: Vec::new(),
         }
     }
 }
@@ -243,6 +253,15 @@ pub struct SettingsState {
     pub tablet_sidebar_width: Signal<Option<f32>>,
     /// User-resized tablet right Workbench width in `Expanded` mode, if customized.
     pub tablet_workbench_width: Signal<Option<f32>>,
+    /// Highest SemVer version whose What's New summary the user acknowledged.
+    pub whats_new_seen_version: Signal<Option<String>>,
+    /// Whether What's New displays automatically after stable updates.
+    pub show_whats_new_after_update: Signal<bool>,
+    /// Dismissed individual What's New tip IDs.
+    pub whats_new_dismissed_tips: Signal<Vec<String>>,
+    /// Whether this device already held persisted settings (current or legacy)
+    /// prior to this launch — used to distinguish fresh installs from upgrades.
+    had_persisted_state_before_boot: bool,
     /// Bumped on every language change: the root rebuilds the copy in place.
     pub revision: Signal<u64>,
 }
@@ -256,12 +275,13 @@ impl SettingsState {
     pub fn new(data_dir: &Path) -> Self {
         let stored_text = Storage::get_item(SETTINGS_KEY);
         let imported = stored_text.is_none();
-        let stored =
+        let (stored, had_persisted_state_before_boot) =
             match stored_text.and_then(|text| serde_json::from_str::<StoredSettings>(&text).ok()) {
-                Some(stored) => stored,
-                None => crate::migration::import_settings(data_dir)
-                    .map(StoredSettings::from)
-                    .unwrap_or_default(),
+                Some(stored) => (stored, true),
+                None => match crate::migration::import_settings(data_dir) {
+                    Some(legacy) => (StoredSettings::from(legacy), true),
+                    None => (StoredSettings::default(), false),
+                },
             };
         let initial_channel =
             vibex_mobile_ui::update::UpdateChannel::from_storage(&stored.update_channel)
@@ -291,12 +311,49 @@ impl SettingsState {
             update_channel: signal(initial_channel),
             tablet_sidebar_width: signal(stored.tablet_sidebar_width),
             tablet_workbench_width: signal(stored.tablet_workbench_width),
+            whats_new_seen_version: signal(stored.whats_new_seen_version),
+            show_whats_new_after_update: signal(stored.show_whats_new_after_update),
+            whats_new_dismissed_tips: signal(stored.whats_new_dismissed_tips),
+            had_persisted_state_before_boot,
             revision: signal(0),
         };
         if imported {
             state.persist();
         }
         state
+    }
+
+    /// Whether settings already existed on this device before this launch.
+    pub fn had_persisted_state_before_boot(&self) -> bool {
+        self.had_persisted_state_before_boot
+    }
+
+    /// Toggles automatic post-update What's New presentation.
+    pub fn set_show_whats_new_after_update(&self, enabled: bool) {
+        if self.show_whats_new_after_update.get_untracked() == enabled {
+            return;
+        }
+        self.show_whats_new_after_update.set(enabled);
+        self.persist();
+    }
+
+    /// Monotonically advances the acknowledged What's New version watermark.
+    pub fn acknowledge_whats_new(&self, version: &str) {
+        let current = self.whats_new_seen_version.get_untracked();
+        let next = vibex_ui::advance_seen_version(current.as_deref(), version);
+        if current.as_deref() == Some(next.as_str()) {
+            return;
+        }
+        self.whats_new_seen_version.set(Some(next));
+        self.persist();
+    }
+
+    /// Returns dismissed tip IDs as a set for launch evaluation.
+    pub fn dismissed_whats_new_tips_set(&self) -> BTreeSet<String> {
+        self.whats_new_dismissed_tips
+            .get_untracked()
+            .into_iter()
+            .collect()
     }
 
     /// Puts the stored preferences into effect. Called once, before the first
@@ -527,6 +584,9 @@ impl SettingsState {
             update_channel: self.update_channel.get_untracked().to_storage().to_owned(),
             tablet_sidebar_width: self.tablet_sidebar_width.get_untracked(),
             tablet_workbench_width: self.tablet_workbench_width.get_untracked(),
+            whats_new_seen_version: self.whats_new_seen_version.get_untracked(),
+            show_whats_new_after_update: self.show_whats_new_after_update.get_untracked(),
+            whats_new_dismissed_tips: self.whats_new_dismissed_tips.get_untracked(),
         };
         if let Ok(text) = serde_json::to_string(&stored) {
             let _ = Storage::set_item(SETTINGS_KEY, text);
@@ -559,6 +619,9 @@ impl From<crate::migration::ImportedSettings> for StoredSettings {
             update_channel: String::new(),
             tablet_sidebar_width: None,
             tablet_workbench_width: None,
+            whats_new_seen_version: None,
+            show_whats_new_after_update: true,
+            whats_new_dismissed_tips: Vec::new(),
         }
     }
 }
@@ -611,5 +674,14 @@ mod tests {
                 appearance
             );
         }
+    }
+
+    #[test]
+    fn stored_settings_decodes_legacy_json_without_whats_new_fields() {
+        let legacy = r#"{"appearance":"dark","language":"zh-cn","haptics":true}"#;
+        let decoded: StoredSettings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(decoded.whats_new_seen_version, None);
+        assert!(decoded.show_whats_new_after_update);
+        assert!(decoded.whats_new_dismissed_tips.is_empty());
     }
 }
