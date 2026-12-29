@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
     App, Div, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, Overflow,
-    ParentElement as _, Rgba, StyleRefinement, Styled as _, Window, div, hsla,
+    ParentElement as _, Rgba, StyleRefinement, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_base::text::{CodeBlock, MarkdownExtensions, TableData, TextViewStyle};
@@ -229,8 +229,8 @@ fn inline_code_tint_seed(theme: &gpui_component::Theme) -> Hsla {
 pub fn inline_code_tint_colors(theme: &gpui_component::Theme) -> (Hsla, Hsla) {
     let seed = inline_code_tint_seed(theme);
     let is_dark = theme.is_dark();
-    let bg = hsla(
-        seed.h,
+    let tint = |s: f32, l: f32, a: f32| Hsla { h: seed.h, s, l, a };
+    let bg = tint(
         seed.s.clamp(0.28, 0.88),
         if is_dark { 0.56 } else { 0.50 },
         if is_dark { 0.15 } else { 0.10 },
@@ -240,15 +240,13 @@ pub fn inline_code_tint_colors(theme: &gpui_component::Theme) -> (Hsla, Hsla) {
 
     let fg_l = if is_dark {
         let mut lo = seed.l.clamp(0.58, 0.84);
-        if wcag_contrast_ratio(hsla(seed.h, fg_s, lo, 1.0), pill_surface)
-            >= INLINE_CODE_MIN_CONTRAST
-        {
+        if wcag_contrast_ratio(tint(fg_s, lo, 1.0), pill_surface) >= INLINE_CODE_MIN_CONTRAST {
             lo
         } else {
             let mut hi = 0.94_f32;
             for _ in 0..14 {
                 let mid = (lo + hi) * 0.5;
-                if wcag_contrast_ratio(hsla(seed.h, fg_s, mid, 1.0), pill_surface)
+                if wcag_contrast_ratio(tint(fg_s, mid, 1.0), pill_surface)
                     >= INLINE_CODE_MIN_CONTRAST
                 {
                     hi = mid;
@@ -260,15 +258,13 @@ pub fn inline_code_tint_colors(theme: &gpui_component::Theme) -> (Hsla, Hsla) {
         }
     } else {
         let mut hi = seed.l.clamp(0.20, 0.48);
-        if wcag_contrast_ratio(hsla(seed.h, fg_s, hi, 1.0), pill_surface)
-            >= INLINE_CODE_MIN_CONTRAST
-        {
+        if wcag_contrast_ratio(tint(fg_s, hi, 1.0), pill_surface) >= INLINE_CODE_MIN_CONTRAST {
             hi
         } else {
             let mut lo = 0.08_f32;
             for _ in 0..14 {
                 let mid = (lo + hi) * 0.5;
-                if wcag_contrast_ratio(hsla(seed.h, fg_s, mid, 1.0), pill_surface)
+                if wcag_contrast_ratio(tint(fg_s, mid, 1.0), pill_surface)
                     >= INLINE_CODE_MIN_CONTRAST
                 {
                     lo = mid;
@@ -280,7 +276,7 @@ pub fn inline_code_tint_colors(theme: &gpui_component::Theme) -> (Hsla, Hsla) {
         }
     };
 
-    (hsla(seed.h, fg_s, fg_l, 1.0), bg)
+    (tint(fg_s, fg_l, 1.0), bg)
 }
 
 /// The style a presentation renders with.
