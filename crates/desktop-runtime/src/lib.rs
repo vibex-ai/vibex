@@ -7655,10 +7655,25 @@ impl DesktopRuntime {
         let runtime_option_events = self.events.clone();
         let runtime_option_gateway = self.remote.gateway.clone();
         let agent_quota = self.agent_quota.clone();
+        let sidecar_command = self.config.delegation_sidecar_command.clone();
         let skip_host_discovery = cfg!(test) || self.config.is_isolated_test();
         tasks.push(tokio::spawn(async move {
             if skip_host_discovery && !install_managed_adapters {
                 return;
+            }
+            if !skip_host_discovery
+                && let Err(error) = first_start::ensure_dev_fake_agent_if_requested(
+                    &provider_config,
+                    sidecar_command,
+                    &runtime_option_events,
+                    &runtime_option_gateway,
+                )
+            {
+                tracing::warn!(
+                    target: "vibex_desktop",
+                    error_code = %error.code,
+                    "failed to register VIBEX_FAKE_AGENT dev scenario runner"
+                );
             }
             if !skip_host_discovery
                 && let Err(error) = first_start::run_first_start_agent_discovery(

@@ -193,6 +193,13 @@ fn run(raw_arguments: Vec<String>) {
         }
         return;
     }
+    if arguments.len() == 1 && arguments[0] == "--fake-acp-agent" {
+        if let Err(error) = vibex_agent_acp::fake_agent::run_fake_acp_agent_stdio() {
+            eprintln!("Fake ACP Agent sidecar failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if arguments.first().map(String::as_str) == Some("--forge-git-credential") {
         if let Err(error) = run_forge_git_credential_helper(&arguments[1..]) {
             eprintln!("Forge git credential helper failed: {error}");

@@ -8299,11 +8299,9 @@ pub fn open_workbench_window(cx: &mut App) -> Result<Task<Result<(), String>>, S
         application_id,
         crate::application_display_name(application_id),
     );
-    let bounds = Bounds::centered(
-        None,
-        size(px(DEFAULT_WIDTH as f32), px(DEFAULT_HEIGHT as f32)),
-        cx,
-    );
+    let (initial_w, initial_h) =
+        super::ui_driver::initial_window_size().unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
+    let bounds = Bounds::centered(None, size(px(initial_w as f32), px(initial_h as f32)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         // The window title is what Windows prints beside the taskbar icon, so a
@@ -8320,6 +8318,7 @@ pub fn open_workbench_window(cx: &mut App) -> Result<Task<Result<(), String>>, S
     let application_id = application_id.to_string();
     let open_task = cx.open_window(options, move |window, cx| {
         let workbench = cx.new(|cx| VibexWorkbench::new(window, cx));
+        super::ui_driver::attach_if_configured(workbench.downgrade(), window.window_handle(), cx);
         if let Err(error) =
             crate::system_tray::initialize(workbench.clone(), application_id, window, cx)
         {

@@ -8,6 +8,7 @@ repository.workspace = true
 
 [features]
 default = []
+driver = ["gpui/inspector"]
 e2e-test-support = []
 
 [dependencies]

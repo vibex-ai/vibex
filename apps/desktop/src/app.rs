@@ -409,6 +409,7 @@ mod sidebar_org;
 mod sidebar_render;
 mod timeline_render;
 mod timeline_surface_state;
+pub mod ui_driver;
 mod workbench_init;
 #[allow(unused_imports)]
 pub(in crate::app) use helpers_layout_composer::*;

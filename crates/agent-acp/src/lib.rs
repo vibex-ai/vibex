@@ -66,6 +66,7 @@ mod codex;
 mod dialect;
 mod events;
 pub mod exit_diagnostics;
+pub mod fake_agent;
 mod goal;
 mod grok;
 mod host_fs;

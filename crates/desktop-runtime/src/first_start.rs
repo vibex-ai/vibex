@@ -146,6 +146,92 @@ pub(crate) async fn run_first_start_agent_discovery(
     Ok(outcome)
 }
 
+pub const DEV_FAKE_AGENT_ENV: &str = "VIBEX_FAKE_AGENT";
+pub const DEV_FAKE_AGENT_ID: &str = "fake-agent";
+const DEV_FAKE_AGENT_FLAG: &str = "--fake-acp-agent";
+
+pub(crate) fn dev_fake_agent_requested() -> bool {
+    matches!(
+        std::env::var(DEV_FAKE_AGENT_ENV)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+/// Registers or refreshes the offline scripted `fake-agent` custom ACP Agent
+/// when `VIBEX_FAKE_AGENT=1` is set so UI scenarios can be replayed offline
+/// without manual configuration.
+pub(crate) fn ensure_dev_fake_agent_if_requested(
+    provider_config: &ProviderConfigService,
+    sidecar_command: Option<PathBuf>,
+    events: &broadcast::Sender<DesktopEvent>,
+    remote_gateway: &RemoteGateway,
+) -> VibexResult<bool> {
+    if !dev_fake_agent_requested() {
+        return Ok(false);
+    }
+    let Some(exe) = sidecar_command.or_else(|| std::env::current_exe().ok()) else {
+        return Ok(false);
+    };
+    let agent_id = AgentId::parse(DEV_FAKE_AGENT_ID)?;
+    let command = vibex_core::AgentCommandConfig {
+        command: exe.to_string_lossy().into_owned(),
+        args: vec![DEV_FAKE_AGENT_FLAG.to_string()],
+    };
+    let label = "Fake Agent (Dev)".to_string();
+    let description = Some(
+        "Offline scripted ACP UI scenario runner (/help, /stream, /reasoning, /tools, /approval, /elicitation, /plan, /error)"
+            .to_string(),
+    );
+
+    let exists = provider_config
+        .list_agent_catalog()?
+        .agents
+        .iter()
+        .any(|entry| entry.id == agent_id);
+    if exists {
+        provider_config.update_agent_config(vibex_core::AgentUpdateConfigRequest {
+            agent_id,
+            added: Some(true),
+            enabled: Some(true),
+            label_override: Some(label),
+            description_override: description,
+            order_index: None,
+            command: Some(command),
+            env: None,
+            params: None,
+            program_preference: Some(vibex_core::AgentProgramPreference::CustomCommand),
+        })?;
+    } else {
+        provider_config.create_custom_agent(vibex_core::CustomAgentCreateRequest {
+            agent_id,
+            label,
+            description,
+            command,
+            env: std::collections::BTreeMap::new(),
+        })?;
+    }
+
+    let _ = events.send(DesktopEvent::ProviderConfigChanged(
+        ProviderConfigChangedEvent {
+            provider_profile_ids: Vec::new(),
+            phase: ProviderConfigChangePhase::ProfilesChanged,
+        },
+    ));
+    let _ = events.send(DesktopEvent::ProviderConfigChanged(
+        ProviderConfigChangedEvent {
+            provider_profile_ids: Vec::new(),
+            phase: ProviderConfigChangePhase::RuntimeOptionsChanged,
+        },
+    ));
+    let _ = remote_gateway.publish_provider_invalidation();
+    Ok(true)
+}
+
 const FIRST_START_HOST_FINGERPRINT_KEY: &str = "first_start_host_fingerprint_v1";
 
 pub(crate) fn compute_host_fingerprint(home: Option<&Path>) -> String {
