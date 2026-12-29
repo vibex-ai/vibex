@@ -11880,7 +11880,7 @@ mod tests {
             "Runtime instruction: as you finish this turn, when there is a natural, concrete follow-up",
             "call vibex_predict_input once with one concise predicted next user message",
             "Runtime instruction: Intelligent UI is available in full mode",
-            "proactively use `vibex_render_ui` whenever structured visuals",
+            "For structured visuals embedded directly anywhere inside your Markdown reply",
             "This session has delegated work running in child Agent sessions.",
             "never let a reaction replace your answer",
         ] {
