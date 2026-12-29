@@ -26,8 +26,6 @@ use crate::controls::{badge_pill, format_short_relative_time, pill_button, toggl
 use crate::icons;
 use crate::theme::{SpaceTheme, with_alpha};
 
-const MANUS_API_KEY_HELP_URL: &str = "https://manus.im/app#settings/developers";
-
 /// Local ephemeral state for the 1-step Connect / Reconnect Cloud Assistant dialog.
 #[derive(Clone, Copy)]
 pub struct CloudAssistantDialogSignals {
@@ -120,42 +118,38 @@ pub fn render_cloud_assistant_connect_dialog(
         snap.cloud_assistant_connectors
             .iter()
             .find(|c| &c.connector_id == selected_id)
-            .or_else(|| {
-                snap.cloud_assistant_connectors
-                    .iter()
-                    .find(|c| c.connector_id == CloudAssistantConnectorId::builtin_manus())
-            })
             .or_else(|| snap.cloud_assistant_connectors.first())
     } else {
-        snap.cloud_assistant_connectors
-            .iter()
-            .find(|c| c.connector_id == CloudAssistantConnectorId::builtin_manus())
-            .or_else(|| snap.cloud_assistant_connectors.first())
+        snap.cloud_assistant_connectors.first()
     };
+    let has_connector = connector_summary.is_some();
     let active_connector_id = connector_summary
         .map(|c| c.connector_id.clone())
-        .or_else(|| reconnect_account.map(|a| a.connector_id.clone()))
-        .unwrap_or_else(CloudAssistantConnectorId::builtin_manus);
+        .or_else(|| reconnect_account.map(|a| a.connector_id.clone()));
     let service_name = connector_summary
         .map(|c| c.display_name.clone())
         .or_else(|| reconnect_account.map(|a| a.connector_display_name.clone()))
-        .unwrap_or_else(|| "Manus".to_string());
+        .unwrap_or_else(|| {
+            locale
+                .tr("Cloud Assistant", "云端助手", "雲端助手")
+                .to_string()
+        });
     let service_description = connector_summary
         .map(|c| c.description.clone())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
             locale
                 .tr(
-                    "Sync conversations, subtasks, and approvals via Manus Open API v2.",
-                    "通过 Manus Open API v2 同步会话、子任务与确认请求。",
-                    "透過 Manus Open API v2 同步對話、子任務與確認請求。",
+                    "Connect an external cloud assistant account into Vibex Bot Space.",
+                    "将外部云端助手账号接入 Vibex Bot 空间。",
+                    "將外部雲端助手帳號接入 Vibex Bot 空間。",
                 )
                 .to_string()
         });
     let auth_kind = connector_summary
         .map(|c| c.auth_kind)
         .unwrap_or(CloudAssistantAuthKind::ApiKey);
-    let is_builtin = connector_summary.map(|c| c.is_builtin).unwrap_or(true);
+    let is_builtin = connector_summary.map(|c| c.is_builtin).unwrap_or(false);
     let connector_plugin_id = connector_summary.and_then(|c| c.plugin_id.clone());
     let allowed_hosts = connector_summary
         .map(|c| c.allowed_hosts.clone())
@@ -163,12 +157,11 @@ pub fn render_cloud_assistant_connect_dialog(
     let oauth_connected = connector_summary
         .map(|c| c.oauth_connected)
         .unwrap_or(false);
-    let help_url = connector_summary
-        .and_then(|c| c.account_help_url.clone())
-        .or_else(|| {
-            (active_connector_id == CloudAssistantConnectorId::builtin_manus())
-                .then(|| MANUS_API_KEY_HELP_URL.to_string())
-        });
+    let help_url = connector_summary.and_then(|c| {
+        c.account_help_url
+            .clone()
+            .or_else(|| c.service_home_url.clone())
+    });
 
     let title = if is_reconnect {
         locale.tr_fmt(
@@ -220,7 +213,7 @@ pub fn render_cloud_assistant_connect_dialog(
 
     let do_submit = move |b: &Arc<BotSpaceBridge>,
                           reconnect: &Option<vibex_core::CloudAssistantAccountId>,
-                          connector_id: &CloudAssistantConnectorId,
+                          connector_id: &Option<CloudAssistantConnectorId>,
                           raw_key: String| {
         if busy {
             return;
@@ -244,12 +237,12 @@ pub fn render_cloud_assistant_connect_dialog(
                     api_key: api_key_opt,
                 },
             ));
-        } else {
+        } else if let Some(cid) = connector_id.clone() {
             let name = sig.display_name.get_untracked().trim().to_string();
             let color = sig.accent_color.get_untracked();
             b.send(BotSpaceCommand::ConnectCloudAssistant(
                 CloudAssistantConnectRequest {
-                    connector_id: connector_id.clone(),
+                    connector_id: cid,
                     api_key: api_key_opt,
                     display_name: (!name.is_empty()).then_some(name),
                     accent_color: Some(color),
@@ -305,534 +298,645 @@ pub fn render_cloud_assistant_connect_dialog(
 
     let mut body = view().w_full().gap(px(14.0));
 
-    // Multi-connector picker strip (shown on fresh connect)
-    if !is_reconnect {
-        let mut picker_row = view()
-            .w_full()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0));
-        for connector in &snap.cloud_assistant_connectors {
-            let is_selected = connector.connector_id == active_connector_id;
-            let cid = connector.connector_id.clone();
-            let b_pick = bridge.clone();
-            let label = connector.display_name.clone();
-            picker_row = picker_row.child(
-                button()
-                    .on_press(move || {
-                        sig.api_key.set(String::new());
-                        b_pick.send(BotSpaceCommand::SelectCloudAssistantConnector(cid.clone()));
-                    })
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(999.0))
-                    .bg(if is_selected {
-                        with_alpha(theme.primary, 0.14)
-                    } else {
-                        theme.surface_card
-                    })
-                    .border_1()
-                    .border_color(if is_selected {
-                        theme.primary
-                    } else {
-                        theme.border_subtle
-                    })
-                    .hover(move |s| s.bg(theme.surface_hover))
-                    .child(
-                        text(label)
-                            .text_size(px(11.5))
-                            .font_weight(if is_selected {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if is_selected {
-                                theme.primary
-                            } else {
-                                theme.fg_secondary
-                            }),
-                    ),
-            );
-        }
-        let b_browse = bridge.clone();
-        picker_row = picker_row.child(
-            button()
-                .on_press(move || {
-                    sig.reset();
-                    b_browse.send(BotSpaceCommand::CloseCloudAssistantDialog);
-                    b_browse.send(BotSpaceCommand::OpenPluginsConnectors { plugin_id: None });
-                })
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(999.0))
-                .border_1()
-                .border_color(theme.border)
-                .hover(move |s| s.bg(theme.surface_hover))
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .child(svg(icons::plus()).size(px(11.0)).text_color(theme.fg_muted))
-                .child(
-                    text(locale.tr("Browse connectors", "发现更多连接器", "探索更多連接器"))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg_secondary),
-                ),
-        );
-        body = body.child(picker_row);
-    }
-
-    // Selected connector summary card
-    let mut service_info = view()
-        .flex_1()
-        .min_w(px(0.0))
-        .gap(px(3.0))
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    text(service_name.clone())
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg),
-                )
-                .child(badge_pill(
-                    if is_builtin {
-                        locale.tr("Built-in", "官方内置", "官方內建")
-                    } else {
-                        locale.tr("Plugin", "插件连接器", "外掛連接器")
-                    },
-                    with_alpha(theme.primary, 0.12),
-                    theme.primary,
-                )),
-        )
-        .child(
-            text(service_description)
-                .text_size(px(11.5))
-                .text_color(theme.fg_muted),
-        );
-    if !is_builtin && !allowed_hosts.is_empty() {
-        service_info = service_info.child(
-            text(locale.tr_fmt(
-                "Allowed HTTPS: {hosts}",
-                "允许访问域名：{hosts}",
-                "允許存取網域：{hosts}",
-                &[("hosts", allowed_hosts.join(", "))],
-            ))
-            .text_size(px(10.5))
-            .text_color(theme.fg_muted),
-        );
-    }
-
-    let mut service_card = view()
-        .w_full()
-        .p(px(12.0))
-        .rounded(px(10.0))
-        .bg(theme.surface_card)
-        .border_1()
-        .border_color(theme.border_subtle)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(service_info);
-
-    if requires_api_key && let Some(url) = help_url {
-        let b_help = bridge.clone();
-        service_card = service_card.child(
-            button()
-                .on_press(move || {
-                    b_help.send(BotSpaceCommand::OpenExternalUrl(url.clone()));
-                })
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(theme.border)
-                .hover(move |s| s.bg(theme.surface_hover))
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .child(
-                    text(locale.tr("Get API key", "获取 API Key", "取得 API Key"))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.primary),
-                )
-                .child(
-                    svg(icons::external_link())
-                        .size(px(11.0))
-                        .text_color(theme.primary),
-                ),
-        );
-    }
-    body = body.child(service_card);
-
-    // Auth section adapts to connector's declared auth_kind
-    if requires_api_key {
-        let placeholder = locale.tr_fmt(
-            "Paste your {service} API key",
-            "粘贴你的 {service} API Key",
-            "貼上你的 {service} API Key",
-            &[("service", service_name.clone())],
-        );
+    if !is_reconnect && !has_connector {
+        let b_market = bridge.clone();
         body = body.child(
             view()
                 .w_full()
-                .gap(px(5.0))
+                .p(px(16.0))
+                .rounded(px(10.0))
+                .bg(theme.surface_card)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .gap(px(8.0))
                 .child(
-                    text(locale.tr("API Key", "API Key", "API Key"))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg),
+                    text(locale.tr(
+                        "No Cloud Assistant plugins installed yet",
+                        "尚未安装云端助手连接器插件",
+                        "尚未安裝雲端助手連接器外掛",
+                    ))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg),
                 )
                 .child(
-                    view()
-                        .w_full()
-                        .h(px(36.0))
-                        .px(px(10.0))
-                        .rounded(px(8.0))
-                        .bg(theme.input_bg)
-                        .border_1()
-                        .border_color(theme.border)
-                        .justify_center()
-                        .child(
-                            input()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .value(move || sig.api_key.get())
-                                .placeholder(placeholder)
-                                .placeholder_color(theme.fg_muted)
-                                .caret_color(theme.primary)
-                                .text_size(px(12.5))
-                                .text_color(theme.fg)
-                                .on_change(move |v: &str| sig.api_key.set(v.to_string()))
-                                .on_submit(move |v: &str| {
-                                    do_submit(
-                                        &b_submit_enter,
-                                        &reconnect_id_enter,
-                                        &submit_connector_id_enter,
-                                        v.to_string(),
-                                    );
-                                }),
-                        ),
+                    text(locale.tr(
+                        "Cloud Assistants such as Manus, Muse, and Dots are distributed as optional plugins in the Marketplace. Install the ones you want, then return here to connect your account.",
+                        "Manus、Muse、Dots 等云端助手以独立插件形式提供在插件市场中。请先前往插件市场按需选择下载安装，完成后即可在此接入账号。",
+                        "Manus、Muse、Dots 等雲端助手以獨立外掛形式提供在外掛市場中。請先前往外掛市場按需下載安裝，完成後即可在此接入帳號。",
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(theme.fg_muted),
                 ),
         );
-    } else if requires_oauth {
-        let mut oauth_card = view()
-            .w_full()
-            .p(px(12.0))
-            .rounded(px(10.0))
-            .bg(theme.surface_card)
-            .border_1()
-            .border_color(theme.border)
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .gap(px(3.0))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                text(locale.tr("OAuth 2.0", "OAuth 2.0 授权", "OAuth 2.0 授權"))
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.fg),
-                            )
-                            .child(badge_pill(
-                                if oauth_connected {
-                                    locale.tr("Signed in", "已登录", "已登入")
-                                } else {
-                                    locale.tr("Sign-in required", "待登录", "待登入")
-                                },
-                                with_alpha(
-                                    if oauth_connected {
-                                        theme.success
-                                    } else {
-                                        theme.warning
-                                    },
-                                    0.14,
-                                ),
-                                if oauth_connected {
-                                    theme.success
-                                } else {
-                                    theme.warning
-                                },
-                            )),
-                    )
-                    .child(
-                        text(if oauth_connected {
-                            locale.tr(
-                                "OAuth token is stored securely in your host keychain. Connect to create your Cloud Assistant.",
-                                "OAuth 令牌已安全保存在系统密钥链中，点击下方按钮即可完成接入。",
-                                "OAuth 權杖已安全儲存在系統鑰匙圈中，點擊下方按鈕即可完成接入。",
-                            )
-                        } else {
-                            locale.tr(
-                                "Sign in via your browser first. Tokens stay on the Vibex host and are never shared with plugins.",
-                                "请先在浏览器中完成授权登录，令牌仅由 Vibex 宿主保管。",
-                                "請先在瀏覽器中完成授權登入，權杖僅由 Vibex 宿主保管。",
-                            )
-                        })
-                        .text_size(px(11.5))
-                        .text_color(theme.fg_muted),
-                    ),
-            );
-        if let Some(pid) = connector_plugin_id.clone() {
-            let b_oauth = bridge.clone();
-            oauth_card = oauth_card.child(pill_button(
-                if oauth_connected {
-                    locale.tr("Re-authorize", "重新授权", "重新授權")
-                } else {
-                    locale.tr("Sign in in browser", "在浏览器中登录", "在瀏覽器中登入")
-                },
-                Some(icons::external_link()),
-                if oauth_connected {
-                    theme.surface_elevated
-                } else {
-                    theme.primary
-                },
-                if oauth_connected {
-                    theme.border
-                } else {
-                    theme.primary
-                },
-                if oauth_connected {
-                    theme.fg
-                } else {
-                    theme.primary_fg
-                },
-                None,
-                move || {
-                    b_oauth.send(BotSpaceCommand::StartPluginOAuthForConnector {
-                        plugin_id: pid.clone(),
-                    });
-                },
-            ));
-        }
-        body = body.child(oauth_card);
-    } else {
+
+        // Calm local-isolation reassurance
         body = body.child(
             view()
                 .w_full()
                 .p(px(10.0))
                 .rounded(px(8.0))
-                .bg(theme.surface_card)
+                .bg(with_alpha(theme.primary, if theme.dark { 0.10 } else { 0.06 }))
                 .border_1()
-                .border_color(theme.border_subtle)
+                .border_color(with_alpha(theme.primary, 0.20))
+                .flex_row()
+                .items_start()
+                .gap(px(8.0))
+                .child(
+                    svg(icons::shield_alert())
+                        .size(px(14.0))
+                        .flex_shrink_0()
+                        .text_color(theme.primary),
+                )
                 .child(
                     text(locale.tr(
-                        "Credentials for this connector are managed by the installed plugin. Continue to verify and bind your account.",
-                        "此连接器的登录凭证由对应插件托管，点击连接即可验证并接入你的云端账号。",
-                        "此連接器的登入憑證由對應外掛託管，點擊連線即可驗證並接入你的雲端帳號。",
+                        "Only messages you explicitly send are shared with a Cloud Assistant. Your local workspaces, Git repositories, terminal, and model credentials are never exposed.",
+                        "仅你主动发送的消息会传给云端助手；本地代码仓库、终端、MCP 工具与模型密钥绝不会暴露给外部服务。",
+                        "僅你主動發送的訊息會傳給雲端助手；本地程式碼倉庫、終端、MCP 工具與模型金鑰絕不會暴露給外部服務。",
                     ))
+                    .flex_1()
+                    .min_w(px(0.0))
                     .text_size(px(11.5))
                     .text_color(theme.fg_secondary),
                 ),
         );
-    }
 
-    // Optional display name & accent color (only on fresh connect)
-    if !is_reconnect {
-        let color_options: &[(&str, &str)] = &[
-            ("teal", "Teal"),
-            ("indigo", "Indigo"),
-            ("sky", "Sky"),
-            ("emerald", "Emerald"),
-            ("amber", "Amber"),
-            ("coral", "Coral"),
-        ];
-        let mut color_row = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-        let active_color = sig.accent_color.get();
-        for (key, label) in color_options {
-            let key_owned = (*key).to_string();
-            let selected = active_color == *key;
-            color_row = color_row.child(
+        let b_cancel = bridge.clone();
+        body = body.child(
+            view()
+                .w_full()
+                .pt(px(4.0))
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(pill_button(
+                    locale.tr("Cancel", "取消", "取消"),
+                    None,
+                    theme.surface_card,
+                    theme.border,
+                    theme.fg,
+                    None,
+                    move || {
+                        sig.reset();
+                        b_cancel.send(BotSpaceCommand::CloseCloudAssistantDialog);
+                    },
+                ))
+                .child(pill_button(
+                    locale.tr("Browse Marketplace", "前往插件市场下载", "前往外掛市場下載"),
+                    Some(icons::plus()),
+                    theme.primary,
+                    theme.primary,
+                    theme.primary_fg,
+                    None,
+                    move || {
+                        sig.reset();
+                        b_market.send(BotSpaceCommand::CloseCloudAssistantDialog);
+                        b_market.send(BotSpaceCommand::OpenPluginsConnectors { plugin_id: None });
+                    },
+                )),
+        );
+    } else {
+        // Multi-connector picker strip (shown on fresh connect)
+        if !is_reconnect {
+            let mut picker_row = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0));
+            for connector in &snap.cloud_assistant_connectors {
+                let is_selected = active_connector_id
+                    .as_ref()
+                    .is_some_and(|id| id == &connector.connector_id);
+                let cid = connector.connector_id.clone();
+                let b_pick = bridge.clone();
+                let label = connector.display_name.clone();
+                picker_row = picker_row.child(
+                    button()
+                        .on_press(move || {
+                            sig.api_key.set(String::new());
+                            b_pick
+                                .send(BotSpaceCommand::SelectCloudAssistantConnector(cid.clone()));
+                        })
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(999.0))
+                        .bg(if is_selected {
+                            with_alpha(theme.primary, 0.14)
+                        } else {
+                            theme.surface_card
+                        })
+                        .border_1()
+                        .border_color(if is_selected {
+                            theme.primary
+                        } else {
+                            theme.border_subtle
+                        })
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .child(
+                            text(label)
+                                .text_size(px(11.5))
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_selected {
+                                    theme.primary
+                                } else {
+                                    theme.fg_secondary
+                                }),
+                        ),
+                );
+            }
+            let b_browse = bridge.clone();
+            picker_row = picker_row.child(
                 button()
-                    .on_press(move || sig.accent_color.set(key_owned.clone()))
-                    .px(px(9.0))
-                    .py(px(4.0))
+                    .on_press(move || {
+                        sig.reset();
+                        b_browse.send(BotSpaceCommand::CloseCloudAssistantDialog);
+                        b_browse.send(BotSpaceCommand::OpenPluginsConnectors { plugin_id: None });
+                    })
+                    .px(px(10.0))
+                    .py(px(5.0))
                     .rounded(px(999.0))
-                    .bg(if selected {
-                        with_alpha(theme.primary, 0.14)
-                    } else {
-                        theme.surface_card
-                    })
                     .border_1()
-                    .border_color(if selected {
-                        theme.primary
-                    } else {
-                        theme.border_subtle
-                    })
+                    .border_color(theme.border)
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(svg(icons::plus()).size(px(11.0)).text_color(theme.fg_muted))
                     .child(
-                        text(*label)
-                            .text_size(px(11.0))
-                            .font_weight(if selected {
-                                FontWeight::SEMIBOLD
+                        text(locale.tr("Browse connectors", "发现更多连接器", "探索更多連接器"))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_secondary),
+                    ),
+            );
+            body = body.child(picker_row);
+        }
+
+        // Selected connector summary card
+        let mut service_info = view()
+            .flex_1()
+            .min_w(px(0.0))
+            .gap(px(3.0))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        text(service_name.clone())
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                    )
+                    .child(badge_pill(
+                        if is_builtin {
+                            locale.tr("Built-in", "官方内置", "官方內建")
+                        } else {
+                            locale.tr("Plugin", "插件连接器", "外掛連接器")
+                        },
+                        with_alpha(theme.primary, 0.12),
+                        theme.primary,
+                    )),
+            )
+            .child(
+                text(service_description)
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted),
+            );
+        if !is_builtin && !allowed_hosts.is_empty() {
+            service_info = service_info.child(
+                text(locale.tr_fmt(
+                    "Allowed HTTPS: {hosts}",
+                    "允许访问域名：{hosts}",
+                    "允許存取網域：{hosts}",
+                    &[("hosts", allowed_hosts.join(", "))],
+                ))
+                .text_size(px(10.5))
+                .text_color(theme.fg_muted),
+            );
+        }
+
+        let mut service_card = view()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(theme.surface_card)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(service_info);
+
+        if let Some(url) = help_url {
+            let b_help = bridge.clone();
+            let help_label = if requires_api_key {
+                locale.tr("Get API key", "获取 API Key", "取得 API Key")
+            } else {
+                locale.tr("Open service", "前往官网", "前往官網")
+            };
+            service_card = service_card.child(
+                button()
+                    .on_press(move || {
+                        b_help.send(BotSpaceCommand::OpenExternalUrl(url.clone()));
+                    })
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        text(help_label)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary),
+                    )
+                    .child(
+                        svg(icons::external_link())
+                            .size(px(11.0))
+                            .text_color(theme.primary),
+                    ),
+            );
+        }
+        body = body.child(service_card);
+
+        // Auth section adapts to connector's declared auth_kind
+        if requires_api_key {
+            let placeholder = locale.tr_fmt(
+                "Paste your {service} API key",
+                "粘贴你的 {service} API Key",
+                "貼上你的 {service} API Key",
+                &[("service", service_name.clone())],
+            );
+            body = body.child(
+                view()
+                    .w_full()
+                    .gap(px(5.0))
+                    .child(
+                        text(locale.tr("API Key", "API Key", "API Key"))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .h(px(36.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(theme.input_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .justify_center()
+                            .child(
+                                input()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .masked(true)
+                                    .value(move || sig.api_key.get())
+                                    .placeholder(placeholder)
+                                    .placeholder_color(theme.fg_muted)
+                                    .caret_color(theme.primary)
+                                    .text_size(px(12.5))
+                                    .text_color(theme.fg)
+                                    .on_change(move |v: &str| sig.api_key.set(v.to_string()))
+                                    .on_submit(move |v: &str| {
+                                        do_submit(
+                                            &b_submit_enter,
+                                            &reconnect_id_enter,
+                                            &submit_connector_id_enter,
+                                            v.to_string(),
+                                        );
+                                    }),
+                            ),
+                    ),
+            );
+        } else if requires_oauth {
+            let mut oauth_card = view()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(theme.surface_card)
+                .border_1()
+                .border_color(theme.border)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(3.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    text(locale.tr("OAuth 2.0", "OAuth 2.0 授权", "OAuth 2.0 授權"))
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg),
+                                )
+                                .child(badge_pill(
+                                    if oauth_connected {
+                                        locale.tr("Signed in", "已登录", "已登入")
+                                    } else {
+                                        locale.tr("Sign-in required", "待登录", "待登入")
+                                    },
+                                    with_alpha(
+                                        if oauth_connected {
+                                            theme.success
+                                        } else {
+                                            theme.warning
+                                        },
+                                        0.14,
+                                    ),
+                                    if oauth_connected {
+                                        theme.success
+                                    } else {
+                                        theme.warning
+                                    },
+                                )),
+                        )
+                        .child(
+                            text(if oauth_connected {
+                                locale.tr(
+                                    "OAuth token is stored securely in your host keychain. Connect to create your Cloud Assistant.",
+                                    "OAuth 令牌已安全保存在系统密钥链中，点击下方按钮即可完成接入。",
+                                    "OAuth 權杖已安全儲存在系統鑰匙圈中，點擊下方按鈕即可完成接入。",
+                                )
                             } else {
-                                FontWeight::MEDIUM
+                                locale.tr(
+                                    "Sign in via your browser first. Tokens stay on the Vibex host and are never shared with plugins.",
+                                    "请先在浏览器中完成授权登录，令牌仅由 Vibex 宿主保管。",
+                                    "請先在瀏覽器中完成授權登入，權杖僅由 Vibex 宿主保管。",
+                                )
                             })
-                            .text_color(if selected {
-                                theme.primary
-                            } else {
-                                theme.fg_secondary
-                            }),
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                        ),
+                );
+            if let Some(pid) = connector_plugin_id.clone() {
+                let b_oauth = bridge.clone();
+                oauth_card = oauth_card.child(pill_button(
+                    if oauth_connected {
+                        locale.tr("Re-authorize", "重新授权", "重新授權")
+                    } else {
+                        locale.tr("Sign in in browser", "在浏览器中登录", "在瀏覽器中登入")
+                    },
+                    Some(icons::external_link()),
+                    if oauth_connected {
+                        theme.surface_elevated
+                    } else {
+                        theme.primary
+                    },
+                    if oauth_connected {
+                        theme.border
+                    } else {
+                        theme.primary
+                    },
+                    if oauth_connected {
+                        theme.fg
+                    } else {
+                        theme.primary_fg
+                    },
+                    None,
+                    move || {
+                        b_oauth.send(BotSpaceCommand::StartPluginOAuthForConnector {
+                            plugin_id: pid.clone(),
+                        });
+                    },
+                ));
+            }
+            body = body.child(oauth_card);
+        } else {
+            body = body.child(
+                view()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_card)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        text(locale.tr(
+                            "Credentials for this connector are managed by the installed plugin. Continue to verify and bind your account.",
+                            "此连接器的登录凭证由对应插件托管，点击连接即可验证并接入你的云端账号。",
+                            "此連接器的登入憑證由對應外掛託管，點擊連線即可驗證並接入你的雲端帳號。",
+                        ))
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_secondary),
                     ),
             );
         }
 
+        // Optional display name & accent color (only on fresh connect)
+        if !is_reconnect {
+            let color_options: &[(&str, &str)] = &[
+                ("teal", "Teal"),
+                ("indigo", "Indigo"),
+                ("sky", "Sky"),
+                ("emerald", "Emerald"),
+                ("amber", "Amber"),
+                ("coral", "Coral"),
+            ];
+            let mut color_row = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+            let active_color = sig.accent_color.get();
+            for (key, label) in color_options {
+                let key_owned = (*key).to_string();
+                let selected = active_color == *key;
+                color_row = color_row.child(
+                    button()
+                        .on_press(move || sig.accent_color.set(key_owned.clone()))
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(999.0))
+                        .bg(if selected {
+                            with_alpha(theme.primary, 0.14)
+                        } else {
+                            theme.surface_card
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            theme.primary
+                        } else {
+                            theme.border_subtle
+                        })
+                        .child(
+                            text(*label)
+                                .text_size(px(11.0))
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if selected {
+                                    theme.primary
+                                } else {
+                                    theme.fg_secondary
+                                }),
+                        ),
+                );
+            }
+
+            body = body.child(
+                view()
+                    .w_full()
+                    .gap(px(5.0))
+                    .child(
+                        text(locale.tr(
+                            "Display name (optional)",
+                            "显示名称（可选）",
+                            "顯示名稱（選填）",
+                        ))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .h(px(34.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(theme.input_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .justify_center()
+                            .child(
+                                input()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .value(move || sig.display_name.get())
+                                    .placeholder(service_name.clone())
+                                    .placeholder_color(theme.fg_muted)
+                                    .caret_color(theme.primary)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.fg)
+                                    .on_change(move |v: &str| sig.display_name.set(v.to_string())),
+                            ),
+                    )
+                    .child(view().pt(px(4.0)).child(color_row)),
+            );
+        }
+
+        // Calm local-isolation reassurance
         body = body.child(
             view()
                 .w_full()
-                .gap(px(5.0))
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(with_alpha(theme.primary, if theme.dark { 0.10 } else { 0.06 }))
+                .border_1()
+                .border_color(with_alpha(theme.primary, 0.20))
+                .flex_row()
+                .items_start()
+                .gap(px(8.0))
+                .child(
+                    svg(icons::shield_alert())
+                        .size(px(14.0))
+                        .flex_shrink_0()
+                        .text_color(theme.primary),
+                )
                 .child(
                     text(locale.tr(
-                        "Display name (optional)",
-                        "显示名称（可选）",
-                        "顯示名稱（選填）",
+                        "Only messages you explicitly send are shared with this Cloud Assistant. Your local workspaces, Git repositories, terminal, and model credentials are never exposed.",
+                        "仅你主动发送的消息会传给该云端助手；本地代码仓库、终端、MCP 工具与模型密钥绝不会暴露给外部服务。",
+                        "僅你主動發送的訊息會傳給該雲端助手；本地程式碼倉庫、終端、MCP 工具與模型金鑰絕不會暴露給外部服務。",
                     ))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .h(px(34.0))
-                        .px(px(10.0))
-                        .rounded(px(8.0))
-                        .bg(theme.input_bg)
-                        .border_1()
-                        .border_color(theme.border)
-                        .justify_center()
-                        .child(
-                            input()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .value(move || sig.display_name.get())
-                                .placeholder(service_name.clone())
-                                .placeholder_color(theme.fg_muted)
-                                .caret_color(theme.primary)
-                                .text_size(px(12.0))
-                                .text_color(theme.fg)
-                                .on_change(move |v: &str| sig.display_name.set(v.to_string())),
-                        ),
-                )
-                .child(view().pt(px(4.0)).child(color_row)),
-        );
-    }
-
-    // Calm local-isolation reassurance
-    body = body.child(
-        view()
-            .w_full()
-            .p(px(10.0))
-            .rounded(px(8.0))
-            .bg(with_alpha(theme.primary, if theme.dark { 0.10 } else { 0.06 }))
-            .border_1()
-            .border_color(with_alpha(theme.primary, 0.20))
-            .flex_row()
-            .items_start()
-            .gap(px(8.0))
-            .child(
-                svg(icons::shield_alert())
-                    .size(px(14.0))
-                    .flex_shrink_0()
-                    .text_color(theme.primary),
-            )
-            .child(
-                text(locale.tr(
-                    "Only messages you explicitly send are shared with this Cloud Assistant. Your local workspaces, Git repositories, terminal, and model credentials are never exposed.",
-                    "仅你主动发送的消息会传给该云端助手；本地代码仓库、终端、MCP 工具与模型密钥绝不会暴露给外部服务。",
-                    "僅你主動發送的訊息會傳給該雲端助手；本地程式碼倉庫、終端、MCP 工具與模型金鑰絕不會暴露給外部服務。",
-                ))
-                .text_size(px(11.5))
-                .text_color(theme.fg_secondary),
-            ),
-    );
-
-    if let Some(ref err) = dlg.error {
-        body = body.child(
-            view()
-                .w_full()
-                .p(px(9.0))
-                .rounded(px(8.0))
-                .bg(with_alpha(theme.danger, 0.12))
-                .border_1()
-                .border_color(with_alpha(theme.danger, 0.30))
-                .child(
-                    text(err.clone())
-                        .text_size(px(11.5))
-                        .text_color(theme.danger),
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_secondary),
                 ),
         );
-    }
 
-    let b_cancel = bridge.clone();
-    let can_submit = if busy {
-        false
-    } else if requires_api_key {
-        !sig.api_key.get().trim().is_empty()
-    } else if requires_oauth {
-        oauth_connected
-    } else {
-        true
-    };
-    let footer = view()
-        .w_full()
-        .pt(px(4.0))
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .gap(px(8.0))
-        .child(pill_button(
-            locale.tr("Cancel", "取消", "取消"),
-            None,
-            theme.surface_card,
-            theme.border,
-            theme.fg,
-            None,
-            move || {
-                sig.reset();
-                b_cancel.send(BotSpaceCommand::CloseCloudAssistantDialog);
-            },
-        ))
-        .child(pill_button(
-            submit_label,
-            Some(icons::cloud()),
-            if can_submit {
-                theme.primary
-            } else {
-                with_alpha(theme.primary, 0.45)
-            },
-            if can_submit {
-                theme.primary
-            } else {
-                with_alpha(theme.primary, 0.45)
-            },
-            theme.primary_fg,
-            None,
-            move || {
-                do_submit(
-                    &b_submit,
-                    &reconnect_id,
-                    &submit_connector_id,
-                    sig.api_key.get_untracked(),
-                );
-            },
-        ));
-    body = body.child(footer);
+        if let Some(ref err) = dlg.error {
+            body = body.child(
+                view()
+                    .w_full()
+                    .p(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(with_alpha(theme.danger, 0.12))
+                    .border_1()
+                    .border_color(with_alpha(theme.danger, 0.30))
+                    .child(
+                        text(err.clone())
+                            .text_size(px(11.5))
+                            .text_color(theme.danger),
+                    ),
+            );
+        }
+
+        let b_cancel = bridge.clone();
+        let can_submit = if busy || active_connector_id.is_none() {
+            false
+        } else if requires_api_key {
+            !sig.api_key.get().trim().is_empty()
+        } else if requires_oauth {
+            oauth_connected
+        } else {
+            true
+        };
+        let footer = view()
+            .w_full()
+            .pt(px(4.0))
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(pill_button(
+                locale.tr("Cancel", "取消", "取消"),
+                None,
+                theme.surface_card,
+                theme.border,
+                theme.fg,
+                None,
+                move || {
+                    sig.reset();
+                    b_cancel.send(BotSpaceCommand::CloseCloudAssistantDialog);
+                },
+            ))
+            .child(pill_button(
+                submit_label,
+                Some(icons::cloud()),
+                if can_submit {
+                    theme.primary
+                } else {
+                    with_alpha(theme.primary, 0.45)
+                },
+                if can_submit {
+                    theme.primary
+                } else {
+                    with_alpha(theme.primary, 0.45)
+                },
+                theme.primary_fg,
+                None,
+                move || {
+                    do_submit(
+                        &b_submit,
+                        &reconnect_id,
+                        &submit_connector_id,
+                        sig.api_key.get_untracked(),
+                    );
+                },
+            ));
+        body = body.child(footer);
+    }
 
     let dialog_card = view()
         .w(px(460.0))
@@ -1240,6 +1344,8 @@ pub fn render_cloud_needs_you_card(
                                 "检测到疑似密钥或敏感凭证并已预脱敏，请仔细核对后再发送。",
                                 "偵測到疑似金鑰或敏感憑證並已預脫敏，請仔細核對後再發送。",
                             ))
+                            .flex_1()
+                            .min_w(px(0.0))
                             .text_size(px(11.0))
                             .text_color(theme.danger),
                         ),

@@ -4,6 +4,7 @@
 //! personal/work assistants into Vibex Bot Space without ever exposing local
 //! workspaces, Git repos, terminals, local MCP servers, or Model Provider keys.
 
+#[cfg(test)]
 pub mod manus;
 pub mod plugin_bridge;
 #[cfg(test)]
@@ -340,10 +341,8 @@ struct CloudAssistantService {
 
 impl CloudAssistantHandle {
     pub fn new(home_dir: PathBuf, db_path: PathBuf, manager: Arc<AgentManager>) -> Self {
-        let mut connectors: HashMap<CloudAssistantConnectorId, Arc<dyn CloudAssistantConnector>> =
+        let connectors: HashMap<CloudAssistantConnectorId, Arc<dyn CloudAssistantConnector>> =
             HashMap::new();
-        let manus: Arc<dyn CloudAssistantConnector> = Arc::new(manus::ManusConnector::new());
-        connectors.insert(manus.summary().connector_id, manus);
 
         Self {
             service: Arc::new(CloudAssistantService {

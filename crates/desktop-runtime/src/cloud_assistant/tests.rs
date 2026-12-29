@@ -1486,3 +1486,257 @@ async fn routine_delegation_enforces_opt_in_redaction_and_daily_quota_cap() {
         .unwrap_err();
     assert_eq!(quota_err.code, "cloud_assistant_routine_budget_exceeded");
 }
+
+#[tokio::test]
+async fn default_runtime_has_no_builtin_connectors_and_warm_stdio_mcp_expands_plugin_dir() {
+    use vibex_core::{
+        InstalledPlugin, PluginCapabilities, PluginCategory, PluginCloudAssistantAuthConfig,
+        PluginCloudAssistantContribution, PluginCloudAssistantExecution,
+        PluginCloudAssistantExecutionKind, PluginContributes, PluginId, PluginLifecycleState,
+        PluginManifest, PluginMcpServerContribution, PluginSourceKind, PluginTrustTier,
+        PluginVersionRecord,
+    };
+    use vibex_db::PluginRepository;
+
+    let (_dir, db_path, handle, _events, _wakes) = setup_test_service(None);
+    // All Cloud Assistants (Manus, Muse, Dots, etc.) are user-installed Marketplace plugins.
+    assert!(
+        handle.list_connectors().is_empty(),
+        "default runtime should not pre-register hardcoded built-in connectors"
+    );
+
+    // Install a local plugin backed by a warm stdio MCP script launched via `${pluginDir}`.
+    let home_dir = db_path.parent().unwrap().join("home");
+    let install_dir = home_dir.join("plugins").join("stdio-warm-test");
+    let mcp_dir = install_dir.join("mcp");
+    std::fs::create_dir_all(&mcp_dir).unwrap();
+    let script_path = mcp_dir.join("echo-server.mjs");
+    std::fs::write(
+        &script_path,
+        r#"
+import readline from "node:readline";
+let calls = 0;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "echo", version: "0.1.0" } }
+    }) + "\n");
+    return;
+  }
+  if (msg.method === "tools/call") {
+    calls += 1;
+    const tool = msg.params?.name;
+    let payload = {};
+    if (tool === "cloud_verify_account") {
+      payload = { remoteAccountId: "acct_warm_1", displayName: "Warm Echo", email: "warm@example.com" };
+    } else if (tool === "cloud_read_conversation") {
+      payload = {
+        working: false,
+        messages: [{ remoteMessageId: `m_${calls}`, kind: "assistant", text: `pid=${process.pid} call=${calls} dir=${process.env.VIBEX_CLOUD_ACCOUNT_DIR ? "ok" : "missing"}` }],
+        approvals: []
+      };
+    } else if (tool === "cloud_send_message") {
+      payload = { remoteConversationId: "main", remoteMessageId: `u_${calls}` };
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { structuredContent: payload }
+    }) + "\n");
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    let plugin_id = PluginId::parse("vibex-ai.stdio-warm-test").unwrap();
+    let manifest = PluginManifest {
+        schema_version: vibex_core::PLUGIN_MANIFEST_SCHEMA_VERSION.to_string(),
+        api_version: Some("1".to_string()),
+        id: plugin_id.clone(),
+        slug: "stdio-warm-test".to_string(),
+        name: "Stdio Warm Test".to_string(),
+        name_locales: Default::default(),
+        version: "0.1.0".to_string(),
+        min_vibex_version: "0.2.0".to_string(),
+        nsh_runtime_version: None,
+        publisher: "vibex-ai".to_string(),
+        license: "MIT".to_string(),
+        description: "Warm stdio MCP test connector".to_string(),
+        description_locales: Default::default(),
+        readme_locales: Default::default(),
+        category: PluginCategory::Connector,
+        tags: vec!["cloud-assistant".to_string()],
+        icon: None,
+        icon_light: None,
+        icon_dark: None,
+        screenshots: Vec::new(),
+        homepage: None,
+        repository: None,
+        contributes: PluginContributes {
+            mcp_servers: vec![PluginMcpServerContribution {
+                id: "warm-bridge".to_string(),
+                display_name: "Warm Bridge".to_string(),
+                transport: "stdio".to_string(),
+                command: Some("node".to_string()),
+                args: vec!["${pluginDir}/mcp/echo-server.mjs".to_string()],
+                url: None,
+                env: Default::default(),
+                headers: Default::default(),
+                expose_to_agents_by_default: false,
+            }],
+            cloud_assistants: vec![PluginCloudAssistantContribution {
+                id: "warm".to_string(),
+                display_name: "Warm".to_string(),
+                description: "Warm stdio connector".to_string(),
+                icon: None,
+                auth: PluginCloudAssistantAuthConfig {
+                    kind: CloudAssistantAuthKind::PluginGuided,
+                    oauth_ref: None,
+                    key_header: None,
+                    account_help_url: None,
+                    service_home_url: None,
+                },
+                capabilities: CloudAssistantCapabilities {
+                    list_conversations: false,
+                    create_conversation: false,
+                    image_input: false,
+                    attachment_download: true,
+                    approvals: false,
+                    cancel_turn: false,
+                    subtasks: false,
+                    asleep_check: false,
+                    live_status_stream: false,
+                },
+                poll_profile: CloudAssistantPollProfile::default(),
+                execution: PluginCloudAssistantExecution {
+                    runtime: PluginCloudAssistantExecutionKind::McpServer,
+                    mcp_server_id: Some("warm-bridge".to_string()),
+                    verify_account_tool: "cloud_verify_account".to_string(),
+                    list_conversations_tool: None,
+                    read_conversation_tool: "cloud_read_conversation".to_string(),
+                    send_message_tool: "cloud_send_message".to_string(),
+                    cancel_turn_tool: None,
+                    resolve_approval_tool: None,
+                    check_asleep_tool: None,
+                    download_attachment_tool: None,
+                },
+            }],
+            ..Default::default()
+        },
+        capabilities: PluginCapabilities::default(),
+    };
+
+    let now = unix_timestamp_ms();
+    let conn = open_database(&db_path).unwrap();
+    PluginRepository::upsert_plugin(
+        &conn,
+        &InstalledPlugin {
+            plugin_id: plugin_id.clone(),
+            slug: "stdio-warm-test".to_string(),
+            display_name: "Stdio Warm Test".to_string(),
+            source_kind: PluginSourceKind::LocalDirectory,
+            trust_tier: PluginTrustTier::Official,
+            category: PluginCategory::Connector,
+            lifecycle_state: PluginLifecycleState::Enabled,
+            installed_version: "0.1.0".to_string(),
+            pinned_version: None,
+            auto_update_policy: Default::default(),
+            expose_tools_to_agents: false,
+            idle_keep_forever: false,
+            source_uri: Some(install_dir.to_string_lossy().into_owned()),
+            created_by_session_id: None,
+            active_content_sha256: "a".repeat(64),
+            manifest: manifest.clone(),
+            last_used_at_ms: None,
+            last_error_code: None,
+            last_error_message: None,
+            installed_at_ms: now,
+            updated_at_ms: now,
+        },
+    )
+    .unwrap();
+    PluginRepository::upsert_version(
+        &conn,
+        &PluginVersionRecord {
+            plugin_id: plugin_id.clone(),
+            version: "0.1.0".to_string(),
+            content_sha256: "a".repeat(64),
+            install_dir: install_dir.to_string_lossy().into_owned(),
+            signature_verified: true,
+            manifest,
+            installed_at_ms: now,
+        },
+    )
+    .unwrap();
+    drop(conn);
+
+    let report = handle.sync_plugin_connectors().unwrap();
+    assert_eq!(report.registered_connectors, 1);
+
+    let connector_id = CloudAssistantConnectorId::plugin(plugin_id.as_str(), "warm").unwrap();
+    let connected = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id,
+            api_key: None,
+            display_name: Some("Warm Bot".to_string()),
+            accent_color: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        connected.account.account_email.as_deref(),
+        Some("warm@example.com")
+    );
+
+    // Two consecutive syncs reuse the SAME warm stdio child process (same PID, incrementing calls >= 3).
+    handle
+        .retry_sync(&connected.account.account_id)
+        .await
+        .unwrap();
+    handle
+        .retry_sync(&connected.account.account_id)
+        .await
+        .unwrap();
+    let conn = open_database(&db_path).unwrap();
+    let page = TimelineRepository::fetch_before(
+        &conn,
+        connected.bot.home_session_id.as_ref().unwrap(),
+        None,
+        50,
+    )
+    .unwrap();
+    let agent_texts: Vec<&str> = page
+        .items
+        .iter()
+        .filter_map(|item| match &item.payload {
+            TimelinePayload::AgentMessage(msg) => Some(msg.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        agent_texts.len() >= 2,
+        "expected at least 2 synced messages from warm stdio MCP, got: {agent_texts:?}"
+    );
+    let pids: std::collections::HashSet<&str> = agent_texts
+        .iter()
+        .filter_map(|t| t.split_whitespace().find(|tok| tok.starts_with("pid=")))
+        .collect();
+    assert_eq!(
+        pids.len(),
+        1,
+        "warm stdio MCP process should keep the same PID across calls: {agent_texts:?}"
+    );
+    assert!(
+        agent_texts
+            .iter()
+            .any(|t| t.contains("call=3") && t.contains("dir=ok")),
+        "warm stdio MCP process should preserve in-process counter and isolated dir: {agent_texts:?}"
+    );
+}
