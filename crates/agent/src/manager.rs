@@ -63,6 +63,7 @@ use crate::adapter::{
     ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport, ProviderRuntimeResources,
     ProviderRuntimeSkill, ProviderSessionEvent, ProviderSessionHandle, ProviderSteerOutcome,
     ProviderSteerRequest, ProviderTurnExecutionIdentity, ProviderTurnRequest, ProviderTurnResult,
+    provider_error_allows_runtime_rebuild_retry,
 };
 use crate::context_bridge::{ContextBridgeService, PreparedContextBridge};
 use crate::delegation::AGENT_DELEGATION_MCP_SERVER_ID;
@@ -5901,12 +5902,12 @@ impl AgentManager {
                 "durable message submission has no committed runtime binding",
             )
         })?;
-        let usage_execution_id = message_submission_id
+        let mut usage_execution_id = message_submission_id
             .as_ref()
             .map(UsageExecutionId::from_message_submission)
             .unwrap_or_default();
-        let usage_counter_origin = self.usage_counter_origin(&conn, current_binding_id)?;
-        let (binding, expected_execution_identity, route_key) = self
+        let mut usage_counter_origin = self.usage_counter_origin(&conn, current_binding_id)?;
+        let (mut binding, mut expected_execution_identity, route_key) = self
             .durable_provider_turn_binding(
                 &conn,
                 &session,
@@ -5935,7 +5936,7 @@ impl AgentManager {
                 )
             }
         };
-        let provider = self.runtime(&route_key)?;
+        let mut provider = self.runtime(&route_key)?;
         let prepared_context_bridge: Option<PreparedContextBridge> =
             if consumes_pending_bot_context_reset {
                 // Defense-in-depth: never inject prior conversation bridge into
@@ -6225,16 +6226,14 @@ impl AgentManager {
         let session_title_policy =
             ProviderSessionTitlePolicy::new(apply_provider_session_title, prompt_context)
                 .with_agent_title_epoch(self.agent_title_epoch(&session.id));
-        let pump_provider = Arc::clone(&provider);
-        let pump_binding = binding.clone();
-        self.ensure_session_event_pump(&pump_provider, &pump_binding)
-            .await;
-        let attempt = self
+        let mut _recovery_runtime_lease: Option<RuntimeLeaseGuard> = None;
+        self.ensure_session_event_pump(&provider, &binding).await;
+        let mut attempt = self
             .run_provider_turn_attempt(
                 &session,
-                provider,
-                binding,
-                provider_turn_text,
+                Arc::clone(&provider),
+                binding.clone(),
+                provider_turn_text.clone(),
                 &request.attachments,
                 message_submission_id.clone(),
                 usage_execution_id,
@@ -6247,15 +6246,106 @@ impl AgentManager {
                 &runner,
             )
             .await;
+        if let ProviderTurnAttemptOutcome::Failure(ref failure) = attempt
+            && self.should_retry_antigravity_executor_init_failure(
+                &session,
+                failure,
+                start_interrupt_epoch,
+            )
+        {
+            tracing::warn!(
+                target: "vibex_agent",
+                session_id = %session.id,
+                binding_id = %expected_execution_identity.binding_id,
+                activation_generation = expected_execution_identity.activation_generation,
+                error_code = %failure.error.code,
+                "Antigravity turn failed during cold-start executor construction before producing output; rebuilding worker attachment and retrying prompt once"
+            );
+            match self
+                .recover_runtime_after_detached_worker_failure(
+                    &session,
+                    &required_runtime,
+                    start_interrupt_epoch,
+                    &mut _recovery_runtime_lease,
+                )
+                .await
+            {
+                Ok(Some((next_binding, next_identity, next_provider, next_counter_origin))) => {
+                    binding = next_binding;
+                    expected_execution_identity = next_identity;
+                    provider = next_provider;
+                    usage_counter_origin = next_counter_origin;
+                    // Allocate a fresh usage execution id so the retry attempt
+                    // writes its own usage fact row under the rebuilt
+                    // activation generation instead of colliding with the
+                    // aborted attempt's row.
+                    usage_execution_id = UsageExecutionId::new();
+                    self.ensure_session_event_pump(&provider, &binding).await;
+                    attempt = self
+                        .run_provider_turn_attempt(
+                            &session,
+                            Arc::clone(&provider),
+                            binding.clone(),
+                            provider_turn_text,
+                            &request.attachments,
+                            message_submission_id.clone(),
+                            usage_execution_id,
+                            usage_counter_origin,
+                            Some(required_runtime.clone()),
+                            Some(expected_execution_identity.clone()),
+                            coalesce_after_sequence,
+                            session_title_policy.clone(),
+                            Some(start_interrupt_epoch),
+                            &runner,
+                        )
+                        .await;
+                }
+                Ok(None) => {
+                    attempt = ProviderTurnAttemptOutcome::Success(ProviderTurnAttemptSuccess {
+                        turn_result: ProviderTurnResult {
+                            stop_reason: Some("cancelled".to_string()),
+                            events: Vec::new(),
+                            binding_update: None,
+                            completed: false,
+                        },
+                        appended: Vec::new(),
+                        needs_input: false,
+                        execution_attribution: None,
+                    });
+                }
+                Err(recovery_error) => {
+                    if self.session_interrupted_since(&session.id, start_interrupt_epoch) {
+                        attempt = ProviderTurnAttemptOutcome::Success(ProviderTurnAttemptSuccess {
+                            turn_result: ProviderTurnResult {
+                                stop_reason: Some("cancelled".to_string()),
+                                events: Vec::new(),
+                                binding_update: None,
+                                completed: false,
+                            },
+                            appended: Vec::new(),
+                            needs_input: false,
+                            execution_attribution: None,
+                        });
+                    } else {
+                        tracing::warn!(
+                            target: "vibex_agent",
+                            session_id = %session.id,
+                            error_code = %recovery_error.code,
+                            error = %recovery_error.message,
+                            "Antigravity automatic worker rebuild failed after executor initialization error"
+                        );
+                    }
+                }
+            }
+        }
         // The turn has an attachment now; whatever the Agent does after it
         // ends reaches the session through this sink.
-        self.ensure_session_event_pump(&pump_provider, &pump_binding)
-            .await;
+        self.ensure_session_event_pump(&provider, &binding).await;
         // The Agent announces its commands once the session is live, usually
         // during this first turn. Remembering them now gives the next new
         // session of this Agent and Workspace a catalog, even if nobody opened
         // the command menu here.
-        pump_provider
+        provider
             .remember_live_command_catalog(&AgentCommandDiscoverRequest {
                 agent_id: Some(required_runtime.agent_id.clone()),
                 provider_profile_id: required_runtime.provider_profile_id().cloned(),
@@ -6513,6 +6603,84 @@ impl AgentManager {
         }
 
         Ok(appended)
+    }
+
+    fn should_retry_antigravity_executor_init_failure(
+        &self,
+        session: &AgentSession,
+        failure: &ProviderTurnAttemptFailure,
+        start_interrupt_epoch: u64,
+    ) -> bool {
+        self.runtime_lifecycle.get().is_some()
+            && session.agent_id.as_str() == "antigravity"
+            && !self.session_interrupted_since(&session.id, start_interrupt_epoch)
+            && !failure.provider_output_started
+            && failure.appended.is_empty()
+            && provider_error_allows_runtime_rebuild_retry(&failure.error)
+    }
+
+    async fn recover_runtime_after_detached_worker_failure(
+        &self,
+        session: &AgentSession,
+        required_runtime: &SessionRuntimeSelection,
+        start_interrupt_epoch: u64,
+        recovery_lease: &mut Option<RuntimeLeaseGuard>,
+    ) -> VibexResult<
+        Option<(
+            ProviderBinding,
+            ProviderTurnExecutionIdentity,
+            Arc<dyn AgentProvider>,
+            AgentUsageCounterOrigin,
+        )>,
+    > {
+        if self.session_interrupted_since(&session.id, start_interrupt_epoch) {
+            return Ok(None);
+        }
+        let lease = self
+            .materialize_turn_runtime(
+                session.id.clone(),
+                format!("antigravity-executor-recovery:{}", session.id.as_str()),
+            )
+            .await?;
+        *recovery_lease = lease;
+        if self.session_interrupted_since(&session.id, start_interrupt_epoch) {
+            return Ok(None);
+        }
+        let conn = self.open_migrated()?;
+        let runtime_state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &session.id)?
+            .ok_or_else(|| {
+            VibexError::conflict(
+                "message_submission_runtime_state_missing",
+                "durable message submission runtime state is unavailable",
+            )
+        })?;
+        if runtime_state.desired_runtime_selection.as_ref() != Some(required_runtime)
+            || runtime_state.effective_runtime_selection.as_ref() != Some(required_runtime)
+            || runtime_state.runtime_selection_status != Some(SessionRuntimeSelectionStatus::Ready)
+            || runtime_state.pending_switch_id.is_some()
+            || runtime_state.current_agent_id.as_ref() != Some(&required_runtime.agent_id)
+        {
+            return Err(VibexError::conflict(
+                "message_submission_runtime_gate_changed",
+                "durable message submission runtime changed during recovery rebuild",
+            ));
+        }
+        let current_binding_id = runtime_state.current_binding_id.as_ref().ok_or_else(|| {
+            VibexError::conflict(
+                "message_submission_runtime_binding_missing",
+                "durable message submission has no committed runtime binding",
+            )
+        })?;
+        let usage_counter_origin = self.usage_counter_origin(&conn, current_binding_id)?;
+        let (binding, identity, route_key) = self.durable_provider_turn_binding(
+            &conn,
+            session,
+            required_runtime,
+            current_binding_id,
+            runtime_state.activation_generation,
+        )?;
+        let provider = self.runtime(&route_key)?;
+        Ok(Some((binding, identity, provider, usage_counter_origin)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -22567,5 +22735,417 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn antigravity_executor_init_failure_recovers_once_without_duplicating_user_message() {
+        use crate::adapter::PROVIDER_TURN_REBUILD_RETRYABLE_DIAGNOSTIC_KEY;
+
+        struct RebuildingLifecycleBackend {
+            db_path: PathBuf,
+            binding_id: RuntimeBindingId,
+            materialize_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl RuntimeLifecycleBackend for RebuildingLifecycleBackend {
+            fn snapshot(
+                &self,
+                _session_id: &VibexSessionId,
+            ) -> VibexResult<RuntimeBackendSnapshot> {
+                Ok(RuntimeBackendSnapshot {
+                    materialization_status: RuntimeMaterializationStatus::NotMaterialized,
+                    attachment: None,
+                })
+            }
+
+            fn process_snapshot(
+                &self,
+                _process_id: &RuntimeProcessId,
+            ) -> VibexResult<RuntimeProcessSnapshot> {
+                unreachable!("recovery unit test does not inspect process snapshot")
+            }
+
+            async fn materialize_owner(
+                &self,
+                session_id: &VibexSessionId,
+            ) -> VibexResult<RuntimeBackendSnapshot> {
+                let call = self.materialize_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut conn = open_database(&self.db_path)?;
+                let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id)?
+                    .expect("runtime state");
+                let binding = RuntimeBindingRepository::get(&conn, &self.binding_id)?
+                    .expect("runtime binding");
+                let next_generation = state.activation_generation + 1;
+                AgentSessionRuntimeRepository::advance_current_activation_generation(
+                    &mut conn,
+                    session_id,
+                    &self.binding_id,
+                    state.activation_generation,
+                )?;
+                let mut updated_config = binding.session_runtime_config_state.clone();
+                updated_config.applied_activation_generation = Some(next_generation);
+                RuntimeBindingRepository::compare_and_set_session_runtime_config_state(
+                    &conn,
+                    &self.binding_id,
+                    &binding.session_runtime_config_state,
+                    next_generation,
+                    &updated_config,
+                )?;
+                let process_id =
+                    RuntimeProcessId::from_opaque(format!("mock-rebuilt-process-{call}")).unwrap();
+                Ok(RuntimeBackendSnapshot {
+                    materialization_status: RuntimeMaterializationStatus::Available,
+                    attachment: Some(vibex_core::RuntimeAttachmentSnapshot {
+                        binding_id: self.binding_id.clone(),
+                        process_id,
+                        activation_generation: next_generation,
+                        status: vibex_core::RuntimeAttachmentStatus::Ready,
+                        last_event_sequence: 0,
+                        current_model: Some("gemini-neon-high".to_string()),
+                        current_mode: None,
+                        config_options: Vec::new(),
+                        active_message: None,
+                        active_tool_calls: Vec::new(),
+                        pending_permissions: Vec::new(),
+                        active_terminal_count: 0,
+                        active_background_work_count: 0,
+                        lease_counts: vibex_core::RuntimeLeaseRoleCounts::default(),
+                        usage: None,
+                    }),
+                })
+            }
+
+            async fn sweep(
+                &self,
+                _now_ms: i64,
+                _protected_targets: &[RuntimeLeaseTarget],
+            ) -> VibexResult<RuntimeSweepReport> {
+                Ok(RuntimeSweepReport::default())
+            }
+        }
+
+        struct AntigravityRecoveryProvider {
+            attempts: Mutex<Vec<i64>>,
+            stream_before_error: bool,
+        }
+
+        #[async_trait]
+        impl AgentProvider for AntigravityRecoveryProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Acp
+            }
+
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities::conservative(ProviderKind::Acp, "test")
+            }
+
+            async fn create_session(
+                &self,
+                _request: ProviderCreateRequest,
+            ) -> VibexResult<ProviderSessionHandle> {
+                unreachable!()
+            }
+
+            async fn resume_session(
+                &self,
+                binding: ProviderBinding,
+            ) -> VibexResult<ProviderSessionHandle> {
+                Ok(ProviderSessionHandle {
+                    binding,
+                    capabilities: ProviderCapabilities::conservative(ProviderKind::Acp, "test"),
+                })
+            }
+
+            async fn prepare_turn_execution(
+                &self,
+                _handle: &ProviderSessionHandle,
+                request: &ProviderTurnRequest,
+            ) -> VibexResult<Option<ProviderTurnExecutionIdentity>> {
+                Ok(request.execution_identity.clone())
+            }
+
+            async fn send_turn(
+                &self,
+                _handle: ProviderSessionHandle,
+                request: ProviderTurnRequest,
+            ) -> VibexResult<ProviderTurnResult> {
+                let generation = request
+                    .execution_identity
+                    .as_ref()
+                    .map(|identity| identity.activation_generation)
+                    .unwrap_or(-1);
+                let attempt_number = {
+                    let mut attempts = self.attempts.lock().unwrap();
+                    attempts.push(generation);
+                    attempts.len()
+                };
+                if attempt_number == 1 {
+                    if self.stream_before_error
+                        && let Some(sender) = request.event_sender.as_ref()
+                    {
+                        let _ = sender.send(ProviderEvent {
+                            source: TimelineSource::Provider,
+                            payload: TimelinePayload::AgentMessageDelta(
+                                vibex_core::AgentMessageDeltaPayload {
+                                    text_delta: "partial output before failure".to_string(),
+                                    chunk_index: 0,
+                                    phase: None,
+                                },
+                            ),
+                            provider_correlation_id: None,
+                            redaction_state: TimelineRedactionState::None,
+                            session_title: None,
+                        });
+                    }
+                    return Err(VibexError::provider(
+                        "antigravity_agent_execution_error",
+                        "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+                    )
+                    .with_recovery_hint("Continue the session to retry from the failed turn")
+                    .with_diagnostic(PROVIDER_TURN_REBUILD_RETRYABLE_DIAGNOSTIC_KEY, "true"));
+                }
+                Ok(ProviderTurnResult {
+                    stop_reason: Some("end_turn".to_string()),
+                    events: vec![ProviderEvent {
+                        source: TimelineSource::Provider,
+                        payload: TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                            text: "recovered reply".to_string(),
+                            is_final: true,
+                        }),
+                        provider_correlation_id: None,
+                        redaction_state: TimelineRedactionState::None,
+                        session_title: None,
+                    }],
+                    binding_update: None,
+                    completed: true,
+                })
+            }
+        }
+
+        fn init_recovery_binding(
+            conn: &mut DbConnection,
+            session_id: &VibexSessionId,
+            agent_id: &AgentId,
+            adapter_id: &AcpAdapterId,
+            selection: &SessionRuntimeSelection,
+        ) -> RuntimeBindingId {
+            let mut runtime_config = SessionRuntimeConfigState {
+                preferred_model: selection.model_id().map(str::to_string),
+                effective_model: selection.model_id().map(str::to_string),
+                ..SessionRuntimeConfigState::default()
+            };
+            runtime_config.mark_generation_if_converged(1);
+            let now = unix_timestamp_ms();
+            let binding = RuntimeBinding {
+                binding_id: RuntimeBindingId::new(),
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+                transport_kind: TransportKind::Acp,
+                auth_source: selection.auth_source.clone(),
+                auth_source_revision: 1,
+                adapter_id: adapter_id.clone(),
+                adapter_version: "1.0.0".to_string(),
+                adapter_compatibility_identity: format!("{}@1", adapter_id.as_str()),
+                native_session_id: Some("native-agy-1".to_string()),
+                native_state_home_id: NativeStateHomeId::new(),
+                provider_resume_identity: None,
+                process_spawn_fingerprint: "fp-1".to_string(),
+                session_runtime_config_state: runtime_config,
+                capability_snapshot: None,
+                restore_compatibility_key: None,
+                last_context_sequence: 0,
+                last_summary_sequence: 0,
+                context_bridge_version: 0,
+                activation_generation: 1,
+                binding_state: BindingState::Current,
+                created_by_switch_id: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            let binding_id = binding.binding_id.clone();
+            AgentSessionRuntimeRepository::initialize_runtime_selection(conn, &binding, selection)
+                .unwrap();
+            binding_id
+        }
+
+        // Case 1: Antigravity zero-side-effect failure rebuilds once and recovers cleanly.
+        let db_path = temp_db_path("antigravity-manager-recover-once");
+        let workspace_root = temp_workspace_path("antigravity-manager-recover-once");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let mut manager = AgentManager::new(&db_path).unwrap();
+        let mut conn = manager.open_migrated().unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("antigravity").unwrap();
+        let adapter_id = AcpAdapterId::parse("antigravity-acp").unwrap();
+        let profile_id =
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap();
+        let session = insert_session(
+            &conn,
+            "antigravity recovery test",
+            &project.id,
+            &workspace.id,
+            &workspace.root_path,
+            agent_id.clone(),
+            AgentSessionState::Idle,
+        );
+        let selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            profile_id.clone(),
+            "gemini-neon-high",
+        );
+        let binding_id =
+            init_recovery_binding(&mut conn, &session.id, &agent_id, &adapter_id, &selection);
+        drop(conn);
+
+        let provider = Arc::new(AntigravityRecoveryProvider {
+            attempts: Mutex::new(Vec::new()),
+            stream_before_error: false,
+        });
+        manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id,
+                    transport_kind: TransportKind::Acp,
+                    adapter_id,
+                },
+                provider.clone(),
+            )
+            .unwrap();
+        let backend = Arc::new(RebuildingLifecycleBackend {
+            db_path: db_path.clone(),
+            binding_id,
+            materialize_calls: AtomicUsize::new(0),
+        });
+        let lifecycle = Arc::new(
+            RuntimeLifecycleService::new(backend.clone(), RuntimeLifecycleConfig::default())
+                .unwrap(),
+        );
+        manager.install_runtime_lifecycle(&lifecycle).unwrap();
+
+        let items = manager
+            .dispatch_message_direct(
+                None,
+                SendAgentMessageRequest {
+                    mentions: Vec::new(),
+                    session_id: session.id.clone(),
+                    message_idempotency_key: "manager-recover-once".to_string(),
+                    desired_runtime: selection,
+                    text: "hello antigravity".to_string(),
+                    attachments: Vec::new(),
+                    reasoning_effort: None,
+                    correlation_id: None,
+                    delivery: UserMessageDelivery::Prompt,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
+                },
+            )
+            .await
+            .expect("zero-output Antigravity executor failure should recover once");
+        assert_eq!(backend.materialize_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*provider.attempts.lock().unwrap(), vec![1, 2]);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+                .count(),
+            1
+        );
+        assert!(items.iter().any(|item| matches!(
+            &item.payload,
+            TimelinePayload::AgentMessage(msg) if msg.text == "recovered reply" && msg.is_final
+        )));
+
+        // Case 2: If output was already streamed before the error, retry must be suppressed.
+        let provider_after_output = Arc::new(AntigravityRecoveryProvider {
+            attempts: Mutex::new(Vec::new()),
+            stream_before_error: true,
+        });
+        let db_path_2 = temp_db_path("antigravity-manager-no-retry-after-output");
+        let workspace_root_2 = temp_workspace_path("antigravity-manager-no-retry-after-output");
+        fs::create_dir_all(&workspace_root_2).unwrap();
+        let mut manager_2 = AgentManager::new(&db_path_2).unwrap();
+        let mut conn = manager_2.open_migrated().unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project_2, workspace_2) =
+            WorkspaceRepository::ensure(&conn, &workspace_root_2, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id_2 = AgentId::parse("antigravity").unwrap();
+        let adapter_id_2 = AcpAdapterId::parse("antigravity-acp").unwrap();
+        let profile_id_2 =
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap();
+        let session_2 = insert_session(
+            &conn,
+            "antigravity no retry after output",
+            &project_2.id,
+            &workspace_2.id,
+            &workspace_2.root_path,
+            agent_id_2.clone(),
+            AgentSessionState::Idle,
+        );
+        let selection_2 =
+            SessionRuntimeSelection::provider(agent_id_2.clone(), profile_id_2, "gemini-neon-high");
+        let binding_id_2 = init_recovery_binding(
+            &mut conn,
+            &session_2.id,
+            &agent_id_2,
+            &adapter_id_2,
+            &selection_2,
+        );
+        drop(conn);
+
+        manager_2
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id: agent_id_2,
+                    transport_kind: TransportKind::Acp,
+                    adapter_id: adapter_id_2,
+                },
+                provider_after_output.clone(),
+            )
+            .unwrap();
+        let backend_2 = Arc::new(RebuildingLifecycleBackend {
+            db_path: db_path_2.clone(),
+            binding_id: binding_id_2,
+            materialize_calls: AtomicUsize::new(0),
+        });
+        let lifecycle_2 = Arc::new(
+            RuntimeLifecycleService::new(backend_2.clone(), RuntimeLifecycleConfig::default())
+                .unwrap(),
+        );
+        manager_2.install_runtime_lifecycle(&lifecycle_2).unwrap();
+
+        let err = manager_2
+            .dispatch_message_direct(
+                None,
+                SendAgentMessageRequest {
+                    mentions: Vec::new(),
+                    session_id: session_2.id.clone(),
+                    message_idempotency_key: "manager-no-retry-after-output".to_string(),
+                    desired_runtime: selection_2,
+                    text: "hello antigravity".to_string(),
+                    attachments: Vec::new(),
+                    reasoning_effort: None,
+                    correlation_id: None,
+                    delivery: UserMessageDelivery::Prompt,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "antigravity_agent_execution_error");
+        assert_eq!(backend_2.materialize_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*provider_after_output.attempts.lock().unwrap(), vec![1]);
+
+        cleanup_db(&db_path);
+        cleanup_db(&db_path_2);
+        let _ = fs::remove_dir_all(workspace_root);
+        let _ = fs::remove_dir_all(workspace_root_2);
     }
 }
