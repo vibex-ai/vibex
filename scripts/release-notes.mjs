@@ -9,12 +9,14 @@
 //   --context <file>   Write the release brief: range, grouped commits, changed
 //                      areas, the previous release's structure, and the open
 //                      pull requests that landed in the range.
-//   --scaffold         Create docs/operations/release-notes-v<version>.md from
-//                      the brief. Never overwrites an existing document, and
-//                      every machine-written line is an HTML comment so an
-//                      unfinished draft cannot reach a release page.
-//   --check            Validate the document for <version>: header, both
-//                      language sections, no empty or placeholder section.
+//   --scaffold         Create docs/operations/release-notes-v<version>.md and
+//                      (for non-nightly versions)
+//                      crates/vibex-ui/whats-new/<version>.json from the brief.
+//                      Never overwrites existing files, and every machine-written
+//                      placeholder is rejected by --check so an unfinished draft
+//                      cannot reach a release page or bundled client catalog.
+//   --check            Validate the release notes document and (for non-nightly
+//                      versions) the bundled What's New JSON summary for <version>.
 //
 // Usage:
 //   node scripts/release-notes.mjs --version 0.2.0 --context target/release-notes/context.md
@@ -28,6 +30,39 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u;
+const SEMVER_NUMERIC_ID = /^(?:0|[1-9]\d*)$/u;
+const SEMVER_PRE_ID = /^[0-9A-Za-z-]+$/u;
+const KEBAB_CASE_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
+const FEATURE_FLAG_PATTERN = /^[a-z0-9][a-z0-9_-]*$/u;
+
+const WHATS_NEW_SCHEMA_VERSION = 1;
+const MAX_ITEMS_PER_RELEASE = 5;
+const MAX_TITLE_CHARS_EN = 70;
+const MAX_TITLE_CHARS_CJK = 32;
+const MAX_SUMMARY_CHARS_EN = 160;
+const MAX_SUMMARY_CHARS_CJK = 85;
+const MAX_ACTION_LABEL_CHARS_EN = 24;
+const MAX_ACTION_LABEL_CHARS_CJK = 10;
+
+const VALID_PRESENTATIONS = new Set(["modal", "subtle", "silent"]);
+const VALID_ITEM_KINDS = new Set(["highlight", "tip", "fix", "breaking"]);
+const VALID_SURFACES = new Set(["desktop", "mobile", "tui"]);
+const VALID_ACTION_KINDS = new Set([
+  "open_settings_section",
+  "open_plugins",
+  "open_bot_link",
+  "open_pairing",
+  "open_release_notes"
+]);
+const VALID_SETTINGS_SECTIONS = new Set([
+  "general",
+  "appearance",
+  "workbench",
+  "session",
+  "speech",
+  "about"
+]);
+
 // The desktop resolves these headings; English is required and the Chinese
 // section is what a Chinese interface shows instead of falling back to English.
 const LANGUAGE_SECTIONS = ["English", "中文"];
@@ -36,8 +71,8 @@ const USAGE = `usage: node scripts/release-notes.mjs --version <version> [option
   --version <version>   Release version, without the leading v
   --previous-tag <tag>  Tag the range starts after (default: git describe)
   --context <file>      Write the release brief instead of printing it
-  --scaffold            Create the notes document for this version
-  --check               Validate the notes document for this version
+  --scaffold            Create the notes and bundled What's New files for this version
+  --check               Validate the notes and bundled What's New files for this version
 `;
 
 function fail(message) {
@@ -118,8 +153,239 @@ function parseArguments(argv) {
   return values;
 }
 
-function notesPath(version) {
-  return resolve(ROOT, "docs", "operations", `release-notes-v${version}.md`);
+function notesPath(version, rootDir = ROOT) {
+  return resolve(rootDir, "docs", "operations", `release-notes-v${version}.md`);
+}
+
+function whatsNewPath(version, rootDir = ROOT) {
+  return resolve(rootDir, "crates", "vibex-ui", "whats-new", `${version}.json`);
+}
+
+export function isNightlyVersion(version) {
+  if (typeof version !== "string") return false;
+  const dash = version.indexOf("-");
+  if (dash < 0) return false;
+  return version.slice(dash + 1).split(".")[0] === "nightly";
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isValidSemverNoBuild(value) {
+  if (typeof value !== "string" || value.trim() !== value || value.includes("+")) {
+    return false;
+  }
+  const dash = value.indexOf("-");
+  const core = dash >= 0 ? value.slice(0, dash) : value;
+  const pre = dash >= 0 ? value.slice(dash + 1) : "";
+  const parts = core.split(".");
+  if (parts.length !== 3 || !parts.every((part) => SEMVER_NUMERIC_ID.test(part))) {
+    return false;
+  }
+  if (dash >= 0) {
+    if (pre === "") return false;
+    for (const id of pre.split(".")) {
+      if (!SEMVER_PRE_ID.test(id)) return false;
+      if (/^\d+$/u.test(id) && !SEMVER_NUMERIC_ID.test(id)) return false;
+    }
+  }
+  return true;
+}
+
+function isKebabCase(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 64 && KEBAB_CASE_PATTERN.test(value);
+}
+
+function isFeatureFlagKey(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 64 && FEATURE_FLAG_PATTERN.test(value);
+}
+
+function containsPlaceholderMarker(value) {
+  if (value.includes("<!--") || value.includes("-->")) return true;
+  return value.split(/[^A-Za-z0-9]+/u).some((token) => token === "TODO" || token === "TBD");
+}
+
+function validateSingleCopy(problems, value, field, maxChars, forbidTrailingEllipsis) {
+  if (typeof value !== "string") {
+    problems.push(`\`${field}\` must be a string`);
+    return;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    problems.push(`\`${field}\` must not be empty`);
+    return;
+  }
+  if (containsPlaceholderMarker(trimmed)) {
+    problems.push(`\`${field}\` contains an unfinished placeholder marker`);
+  }
+  const charCount = [...trimmed].length;
+  if (charCount > maxChars) {
+    problems.push(`\`${field}\` exceeds ${maxChars} chars (got ${charCount})`);
+  }
+  if (forbidTrailingEllipsis && (trimmed.endsWith("…") || trimmed.endsWith("..."))) {
+    problems.push(`\`${field}\` must not end with a trailing ellipsis`);
+  }
+}
+
+function validateLocalizedText(problems, value, field, maxEn, maxCjk, forbidTrailingEllipsis) {
+  if (!isPlainObject(value)) {
+    problems.push(`\`${field}\` must be an object with \`en\` and \`zh-CN\``);
+    return;
+  }
+  validateSingleCopy(problems, value.en, `${field}.en`, maxEn, forbidTrailingEllipsis);
+  validateSingleCopy(problems, value["zh-CN"], `${field}.zh-CN`, maxCjk, forbidTrailingEllipsis);
+  if (value["zh-TW"] !== undefined && value["zh-TW"] !== null) {
+    validateSingleCopy(problems, value["zh-TW"], `${field}.zh-TW`, maxCjk, forbidTrailingEllipsis);
+  }
+}
+
+// Mirrors crates/vibex-ui/src/whats_new.rs so CI catches schema, copy, and
+// action drift before a release tag builds desktop or mobile artifacts.
+export function checkWhatsNew(rawJson, expectedVersion) {
+  let entry;
+  try {
+    entry = JSON.parse(rawJson);
+  } catch (error) {
+    return [`invalid JSON: ${error instanceof Error ? error.message : String(error)}`];
+  }
+  if (!isPlainObject(entry)) {
+    return ["root value must be a JSON object"];
+  }
+
+  const problems = [];
+  if (entry.schema !== WHATS_NEW_SCHEMA_VERSION) {
+    problems.push(`unsupported schema version ${JSON.stringify(entry.schema)} (expected ${WHATS_NEW_SCHEMA_VERSION})`);
+  }
+  if (!isValidSemverNoBuild(entry.version)) {
+    problems.push(`version \`${String(entry.version)}\` must be trimmed SemVer without build metadata`);
+  } else if (expectedVersion && entry.version !== expectedVersion) {
+    problems.push(`entry version \`${entry.version}\` does not match expected \`${expectedVersion}\``);
+  }
+  if (!VALID_PRESENTATIONS.has(entry.presentation)) {
+    problems.push(`presentation \`${String(entry.presentation)}\` must be one of modal, subtle, silent`);
+  }
+  if (!Array.isArray(entry.items)) {
+    problems.push("`items` must be an array");
+    return problems;
+  }
+
+  const versionLabel = typeof entry.version === "string" && entry.version.trim() !== "" ? entry.version : expectedVersion ?? "<unknown>";
+  if (entry.items.length > MAX_ITEMS_PER_RELEASE) {
+    problems.push(`release \`${versionLabel}\` has ${entry.items.length} items (max ${MAX_ITEMS_PER_RELEASE})`);
+  }
+  if (entry.items.length === 0 && entry.presentation !== "silent") {
+    problems.push(`release \`${versionLabel}\` has empty items and must set presentation to \`silent\``);
+  }
+
+  const seenIds = new Set();
+  for (let index = 0; index < entry.items.length; index += 1) {
+    const item = entry.items[index];
+    if (!isPlainObject(item)) {
+      problems.push(`item[${index}] in \`${versionLabel}\` must be an object`);
+      continue;
+    }
+
+    const itemId = typeof item.id === "string" && item.id.trim() !== "" ? item.id : `item[${index}]`;
+    if (!isKebabCase(item.id)) {
+      problems.push(`item id \`${String(item.id)}\` in \`${versionLabel}\` must be lowercase kebab-case (1..=64 chars)`);
+    } else if (seenIds.has(item.id)) {
+      problems.push(`duplicate item id \`${item.id}\` in \`${versionLabel}\``);
+    } else {
+      seenIds.add(item.id);
+    }
+
+    if (!VALID_ITEM_KINDS.has(item.kind)) {
+      problems.push(`item \`${itemId}\` in \`${versionLabel}\` has invalid kind \`${String(item.kind)}\``);
+    }
+
+    if (!Array.isArray(item.surfaces) || item.surfaces.length === 0) {
+      problems.push(`item \`${itemId}\` in \`${versionLabel}\` must list at least one surface`);
+    } else {
+      const seenSurfaces = new Set();
+      for (const surface of item.surfaces) {
+        if (!VALID_SURFACES.has(surface)) {
+          problems.push(`item \`${itemId}\` in \`${versionLabel}\` lists invalid surface \`${String(surface)}\``);
+        } else if (seenSurfaces.has(surface)) {
+          problems.push(`item \`${itemId}\` in \`${versionLabel}\` lists duplicate surface \`${surface}\``);
+        } else {
+          seenSurfaces.add(surface);
+        }
+      }
+    }
+
+    validateLocalizedText(problems, item.title, `${versionLabel}/${itemId}.title`, MAX_TITLE_CHARS_EN, MAX_TITLE_CHARS_CJK, false);
+    validateLocalizedText(problems, item.summary, `${versionLabel}/${itemId}.summary`, MAX_SUMMARY_CHARS_EN, MAX_SUMMARY_CHARS_CJK, false);
+
+    if (item.action !== undefined && item.action !== null) {
+      if (!isPlainObject(item.action)) {
+        problems.push(`\`${versionLabel}/${itemId}.action\` must be an object`);
+      } else {
+        if (!VALID_ACTION_KINDS.has(item.action.kind)) {
+          problems.push(`item \`${itemId}\` in \`${versionLabel}\` has invalid action kind \`${String(item.action.kind)}\``);
+        } else if (item.action.kind === "open_settings_section") {
+          if (!VALID_SETTINGS_SECTIONS.has(item.action.section)) {
+            problems.push(`item \`${itemId}\` in \`${versionLabel}\` has invalid settings section \`${String(item.action.section)}\``);
+          }
+        } else if (item.action.section !== undefined) {
+          problems.push(`item \`${itemId}\` in \`${versionLabel}\` must not set \`action.section\` for kind \`${item.action.kind}\``);
+        }
+        validateLocalizedText(
+          problems,
+          item.action.label,
+          `${versionLabel}/${itemId}.action.label`,
+          MAX_ACTION_LABEL_CHARS_EN,
+          MAX_ACTION_LABEL_CHARS_CJK,
+          true
+        );
+      }
+    }
+
+    if (item.requiresHostMinVersion !== undefined && item.requiresHostMinVersion !== null) {
+      if (!isValidSemverNoBuild(item.requiresHostMinVersion)) {
+        problems.push(
+          `item \`${itemId}\` in \`${versionLabel}\` has invalid requiresHostMinVersion \`${String(item.requiresHostMinVersion)}\``
+        );
+      }
+    }
+
+    if (item.skipIfFeatureActive !== undefined && item.skipIfFeatureActive !== null) {
+      if (!isFeatureFlagKey(item.skipIfFeatureActive)) {
+        problems.push(
+          `item \`${itemId}\` in \`${versionLabel}\` has invalid skipIfFeatureActive \`${String(item.skipIfFeatureActive)}\``
+        );
+      }
+    }
+  }
+
+  return problems;
+}
+
+export function renderWhatsNewTemplate(version) {
+  return `${JSON.stringify(
+    {
+      schema: WHATS_NEW_SCHEMA_VERSION,
+      version,
+      presentation: "modal",
+      items: [
+        {
+          id: "headline-feature",
+          kind: "highlight",
+          surfaces: ["desktop", "mobile"],
+          title: {
+            en: "TODO: Headline feature title (<= 70 chars)",
+            "zh-CN": "TODO：核心新功能标题（<= 32 字）"
+          },
+          summary: {
+            en: "TODO: Explain in 1-2 short sentences what users can now do (<= 160 chars).",
+            "zh-CN": "TODO：用 1-2 句说明用户现在可以完成什么（<= 85 字）。"
+          }
+        }
+      ]
+    },
+    null,
+    2
+  )}\n`;
 }
 
 function previousTag(version) {
@@ -305,45 +571,73 @@ export function checkNotes(document) {
   return problems;
 }
 
-function scaffold(version, brief) {
-  const path = notesPath(version);
-  if (existsSync(path)) fail(`${path} already exists; edit it instead of regenerating it`);
+export function scaffoldReleaseFiles({ version, brief, rootDir = ROOT }) {
+  const path = notesPath(version, rootDir);
+  const nightly = isNightlyVersion(version);
+  const summaryPath = nightly ? null : whatsNewPath(version, rootDir);
+  const notesExists = existsSync(path);
+  const summaryExists = summaryPath ? existsSync(summaryPath) : true;
+
+  if (notesExists && summaryExists) {
+    const existingList = summaryPath ? `${path} and ${summaryPath}` : path;
+    fail(`${existingList} already exist; edit them instead of regenerating them`);
+  }
+
   // The brief stays out of the document: it is working material with commit
   // subjects and internal paths, and an HTML comment would smuggle it into the
   // published page. It is written beside the notes under `target/` instead.
-  const contextPath = resolve(ROOT, "target", "release-notes", `context-v${version}.md`);
+  const contextPath = resolve(rootDir, "target", "release-notes", `context-v${version}.md`);
   writeFileAtomically(contextPath, `${brief}\n`);
 
-  const document = [
-    `# Vibex v${version} Release Notes`,
-    "",
-    `- Released: ${new Date().toISOString().slice(0, 10)}`,
-    "",
-    "---",
-    "",
-    "## English",
-    "",
-    "<!--",
-    "Write the release for a reader deciding whether to upgrade. Group by product",
-    "area, name the API a change adds, and cite the pull request when there is one.",
-    `The brief for this range is in target/release-notes/context-v${version}.md.`,
-    "-->",
-    "",
-    "## 中文",
-    "",
-    "<!-- 中文段落与英文段落一一对应，标题与分组保持一致。 -->",
-    ""
-  ].join("\n");
-  mkdirSync(dirname(path), { recursive: true });
-  try {
-    writeFileSync(path, document, { encoding: "utf8", flag: "wx" });
-  } catch (error) {
-    if (error && typeof error === "object" && error.code === "EEXIST") {
-      fail(`${path} already exists; edit it instead of regenerating it`);
+  let notesCreated = false;
+  if (!notesExists) {
+    const document = [
+      `# Vibex v${version} Release Notes`,
+      "",
+      `- Released: ${new Date().toISOString().slice(0, 10)}`,
+      "",
+      "---",
+      "",
+      "## English",
+      "",
+      "<!--",
+      "Write the release for a reader deciding whether to upgrade. Group by product",
+      "area, name the API a change adds, and cite the pull request when there is one.",
+      `The brief for this range is in target/release-notes/context-v${version}.md.`,
+      "-->",
+      "",
+      "## 中文",
+      "",
+      "<!-- 中文段落与英文段落一一对应，标题与分组保持一致。 -->",
+      ""
+    ].join("\n");
+    mkdirSync(dirname(path), { recursive: true });
+    try {
+      writeFileSync(path, document, { encoding: "utf8", flag: "wx" });
+      notesCreated = true;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        fail(`${path} already exists; edit it instead of regenerating it`);
+      }
+      throw error;
     }
-    throw error;
   }
-  return { path, contextPath };
+
+  let whatsNewCreated = false;
+  if (summaryPath && !summaryExists) {
+    mkdirSync(dirname(summaryPath), { recursive: true });
+    try {
+      writeFileSync(summaryPath, renderWhatsNewTemplate(version), { encoding: "utf8", flag: "wx" });
+      whatsNewCreated = true;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        fail(`${summaryPath} already exists; edit it instead of regenerating it`);
+      }
+      throw error;
+    }
+  }
+
+  return { path, contextPath, whatsNewPath: summaryPath, notesCreated, whatsNewCreated };
 }
 
 function main(argv) {
@@ -353,6 +647,26 @@ function main(argv) {
     return;
   }
   const version = options.version;
+
+  if (options.mode === "check") {
+    const path = notesPath(version);
+    if (!existsSync(path)) fail(`release notes are missing: docs/operations/release-notes-v${version}.md`);
+    const problems = checkNotes(readFileSync(path, "utf8"));
+    if (!isNightlyVersion(version)) {
+      const summaryPath = whatsNewPath(version);
+      if (!existsSync(summaryPath)) {
+        problems.push(`bundled What's New summary is missing: crates/vibex-ui/whats-new/${version}.json`);
+      } else {
+        for (const issue of checkWhatsNew(readFileSync(summaryPath, "utf8"), version)) {
+          problems.push(`crates/vibex-ui/whats-new/${version}.json: ${issue}`);
+        }
+      }
+    }
+    if (problems.length > 0) fail(`release notes for ${version} are not publishable:\n- ${problems.join("\n- ")}`);
+    console.log(`release notes for ${version} are publishable`);
+    return;
+  }
+
   const tag = `v${version}`;
   const to = revisionFor(tag);
   const from = options.previousTag ?? previousTag(version);
@@ -367,18 +681,17 @@ function main(argv) {
     pullRequests: openPullRequests(from)
   });
 
-  if (options.mode === "check") {
-    const path = notesPath(version);
-    if (!existsSync(path)) fail(`release notes are missing: docs/operations/release-notes-v${version}.md`);
-    const problems = checkNotes(readFileSync(path, "utf8"));
-    if (problems.length > 0) fail(`release notes for ${version} are not publishable:\n- ${problems.join("\n- ")}`);
-    console.log(`release notes for ${version} are publishable`);
-    return;
-  }
-
   if (options.mode === "scaffold") {
-    const { path, contextPath } = scaffold(version, brief);
-    console.log(`release notes scaffold written to ${path}`);
+    const { path, contextPath, whatsNewPath: summaryPath, notesCreated, whatsNewCreated } = scaffoldReleaseFiles({
+      version,
+      brief
+    });
+    if (notesCreated) console.log(`release notes scaffold written to ${path}`);
+    else console.log(`release notes already exist and were kept untouched: ${path}`);
+    if (summaryPath) {
+      if (whatsNewCreated) console.log(`bundled What's New scaffold written to ${summaryPath}`);
+      else console.log(`bundled What's New summary already exists and was kept untouched: ${summaryPath}`);
+    }
     console.log(`release brief written to ${contextPath}`);
     return;
   }
