@@ -3817,6 +3817,8 @@ struct DirectComposerStyleMemo {
 struct ComposerQueueTrayMemo {
     scope_key: String,
     items: Vec<BotComposerQueueItem>,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
     paused: bool,
     steering_queue_id: Option<u64>,
     content_max_w: Length,
@@ -3847,10 +3849,14 @@ fn direct_composer_queue_tray_memo(
     if items.is_empty() {
         return None;
     }
+    let (known_entities, bot_visuals) =
+        build_referenced_inline_context(snap, items.iter().map(|item| item.text.as_str()));
     Some(ComposerQueueTrayMemo {
         paused: snap.is_queue_paused(&scope_key),
         steering_queue_id: snap.steering_queue_item_id(&scope_key),
         items: items.to_vec(),
+        known_entities,
+        bot_visuals,
         scope_key,
         content_max_w: content_max_w_length(&snap.appearance),
         locale: snap.locale,
@@ -3871,9 +3877,13 @@ fn room_composer_queue_tray_memo(
     if items.is_empty() {
         return None;
     }
+    let (known_entities, bot_visuals) =
+        build_referenced_inline_context(snap, items.iter().map(|item| item.text.as_str()));
     Some(ComposerQueueTrayMemo {
         scope_key: room_scope_key.to_string(),
         items: items.to_vec(),
+        known_entities,
+        bot_visuals,
         paused: snap.is_queue_paused(room_scope_key),
         steering_queue_id: snap.steering_queue_item_id(room_scope_key),
         content_max_w: content_max_w_length(&snap.appearance),
@@ -12773,6 +12783,8 @@ pub fn render_direct_chat_stage(
                 .child(render_composer_queue_tray(
                     &tray.scope_key,
                     &tray.items,
+                    &tray.known_entities,
+                    &tray.bot_visuals,
                     tray.paused,
                     tray.steering_queue_id,
                     tray.content_max_w,
@@ -16210,6 +16222,8 @@ pub fn render_room_chat_stage(
                 .child(render_composer_queue_tray(
                     &tray.scope_key,
                     &tray.items,
+                    &tray.known_entities,
+                    &tray.bot_visuals,
                     tray.paused,
                     tray.steering_queue_id,
                     tray.content_max_w,

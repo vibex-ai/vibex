@@ -18,7 +18,9 @@ use std::{
 use nsh_base::{button, tooltip};
 use nsh_core::prelude::*;
 use vibex_core::{BotAvatar, BotExpressionState, BotId, MessageAttachment, VibexSessionId};
-use vibex_ui::inline_token::{InlineTokenKind, attachment_is_image, classify_attachment};
+use vibex_ui::inline_token::{
+    InlineTokenKind, KnownInlineEntity, attachment_is_image, classify_attachment,
+};
 
 use crate::{
     avatar::bot_avatar_circle,
@@ -27,8 +29,10 @@ use crate::{
     },
     icons,
     inline_token::{
+        BotTokenVisual, QUEUE_ITEM_LINE_HEIGHT_PX, QUEUE_ITEM_MAX_LINES, QUEUE_ITEM_TEXT_SIZE_PX,
         UserMessageInlineSegment, adapt_bot_color_for_surface, attachment_preview_image_src,
-        attachment_preview_local_path, render_queue_item_inline_content, semantic_token_color,
+        attachment_preview_local_path, queue_item_has_inline_tokens,
+        render_queue_item_inline_content_with_tokens, semantic_token_color,
         trim_message_preserving_inline_offsets, user_message_inline_segments,
         utf16_offset_to_byte_index,
     },
@@ -603,7 +607,7 @@ pub const INLINE_ATTACHMENT_OVERLAY_BLEED_X: f32 = 2.0;
 /// Hover preview card maximum dimensions matching project-session composer tooltips.
 const COMPOSER_IMAGE_HOVER_PREVIEW_MAX_WIDTH: f32 = 384.0;
 const COMPOSER_IMAGE_HOVER_PREVIEW_MAX_HEIGHT: f32 = 288.0;
-const COMPOSER_IMAGE_HOVER_PREVIEW_PADDING: f32 = 6.0;
+pub(crate) const COMPOSER_IMAGE_HOVER_PREVIEW_PADDING: f32 = 6.0;
 const COMPOSER_IMAGE_HOVER_FALLBACK_WIDTH: f32 = 240.0;
 const COMPOSER_IMAGE_HOVER_FALLBACK_HEIGHT: f32 = 160.0;
 const IMAGE_DIM_CACHE_LIMIT: usize = 64;
@@ -1861,7 +1865,7 @@ fn cached_local_image_dimensions(path: &str) -> Option<(u32, u32)> {
     cached_local_image_dimensions_in(cache, path)
 }
 
-fn hover_preview_image_box_size(attachment: &MessageAttachment) -> (f32, f32) {
+pub(crate) fn hover_preview_image_box_size(attachment: &MessageAttachment) -> (f32, f32) {
     let max_w = COMPOSER_IMAGE_HOVER_PREVIEW_MAX_WIDTH - COMPOSER_IMAGE_HOVER_PREVIEW_PADDING * 2.0;
     let max_h =
         COMPOSER_IMAGE_HOVER_PREVIEW_MAX_HEIGHT - COMPOSER_IMAGE_HOVER_PREVIEW_PADDING * 2.0;
@@ -2047,11 +2051,14 @@ pub fn render_inline_composer_attachments_overlay(
 }
 
 /// Renders the docked pre-send queue tray above the composer pill with inline
-/// image/attachment placeholder chips, Send Now, Edit, and Delete controls.
+/// image/attachment placeholder chips, inline `@Bot`/`@file` tokens, Send Now,
+/// Edit, and Delete controls.
 #[allow(clippy::too_many_arguments)]
 pub fn render_composer_queue_tray(
     scope_key: &str,
     items: &[BotComposerQueueItem],
+    known: &[KnownInlineEntity],
+    bots: &[BotTokenVisual],
     paused: bool,
     steering_queue_id: Option<u64>,
     content_max_w: Length,
@@ -2084,31 +2091,36 @@ pub fn render_composer_queue_tray(
             theme.surface_subtle
         };
 
-        let row_body: AnyElement = if item.attachments.is_empty() {
-            text(item.text.replace('\n', " "))
-                .flex_1()
-                .min_w(px(0.0))
-                .text_size(px(12.0))
-                .text_color(theme.fg_secondary)
-                .truncate()
+        let row_body: AnyElement =
+            if item.attachments.is_empty() && !queue_item_has_inline_tokens(&item.text, known) {
+                text(item.text.trim().to_string())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(QUEUE_ITEM_TEXT_SIZE_PX))
+                    .line_height(px(QUEUE_ITEM_LINE_HEIGHT_PX))
+                    .text_color(theme.fg)
+                    .number_of_lines(QUEUE_ITEM_MAX_LINES)
+                    .text_overflow(nsh_core::EllipsizeMode::Tail)
+                    .into_element()
+            } else {
+                render_queue_item_inline_content_with_tokens(
+                    &item.text,
+                    &item.attachments,
+                    known,
+                    bots,
+                    row_bg,
+                    locale,
+                    theme,
+                    bridge.clone(),
+                )
                 .into_element()
-        } else {
-            render_queue_item_inline_content(
-                &item.text,
-                &item.attachments,
-                row_bg,
-                locale,
-                theme,
-                bridge.clone(),
-            )
-            .into_element()
-        };
+            };
 
         let mut row = view()
             .w_full()
             .min_w(px(0.0))
             .px(px(10.0))
-            .py(px(6.0))
+            .py(px(7.0))
             .rounded(px(10.0))
             .bg(row_bg)
             .flex_row()
@@ -2136,6 +2148,24 @@ pub fn render_composer_queue_tray(
             .hover(move |s| s.bg(theme.surface_hover))
             .active(|s| s.scale(0.92).opacity(0.8))
             .disabled_style(|s| s.opacity(0.42))
+            .tooltip(
+                tooltip()
+                    .placement(Placement::Top)
+                    .delay(250.0)
+                    .offset(Points(6.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_elevated)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_md()
+                    .child(
+                        text(locale.tr("Send now", "立即发送", "立即傳送"))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_secondary),
+                    ),
+            )
             .child(
                 svg(icons::arrow_up())
                     .size(px(12.0))
@@ -2163,6 +2193,24 @@ pub fn render_composer_queue_tray(
             .hover(move |s| s.bg(theme.surface_hover))
             .active(|s| s.scale(0.92).opacity(0.8))
             .disabled_style(|s| s.opacity(0.35))
+            .tooltip(
+                tooltip()
+                    .placement(Placement::Top)
+                    .delay(250.0)
+                    .offset(Points(6.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_elevated)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_md()
+                    .child(
+                        text(locale.tr("Edit queued message", "编辑排队消息", "編輯排隊訊息"))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_secondary),
+                    ),
+            )
             .child(
                 svg(icons::edit_pencil())
                     .size(px(11.5))
@@ -2190,6 +2238,24 @@ pub fn render_composer_queue_tray(
             .hover(move |s| s.bg(del_hover_bg))
             .active(|s| s.scale(0.92).opacity(0.8))
             .disabled_style(|s| s.opacity(0.35))
+            .tooltip(
+                tooltip()
+                    .placement(Placement::Top)
+                    .delay(250.0)
+                    .offset(Points(6.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_elevated)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_md()
+                    .child(
+                        text(locale.tr("Delete queued message", "删除排队消息", "刪除排隊訊息"))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_secondary),
+                    ),
+            )
             .child(
                 svg(icons::trash())
                     .size(px(11.5))

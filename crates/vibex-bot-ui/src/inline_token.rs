@@ -13,6 +13,7 @@ use nsh_base::{
         Block, CustomNode, Document, Inline, ListItem, MarkdownOptions, Parser, Table, TableCell,
         TextViewLinkPressEvent, text_view,
     },
+    tooltip,
 };
 use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_core::{
@@ -45,6 +46,16 @@ pub const USER_MESSAGE_ATTACHMENT_TILE_PX: f32 = 64.0;
 pub const USER_MESSAGE_ATTACHMENT_GAP_PX: f32 = 8.0;
 /// Vertical gap (px) between the thumbnail strip and the user message bubble.
 pub const USER_MESSAGE_ATTACHMENT_BUBBLE_GAP_PX: f32 = 4.0;
+
+/// Typography and 3-line preview viewport contract for Bot pre-send queue rows
+/// (aligned with the 13.5px Bot composer and desktop 3-line queue clamp).
+pub(crate) const QUEUE_ITEM_TEXT_SIZE_PX: f32 = 13.0;
+pub(crate) const QUEUE_ITEM_LINE_HEIGHT_PX: f32 = 20.0;
+pub(crate) const QUEUE_ITEM_MAX_LINES: u32 = 3;
+pub(crate) const QUEUE_ITEM_MAX_HEIGHT_PX: f32 =
+    QUEUE_ITEM_LINE_HEIGHT_PX * QUEUE_ITEM_MAX_LINES as f32;
+const QUEUE_ITEM_PILL_TEXT_SIZE_PX: f32 = 12.5;
+const QUEUE_ITEM_PILL_MAX_WIDTH_PX: f32 = 220.0;
 
 /// Precomputed Bot mascot visual metadata for inline `@Bot` token rendering.
 #[derive(Debug, Clone, PartialEq)]
@@ -1764,16 +1775,35 @@ pub fn render_user_message_thumbnail_strip(
     Some(row.into_element())
 }
 
+/// Returns `true` when `body` contains any inline reference token (`@Bot`,
+/// `@Agent`, `@file`, `/command`, `$skill`, `[Pasted: ...]`, `vibex://...`)
+/// that should render as an interactive inline pill in the pre-send queue tray.
+pub fn queue_item_has_inline_tokens(body: &str, known: &[KnownInlineEntity]) -> bool {
+    !scan_inline_tokens(body, &[], known, InlineScanOptions::USER_MESSAGE).is_empty()
+}
+
 /// Builds a compact single-paragraph [`Document`] for a pre-send queued message
-/// with inline attachment chips at their exact `inline_text_offset` positions
-/// (collapsing newlines to spaces so long drafts stay compact in the queue tray).
+/// with inline attachment chips at their exact `inline_text_offset` positions.
 pub fn build_queue_item_document(
     body: &str,
     attachments: &[MessageAttachment],
     locale: BotSpaceLocale,
 ) -> Document {
-    let single_line = body.replace('\n', " ");
-    let segments = user_message_inline_segments(&single_line, attachments);
+    build_queue_item_document_with_tokens(body, attachments, &[], locale)
+}
+
+/// Builds a compact single-paragraph [`Document`] for a pre-send queued message
+/// with inline attachment chips at their exact `inline_text_offset` positions,
+/// interactive inline reference tokens (`@Bot`, `@file`, `/command`, etc.), and
+/// preserved single-line breaks (`Inline::Break`) so multi-line drafts stay
+/// faithful to the composer without inter-paragraph gaps.
+pub fn build_queue_item_document_with_tokens(
+    body: &str,
+    attachments: &[MessageAttachment],
+    known: &[KnownInlineEntity],
+    locale: BotSpaceLocale,
+) -> Document {
+    let segments = user_message_inline_segments(body, attachments);
     let mut content: Vec<Inline> = Vec::new();
 
     let last_ends_non_ws = |inlines: &[Inline]| -> bool {
@@ -1790,10 +1820,17 @@ pub fn build_queue_item_document(
     for (seg_idx, segment) in segments.iter().enumerate() {
         match segment {
             UserMessageInlineSegment::Text(value) => {
-                if !value.is_empty() {
-                    content.push(Inline::Text {
-                        text: value.clone(),
-                    });
+                if value.is_empty() {
+                    continue;
+                }
+                let mut lines = value.split('\n').peekable();
+                while let Some(line) = lines.next() {
+                    if !line.is_empty() {
+                        split_text_into_inlines(line, known, true, false, &mut content);
+                    }
+                    if lines.peek().is_some() {
+                        content.push(Inline::Break);
+                    }
                 }
             }
             UserMessageInlineSegment::Attachment(att) => {
@@ -1829,10 +1866,252 @@ pub fn build_queue_item_document(
     }])
 }
 
+fn queue_token_tooltip_label(kind: InlineTokenKind, label: &str, locale: BotSpaceLocale) -> String {
+    let verb = match kind {
+        InlineTokenKind::Image => locale.tr("Preview image", "预览图片", "預覽圖片"),
+        InlineTokenKind::File => locale.tr("Open attachment", "打开附件", "開啟附件"),
+        InlineTokenKind::Agent => locale.tr("Agent", "智能体", "智能體"),
+        InlineTokenKind::Bot => locale.tr("Open Bot", "打开 Bot", "開啟 Bot"),
+        InlineTokenKind::Session => locale.tr("Open session", "打开会话", "開啟會話"),
+        InlineTokenKind::Paste => locale.tr("Pasted block", "粘贴内容", "貼上內容"),
+        InlineTokenKind::Command => locale.tr("Command", "命令", "指令"),
+        InlineTokenKind::Skill => locale.tr("Skill", "技能", "技能"),
+        InlineTokenKind::UiSurface => locale.tr("Reveal UI card", "定位卡片", "定位卡片"),
+        InlineTokenKind::Task => locale.tr("Open task", "查看任务", "查看任務"),
+    };
+    format!("{verb}: {label}")
+}
+
+fn render_queue_inline_token(
+    node: &CustomNode,
+    bots: &[BotTokenVisual],
+    surface_bg: Hsla,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: &Arc<BotSpaceBridge>,
+) -> AnyElement {
+    if let Some((kind, attachment)) = attachment_from_custom_node(node) {
+        let raw_color = semantic_token_color(kind, theme.dark);
+        let low_contrast = hsla_contrast_ratio(raw_color, surface_bg) < 3.2;
+        let color = if low_contrast { theme.fg } else { raw_color };
+        let (pill_bg, pill_hover_bg, pill_border, pill_hover_border) = if low_contrast {
+            (
+                with_alpha(theme.fg, 0.14),
+                with_alpha(theme.fg, 0.22),
+                with_alpha(theme.fg, 0.30),
+                with_alpha(theme.fg, 0.48),
+            )
+        } else {
+            (
+                with_alpha(color, 0.14),
+                with_alpha(color, 0.22),
+                with_alpha(color, 0.32),
+                with_alpha(color, 0.50),
+            )
+        };
+        let label = attachment.label.clone();
+        let is_img = kind == InlineTokenKind::Image;
+        let actionable = attachment
+            .uri
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        let leading_icon = svg(token_icon_src(kind))
+            .size(px(12.5))
+            .flex_shrink_0()
+            .text_color(color);
+
+        let mut pill = button()
+            .max_w(px(QUEUE_ITEM_PILL_MAX_WIDTH_PX))
+            .overflow_hidden()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(5.5))
+            .py(px(1.0))
+            .rounded(px(5.5))
+            .border_1()
+            .bg(pill_bg)
+            .border_color(pill_border)
+            .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
+            .child(leading_icon)
+            .child(
+                text(label.clone())
+                    .min_w(px(0.0))
+                    .text_size(px(QUEUE_ITEM_PILL_TEXT_SIZE_PX))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color)
+                    .truncate(),
+            );
+        if is_img && let Some(src) = attachment_preview_image_src(&attachment) {
+            let (preview_w, preview_h) =
+                crate::composer_extras::hover_preview_image_box_size(&attachment);
+            pill = pill.tooltip(
+                tooltip()
+                    .placement(Placement::Top)
+                    .align(Align::Start)
+                    .delay(180.0)
+                    .offset(Points(8.0))
+                    .margin(Points(12.0))
+                    .p(px(
+                        crate::composer_extras::COMPOSER_IMAGE_HOVER_PREVIEW_PADDING,
+                    ))
+                    .rounded(px(12.0))
+                    .bg(theme.surface_elevated)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_xl()
+                    .child(
+                        view()
+                            .rounded(px(9.0))
+                            .overflow_hidden()
+                            .bg(theme.surface_subtle)
+                            .child(
+                                image(src)
+                                    .w(px(preview_w))
+                                    .h(px(preview_h))
+                                    .object_fit(ResizeMode::Contain),
+                            ),
+                    ),
+            );
+        } else {
+            let hint_text = queue_token_tooltip_label(kind, &label, locale);
+            pill = pill.tooltip(
+                tooltip()
+                    .placement(Placement::Top)
+                    .align(Align::Start)
+                    .delay(250.0)
+                    .offset(Points(6.0))
+                    .margin(Points(12.0))
+                    .px(px(8.0))
+                    .py(px(4.5))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_elevated)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_md()
+                    .child(
+                        text(hint_text)
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_secondary),
+                    ),
+            );
+        }
+        if actionable {
+            let b_click = bridge.clone();
+            pill = pill.cursor_pointer().on_press(move || {
+                b_click.send(BotSpaceCommand::PreviewAttachment(attachment.clone()));
+            });
+        }
+        return pill.into_element();
+    }
+
+    let Some(token) = token_from_custom_node(node) else {
+        return text(node.text.clone())
+            .text_size(px(QUEUE_ITEM_TEXT_SIZE_PX))
+            .into_element();
+    };
+    let bot_visual = resolve_bot_visual(&token, bots);
+    let raw_color = resolved_token_color(&token, bot_visual, theme.dark);
+    let low_contrast = hsla_contrast_ratio(raw_color, surface_bg) < 3.5;
+    let color = if low_contrast { theme.fg } else { raw_color };
+    let (pill_bg, pill_hover_bg, pill_border, pill_hover_border) = if low_contrast {
+        (
+            with_alpha(theme.fg, 0.14),
+            with_alpha(theme.fg, 0.22),
+            with_alpha(theme.fg, 0.30),
+            with_alpha(theme.fg, 0.48),
+        )
+    } else {
+        (
+            with_alpha(color, 0.14),
+            with_alpha(color, 0.22),
+            with_alpha(color, 0.32),
+            with_alpha(color, 0.50),
+        )
+    };
+    let label = token.label.clone();
+    let actionable = token.kind.is_actionable();
+    let leading_icon: AnyElement = if let Some(visual) = bot_visual {
+        bot_avatar_circle(
+            &visual.avatar,
+            BotExpressionState::Idle,
+            15.0,
+            theme.dark,
+            false,
+        )
+        .into_element()
+    } else {
+        svg(token_icon_src(token.kind))
+            .size(px(12.5))
+            .flex_shrink_0()
+            .text_color(color)
+            .into_element()
+    };
+
+    let b_click = bridge.clone();
+    let kind_str = token.kind.as_str().to_string();
+    let target = token.target.clone();
+    let raw = token.raw.clone();
+    let hint_text = queue_token_tooltip_label(token.kind, &label, locale);
+
+    let mut pill = button()
+        .max_w(px(QUEUE_ITEM_PILL_MAX_WIDTH_PX))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .px(px(5.5))
+        .py(px(1.0))
+        .rounded(px(5.5))
+        .border_1()
+        .bg(pill_bg)
+        .border_color(pill_border)
+        .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
+        .tooltip(
+            tooltip()
+                .placement(Placement::Top)
+                .align(Align::Start)
+                .delay(250.0)
+                .offset(Points(6.0))
+                .margin(Points(12.0))
+                .px(px(8.0))
+                .py(px(4.5))
+                .rounded(px(8.0))
+                .bg(theme.surface_elevated)
+                .border_1()
+                .border_color(theme.border)
+                .shadow_md()
+                .child(
+                    text(hint_text)
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_secondary),
+                ),
+        )
+        .child(leading_icon)
+        .child(
+            text(label)
+                .min_w(px(0.0))
+                .text_size(px(QUEUE_ITEM_PILL_TEXT_SIZE_PX))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color)
+                .truncate(),
+        );
+
+    if actionable {
+        pill = pill.cursor_pointer().on_press(move || {
+            b_click.send(BotSpaceCommand::ActivateInlineToken {
+                kind: kind_str.clone(),
+                target: target.clone(),
+                raw: raw.clone(),
+            });
+        });
+    }
+
+    pill.into_element()
+}
+
 /// Renders a pre-send queued message row's body with inline image/file
-/// placeholder chips at their exact `inline_text_offset` positions (clickable
-/// to open the in-app image preview lightbox), plus a compact mini-thumbnail
-/// strip when image attachments are present.
+/// placeholder chips at their exact `inline_text_offset` positions.
 pub fn render_queue_item_inline_content(
     body: &str,
     attachments: &[MessageAttachment],
@@ -1841,73 +2120,58 @@ pub fn render_queue_item_inline_content(
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
 ) -> impl IntoElement {
-    let doc = build_queue_item_document(body, attachments, locale);
-    let b_custom = bridge.clone();
-    let b_link = bridge.clone();
+    render_queue_item_inline_content_with_tokens(
+        body,
+        attachments,
+        &[],
+        &[],
+        surface_bg,
+        locale,
+        theme,
+        bridge,
+    )
+}
 
-    let mut thumbs: Vec<AnyElement> = Vec::new();
-    for att in user_message_attachments_in_display_order(body, attachments) {
-        let Some(src) = attachment_preview_image_src(&att) else {
-            continue;
-        };
-        let b_click = bridge.clone();
-        let att_click = att.clone();
-        let hover_border = theme.border_strong;
-        thumbs.push(
-            button()
-                .on_press(move || {
-                    b_click.send(BotSpaceCommand::PreviewAttachment(att_click.clone()));
-                })
-                .size(px(28.0))
-                .flex_shrink_0()
-                .rounded(px(6.0))
-                .overflow_hidden()
-                .border_1()
-                .border_color(theme.border_subtle)
-                .bg(theme.surface_card)
-                .cursor_pointer()
-                .hover(move |s| s.border_color(hover_border))
-                .child(image(src).size(px(28.0)).object_fit(ResizeMode::Cover))
-                .into_element(),
-        );
-    }
+/// Renders a pre-send queued message row's body with inline image/file
+/// attachment pills and `@Bot` / `@file` / `/command` reference pills flowing
+/// inline inside a 3-line (`60px`) clipped preview matching the Bot composer.
+#[allow(clippy::too_many_arguments)]
+pub fn render_queue_item_inline_content_with_tokens(
+    body: &str,
+    attachments: &[MessageAttachment],
+    known: &[KnownInlineEntity],
+    bots: &[BotTokenVisual],
+    surface_bg: Hsla,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let doc = build_queue_item_document_with_tokens(body, attachments, known, locale);
+    let bots_owned = Arc::new(bots.to_vec());
+    let b_custom = bridge.clone();
+    let b_link = bridge;
 
     let text_el = text_view()
         .min_w(px(0.0))
         .max_w(relative(1.0))
         .document(Some(doc))
         .selectable(false)
-        .text_size(px(12.0))
-        .line_height(px(18.0))
-        .text_color(theme.fg_secondary)
+        .text_size(px(QUEUE_ITEM_TEXT_SIZE_PX))
+        .line_height(px(QUEUE_ITEM_LINE_HEIGHT_PX))
+        .text_color(theme.fg)
         .render_custom(move |node: &CustomNode| {
-            render_custom_inline_token(node, &[], theme.dark, surface_bg, theme.fg, &b_custom)
+            render_queue_inline_token(node, &bots_owned, surface_bg, locale, theme, &b_custom)
         })
         .on_link_press(move |ev: &TextViewLinkPressEvent| {
             b_link.send(BotSpaceCommand::OpenExternalUrl(ev.url.to_string()));
         });
 
-    let mut col = view()
+    view()
         .flex_1()
         .min_w(px(0.0))
-        .max_h(px(76.0))
+        .max_h(px(QUEUE_ITEM_MAX_HEIGHT_PX))
         .overflow_hidden()
-        .gap(px(4.0));
-
-    if !thumbs.is_empty() {
-        let mut thumb_row = view()
-            .w_full()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.0));
-        for tile in thumbs {
-            thumb_row = thumb_row.child(tile);
-        }
-        col = col.child(thumb_row);
-    }
-
-    col.child(text_el)
+        .child(text_el)
 }
 
 #[cfg(test)]
@@ -2153,6 +2417,45 @@ mod tests {
         assert_eq!(custom_atts.len(), 1);
         assert_eq!(custom_atts[0].0, InlineTokenKind::Image);
         assert_eq!(custom_atts[0].1.label, "粘贴的图片.png");
+    }
+
+    #[test]
+    fn queue_item_document_with_tokens_preserves_breaks_and_annotates_mentions() {
+        let known = vec![KnownInlineEntity::bot("架构师", "bot_arch")];
+        let body = "请 @架构师 看下\n@src/main.rs 这里";
+        let att = img_att("粘贴的图片.png", "file:///a/b.png", Some(10));
+        let doc = build_queue_item_document_with_tokens(
+            body,
+            std::slice::from_ref(&att),
+            &known,
+            BotSpaceLocale::ZhCn,
+        );
+        let Block::Paragraph { content, .. } = &doc.blocks[0] else {
+            panic!("expected single paragraph with inline breaks");
+        };
+        assert!(
+            content.iter().any(|inline| matches!(inline, Inline::Break)),
+            "explicit newlines should remain Inline::Break inside the queue preview"
+        );
+        let kinds: Vec<InlineTokenKind> = content
+            .iter()
+            .filter_map(|inline| match inline {
+                Inline::Custom(node) => attachment_from_custom_node(node)
+                    .map(|(k, _)| k)
+                    .or_else(|| token_from_custom_node(node).map(|t| t.kind)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                InlineTokenKind::Bot,
+                InlineTokenKind::Image,
+                InlineTokenKind::File
+            ]
+        );
+        assert!(queue_item_has_inline_tokens(body, &known));
+        assert!(!queue_item_has_inline_tokens("plain message", &known));
     }
 
     #[test]
