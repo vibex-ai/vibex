@@ -164,7 +164,7 @@ fn route_groups_are_directly_selectable_rows() {
     // Keyboard stepping still reaches a row that never opens.
     let nav = source
         .split_once("    fn handle_runtime_provider_model_nav(")
-        .and_then(|(_, tail)| tail.split_once("    fn choose_new_session_runtime("))
+        .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_agent_chip("))
         .map(|(body, _)| body)
         .expect("runtime provider navigation should remain inspectable");
     assert!(nav.contains("RuntimeAuthSourceKind::ModelRoute"));

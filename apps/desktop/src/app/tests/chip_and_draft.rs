@@ -7226,16 +7226,9 @@ fn batch_session_delete_exits_selection_and_updates_the_sidebar_optimistically()
         .map(|(body, _)| body)
         .expect("the session row teardown should remain inspectable");
     assert!(teardown.contains("self.sessions\n            .retain"));
-    assert!(teardown.contains(
-        "self.session_views
-        .retain"
-    ));
-    assert!(teardown.contains(
-        "self.session_view_lru
-        .retain"
-    ));
-    assert!(teardown.contains("self.selected_session_id = None;"));
     assert!(teardown.contains("self.session_views\n            .retain"));
+    assert!(teardown.contains("self.session_view_lru\n            .retain"));
+    assert!(teardown.contains("self.selected_session_id = None;"));
     // A removal that takes the page the reader is on hands the workbench
     // the New Session home, and only from the tab that was showing it.
     let selection_cleared = teardown

@@ -6649,13 +6649,25 @@ fn image_editor_is_limited_to_unsent_composer_attachments() {
         .map(|(_, body)| body)
         .expect("sent attachment preview action should remain inspectable");
 
+    let message_preview = source
+        .split_once("    fn open_message_attachment_preview(")
+        .and_then(|(_, tail)| tail.split_once("\n    fn open_attachment_preview("))
+        .map(|(body, _)| body)
+        .expect("sent attachment preview helper should remain inspectable");
+
     assert!(composer.contains("this.open_attachment_preview("));
     assert!(composer.contains("true,"));
     assert!(timeline.contains("this.open_message_attachment_preview(attachment, window, cx)"));
     // A sent message's picture is never editable, however it reached the
     // message: another client's bytes are not the composer's unsent draft.
     assert!(
-        timeline.contains("self.open_attachment_preview(composer_attachment, false, window, cx)")
+        message_preview
+            .contains("self.open_message_attachment_preview_without_window(attachment, cx)")
+    );
+    assert!(
+        message_preview.contains(
+            "self.open_attachment_preview_without_window(composer_attachment, false, cx)"
+        )
     );
 }
 
@@ -8862,27 +8874,47 @@ fn ssh_provisioning_worker_is_wired_into_the_workbench() {
     assert!(source.contains("fn ssh_runtime_compatibility("));
     assert!(source.contains("compat::evaluate"));
     assert!(source.contains("runtime_compatibility"));
-    assert!(source.contains("runtime-detail-update"));
-    assert!(source.contains("start_ssh_runtime_upgrade(profile_id.clone()"));
-    assert!(source.contains("runtime-upgrade-policy-notify"));
-    assert!(source.contains("runtime-upgrade-confirm"));
-    assert!(source.contains("SshUpgradePolicy"));
-    assert!(source.contains("runtime-macos-lifecycle-agent"));
-    assert!(source.contains("connections-diagnostic-copy"));
-    assert!(source.contains("connections-diagnostic-log-command"));
-    assert!(source.contains("connections-diagnostic-view-log"));
+    let runtime_manager_ui =
+        include_str!("../../../../../crates/vibex-topbar-ui/src/runtime_manager.rs");
+    let connections_ui =
+        include_str!("../../../../../crates/vibex-settings-ui/src/sections_connections.rs");
+    let modals_ui = include_str!("../../../../../crates/vibex-settings-ui/src/modals.rs");
+    assert!(runtime_manager_ui.contains("detail.show_update_runtime"));
+    assert!(runtime_manager_ui.contains("DetailInlineMode::Upgrade"));
+    assert!(runtime_manager_ui.contains("RuntimeManagerCommand::ConfirmUpgradeSsh("));
+    assert!(connections_ui.contains("SettingsCommand::ConnectionsUpdateSshRuntime("));
+    assert!(source.contains("RuntimeManagerCommand::ConfirmUpgradeSsh(runtime_id) =>"));
+    assert!(source.contains("self.start_ssh_runtime_upgrade(profile.id, cx)"));
+    assert!(source.contains("wb.start_ssh_runtime_upgrade(profile_id, cx)"));
+    assert!(runtime_manager_ui.contains("RuntimeManagerCommand::SetSshUpgradePolicy"));
+    assert!(source.contains("RuntimeManagerCommand::SetSshUpgradePolicy"));
+    assert!(source.contains("SshUpgradePolicy::Notify"));
+    assert!(runtime_manager_ui.contains("RuntimeManagerCommand::SetMacosLifecycle"));
+    assert!(source.contains("RuntimeManagerCommand::SetMacosLifecycle"));
+    assert!(source.contains("SshMacOsLifecycle::LaunchAgent"));
+    assert!(modals_ui.contains("prov.diagnostic_summary"));
+    assert!(modals_ui.contains("prov.diagnostic_log_command"));
+    assert!(modals_ui.contains("prov.log_copy_text"));
+    assert!(modals_ui.contains("SettingsCommand::ConnectionsRequestSshLog("));
+    assert!(connections_ui.contains("SettingsCommand::ConnectionsRequestSshLog("));
     assert!(source.contains("fn request_ssh_log("));
     assert!(source.contains("connection_diagnostic_title"));
     assert!(source.contains("remote_os"));
     assert!(source.contains("diagnose_with_platform"));
     assert!(source.contains("fn uninstall_ssh_runtime("));
     assert!(source.contains("fn remove_ssh_profile_for_runtime("));
-    assert!(source.contains("runtime-detail-uninstall"));
-    assert!(source.contains("runtime-uninstall-confirm"));
-    assert!(source.contains("connections-add-wsl"));
-    assert!(source.contains("connections-bootstrap"));
-    assert!(source.contains("connections-wsl-connect"));
-    assert!(source.contains("runtime-detail-edit"));
+    assert!(runtime_manager_ui.contains("detail.can_uninstall_ssh"));
+    assert!(runtime_manager_ui.contains("RuntimeManagerCommand::ConfirmUninstallSsh"));
+    assert!(source.contains("RuntimeManagerCommand::ConfirmUninstallSsh"));
+    assert!(modals_ui.contains("SettingsCommand::ConnectionsUninstallSshRuntime"));
+    assert!(connections_ui.contains("ActiveSettingsModal::ConnectionsAddWsl"));
+    assert!(connections_ui.contains("ActiveSettingsModal::ConnectionsBootstrapSsh"));
+    assert!(modals_ui.contains("SettingsCommand::ConnectionsGenerateBootstrap"));
+    assert!(modals_ui.contains("SettingsCommand::ConnectionsConnectWsl"));
+    assert!(source.contains("SettingsCommand::ConnectionsConnectWsl"));
+    assert!(runtime_manager_ui.contains("RuntimeManagerCommand::EditSshProfile("));
+    assert!(connections_ui.contains("SettingsCommand::ConnectionsOpenEditSsh("));
+    assert!(source.contains("RuntimeManagerCommand::EditSshProfile(runtime_id) =>"));
     assert!(source.contains("runtime-edit-save"));
 }
 
@@ -9830,7 +9862,7 @@ fn rc_import_offers_a_confirmed_local_migration() {
     let source = crate::app::app_source();
     let handler = source
         .split_once("SettingsCommand::ImportRcData =>")
-        .and_then(|(_, tail)| tail.split_once("SettingsCommand::OpenDataDirectory =>"))
+        .and_then(|(_, tail)| tail.split_once("SettingsCommand::ClearDiagnosticData =>"))
         .map(|(body, _)| body)
         .expect("ImportRcData command handler should remain inspectable");
     assert!(handler.contains("wb.begin_rc_import(cx)"));

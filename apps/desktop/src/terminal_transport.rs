@@ -1268,15 +1268,17 @@ mod tests {
                 .await
                 .expect("write should enter the tokio runtime");
 
-            // First poll fetches the snapshot and spawns the Tokio pump; wait
-            // briefly for the pump to deliver the initial frame batch.
-            let _ = transport
+            // First poll fetches the snapshot and spawns the Tokio pump; the
+            // pump may deliver the initial frame batch before or after that
+            // first poll drains the buffer, so retain any chunks returned right
+            // away and otherwise wait briefly for the pump to deliver them.
+            let first = transport
                 .poll_terminal(&terminal_id, 1)
                 .await
                 .expect("poll should enter the tokio runtime");
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            let mut observed = Vec::new();
-            while std::time::Instant::now() < deadline {
+            let mut observed = first.chunks;
+            while observed.is_empty() && std::time::Instant::now() < deadline {
                 let polled = transport
                     .poll_terminal(&terminal_id, 1)
                     .await

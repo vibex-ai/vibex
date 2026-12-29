@@ -5210,7 +5210,7 @@ fn session_rows_show_the_agent_their_view_runs() {
     assert!(helper.contains("self.session_views"));
 
     assert!(
-        source.matches("self.session_desired_agent_id(").count() >= 3,
+        source.matches(".session_desired_agent_id(").count() >= 3,
         "the helper should serve the sidebar row, the search scan and the pane tab"
     );
 }

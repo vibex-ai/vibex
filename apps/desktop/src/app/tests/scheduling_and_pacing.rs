@@ -913,7 +913,15 @@ fn a_file_link_opens_its_tab_while_the_editor_panel_is_already_open(cx: &mut Tes
             .map(|(body, _)| body)
             .unwrap_or_else(|| panic!("{name} should remain inspectable"))
     };
-    let open_file = body("open_code_file", "fn composer_attachment_workspace_root(");
+    let open_code_file = body("open_code_file", "fn open_code_file_at_line(");
+    assert!(
+        open_code_file.contains("self.open_code_file_at_line(path, None, window, cx)"),
+        "open_code_file should delegate through open_code_file_at_line"
+    );
+    let open_file = body(
+        "open_code_file_at_line",
+        "fn composer_attachment_workspace_root(",
+    );
     let dir_checked = open_file
         .find("workbench.try_reveal_directory(")
         .expect("a directory link must check for directory reveal first");
@@ -921,7 +929,7 @@ fn a_file_link_opens_its_tab_while_the_editor_panel_is_already_open(cx: &mut Tes
         .find("self.reveal_file_in_right_rail(cx)")
         .expect("a directory link must open the right-rail Files panel");
     let opened = open_file
-        .find("workbench.open_file(")
+        .find("workbench.open_file_at_line(")
         .expect("the link has to open its file");
     let revealed = open_file
         .find("self.reveal_code_preview(cx)")
@@ -3060,8 +3068,10 @@ fn sidebar_drop_keeps_the_last_valid_target_until_release() {
 fn sidebar_project_and_session_rows_use_explicit_logo_sizes() {
     let source = crate::app::app_source();
     let trigger = source
-        .split_once("        let project_logo_trigger =")
-        .and_then(|(_, tail)| tail.split_once("        let project_logo_popover ="))
+        .split_once("            let project_logo_trigger =")
+        .and_then(|(_, tail)| {
+            tail.split_once("            self.render_sidebar_project_appearance_popover(")
+        })
         .map(|(body, _)| body)
         .expect("project logo trigger should remain inspectable");
     assert!(trigger.contains(".w(px(SIDEBAR_PROJECT_ICON_SLOT_SIZE))"));
@@ -6271,9 +6281,7 @@ fn timeline_turn_heights_are_routed_to_the_session_that_painted_them() {
 
     let workbench = source
         .split_once("    fn render_agent_workbench_for(")
-        .and_then(|(_, tail)| {
-            tail.split_once("let rendered_turns = self.conversation_turns_render_cache.clone();")
-        })
+        .and_then(|(_, tail)| tail.split_once("self.ensure_timeline_surface_view("))
         .map(|(body, _)| body)
         .expect("the workbench renderer should remain inspectable");
     let flush_call = workbench
@@ -8162,7 +8170,7 @@ fn the_settings_switch_turns_auto_continue_on_everywhere() {
     assert!(snapshot_builder.contains("wb.auto_continue_default_enabled()"));
     let handler = source
         .split_once("SettingsCommand::SetAutoContinueEnabledByDefault(enabled) =>")
-        .and_then(|(_, tail)| tail.split_once("SettingsCommand::SetSessionAutoCollapseToolCalls("))
+        .and_then(|(_, tail)| tail.split_once("SettingsCommand::ClearAutoContinueOverrides =>"))
         .map(|(body, _)| body)
         .expect("auto-continue command handler should remain inspectable");
     assert!(
