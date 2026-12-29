@@ -4899,6 +4899,56 @@ const ROWS: &[TranslationRow] = &[
         "Carregando mensagens anteriores…",
         "Загрузка более ранних сообщений…"
     ),
+    row!(
+        "Sort list",
+        "リストの並び順",
+        "목록 정렬",
+        "Liste sortieren",
+        "Trier la liste",
+        "Ordenar lista",
+        "Ordenar lista",
+        "Сортировка списка"
+    ),
+    row!(
+        "Sort topics",
+        "トピックの並び順",
+        "토픽 정렬",
+        "Themen sortieren",
+        "Trier les sujets",
+        "Ordenar temas",
+        "Ordenar tópicos",
+        "Сортировка тем"
+    ),
+    row!(
+        "Creation time",
+        "作成日時",
+        "생성 시간",
+        "Erstellungszeit",
+        "Date de création",
+        "Fecha de creación",
+        "Data de criação",
+        "Время создания"
+    ),
+    row!(
+        "Manual order",
+        "手動順",
+        "수동 정렬",
+        "Manuelle Reihenfolge",
+        "Ordre manuel",
+        "Orden manual",
+        "Ordem manual",
+        "Ручной порядок"
+    ),
+    row!(
+        "Last updated",
+        "最終更新日時",
+        "최근 업데이트",
+        "Zuletzt aktualisiert",
+        "Dernière mise à jour",
+        "Última actualización",
+        "Última atualização",
+        "Последнее обновление"
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {

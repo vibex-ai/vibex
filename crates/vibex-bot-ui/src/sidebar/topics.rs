@@ -25,8 +25,8 @@ use crate::{
 };
 
 use super::{
-    BotSidebarSignals, SidebarContextMenuState, SidebarContextTarget, SidebarHoveredRow,
-    partition_bot_topics,
+    BotSidebarSignals, BotTopicSort, SidebarContextMenuState, SidebarContextTarget,
+    SidebarHoveredRow, partition_bot_topics, sort_bot_topic_refs,
 };
 
 pub(crate) const RECENT_ACTIVE_SUBTOPIC_LIMIT: usize = 4;
@@ -300,7 +300,19 @@ pub(crate) fn render_bot_topic_sublist(
     bridge: Arc<BotSpaceBridge>,
     signals: BotSidebarSignals,
 ) -> impl IntoElement {
-    let (main_topic, active_subtopics, archived_subtopics) = partition_bot_topics(topics);
+    let (main_topic, mut active_subtopics, mut archived_subtopics) = partition_bot_topics(topics);
+    sort_bot_topic_refs(
+        &mut active_subtopics,
+        &status.bot.name,
+        locale,
+        snap.topic_sort_mode,
+    );
+    sort_bot_topic_refs(
+        &mut archived_subtopics,
+        &status.bot.name,
+        locale,
+        snap.topic_sort_mode,
+    );
     let fallback_main = main_topic
         .is_none()
         .then(|| status.bot.home_session_id.clone())
@@ -1114,6 +1126,7 @@ pub(crate) fn render_mirrored_topic_sublist(
     status: &BotStatusSnapshot,
     topics: &[BotHomeSessionSummary],
     active_session_id: Option<&VibexSessionId>,
+    topic_sort: BotTopicSort,
     is_online: bool,
     now_ms: i64,
     accent_col: Hsla,
@@ -1122,7 +1135,8 @@ pub(crate) fn render_mirrored_topic_sublist(
     bridge: Arc<BotSpaceBridge>,
     signals: BotSidebarSignals,
 ) -> impl IntoElement {
-    let (main_topic, active_subtopics, _archived) = partition_bot_topics(topics);
+    let (main_topic, mut active_subtopics, _archived) = partition_bot_topics(topics);
+    sort_bot_topic_refs(&mut active_subtopics, &status.bot.name, locale, topic_sort);
     let (recent_subtopics, older_subtopics) =
         split_recent_and_older_subtopics(&active_subtopics, active_session_id, now_ms);
     let older_expanded = signals

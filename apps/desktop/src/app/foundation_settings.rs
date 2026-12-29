@@ -4278,6 +4278,11 @@ impl FoundationSettings {
                     || bot_sidebar_group_count > 0
                     || !active_bot_sidebar.bot_group_assignments.is_empty()
                     || !active_bot_sidebar.bot_tags.is_empty()
+                    || !active_bot_sidebar.bot_order.is_empty()
+                    || wb.ui_state.bot_sidebar.sort_mode
+                        != vibex_desktop_model::BotSidebarSortMode::Created
+                    || wb.ui_state.bot_sidebar.topic_sort_mode
+                        != vibex_desktop_model::BotTopicSortMode::Created
                     || wb.ui_state.bot_sidebar.inspector_width.is_some();
                 let editor_autosave = wb.ui_state.preview.editor_autosave;
                 let editor_autosave_delay_ms = wb.ui_state.preview.editor_autosave_delay_ms;

@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    BotSidebarSignals, BotSidebarSort, SidebarSearchHit, collect_visible_search_hits,
+    BotSidebarSignals, BotSidebarSort, BotTopicSort, SidebarSearchHit, collect_visible_search_hits,
     create_room_command_for_selection, menus::render_menu_row, should_show_search_bar,
 };
 
@@ -32,9 +32,12 @@ struct HeaderState {
     can_create: bool,
     is_create_route_active: bool,
     is_non_focal_tab: bool,
+    has_non_default_sort: bool,
 }
 
 fn derive_header_state(snap: &BotSpaceSnapshot) -> HeaderState {
+    let has_non_default_sort =
+        snap.sort_mode != BotSidebarSort::Created || snap.topic_sort_mode != BotTopicSort::Created;
     if !snap.runtime_sections.is_empty() {
         match snap.multi_instance_mode {
             BotSidebarMultiInstanceMode::Grouped => {
@@ -58,6 +61,7 @@ fn derive_header_state(snap: &BotSpaceSnapshot) -> HeaderState {
                         BotSpaceViewTarget::CreateBot | BotSpaceViewTarget::NewGroup
                     ),
                     is_non_focal_tab: false,
+                    has_non_default_sort,
                 };
             }
             BotSidebarMultiInstanceMode::Tabs => {
@@ -70,6 +74,7 @@ fn derive_header_state(snap: &BotSpaceSnapshot) -> HeaderState {
                         can_create: section.is_online,
                         is_create_route_active: false,
                         is_non_focal_tab: true,
+                        has_non_default_sort,
                     };
                 }
             }
@@ -86,6 +91,7 @@ fn derive_header_state(snap: &BotSpaceSnapshot) -> HeaderState {
             BotSpaceViewTarget::CreateBot | BotSpaceViewTarget::NewGroup
         ),
         is_non_focal_tab: false,
+        has_non_default_sort,
     }
 }
 
@@ -181,7 +187,7 @@ pub(crate) fn render_sidebar_header(
                     let theme = theme_memo.get();
                     let active = signals.filter_menu_open.get()
                         || signals.has_active_filters()
-                        || signals.sort_mode.get() != BotSidebarSort::Smart;
+                        || header_memo.get().has_non_default_sort;
                     if active {
                         theme.sidebar_control_active()
                     } else {
@@ -197,7 +203,7 @@ pub(crate) fn render_sidebar_header(
                     let theme = theme_memo.get();
                     let active = signals.filter_menu_open.get()
                         || signals.has_active_filters()
-                        || signals.sort_mode.get() != BotSidebarSort::Smart;
+                        || header_memo.get().has_non_default_sort;
                     if active {
                         theme.primary
                     } else {
@@ -206,9 +212,7 @@ pub(crate) fn render_sidebar_header(
                 })),
         )
         .child(when(
-            move || {
-                signals.has_active_filters() || signals.sort_mode.get() != BotSidebarSort::Smart
-            },
+            move || signals.has_active_filters() || header_memo.get().has_non_default_sort,
             move || {
                 view()
                     .absolute()
@@ -360,7 +364,7 @@ pub(crate) fn render_sidebar_header(
                                     signals.filter_tab.get_untracked().min(2),
                                     signals.hide_paused.get_untracked(),
                                     signals.active_only.get_untracked(),
-                                    signals.sort_mode.get_untracked(),
+                                    snap.sort_mode,
                                 )
                                 .len()
                             });
@@ -386,7 +390,7 @@ pub(crate) fn render_sidebar_header(
                                     signals.filter_tab.get_untracked().min(2),
                                     signals.hide_paused.get_untracked(),
                                     signals.active_only.get_untracked(),
-                                    signals.sort_mode.get_untracked(),
+                                    snap.sort_mode,
                                 )
                                 .len()
                             });
@@ -475,7 +479,7 @@ pub(crate) fn render_sidebar_header(
                                     signals.filter_tab.get_untracked().min(2),
                                     signals.hide_paused.get_untracked(),
                                     signals.active_only.get_untracked(),
-                                    signals.sort_mode.get_untracked(),
+                                    snap.sort_mode,
                                 )
                             });
                             if !hits.is_empty() {
@@ -604,14 +608,13 @@ pub(crate) fn render_sidebar_header(
                 let theme = SpaceTheme::from_snapshot(&snap);
                 let query = signals.search_query.get().trim().to_ascii_lowercase();
                 let active_filter = signals.filter_tab.get().min(2);
-                let active_sort = signals.sort_mode.get();
                 let visible_bot_ids: Vec<BotId> = collect_visible_search_hits(
                     &snap,
                     &query,
                     active_filter,
                     signals.hide_paused.get(),
                     signals.active_only.get(),
-                    active_sort,
+                    snap.sort_mode,
                 )
                 .into_iter()
                 .filter_map(|h| match h {

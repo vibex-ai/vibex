@@ -26,9 +26,10 @@ use vibex_bot_ui::{
     BotDocTarget, BotFavoriteRuntimeModel, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
     BotMentionSessionChoice, BotPredictedInput, BotProjectChoice, BotRoomStreamingReply,
     BotRoutinePreset, BotRuntimeHealthTone, BotRuntimeSectionSnapshot, BotSidebarGroup,
-    BotSidebarMultiInstanceMode, BotSidebarRoot, BotSpaceAppearance, BotSpaceBridge,
-    BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
-    BotUiSurfaceSnapshotState, BotWorkspaceChoice, BotWorkspaceFileItem, ThemeRgba,
+    BotSidebarMultiInstanceMode, BotSidebarRoot, BotSidebarSort, BotSpaceAppearance,
+    BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette,
+    BotSpaceViewTarget, BotTopicSort, BotUiSurfaceSnapshotState, BotWorkspaceChoice,
+    BotWorkspaceFileItem, ThemeRgba,
 };
 use vibex_core::{
     AgentId, AgentSession, AgentSessionRuntimeSelectionState, AgentSessionState, BotAvatar,
@@ -48,6 +49,40 @@ use super::{
 
 fn current_bot_locale() -> BotSpaceLocale {
     BotSpaceLocale::from_shared(crate::locale::shared_locale())
+}
+
+fn bot_sidebar_sort_from_model(mode: vibex_desktop_model::BotSidebarSortMode) -> BotSidebarSort {
+    match mode {
+        vibex_desktop_model::BotSidebarSortMode::Created => BotSidebarSort::Created,
+        vibex_desktop_model::BotSidebarSortMode::Manual => BotSidebarSort::Manual,
+        vibex_desktop_model::BotSidebarSortMode::Name => BotSidebarSort::Name,
+        vibex_desktop_model::BotSidebarSortMode::Updated => BotSidebarSort::Updated,
+    }
+}
+
+fn bot_sidebar_sort_to_model(sort: BotSidebarSort) -> vibex_desktop_model::BotSidebarSortMode {
+    match sort {
+        BotSidebarSort::Created => vibex_desktop_model::BotSidebarSortMode::Created,
+        BotSidebarSort::Manual => vibex_desktop_model::BotSidebarSortMode::Manual,
+        BotSidebarSort::Name => vibex_desktop_model::BotSidebarSortMode::Name,
+        BotSidebarSort::Updated => vibex_desktop_model::BotSidebarSortMode::Updated,
+    }
+}
+
+fn bot_topic_sort_from_model(mode: vibex_desktop_model::BotTopicSortMode) -> BotTopicSort {
+    match mode {
+        vibex_desktop_model::BotTopicSortMode::Created => BotTopicSort::Created,
+        vibex_desktop_model::BotTopicSortMode::Updated => BotTopicSort::Updated,
+        vibex_desktop_model::BotTopicSortMode::Name => BotTopicSort::Name,
+    }
+}
+
+fn bot_topic_sort_to_model(sort: BotTopicSort) -> vibex_desktop_model::BotTopicSortMode {
+    match sort {
+        BotTopicSort::Created => vibex_desktop_model::BotTopicSortMode::Created,
+        BotTopicSort::Updated => vibex_desktop_model::BotTopicSortMode::Updated,
+        BotTopicSort::Name => vibex_desktop_model::BotTopicSortMode::Name,
+    }
 }
 
 enum DirectNativeSteerOutcome {
@@ -911,6 +946,13 @@ impl VibexWorkbench {
             .ui_state
             .bot_sidebar
             .state_for(self.ui_state.sidebar.active_authority());
+        let sort_mode = bot_sidebar_sort_from_model(self.ui_state.bot_sidebar.sort_mode);
+        let topic_sort_mode = bot_topic_sort_from_model(self.ui_state.bot_sidebar.topic_sort_mode);
+        let bot_order: Vec<BotId> = active_bot_sidebar
+            .bot_order
+            .iter()
+            .filter_map(|bid| BotId::parse(bid).ok())
+            .collect();
         let pinned_keys = active_bot_sidebar.pinned_keys;
         let custom_groups: Vec<BotSidebarGroup> = active_bot_sidebar
             .groups
@@ -1239,6 +1281,7 @@ impl VibexWorkbench {
                     .map(|count| u32::try_from(count).unwrap_or(u32::MAX))
                     .unwrap_or(0);
             }
+            vibex_bot_ui::sidebar::sort_bot_topics(&mut topics, &bot.name, locale, topic_sort_mode);
             bot_topics.insert(bot.id.clone(), topics);
         }
 
@@ -1426,6 +1469,9 @@ impl VibexWorkbench {
             export_notice: self.bot_shell.export_notice.clone(),
             statuses,
             rooms: self.bot_shell.bot_rooms.clone(),
+            sort_mode,
+            topic_sort_mode,
+            bot_order,
             pinned_keys,
             custom_groups,
             bot_group_assignments,
@@ -1649,6 +1695,11 @@ impl VibexWorkbench {
                 .into_iter()
                 .filter_map(|(bid, tag)| BotId::parse(bid).ok().map(|id| (id, tag)))
                 .collect();
+            let sec_bot_order: Vec<BotId> = sec_bot_sidebar
+                .bot_order
+                .into_iter()
+                .filter_map(|bid| BotId::parse(bid).ok())
+                .collect();
             sections.push(BotRuntimeSectionSnapshot {
                 runtime_id: sec.runtime_id,
                 display_name: sec.display_name,
@@ -1673,6 +1724,7 @@ impl VibexWorkbench {
                 custom_groups: sec_custom_groups,
                 bot_group_assignments: sec_bot_group_assignments,
                 bot_tags: sec_bot_tags,
+                bot_order: sec_bot_order,
             });
         }
 
@@ -1991,6 +2043,19 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::AssignBotGroup { bot_id, group_id } => {
                 self.assign_bot_sidebar_group(bot_id, group_id, cx);
+            }
+            BotSpaceCommand::SetBotSidebarSort(sort) => {
+                self.set_bot_sidebar_sort_mode(bot_sidebar_sort_to_model(sort), cx);
+            }
+            BotSpaceCommand::SetBotTopicSort(sort) => {
+                self.set_bot_topic_sort_mode(bot_topic_sort_to_model(sort), cx);
+            }
+            BotSpaceCommand::ReorderBots {
+                bot_order,
+                moved_bot_ids,
+                target_group_id,
+            } => {
+                self.reorder_bot_sidebar_bots(bot_order, moved_bot_ids, target_group_id, cx);
             }
             BotSpaceCommand::SetBotTag { bot_id, tag } => {
                 self.set_bot_sidebar_tag(bot_id, tag, cx);
@@ -10365,14 +10430,35 @@ mod tests {
             state.direct_scope_key_for_bot(&bot_id, Some(&topic_a))
         );
 
-        // Projected ordering: main first, then active sub-topics, then archived topics.
+        // Projected ordering: main first, then active sub-topics (newest created_at_ms
+        // first regardless of updated_at_ms bumps), then archived topics.
+        let topic_c = VibexSessionId::new();
+        state.home_sessions_by_bot.get_mut(&bot_id).unwrap().push(
+            vibex_core::BotHomeSessionSummary {
+                bot_id: bot_id.clone(),
+                session_id: topic_c.clone(),
+                is_home: false,
+                title: "Newer Topic C".to_string(),
+                message_count: 1,
+                preview: None,
+                created_at_ms: 220,
+                updated_at_ms: 220,
+                state: AgentSessionState::Idle,
+                unread_count: 0,
+                pending_attention_count: 0,
+                archived_at_ms: None,
+                pending_context_reset_at_ms: None,
+            },
+        );
         let projected = state.projected_home_sessions_for(&bot_id, Some(&main_sid));
         assert_eq!(projected[0].session_id, main_sid);
         assert!(projected[0].is_home);
-        assert_eq!(projected[1].session_id, topic_a);
-        assert!(projected[1].archived_at_ms.is_none());
-        assert_eq!(projected[2].session_id, topic_b);
-        assert!(projected[2].archived_at_ms.is_some());
+        // topic_c (created=220, updated=220) stays ahead of topic_a (created=200, updated=300).
+        assert_eq!(projected[1].session_id, topic_c);
+        assert_eq!(projected[2].session_id, topic_a);
+        assert!(projected[2].archived_at_ms.is_none());
+        assert_eq!(projected[3].session_id, topic_b);
+        assert!(projected[3].archived_at_ms.is_some());
 
         // Per-topic unread counts aggregate onto the Bot and clear individually.
         state.record_topic_unread(&bot_id, &main_sid);

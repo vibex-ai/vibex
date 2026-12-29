@@ -9013,7 +9013,7 @@ pub fn render_direct_chat_stage(
             let pal = bot_palette(bot.avatar.tile_color, theme.dark);
             let now_ms = unix_timestamp_ms();
             let active_session_id = snap.active_session_id_for(&bot.id);
-            let home_sessions = snap.topics_for_bot(&bot.id);
+            let home_sessions = snap.sorted_topics_for_bot(&bot.id, &bot.name);
 
             let is_cloud_bot = bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
             let b_new = bridge.clone();
@@ -9082,7 +9082,7 @@ pub fn render_direct_chat_stage(
                     ),
                 );
             } else {
-                for summary in home_sessions {
+                for summary in &home_sessions {
                     let is_current = active_session_id
                         .as_ref()
                         .is_some_and(|active| active == &summary.session_id);
