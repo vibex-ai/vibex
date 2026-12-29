@@ -12180,6 +12180,7 @@ dependencies = [
  "markdown",
  "percent-encoding",
  "regex",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",

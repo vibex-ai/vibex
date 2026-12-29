@@ -36,6 +36,7 @@ pub mod tool_detail;
 pub mod ui_surface;
 #[cfg(feature = "gpui-component")]
 pub mod wallpaper;
+pub mod whats_new;
 pub mod workflow;
 pub mod workflow_flowchart;
 
@@ -63,6 +64,7 @@ pub use theme_files::*;
 pub use ui_surface::*;
 #[cfg(feature = "gpui-component")]
 pub use wallpaper::*;
+pub use whats_new::*;
 pub use workflow::*;
 pub use workflow_flowchart::*;
 

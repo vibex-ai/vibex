@@ -1,0 +1,110 @@
+{
+  "schema": 1,
+  "version": "0.2.1",
+  "presentation": "modal",
+  "items": [
+    {
+      "id": "plugins-and-themes",
+      "kind": "highlight",
+      "surfaces": ["desktop"],
+      "title": {
+        "en": "Plugin marketplace and live theme try-on",
+        "zh-CN": "插件市场与主题零重启试穿",
+        "zh-TW": "外掛市場與主題零重啟試穿"
+      },
+      "summary": {
+        "en": "Install panels, themes, and Agent tools in Config Center, preview themes live, or build plugins with AI.",
+        "zh-CN": "在配置中心一站式安装面板、主题与 Agent 工具，支持不重启实时试穿主题或用 AI 创建插件。",
+        "zh-TW": "在設定中心一站式安裝面板、主題與 Agent 工具，支援不重啟即時試穿主題或用 AI 建立外掛。"
+      },
+      "action": {
+        "kind": "open_plugins",
+        "label": {
+          "en": "Explore plugins",
+          "zh-CN": "探索插件",
+          "zh-TW": "探索外掛"
+        }
+      }
+    },
+    {
+      "id": "bot-link",
+      "kind": "highlight",
+      "surfaces": ["desktop", "mobile"],
+      "title": {
+        "en": "Bot Link across devices",
+        "zh-CN": "Bot Link 跨设备互联",
+        "zh-TW": "Bot Link 跨裝置互聯"
+      },
+      "summary": {
+        "en": "Pair Bots over LAN, Tailnet, or Relay for direct Q&A, task handoffs, and rooms with 4 permission presets.",
+        "zh-CN": "通过局域网、Tailnet 或 Relay 连接不同设备的 Bot，支持私聊、任务交接与群聊，内置 4 档权限预设。",
+        "zh-TW": "透過區域網路、Tailnet 或 Relay 連接不同裝置的 Bot，支援私聊、任務交接與群聊，內建 4 檔權限預設。"
+      },
+      "action": {
+        "kind": "open_bot_link",
+        "label": {
+          "en": "Try Bot Link",
+          "zh-CN": "去体验",
+          "zh-TW": "去體驗"
+        }
+      },
+      "requiresHostMinVersion": "0.2.1"
+    },
+    {
+      "id": "mobile-tablet-and-voice",
+      "kind": "highlight",
+      "surfaces": ["mobile"],
+      "title": {
+        "en": "Tablet multi-pane mode and voice input",
+        "zh-CN": "平板多栏布局与语音输入",
+        "zh-TW": "平板多欄佈局與語音輸入"
+      },
+      "summary": {
+        "en": "Adaptive multi-pane layouts with keyboard shortcuts on tablets, plus voice dictation with Desktop STT fallback.",
+        "zh-CN": "完整适配 iPad 与安卓平板多栏停靠及外接键盘快捷键，新增原生语音听写并支持桌面端转写兜底。",
+        "zh-TW": "完整適配 iPad 與安卓平板多欄停靠及外接鍵盤快捷鍵，新增原生語音聽寫並支援桌面端轉寫兜底。"
+      },
+      "requiresHostMinVersion": "0.2.1"
+    },
+    {
+      "id": "remote-full-parity",
+      "kind": "highlight",
+      "surfaces": ["desktop", "mobile"],
+      "title": {
+        "en": "Full remote workbench parity",
+        "zh-CN": "远程主机体验全面拉齐本地",
+        "zh-TW": "遠端主機體驗全面對齊本機"
+      },
+      "summary": {
+        "en": "Remote hosts now support Embedded Browser, Phone Control, Computer Use, Bot Live Stage, Plugins, and faster reconnects.",
+        "zh-CN": "连接远程主机即可使用内嵌浏览器、手机控制、电脑操控、Bot 舞台与插件，切实例与断网重连更流畅。",
+        "zh-TW": "連接遠端主機即可使用內嵌瀏覽器、手機控制、電腦操控、Bot 舞台與外掛，切換實例與斷網重連更流暢。"
+      },
+      "requiresHostMinVersion": "0.2.1"
+    },
+    {
+      "id": "sidebar-frosted-glass",
+      "kind": "tip",
+      "surfaces": ["desktop"],
+      "title": {
+        "en": "Sidebar frosted glass is on by default",
+        "zh-CN": "侧边栏磨砂玻璃已默认开启",
+        "zh-TW": "側邊欄毛玻璃已預設開啟"
+      },
+      "summary": {
+        "en": "Tune opacity and wallpaper blur, or switch back to a solid sidebar anytime in Appearance.",
+        "zh-CN": "可随时在「设置 → 外观」微调透明度与壁纸模糊度，或一键切回纯色侧边栏。",
+        "zh-TW": "可隨時在「設定 → 外觀」微調透明度與桌布模糊度，或一鍵切回純色側邊欄。"
+      },
+      "action": {
+        "kind": "open_settings_section",
+        "section": "appearance",
+        "label": {
+          "en": "Appearance",
+          "zh-CN": "去调整",
+          "zh-TW": "去調整"
+        }
+      }
+    }
+  ]
+}
