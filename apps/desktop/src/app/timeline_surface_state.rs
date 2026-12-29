@@ -4904,77 +4904,194 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn render_composer_queue_attachment_chip(
-        &self,
+        view: WeakEntity<Self>,
         message_id: u64,
         attachment_index: usize,
         attachment: &MessageAttachment,
-        cx: &mut Context<Self>,
+        can_open_in_tab: bool,
+        locale: locale::ResolvedLocale,
+        font_size: f32,
+        pill_height: f32,
+        inner_line_height: f32,
+        preview_size: (f32, f32),
+        cx: &App,
     ) -> AnyElement {
+        let parsed_ui_quote = vibex_core::parse_ui_surface_quote_attachment(attachment);
         let composer_attachment = composer_attachment_from_message(
             attachment,
             format!("queue-attachment:{message_id}:{attachment_index}"),
         );
-        let is_image = composer_attachment.is_image();
-        let label = if attachment.label.trim().is_empty() {
-            locale::text_for(self.resolved_locale(), "Image", "图片", "圖片").to_string()
+        let is_image = parsed_ui_quote.is_none() && composer_attachment.is_image();
+        let chip_kind = if parsed_ui_quote.is_some() {
+            vibex_ui::inline_token::InlineTokenKind::UiSurface
+        } else {
+            vibex_ui::inline_token::classify_attachment(attachment)
+        };
+        let label = if let Some(ref quote) = parsed_ui_quote {
+            if quote.title.trim().is_empty() {
+                locale::text_for(locale, "UI Card", "智能卡片", "智能卡片").to_string()
+            } else {
+                quote.title.clone()
+            }
+        } else if attachment.label.trim().is_empty() {
+            if is_image {
+                locale::text_for(locale, "Image", "图片", "圖片").to_string()
+            } else {
+                locale::text_for(locale, "Attachment", "附件", "附件").to_string()
+            }
         } else {
             attachment.label.clone()
         };
-        let tooltip = if is_image {
-            locale::text("Preview image", "预览图片", "預覽圖片")
+        let action_verb = if parsed_ui_quote.is_some() {
+            locale::text_for(locale, "Reveal UI card", "定位卡片", "定位卡片")
+        } else if is_image {
+            locale::text_for(locale, "Preview image", "预览图片", "預覽圖片")
         } else {
-            locale::text("Open attachment", "打开附件", "開啟附件")
+            locale::text_for(locale, "Open attachment", "打开附件", "開啟附件")
         };
-        let preview_attachment = attachment.clone();
-        let tab_path = (!is_image)
-            .then(|| self.composer_attachment_tab_path(&composer_attachment))
+        let action_label = format!("{action_verb}: {label}");
+        let chip_color = inline_tokens::inline_token_color(chip_kind, cx);
+        let chip_bg = chip_color.opacity(0.14);
+        let chip_hover_bg = chip_color.opacity(0.22);
+        let chip_active_bg = chip_color.opacity(0.28);
+        let chip_border = chip_color.opacity(0.32);
+        let chip_hover_border = chip_color.opacity(0.50);
+        let icon_size = px((font_size * 0.92).clamp(12.0, 14.0));
+        let file_icon_kind = (chip_kind == vibex_ui::inline_token::InlineTokenKind::File)
+            .then(|| {
+                inline_tokens::resolve_file_icon_kind(
+                    composer_attachment.path.as_deref(),
+                    Some(&label),
+                )
+            })
             .flatten();
-        let chip = h_flex()
-            .id(format!(
-                "composer-queue-attachment-{message_id}-{attachment_index}"
-            ))
-            .flex_none()
-            .min_w_0()
-            .max_w(px(180.0))
-            .h(px(24.0))
-            .items_center()
-            .gap(px(5.5))
-            .overflow_hidden()
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().muted)
-            .px(px(7.0))
-            .text_xs()
-            .font_weight(FontWeight(600.0))
-            .text_color(cx.theme().foreground)
-            .aria_label(tooltip)
-            .child(
-                if is_image {
-                    Icon::default().path("icons/vibex/image.svg")
-                } else {
-                    Icon::new(IconName::File)
-                }
-                .size(px(13.0))
-                .text_color(cx.theme().foreground.opacity(0.80)),
-            )
-            .child(div().min_w_0().flex_1().truncate().child(label));
-        if is_image {
+
+        let chip =
+            h_flex()
+                .id(format!(
+                    "composer-queue-attachment-{message_id}-{attachment_index}"
+                ))
+                .flex_none()
+                .min_w_0()
+                .max_w(px(220.0))
+                .h(px(pill_height))
+                .items_center()
+                .gap(px(4.5))
+                .overflow_hidden()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(chip_border)
+                .bg(chip_bg)
+                .px(px(6.0))
+                .text_size(px(font_size))
+                .line_height(px(inner_line_height))
+                .font_weight(FontWeight(500.0))
+                .text_color(chip_color)
+                .role(Role::Button)
+                .aria_label(action_label.clone())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    gpui_base::GlobalState::suppress_text_selection(cx);
+                })
+                .child(div().flex_none().flex().items_center().child(
+                    inline_tokens::inline_token_icon(
+                        chip_kind,
+                        None,
+                        None,
+                        file_icon_kind,
+                        icon_size,
+                        chip_color,
+                        cx,
+                    ),
+                ))
+                .child(div().min_w_0().flex_shrink(1.0).truncate().child(label));
+
+        if let Some(quote) = parsed_ui_quote {
+            let surface_id = quote.surface_id.to_string();
+            let tooltip_label = action_label;
             chip.cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_message_attachment_preview(preview_attachment.clone(), window, cx)
-                }))
+                .hover(move |style| style.bg(chip_hover_bg).border_color(chip_hover_border))
+                .active(move |style| style.bg(chip_active_bg))
+                .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = view.update(cx, |this, cx| {
+                        this.reveal_ui_surface_in_timeline(&surface_id, cx);
+                    });
+                })
                 .into_any_element()
-        } else if tab_path.is_some() {
-            let tab_attachment = composer_attachment.clone();
+        } else if is_image {
+            let preview_attachment = attachment.clone();
+            let preview_source = composer_attachment.path.as_ref().map(|path| {
+                Arc::<std::path::Path>::from(std::path::PathBuf::from(path).into_boxed_path())
+            });
+            let (preview_width, preview_height) = preview_size;
+            let tooltip_label = action_label;
+            let chip = chip
+                .cursor_pointer()
+                .hover(move |style| style.bg(chip_hover_bg).border_color(chip_hover_border))
+                .active(move |style| style.bg(chip_active_bg))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let _ = view.update(cx, |this, cx| {
+                        this.open_message_attachment_preview(preview_attachment.clone(), window, cx)
+                    });
+                });
+            if let Some(image_source) = preview_source {
+                chip.tooltip(move |window, cx| {
+                    let image_source = image_source.clone();
+                    Tooltip::element(move |_, cx| {
+                        div()
+                            .max_w(px(
+                                preview_width - COMPOSER_IMAGE_HOVER_PREVIEW_PADDING * 2.0
+                            ))
+                            .max_h(px(
+                                preview_height - COMPOSER_IMAGE_HOVER_PREVIEW_PADDING * 2.0
+                            ))
+                            .overflow_hidden()
+                            .rounded(px(9.0))
+                            .bg(cx.theme().popover)
+                            .child(
+                                img(image_source.clone())
+                                    .max_w_full()
+                                    .max_h(px(
+                                        preview_height - COMPOSER_IMAGE_HOVER_PREVIEW_PADDING * 2.0
+                                    ))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                    })
+                    .m_0()
+                    .rounded(px(12.0))
+                    .p(px(6.0))
+                    .shadow_lg()
+                    .build(window, cx)
+                })
+                .into_any_element()
+            } else {
+                chip.tooltip(move |window, cx| {
+                    Tooltip::new(tooltip_label.clone()).build(window, cx)
+                })
+                .into_any_element()
+            }
+        } else if can_open_in_tab {
+            let tab_attachment = composer_attachment;
+            let tooltip_label = action_label;
             chip.cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_composer_attachment_in_tab(&tab_attachment, window, cx)
-                }))
+                .hover(move |style| style.bg(chip_hover_bg).border_color(chip_hover_border))
+                .active(move |style| style.bg(chip_active_bg))
+                .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let _ = view.update(cx, |this, cx| {
+                        this.open_composer_attachment_in_tab(&tab_attachment, window, cx)
+                    });
+                })
                 .into_any_element()
         } else {
-            chip.into_any_element()
+            let tooltip_label = action_label;
+            chip.tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
+                .into_any_element()
         }
     }
 
@@ -4983,64 +5100,75 @@ impl VibexWorkbench {
         message_id: u64,
         text: &str,
         attachments: &[MessageAttachment],
+        mentions: &[VibexUseMention],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut used_attachments = vec![false; attachments.len()];
-        let mut content = h_flex()
-            .min_w_0()
-            .flex_1()
-            .flex_wrap()
-            .items_center()
-            .gap_1();
-
-        for segment in user_message_inline_segment_refs(text, attachments) {
-            match segment {
-                UserMessageInlineSegmentRef::Text(value) if !value.is_empty() => {
-                    content = content.child(
-                        div()
-                            .min_w_0()
-                            .max_w_full()
-                            .flex_shrink(1.0)
-                            .text_sm()
-                            .line_height(gpui::relative(1.5))
-                            .whitespace_normal()
-                            .overflow_hidden()
-                            .child(value.to_string()),
-                    );
-                }
-                UserMessageInlineSegmentRef::Attachment {
-                    index: attachment_index,
+        let locale = self.resolved_locale();
+        let known =
+            Arc::<[vibex_ui::inline_token::KnownInlineEntity]>::from(self.known_inline_entities());
+        let source = composer_queue_inline_document(text, attachments, mentions, &known, locale);
+        let can_open_in_tab: Arc<[bool]> = attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| {
+                let parsed_ui_quote = vibex_core::parse_ui_surface_quote_attachment(attachment);
+                let composer_attachment = composer_attachment_from_message(
                     attachment,
-                } => {
-                    if used_attachments
-                        .get(attachment_index)
-                        .copied()
-                        .unwrap_or(true)
-                    {
-                        continue;
-                    }
-                    used_attachments[attachment_index] = true;
-                    content = content.child(self.render_composer_queue_attachment_chip(
-                        message_id,
-                        attachment_index,
-                        attachment,
-                        cx,
-                    ));
-                }
-                UserMessageInlineSegmentRef::Text(_) => {}
-            }
+                    format!("queue-attachment:{message_id}:{index}"),
+                );
+                parsed_ui_quote.is_none()
+                    && !composer_attachment.is_image()
+                    && self
+                        .composer_attachment_tab_path(&composer_attachment)
+                        .is_some()
+            })
+            .collect();
+        let preview_size = composer_image_hover_preview_max_size(
+            self.last_visibility.layout.viewport_width as f32,
+            self.last_visibility.layout.viewport_height as f32,
+        );
+        let plugin = ComposerQueueInlinePlugin::new(
+            message_id,
+            Arc::from(attachments.to_vec()),
+            can_open_in_tab,
+            known,
+            self.bot_inline_avatars(),
+            self.side_chat_parent_titles_map(),
+            locale,
+            preview_size,
+            cx.weak_entity(),
+        );
+        let parser_revision = plugin.parser_revision();
+        let mut text_view = TextView::markdown(
+            SharedString::from(format!("composer-queue-text-{message_id}")),
+            source,
+        )
+        .selectable(false)
+        .text_sm()
+        .line_height(px(COMPOSER_QUEUE_PREVIEW_LINE_HEIGHT))
+        .text_color(cx.theme().foreground)
+        .w_full()
+        .min_w_0()
+        .whitespace_normal()
+        .markdown_extensions(
+            MarkdownExtensions::default()
+                .plugin(plugin)
+                .parser_revision(parser_revision),
+        );
+        if let Some(style) = text_view_style(MarkdownPresentation::Agent, cx) {
+            text_view = text_view.style(style.with_paragraph_gap(gpui::rems(0.25)));
         }
 
         // The three-line preview viewport clips long messages; hovering the
         // content lets the wheel scroll the remaining lines into view.
         div()
             .id(format!("composer-queue-content-{message_id}"))
+            .w_full()
             .min_w_0()
-            .flex_1()
             .max_h(px(COMPOSER_QUEUE_PREVIEW_MAX_HEIGHT))
             .overflow_hidden()
             .overflow_y_scroll()
-            .child(content)
+            .child(text_view)
             .into_any_element()
     }
 
@@ -6081,5 +6209,567 @@ impl VibexWorkbench {
                 false
             }
         }
+    }
+}
+
+const COMPOSER_QUEUE_INLINE_PLUGIN_NAME: &str = "vibex-composer-queue-inline";
+const COMPOSER_QUEUE_ATTACHMENT_URL_PREFIX: &str = "vibex-queue-attachment:";
+
+/// Builds a literal-escaped Markdown source for one pre-send queued message,
+/// keeping inline attachments at their exact `inline_text_offset` positions and
+/// annotating `@mentions`, `@files`, `/commands`, and other inline tokens so
+/// `TextView` flows text and chips together on the same lines as the composer.
+pub(in crate::app) fn composer_queue_inline_document(
+    text: &str,
+    attachments: &[MessageAttachment],
+    mentions: &[VibexUseMention],
+    known: &[vibex_ui::inline_token::KnownInlineEntity],
+    locale: locale::ResolvedLocale,
+) -> String {
+    let mut source = String::with_capacity(text.len() + attachments.len() * 32);
+    let mut used_attachments = vec![false; attachments.len()];
+    let segments = user_message_inline_segment_refs(text, attachments);
+
+    for (segment_index, segment) in segments.iter().enumerate() {
+        match segment {
+            UserMessageInlineSegmentRef::Text(value) => {
+                if value.is_empty() {
+                    continue;
+                }
+                let rendered = vibex_ui::inline_token::render_escaped_markdown_with_tokens(
+                    value, mentions, known,
+                );
+                source.push_str(&rendered);
+            }
+            UserMessageInlineSegmentRef::Attachment {
+                index: attachment_index,
+                attachment,
+            } => {
+                if used_attachments
+                    .get(*attachment_index)
+                    .copied()
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                used_attachments[*attachment_index] = true;
+
+                let parsed_ui_quote = vibex_core::parse_ui_surface_quote_attachment(attachment);
+                let label = if let Some(quote) = parsed_ui_quote {
+                    if quote.title.trim().is_empty() {
+                        locale::text_for(locale, "UI Card", "智能卡片", "智能卡片").to_string()
+                    } else {
+                        quote.title
+                    }
+                } else if attachment.label.trim().is_empty() {
+                    if message_attachment_is_image(attachment) {
+                        locale::text_for(locale, "Image", "图片", "圖片").to_string()
+                    } else {
+                        locale::text_for(locale, "Attachment", "附件", "附件").to_string()
+                    }
+                } else {
+                    attachment.label.clone()
+                };
+                let sanitized_label = label.replace(['\r', '\n'], " ");
+                if sanitized_label.trim().is_empty() {
+                    continue;
+                }
+
+                if source
+                    .chars()
+                    .next_back()
+                    .is_some_and(|character| !character.is_whitespace())
+                {
+                    source.push(' ');
+                }
+                source.push('[');
+                source.push_str(&escape_markdown_literal(&sanitized_label));
+                source.push_str("](");
+                source.push_str(COMPOSER_QUEUE_ATTACHMENT_URL_PREFIX);
+                source.push_str(&attachment_index.to_string());
+                source.push(')');
+
+                let next_needs_space =
+                    segments
+                        .get(segment_index + 1)
+                        .is_some_and(|next| match next {
+                            UserMessageInlineSegmentRef::Text(value) => value
+                                .chars()
+                                .next()
+                                .is_some_and(|character| !character.is_whitespace()),
+                            UserMessageInlineSegmentRef::Attachment { .. } => true,
+                        });
+                if next_needs_space {
+                    source.push(' ');
+                }
+            }
+        }
+    }
+
+    source
+}
+
+enum ParsedQueueInline {
+    Attachment { index: usize },
+    Token(vibex_ui::inline_token::InlineToken),
+}
+
+struct ComposerQueueInlinePlugin {
+    message_id: u64,
+    attachments: Arc<[MessageAttachment]>,
+    can_open_in_tab: Arc<[bool]>,
+    known: Arc<[vibex_ui::inline_token::KnownInlineEntity]>,
+    bot_avatars: Arc<BTreeMap<String, vibex_core::BotAvatar>>,
+    side_chat_parent_titles: Arc<BTreeMap<String, Option<String>>>,
+    locale: locale::ResolvedLocale,
+    preview_size: (f32, f32),
+    view: WeakEntity<VibexWorkbench>,
+    parser_revision: u64,
+}
+
+impl ComposerQueueInlinePlugin {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        message_id: u64,
+        attachments: Arc<[MessageAttachment]>,
+        can_open_in_tab: Arc<[bool]>,
+        known: Arc<[vibex_ui::inline_token::KnownInlineEntity]>,
+        bot_avatars: Arc<BTreeMap<String, vibex_core::BotAvatar>>,
+        side_chat_parent_titles: Arc<BTreeMap<String, Option<String>>>,
+        locale: locale::ResolvedLocale,
+        preview_size: (f32, f32),
+        view: WeakEntity<VibexWorkbench>,
+    ) -> Self {
+        use std::hash::{Hash as _, Hasher as _};
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        COMPOSER_QUEUE_INLINE_PLUGIN_NAME.hash(&mut hasher);
+        message_id.hash(&mut hasher);
+        attachments.len().hash(&mut hasher);
+        for (index, attachment) in attachments.iter().enumerate() {
+            attachment.label.hash(&mut hasher);
+            attachment.mime_type.hash(&mut hasher);
+            attachment.uri.hash(&mut hasher);
+            can_open_in_tab.get(index).copied().hash(&mut hasher);
+        }
+        known.len().hash(&mut hasher);
+        for entity in known.iter() {
+            entity.kind.as_str().hash(&mut hasher);
+            entity.target.hash(&mut hasher);
+        }
+        bot_avatars.len().hash(&mut hasher);
+        for (bot_id, avatar) in bot_avatars.iter() {
+            bot_id.hash(&mut hasher);
+            avatar.revision.hash(&mut hasher);
+        }
+        side_chat_parent_titles.len().hash(&mut hasher);
+        for (side_id, parent_title) in side_chat_parent_titles.iter() {
+            side_id.hash(&mut hasher);
+            parent_title.hash(&mut hasher);
+        }
+        Self {
+            message_id,
+            attachments,
+            can_open_in_tab,
+            known,
+            bot_avatars,
+            side_chat_parent_titles,
+            locale,
+            preview_size,
+            view,
+            parser_revision: hasher.finish(),
+        }
+    }
+
+    fn parser_revision(&self) -> u64 {
+        self.parser_revision
+    }
+
+    fn resolve_bot_avatar(
+        &self,
+        token: &vibex_ui::inline_token::InlineToken,
+    ) -> Option<&vibex_core::BotAvatar> {
+        if token.kind != vibex_ui::inline_token::InlineTokenKind::Bot {
+            return None;
+        }
+        if let Some(bot_id) = queue_inline_bot_id_from_target(&token.target)
+            && let Some(avatar) = self.bot_avatars.get(bot_id)
+        {
+            return Some(avatar);
+        }
+        let clean_label = token.label.trim().trim_start_matches('@').trim();
+        if clean_label.is_empty() {
+            return None;
+        }
+        self.known
+            .iter()
+            .find(|entity| {
+                entity.kind == vibex_ui::inline_token::InlineTokenKind::Bot
+                    && entity.name.trim() == clean_label
+            })
+            .and_then(|entity| queue_inline_bot_id_from_target(&entity.target))
+            .and_then(|bot_id| self.bot_avatars.get(bot_id))
+    }
+}
+
+impl gpui_base::text::MarkdownPlugin for ComposerQueueInlinePlugin {
+    fn name(&self) -> &str {
+        COMPOSER_QUEUE_INLINE_PLUGIN_NAME
+    }
+
+    fn parse(
+        &self,
+        node: &gpui_base::text::markdown_ast::Node,
+        cx: &gpui_base::text::MarkdownParseContext<'_>,
+    ) -> Option<gpui_base::text::MarkdownNode> {
+        let gpui_base::text::markdown_ast::Node::Link(link) = node else {
+            return None;
+        };
+        let link_text = queue_mdast_plain_text(node);
+        let markdown = cx
+            .node_source(node)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("[{link_text}]({})", link.url));
+
+        if let Some(rest) = link.url.strip_prefix(COMPOSER_QUEUE_ATTACHMENT_URL_PREFIX)
+            && let Ok(index) = rest.parse::<usize>()
+            && index < self.attachments.len()
+        {
+            let label = if link_text.trim().is_empty() {
+                self.attachments[index].label.clone()
+            } else {
+                link_text
+            };
+            return Some(
+                gpui_base::text::MarkdownNode::new(
+                    COMPOSER_QUEUE_INLINE_PLUGIN_NAME,
+                    ParsedQueueInline::Attachment { index },
+                )
+                .text(label.clone())
+                .markdown(markdown)
+                .accessibility_label(label),
+            );
+        }
+
+        let token = vibex_ui::inline_token::decode_inline_token_url(&link.url, &link_text)?;
+        let label = token.label.clone();
+        Some(
+            gpui_base::text::MarkdownNode::new(
+                COMPOSER_QUEUE_INLINE_PLUGIN_NAME,
+                ParsedQueueInline::Token(token),
+            )
+            .text(label.clone())
+            .markdown(markdown)
+            .accessibility_label(label),
+        )
+    }
+
+    fn render_inline(
+        &self,
+        node: &gpui_base::text::MarkdownNode,
+        context: &gpui_base::text::InlineRenderContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<gpui_base::text::InlineElement> {
+        let parsed = node.data::<ParsedQueueInline>()?;
+        let font_size = f32::from(context.font_size()).max(11.0);
+        let line_height = f32::from(context.line_height()).max(font_size * 1.25);
+        let pill_height = (line_height - 1.0).max(font_size * 1.38).min(line_height);
+        let inner_line_height = (pill_height - 2.0).max(font_size);
+        // Center the pill inside the surrounding line box using the same
+        // shaped baseline that `TextView`'s inline flow uses, so pills align
+        // on the text baseline and never inflate a 21px line box.
+        let body_line = window.text_system().shape_line(
+            " ".into(),
+            context.font_size(),
+            &[context.text_style().to_run(1)],
+            None,
+        );
+        let body_baseline =
+            (line_height - f32::from(body_line.ascent) - f32::from(body_line.descent)) * 0.5
+                + f32::from(body_line.ascent);
+        let top_inset = ((line_height - pill_height) * 0.5).max(0.0);
+        let baseline = (body_baseline - top_inset).clamp(0.0, pill_height);
+
+        match parsed {
+            ParsedQueueInline::Attachment { index } => {
+                let attachment = self.attachments.get(*index)?;
+                let can_open_in_tab = self.can_open_in_tab.get(*index).copied().unwrap_or(false);
+                let element = VibexWorkbench::render_composer_queue_attachment_chip(
+                    self.view.clone(),
+                    self.message_id,
+                    *index,
+                    attachment,
+                    can_open_in_tab,
+                    self.locale,
+                    font_size,
+                    pill_height,
+                    inner_line_height,
+                    self.preview_size,
+                    cx,
+                );
+                Some(gpui_base::text::InlineElement::new(element).with_baseline(px(baseline)))
+            }
+            ParsedQueueInline::Token(token) => {
+                let kind = token.kind;
+                let bot_avatar = self.resolve_bot_avatar(token);
+                let file_icon_kind = (kind == vibex_ui::inline_token::InlineTokenKind::File)
+                    .then(|| {
+                        inline_tokens::resolve_file_icon_kind(
+                            Some(token.target.as_str()),
+                            Some(token.label.as_str()),
+                        )
+                    })
+                    .flatten();
+                let color = inline_tokens::resolved_inline_token_color(kind, bot_avatar, cx);
+                let bg = color.opacity(0.14);
+                let hover_bg = color.opacity(0.22);
+                let active_bg = color.opacity(0.28);
+                let border = color.opacity(0.32);
+                let hover_border = color.opacity(0.50);
+                let icon_size = if bot_avatar.is_some() {
+                    px((font_size * 1.05).clamp(13.0, 16.0).min(inner_line_height))
+                } else {
+                    px((font_size * 0.92).clamp(12.0, 14.0))
+                };
+
+                let range_key = match node.source_range() {
+                    Some(range) => format!("{}-{}", range.start, range.end),
+                    None => format!("node-{:x}", std::ptr::from_ref(node) as usize),
+                };
+                let id = SharedString::from(format!(
+                    "composer-queue-token-{}-{range_key}-{}",
+                    self.message_id,
+                    kind.as_str()
+                ));
+
+                let side_chat_display = (kind == vibex_ui::inline_token::InlineTokenKind::Session)
+                    .then(|| {
+                        let known_entry = queue_inline_session_id_from_target(&token.target)
+                            .and_then(|sid| self.side_chat_parent_titles.get(sid));
+                        let parsed_label =
+                            vibex_ui::inline_token::split_side_chat_mention_label(&token.label);
+                        if known_entry.is_none() && parsed_label.is_none() {
+                            return None;
+                        }
+                        let (side_tag, label_parent) = match parsed_label {
+                            Some((tag, parent)) => (tag.to_string(), parent.map(str::to_string)),
+                            None => (token.label.trim().to_string(), None),
+                        };
+                        let full_parent = known_entry
+                            .and_then(|title| title.as_deref())
+                            .map(str::trim)
+                            .filter(|title| !title.is_empty())
+                            .map(str::to_string);
+                        let display_parent = label_parent.or_else(|| {
+                            full_parent.as_deref().and_then(|title| {
+                                let short = vibex_ui::inline_token::truncate_side_chat_parent_title(
+                                    title,
+                                    vibex_ui::inline_token::SIDE_CHAT_PARENT_TITLE_MAX_COLS,
+                                );
+                                (!short.is_empty()).then_some(short)
+                            })
+                        });
+                        let tooltip_parent = full_parent.or_else(|| display_parent.clone());
+                        Some((side_tag, display_parent, tooltip_parent))
+                    })
+                    .flatten();
+
+                let tooltip_label = if let Some((_, _, ref tooltip_parent)) = side_chat_display {
+                    let verb =
+                        locale::text_for(self.locale, "Open side chat", "打开侧聊", "開啟側聊");
+                    match tooltip_parent {
+                        Some(parent) => format!("{verb}: {parent}"),
+                        None => verb.to_string(),
+                    }
+                } else {
+                    inline_tokens::inline_token_tooltip(kind, &token.label, self.locale)
+                };
+
+                let label_el = if let Some((side_tag, display_parent, _)) = side_chat_display {
+                    h_flex()
+                        .min_w_0()
+                        .flex_shrink(1.0)
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(div().flex_none().child(side_tag))
+                        .when_some(display_parent, |this, parent| {
+                            this.child(
+                                div()
+                                    .min_w_0()
+                                    .flex_shrink(1.0)
+                                    .truncate()
+                                    .font_weight(FontWeight(400.0))
+                                    .text_color(color.opacity(0.72))
+                                    .child(format!("· {parent}")),
+                            )
+                        })
+                        .into_any_element()
+                } else if kind == vibex_ui::inline_token::InlineTokenKind::File
+                    && let Some((name_part, line_suffix)) =
+                        queue_split_file_chip_line_suffix(&token.label)
+                {
+                    h_flex()
+                        .min_w_0()
+                        .flex_shrink(1.0)
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_shrink(1.0)
+                                .truncate()
+                                .child(name_part.to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_weight(FontWeight(400.0))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(":{line_suffix}")),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .min_w_0()
+                        .flex_shrink(1.0)
+                        .truncate()
+                        .child(token.label.clone())
+                        .into_any_element()
+                };
+
+                let actionable = kind.is_actionable();
+                let click_token = token.clone();
+                let view = self.view.clone();
+                let chip = h_flex()
+                    .id(ElementId::Name(id))
+                    .flex_none()
+                    .min_w_0()
+                    .max_w(px(220.0))
+                    .h(px(pill_height))
+                    .items_center()
+                    .gap(px(4.5))
+                    .overflow_hidden()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(border)
+                    .bg(bg)
+                    .px(px(6.0))
+                    .text_size(px(font_size))
+                    .line_height(px(inner_line_height))
+                    .font_weight(FontWeight(500.0))
+                    .text_color(color)
+                    .role(Role::Button)
+                    .aria_label(tooltip_label.clone())
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(tooltip_label.clone()).build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        gpui_base::GlobalState::suppress_text_selection(cx);
+                    })
+                    .when(actionable, |this| {
+                        this.cursor_pointer()
+                            .hover(move |style| style.bg(hover_bg).border_color(hover_border))
+                            .active(move |style| style.bg(active_bg))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let _ = view.update(cx, |this, cx| {
+                                    this.activate_inline_token(click_token.clone(), window, cx);
+                                });
+                            })
+                    })
+                    .child(div().flex_none().flex().items_center().child(
+                        inline_tokens::inline_token_icon(
+                            kind,
+                            token.agent_identity.as_deref(),
+                            bot_avatar,
+                            file_icon_kind,
+                            icon_size,
+                            color,
+                            cx,
+                        ),
+                    ))
+                    .child(label_el);
+
+                Some(
+                    gpui_base::text::InlineElement::new(chip.into_any_element())
+                        .with_baseline(px(baseline)),
+                )
+            }
+        }
+    }
+}
+
+fn queue_inline_bot_id_from_target(target: &str) -> Option<&str> {
+    let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix("vibex://bot/") {
+        let id = rest.split(['?', '#']).next().unwrap_or(rest).trim();
+        return (!id.is_empty()).then_some(id);
+    }
+    if let Some(rest) = trimmed.strip_prefix("reference:bot:") {
+        let id = rest.trim();
+        return (!id.is_empty()).then_some(id);
+    }
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn queue_inline_session_id_from_target(target: &str) -> Option<&str> {
+    let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix("vibex://session/") {
+        let id = rest.split(['?', '#']).next().unwrap_or(rest).trim();
+        return (!id.is_empty()).then_some(id);
+    }
+    if let Some(rest) = trimmed.strip_prefix("reference:session:") {
+        let id = rest.trim();
+        return (!id.is_empty()).then_some(id);
+    }
+    None
+}
+
+fn queue_split_file_chip_line_suffix(label: &str) -> Option<(&str, &str)> {
+    let (name, suffix) = label.rsplit_once(':')?;
+    if name.is_empty() || suffix.is_empty() {
+        return None;
+    }
+    let valid_suffix = suffix
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || ch == '-' || ch == '\u{2013}')
+        && suffix.chars().any(|ch| ch.is_ascii_digit());
+    valid_suffix.then_some((name, suffix))
+}
+
+fn queue_mdast_plain_text(node: &gpui_base::text::markdown_ast::Node) -> String {
+    let mut out = String::new();
+    collect_queue_mdast_text(node, &mut out);
+    out
+}
+
+fn collect_queue_mdast_text(node: &gpui_base::text::markdown_ast::Node, out: &mut String) {
+    use gpui_base::text::markdown_ast::Node as MarkdownAst;
+
+    match node {
+        MarkdownAst::Text(text) => out.push_str(&text.value),
+        MarkdownAst::InlineCode(code) => out.push_str(&code.value),
+        MarkdownAst::Image(image) => out.push_str(&image.alt),
+        MarkdownAst::Link(link) => {
+            for child in &link.children {
+                collect_queue_mdast_text(child, out);
+            }
+        }
+        MarkdownAst::Strong(strong) => {
+            for child in &strong.children {
+                collect_queue_mdast_text(child, out);
+            }
+        }
+        MarkdownAst::Emphasis(emphasis) => {
+            for child in &emphasis.children {
+                collect_queue_mdast_text(child, out);
+            }
+        }
+        MarkdownAst::Delete(delete) => {
+            for child in &delete.children {
+                collect_queue_mdast_text(child, out);
+            }
+        }
+        _ => {}
     }
 }

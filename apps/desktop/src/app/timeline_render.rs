@@ -9905,11 +9905,12 @@ impl VibexWorkbench {
                             .min_w_0()
                             .flex_1()
                             .gap_1()
-                            .py_1()
+                            .py(px(6.0))
                             .child(self.render_composer_queue_inline_content(
                                 message_id,
                                 &message.text,
                                 &message.attachments,
+                                &message.mentions,
                                 cx,
                             ))
                             .when_some(message.scheduled_at_ms, |this, at_ms| {
