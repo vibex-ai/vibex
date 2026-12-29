@@ -31,7 +31,7 @@ import ai.vibex.mobile.live.SingleIslandAttachPolicy;
 public final class ConnectionService extends Service {
     private static final String CHANNEL_ID = "vibex_connection";
     private static final int NOTIFICATION_ID = 0x564258;
-    private static final String POWER_LOCK_TAG = "vibex:phone_control";
+    private static final String POWER_LOCK_TAG = "vibex:connection_keepalive";
     private static final String EXTRA_CONTENT_TEXT =
             "ai.vibex.mobile.extra.CONNECTION_CONTENT_TEXT";
     private static final String EXTRA_CHANNEL_NAME =
@@ -266,6 +266,7 @@ public final class ConnectionService extends Service {
             activeForegroundNotificationId = notificationId;
         }
         cancelNotificationQuietly(NOTIFICATION_ID);
+        syncPowerLocks();
     }
 
     private void detachLiveInternal(int notificationId) {
@@ -300,6 +301,7 @@ public final class ConnectionService extends Service {
                 }
             }
         }
+        syncPowerLocks();
     }
 
     private boolean startForegroundForId(int notificationId, Notification notification) {
@@ -426,11 +428,13 @@ public final class ConnectionService extends Service {
     }
 
     private synchronized void syncPowerLocks() {
-        boolean shouldHold = false;
-        try {
-            shouldHold = ai.vibex.mobile.vscreen.core.VScreenEngine.INSTANCE.isEnabledByUser(this);
-        } catch (Throwable ignored) {
-            shouldHold = false;
+        boolean shouldHold = LiveActivityController.hasActiveLiveSession();
+        if (!shouldHold) {
+            try {
+                shouldHold = ai.vibex.mobile.vscreen.core.VScreenEngine.INSTANCE.isEnabledByUser(this);
+            } catch (Throwable ignored) {
+                shouldHold = false;
+            }
         }
         if (shouldHold) {
             acquirePowerLocks();

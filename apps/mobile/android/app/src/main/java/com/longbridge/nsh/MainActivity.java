@@ -86,6 +86,9 @@ public final class MainActivity extends Activity {
                 } else if (request == 10) {
                     ai.vibex.mobile.live.LiveActivityPlatform.openPromotionSettings(
                             MainActivity.this);
+                } else if (request == 11) {
+                    ai.vibex.mobile.live.LiveActivityPlatform.openBackgroundKeepaliveSettings(
+                            MainActivity.this);
                 }
             }
             String updateUrl = NativeHost.nativeTakeUpdateUrl();

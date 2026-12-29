@@ -447,4 +447,43 @@ class LiveActivityTests {
         assertFalse(SingleIslandAttachPolicy.shouldPostFallbackBanner(liveId, fallbackId, hasActiveLive = true))
         assertTrue(SingleIslandAttachPolicy.shouldPostFallbackBanner(liveId, fallbackId, hasActiveLive = false))
     }
+
+    @Test
+    fun buildsBackgroundKeepalivePlanForRestrictedAndUnrestrictedDevices() {
+        val restrictedColorOs = LiveActivityPlatform.buildBackgroundKeepalivePlan(
+            batteryUnrestricted = false,
+            brand = OemLiveBrand.COLOR_OS,
+            packageName = "ai.vibex.mobile",
+        )
+        assertEquals(
+            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            restrictedColorOs.first().action,
+        )
+        assertEquals("package:ai.vibex.mobile", restrictedColorOs.first().dataUri)
+        assertTrue(restrictedColorOs.any { it.componentPackage == "com.oplus.battery" })
+        assertTrue(restrictedColorOs.any { it.action == android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS })
+
+        val unrestrictedColorOs = LiveActivityPlatform.buildBackgroundKeepalivePlan(
+            batteryUnrestricted = true,
+            brand = OemLiveBrand.COLOR_OS,
+            packageName = "ai.vibex.mobile",
+        )
+        assertFalse(
+            unrestrictedColorOs.any {
+                it.action == android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+            },
+        )
+        assertEquals("com.oplus.battery", unrestrictedColorOs.first().componentPackage)
+
+        val restrictedStandard = LiveActivityPlatform.buildBackgroundKeepalivePlan(
+            batteryUnrestricted = false,
+            brand = OemLiveBrand.STANDARD,
+            packageName = "ai.vibex.mobile",
+        )
+        assertEquals(
+            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            restrictedStandard.first().action,
+        )
+        assertFalse(restrictedStandard.any { it.componentPackage == "com.oplus.battery" })
+    }
 }

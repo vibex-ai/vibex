@@ -129,6 +129,16 @@ object LiveActivityController {
         ActiveLiveCard(LIVE_ACTIVITY_NOTIFICATION_ID, notif)
     }
 
+    /**
+     * Returns true while an ongoing (RUNNING / WAITING) Live Update session is
+     * active so [ConnectionService] can hold CPU/Wi-Fi locks strictly while
+     * background real-time sync is needed and release them immediately on idle.
+     */
+    @JvmStatic
+    fun hasActiveLiveSession(): Boolean = synchronized(lock) {
+        activeIsOngoing && activeNotification != null
+    }
+
     @JvmStatic
     fun onSnapshotJson(payloadJson: String?) {
         if (payloadJson.isNullOrBlank()) return
@@ -136,11 +146,13 @@ object LiveActivityController {
         render(state, forceRepost = false)
     }
 
-    /** Resumes the low-frequency Bot 3D keyframe loop when the display wakes. */
+    /** Resumes the low-frequency Bot 3D keyframe loop and refreshes system status when the display wakes. */
     @JvmStatic
     fun onScreenWake() {
         val (ctx, snapshot) = synchronized(lock) { appContext to lastState }
-        if (ctx == null || snapshot == null) return
+        if (ctx == null) return
+        LiveActivityPlatform.reportSystemStatus(ctx)
+        if (snapshot == null) return
         if (LiveActivityPresentation.hasAnimatedBotParticipant(snapshot) && isScreenInteractive(ctx)) {
             synchronized(lock) {
                 mainHandler.removeCallbacks(botFrameRunnable)
@@ -164,6 +176,7 @@ object LiveActivityController {
         } ?: return
 
         ConnectionService.detachLiveActivityNotification(LIVE_ACTIVITY_NOTIFICATION_ID)
+        ConnectionService.refreshPowerLocks()
         val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
         runCatching { nm.cancel(LIVE_ACTIVITY_NOTIFICATION_ID) }
     }
@@ -263,6 +276,7 @@ object LiveActivityController {
         if (state.isActive) {
             ConnectionService.attachLiveActivityNotification(LIVE_ACTIVITY_NOTIFICATION_ID, notification)
         }
+        ConnectionService.refreshPowerLocks()
     }
 
     private fun buildNotification(

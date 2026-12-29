@@ -205,7 +205,7 @@ const TILE: f32 = 30.0;
 const TILE_ICON: f32 = 20.0;
 
 /// System capability and permission snapshot for Android Live Updates.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveUpdatesSystemStatus {
     /// Android API level (`0` on platforms without Android Live Updates).
     pub sdk_int: u32,
@@ -215,10 +215,27 @@ pub struct LiveUpdatesSystemStatus {
     pub notifications_granted: bool,
     /// True when `NotificationManager.canPostPromotedNotifications()` returns true.
     pub promoted_granted: bool,
+    /// True when Android battery optimization is unrestricted for Vibex so OEM
+    /// tombstoning (e.g. ColorOS Hans) does not freeze background Live Updates sync.
+    pub battery_unrestricted: bool,
     /// OEM family tag (`"color_os"`, `"oxygen_os"`, `"realme_ui"`, or `"standard"`).
     pub oem_brand: String,
     /// Human-readable ROM badge when detected (e.g. `"ColorOS 16"`), empty otherwise.
     pub rom_badge: String,
+}
+
+impl Default for LiveUpdatesSystemStatus {
+    fn default() -> Self {
+        Self {
+            sdk_int: 0,
+            supports_promoted: false,
+            notifications_granted: false,
+            promoted_granted: false,
+            battery_unrestricted: true,
+            oem_brand: String::new(),
+            rom_badge: String::new(),
+        }
+    }
 }
 
 /// Callbacks and reactive state for the Live Updates / Fluid Cloud settings section.
@@ -230,6 +247,7 @@ pub struct LiveUpdatesSettingsHost {
     pub on_set_enabled: Rc<dyn Fn(bool)>,
     pub on_set_lock_screen_details: Rc<dyn Fn(bool)>,
     pub on_open_promotion_settings: Rc<dyn Fn()>,
+    pub on_open_battery_settings: Rc<dyn Fn()>,
 }
 
 /// What the settings centre may do, and the state it shows.
@@ -1742,6 +1760,108 @@ fn notifications_page(host: SettingsHost) -> impl IntoElement {
                             if !s.notifications_granted
                                 || (s.supports_promoted && !s.promoted_granted)
                             {
+                                theme::primary()
+                            } else {
+                                subtle_text()
+                            }
+                        })
+                    }),
+                )
+                .child(
+                    svg(icon(include_str!("../../assets/icons/chevron-right.svg")))
+                        .w(px(theme::ICON_SM))
+                        .h(px(theme::ICON_SM))
+                        .flex_shrink_0()
+                        .text_color(subtle_icon),
+                )
+                .into_element(),
+        );
+
+        let on_open_battery = live.on_open_battery_settings.clone();
+        live_rows.push(divider().into_element());
+        live_rows.push(
+            button()
+                .w_full()
+                .min_h(px(ROW_MIN))
+                .px(px(16.0))
+                .py(px(9.0))
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .active(|style| style.opacity(0.8))
+                .on_press(move || on_open_battery())
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            text(copy::text(
+                                "Background real-time sync",
+                                "后台实时同步",
+                                "背景即時同步",
+                            ))
+                            .text_size(px(theme::font_body()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::foreground),
+                        )
+                        .child(
+                            text(move || {
+                                sys.with(|s| {
+                                    let is_oplus = matches!(
+                                        s.oem_brand.as_str(),
+                                        "color_os" | "oxygen_os" | "realme_ui"
+                                    );
+                                    if !s.battery_unrestricted {
+                                        if is_oplus {
+                                            copy::text(
+                                                "Allow unrestricted battery so the system does not freeze Fluid Cloud sync",
+                                                "防止系统后台冻结导致灵动岛与流体云数据滞后，建议设为无限制",
+                                                "防止系統背景凍結導致即時膠囊資料延遲，建議設為無限制",
+                                            )
+                                        } else {
+                                            copy::text(
+                                                "Allow unrestricted battery usage so live updates stay synced in background",
+                                                "关闭电池优化限制，避免后台断连导致实时卡片数据不同步",
+                                                "關閉電池最佳化限制，避免背景斷線導致即時卡片資料不同步",
+                                            )
+                                        }
+                                    } else if is_oplus {
+                                        copy::text(
+                                            "Battery unrestricted · tap to check full background activity",
+                                            "已忽略电池优化 · 可点此检查「允许完全后台行为」",
+                                            "已忽略電池最佳化 · 可點此檢查「允許完全背景行為」",
+                                        )
+                                    } else {
+                                        copy::text(
+                                            "Unrestricted background sync enabled",
+                                            "已允许后台无限制实时同步",
+                                            "已允許背景無限制即時同步",
+                                        )
+                                    }
+                                })
+                            })
+                            .text_size(px(theme::font_micro()))
+                            .text_color(subtitle_text),
+                        ),
+                )
+                .child(
+                    text(move || {
+                        sys.with(|s| {
+                            if !s.battery_unrestricted {
+                                copy::text("Enable", "去开启", "去開啟").to_owned()
+                            } else {
+                                copy::text("Enabled", "已开启", "已開啟").to_owned()
+                            }
+                        })
+                    })
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_caption()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        sys.with(|s| {
+                            if !s.battery_unrestricted {
                                 theme::primary()
                             } else {
                                 subtle_text()

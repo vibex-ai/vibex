@@ -572,6 +572,7 @@ fn settings_host(
                 settings_for_lock.set_lock_screen_details(enabled);
             }),
             on_open_promotion_settings: Rc::new(host::request_live_updates_settings),
+            on_open_battery_settings: Rc::new(host::request_background_keepalive_settings),
         })
     } else {
         let _ = live_updates_system_status;
@@ -704,8 +705,47 @@ fn start_host_poller(
         let mut last_live_status_rev = 0u64;
         let mut live_tracker = live_activity::LiveActivityTracker::default();
         let mut last_live_snapshot: Option<live_activity::LiveActivitySnapshot> = None;
+        let mut last_tick_instant = std::time::Instant::now();
+        let mut last_tick_wall_ms = crate::refresh_policy::unix_now_ms();
+        let mut freeze_reconcile_until: Option<std::time::Instant> = None;
+        const PROCESS_FREEZE_GAP_MS: u64 = 8_000;
+        const POST_FREEZE_RECONCILE_WINDOW: Duration = Duration::from_secs(3);
         loop {
             timer(Duration::from_millis(32)).await;
+            let now_instant = std::time::Instant::now();
+            let now_wall_ms = crate::refresh_policy::unix_now_ms();
+            let mono_gap = now_instant.saturating_duration_since(last_tick_instant);
+            let wall_gap_ms = now_wall_ms.saturating_sub(last_tick_wall_ms).max(0) as u64;
+            last_tick_instant = now_instant;
+            last_tick_wall_ms = now_wall_ms;
+
+            let freeze_detected = mono_gap.as_millis() as u64 >= PROCESS_FREEZE_GAP_MS
+                || wall_gap_ms >= PROCESS_FREEZE_GAP_MS;
+            if freeze_detected && let Some(service) = services.get_untracked() {
+                log::info!(
+                    "detected process freeze/suspend gap (mono={}ms, wall={}ms); probing connection",
+                    mono_gap.as_millis(),
+                    wall_gap_ms,
+                );
+                service.resume();
+                // During deep kernel suspend CLOCK_MONOTONIC pauses while wall time
+                // advances, which can make ResumeGate's monotonic dedup window skip
+                // resume(). Force a tight liveness probe via network_changed().
+                if wall_gap_ms >= PROCESS_FREEZE_GAP_MS && mono_gap < Duration::from_secs(5) {
+                    service.network_changed();
+                }
+                freeze_reconcile_until = Some(now_instant + POST_FREEZE_RECONCILE_WINDOW);
+            }
+            if host::take_network_changed()
+                && let Some(service) = services.get_untracked()
+            {
+                service.network_changed();
+            }
+            if host::take_connection_wake()
+                && let Some(service) = services.get_untracked()
+            {
+                service.resume();
+            }
             let live_rev = live_activity::system_status_revision();
             if live_rev != last_live_status_rev {
                 last_live_status_rev = live_rev;
@@ -836,7 +876,15 @@ fn start_host_poller(
                     }
                 }
                 let next_live = live_tracker.evaluate(&service.live_activity_input());
-                if last_live_snapshot.as_ref() != Some(&next_live) {
+                let in_freeze_reconcile =
+                    freeze_reconcile_until.is_some_and(|until| now_instant < until);
+                let elapsed_only = last_live_snapshot
+                    .as_ref()
+                    .is_some_and(|prev| live_activity::is_elapsed_only_change(prev, &next_live));
+                if !(in_freeze_reconcile && elapsed_only)
+                    && last_live_snapshot.as_ref() != Some(&next_live)
+                {
+                    freeze_reconcile_until = None;
                     live_activity::push_snapshot(&next_live);
                     last_live_snapshot = Some(next_live);
                 }
@@ -875,16 +923,6 @@ fn start_host_poller(
                 && let Some(service) = services.get_untracked()
             {
                 service.open_new_session();
-            }
-            if host::take_network_changed()
-                && let Some(service) = services.get_untracked()
-            {
-                service.network_changed();
-            }
-            if host::take_connection_wake()
-                && let Some(service) = services.get_untracked()
-            {
-                service.resume();
             }
             if let Some(url) = vibex_mobile_ui::update::take_install() {
                 host::request_update_install(&url);

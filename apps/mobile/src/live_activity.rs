@@ -172,6 +172,27 @@ impl LiveActivitySnapshot {
     }
 }
 
+/// Returns `true` when `next` represents the exact same active Live Updates
+/// card as `previous` except for a coarse `elapsed_minutes` bump.
+///
+/// Used right after recovering from an OS process freeze / deep suspend so we
+/// do not flash an inflated stale duration (e.g. `20 min`) from cached state
+/// before the immediate post-freeze liveness probe and catalog refresh finish.
+pub fn is_elapsed_only_change(
+    previous: &LiveActivitySnapshot,
+    next: &LiveActivitySnapshot,
+) -> bool {
+    if previous == next {
+        return false;
+    }
+    if !matches!(next.phase, "running" | "waiting") || previous.phase != next.phase {
+        return false;
+    }
+    let mut normalized = previous.clone();
+    normalized.elapsed_minutes = next.elapsed_minutes;
+    normalized == *next
+}
+
 /// Rich regular notification payload serialized across JNI to Android
 /// `AgentNotificationController`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -1513,6 +1534,10 @@ pub fn update_system_status_json(raw_json: &str) {
             .get("promotedGranted")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        battery_unrestricted: value
+            .get("batteryUnrestricted")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true),
         oem_brand: value
             .get("oemBrand")
             .and_then(serde_json::Value::as_str)
@@ -2023,5 +2048,50 @@ mod tests {
         {
             assert!(bot_mono.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
         }
+    }
+
+    #[test]
+    fn elapsed_only_change_detects_stale_minute_ticks_without_blocking_real_updates() {
+        let mut tracker = LiveActivityTracker::default();
+        let mut input = base_input(200_000);
+        input.sessions = vec![
+            sample_session("s1", "Session A", "antigravity", SessionState::Running),
+            sample_session("s2", "Session B", "deepseek-harness", SessionState::Running),
+        ];
+        let snap1 = tracker.evaluate(&input);
+        assert_eq!(snap1.elapsed_minutes, 1);
+
+        // Same cached sessions 10 minutes later after OS freeze -> elapsed-only change.
+        let mut stale = input.clone();
+        stale.now_ms = 800_000;
+        let snap_stale = tracker.evaluate(&stale);
+        assert_eq!(snap_stale.elapsed_minutes, 11);
+        assert!(is_elapsed_only_change(&snap1, &snap_stale));
+
+        // Identical snapshot is not a change.
+        assert!(!is_elapsed_only_change(&snap1, &snap1));
+
+        // Real desktop update (s1 finished -> only s2 running) is NOT elapsed-only.
+        let mut fresh = stale.clone();
+        fresh.sessions = vec![
+            sample_session("s1", "Session A", "antigravity", SessionState::Idle),
+            sample_session("s2", "Session B", "deepseek-harness", SessionState::Running),
+        ];
+        let snap_fresh = tracker.evaluate(&fresh);
+        assert!(!is_elapsed_only_change(&snap1, &snap_fresh));
+    }
+
+    #[test]
+    fn parses_battery_unrestricted_from_system_status_json() {
+        update_system_status_json(
+            r#"{"sdkInt":36,"supportsPromoted":true,"notificationsGranted":true,"promotedGranted":true,"batteryUnrestricted":false,"oemBrand":"color_os","romBadge":"ColorOS 16"}"#,
+        );
+        let status = system_status();
+        assert_eq!(status.sdk_int, 36);
+        assert!(status.supports_promoted);
+        assert!(status.promoted_granted);
+        assert!(!status.battery_unrestricted);
+        assert_eq!(status.oem_brand, "color_os");
+        assert_eq!(status.rom_badge, "ColorOS 16");
     }
 }
