@@ -60,10 +60,11 @@ Run everything from the repository root:
 pnpm install --frozen-lockfile
 
 pnpm dev:desktop            # cargo run -p vibex-desktop --locked
+pnpm check:desktop-ui       # sub-second WCAG theme contrast + desktop UI static guard
 pnpm check:mobile-native    # native mobile crate and project contract
 
 pnpm check:rust             # Rust fmt, clippy, and workspace checks
-pnpm check:frontend         # per-package typecheck + eslint
+pnpm check:frontend         # per-package typecheck, eslint, and desktop UI static guard
 pnpm check:licenses         # license policy and third-party notices
 pnpm lint
 ```
@@ -71,6 +72,20 @@ pnpm lint
 `apps/` holds no TypeScript since the legacy web/Capacitor host was removed, so `pnpm lint` usually matches nothing; it stays wired up to prevent web code from being reintroduced under `apps/`.
 
 `pnpm check` chains the fast quality gates (Rust fmt/clippy/tests, frontend checks, licenses) — during iteration, run the targeted `cargo test` or gate covering the crates you touched.
+
+### Desktop UI Verification & Hygiene
+
+When changing `apps/desktop`, `crates/vibex-ui`, or `crates/vibex-*-ui`:
+
+- **Run `pnpm check:desktop-ui` before finishing**: validates all 36 built-in themes against the WCAG 2.x contrast matrix (`>= 4.5:1` text, `>= 3.0:1` status/destructive) and rejects `IconName::Delete` (use `icons/vibex/trash-2.svg`), trailing ellipses (`…` / `...`) on command/menu labels, unapproved raw `rgb`/`rgba`/`hsla` literals, and any new `app_source()` source-string assertions (write behavioral GPUI tests instead).
+- **Replay edge UI states offline with `VIBEX_FAKE_AGENT=1`**: auto-registers `Fake Agent (Dev)` (`vibex-desktop --fake-acp-agent`) with deterministic slash scenarios (`/help`, `/basic`, `/stream`, `/reasoning`, `/tools`, `/approval`, `/elicitation`, `/plan`, `/error`, plus optional `delay=<ms>`).
+- **Verify Light/Dark & responsive layouts non-intrusively with `VIBEX_UI_DRIVER`**: run an isolated instance (`VIBEX_HOME="$HOME/tmp/vibex-ui-check"`) driven over `stdin` or a script file (`appearance light|dark|system`, `theme <id>`, `mode project|bot`, `onboarding close`, `settings open|close`, `resize <W>x<H>`, `inspector`, `wait <ms>`, `screenshot <path.png>`, `quit`):
+
+```bash
+VIBEX_HOME="$HOME/tmp/vibex-ui-check" VIBEX_FAKE_AGENT=1 \
+  VIBEX_UI_DRIVER=stdin VIBEX_UI_DRIVER_SIZE=1280x820 \
+  cargo run -p vibex-desktop --features driver --locked
+```
 
 `smoke:*` targets exercise real subsystems (`smoke:db`, `smoke:git`, `smoke:pty`, `smoke:codex`, `smoke:claude`, `smoke:agents`, `smoke:browser`, `smoke:computer`, `smoke:backup`, `smoke:relay:local`); `e2e:regression` and `package:*` cover regression harnesses and packaging.
 

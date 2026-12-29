@@ -5,8 +5,8 @@ Frontend quality means native desktop (`apps/desktop` on GPUI), native mobile
 (`apps/tui`) operate against the same Vibex domain contract while presenting the
 right amount of control for each form factor.
 
-Validation gates: `pnpm check`, `pnpm check:mobile-native`, and `cargo test`
-suites in the owning crates.
+Validation gates: `pnpm check`, `pnpm check:desktop-ui`, `pnpm check:mobile-native`,
+and `cargo test` suites in the owning crates.
 
 Detailed surface contracts live in:
 
@@ -96,6 +96,31 @@ Add tests or headless UI coverage for:
 - Git diff and destructive action confirmation.
 - Mobile layout for session detail, Git changes, terminal, and Provider switch.
 - Dark mode snapshots or visual checks for major screens.
+
+### Desktop Static Guard, Fake Agent & UI Driver Workflow
+
+1. **Static guard (`pnpm check:desktop-ui`)**: runs `scripts/generate-tokens.mjs`
+   and `scripts/lint-desktop-ui.mjs` in under a second. Every built-in theme in
+   `crates/vibex-ui/theme/tokens.json` must clear WCAG 2.x AA contrast (`>= 4.5:1`
+   for foreground/muted text, `>= 3.0:1` for status/destructive accents).
+   Desktop and shared UI crates must not introduce `IconName::Delete`, trailing
+   ellipses (`…` / `...`) on button or menu command labels, raw `rgb`/`rgba`/`hsla`
+   color literals outside audited budgets, or new `app_source()` substring
+   assertions (cover layout, wheel, focus, and state invariants with real GPUI
+   behavioral tests instead).
+2. **Offline scenario playback (`VIBEX_FAKE_AGENT=1`)**: launches or refreshes
+   the zero-network `Fake Agent (Dev)` (`vibex-desktop --fake-acp-agent`) so
+   agents and contributors can deterministically exercise `/help`, `/basic`,
+   `/stream`, `/reasoning`, `/tools`, `/approval`, `/elicitation`, `/plan`, and
+   `/error` (with optional `delay=<ms>`) without external credentials.
+3. **Non-intrusive visual inspection (`VIBEX_UI_DRIVER`)**: set
+   `VIBEX_UI_DRIVER=stdin` (or a script file path) and optional
+   `VIBEX_UI_DRIVER_SIZE=<W>x<H>` against an isolated `VIBEX_HOME` under
+   `$HOME/tmp` to script `state`, `appearance light|dark|system`, `theme <id>`,
+   `mode project|bot`, `onboarding open|close`, `settings open|close`,
+   `resize <W>x<H>`, `inspector` (`--features driver`), `wait <ms>`,
+   `screenshot <path.png>`, and `quit` — verifying both light and dark themes
+   and narrow desktop widths before committing UI work.
 
 ## Performance Expectations
 
