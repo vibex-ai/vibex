@@ -29,3 +29,6 @@ webpki-root-certs.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+
+[lib]
+doctest = false

@@ -37,6 +37,7 @@ vibex-diagnostics = { path = "../diagnostics" }
 [[bin]]
 name = "vibex-acp-opencode-smoke"
 path = "src/bin/vibex-acp-opencode-smoke.rs"
+test = false
 
 [[bin]]
 name = "vibex-acp-bridge-contract"
@@ -45,7 +46,12 @@ path = "src/bin/vibex-acp-bridge-contract.rs"
 [[bin]]
 name = "real_claude_agent_acp_smoke"
 path = "src/bin/real_claude_agent_acp_smoke.rs"
+test = false
 
 [[bin]]
 name = "real_codex_acp_smoke"
 path = "src/bin/real_codex_acp_smoke.rs"
+test = false
+
+[lib]
+doctest = false

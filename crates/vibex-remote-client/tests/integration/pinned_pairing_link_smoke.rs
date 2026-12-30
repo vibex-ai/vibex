@@ -1,5 +1,3 @@
-#![cfg(not(target_family = "wasm"))]
-
 //! End-to-end coverage for the operator-facing pairing link against a runtime
 //! that serves its own certificate.
 //!

@@ -89,7 +89,7 @@ regex = "1"
 thiserror = "2"
 # `io-std` is what the computer-use helper needs to speak its newline-delimited
 # protocol over the process's own standard streams.
-tokio = { version = "1", features = ["io-std", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 # Terminal UI stack. `ratatui` drives the character grid; `crossterm` owns the
 # terminal backend, raw mode and the event stream. Both are optional-free for
@@ -197,14 +197,22 @@ zstd = "0.14"
 
 [profile.dev]
 incremental = true
+# Emit line tables only for first-party crates so panic backtraces keep file
+# and line numbers without paying the multi-gigabyte DWARF link/RAM cost of
+# full `debug = 2`. Kept identical across `dev` and `test` (which inherits from
+# `dev`) so `cargo build` and `cargo test` share workspace artifacts.
+debug = "line-tables-only"
 
 # GPUI, taffy layout, text shaping, and syntax highlighting are all slow when
 # built unoptimized, so every dependency stays at a fixed optimization level in
 # debug builds while first-party crates keep the fast incremental profile. This
 # is the same split Zed uses: it removes most of the input-to-frame latency in
 # `cargo run` builds without slowing local rebuilds of our own code.
+# Disabling debuginfo on third-party crates removes ~4+ GiB of DWARF from
+# desktop debug/test links and speeds up cold builds across worktrees.
 [profile.dev.package."*"]
 opt-level = 2
+debug = 0
 
 [profile.release]
 opt-level = "s"

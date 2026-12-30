@@ -1,0 +1,15 @@
+# Cargo Nextest configuration for Vibex.
+# Used automatically by `pnpm check:rust` and `pnpm check:affected` when
+# `cargo-nextest` is installed (set `VIBEX_NO_NEXTEST=1` to force `cargo test`).
+
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 4 }
+status-level = "pass"
+final-status-level = "slow"
+
+[profile.ci]
+fail-fast = false
+slow-timeout = { period = "45s", terminate-after = 4 }
+status-level = "fail"
+final-status-level = "slow"

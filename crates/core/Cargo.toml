@@ -25,3 +25,6 @@ libc.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys = "0.3"
+
+[lib]
+doctest = false

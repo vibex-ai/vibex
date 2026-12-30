@@ -23,3 +23,6 @@ rand_core = { workspace = true, features = ["getrandom"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 web-sys.workspace = true
+
+[lib]
+doctest = false

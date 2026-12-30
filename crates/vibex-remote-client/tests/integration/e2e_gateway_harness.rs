@@ -1,5 +1,3 @@
-#![cfg(not(target_family = "wasm"))]
-
 //! Long-running local controlled-environment harness for native mobile workflow
 //! validation.
 //!

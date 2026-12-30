@@ -1,5 +1,3 @@
-#![cfg(not(target_family = "wasm"))]
-
 //! Stack-level smoke for the desktop remote-client mode: a real gateway, the
 //! operator pairing-code claim endpoint, a `WebRemoteBackend` built from the
 //! stored credential, and a typed RPC round-trip — the exact path the new

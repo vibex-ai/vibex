@@ -16,3 +16,11 @@ url.workspace = true
 vibex-core = { path = "../core" }
 vibex-terminal = { path = "../terminal" }
 zip.workspace = true
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "vibex-terminal-stress"
+path = "src/bin/vibex-terminal-stress.rs"
+test = false

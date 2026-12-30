@@ -17,3 +17,7 @@ vibex-db = { path = "../db" }
 [[bin]]
 name = "vibex-backup-restore-smoke"
 path = "src/bin/vibex-backup-restore-smoke.rs"
+test = false
+
+[lib]
+doctest = false

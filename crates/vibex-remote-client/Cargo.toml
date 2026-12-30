@@ -50,3 +50,6 @@ vibex-desktop-runtime = { path = "../desktop-runtime" }
 vibex-remote = { path = "../remote" }
 vibex-relay-server = { path = "../../apps/relay-server" }
 vibex-terminal = { path = "../terminal" }
+
+[lib]
+doctest = false

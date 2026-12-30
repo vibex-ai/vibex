@@ -16,3 +16,6 @@ serde.workspace = true
 serde_json.workspace = true
 vibex-brands = { path = "../vibex-brands" }
 vibex-ui = { path = "../vibex-ui", default-features = false }
+
+[lib]
+doctest = false

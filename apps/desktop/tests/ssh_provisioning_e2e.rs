@@ -9,7 +9,7 @@
 //! VIBEX_SSH_E2E=1 \
 //! VIBEX_SSH_E2E_CONFIG=/tmp/vibex-ssh-e2e/config \
 //! VIBEX_SSH_E2E_ARTIFACT=target/server-artifacts-2.8/vibex-server-0.1.0-rc.8-linux-x86_64.tar.gz \
-//! cargo test -p vibex-desktop --test ssh_provisioning_e2e -- --ignored --nocapture
+//! cargo test -p vibex-desktop --features ssh-e2e --test ssh_provisioning_e2e -- --ignored --nocapture
 //!
 //! For macOS set VIBEX_SSH_E2E_ALIAS, PORT=22, REMOTE_HOME=/Users/<user>,
 //! REMOTE_ROOT=/Users/<user>/.local/share/vibex/server, ARCH=aarch64, and

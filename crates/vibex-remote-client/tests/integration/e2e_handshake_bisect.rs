@@ -1,5 +1,3 @@
-#![cfg(not(target_family = "wasm"))]
-
 //! Self-contained bisect for the harness handshake failure: assemble gateway
 //! exactly like the harness (DesktopRuntime), claim via RemoteTrustService,
 //! and connect with the native transport, printing each stage.

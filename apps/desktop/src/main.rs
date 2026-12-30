@@ -12,23 +12,14 @@ use vibex_browser::stdio::run_browser_mcp_stdio;
 use vibex_computer::cli::run as run_computer_cli;
 use vibex_desktop::single_instance::LaunchClaim;
 use vibex_desktop::{
-    DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, app, assets,
+    DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, acp_lifecycle, app, assets,
     code_workbench::{CodeWorkbenchFixture, CodeWorkbenchFixtureKind},
-    first_frame_probe, hint_layer, locale, selection_guard, single_instance, system_tray,
-    terminal_surface, theme,
+    composer_spike, document_interaction, first_frame_probe, hint_layer, multicall_cli_arguments,
+    native_content, pdf_controller, pdf_spike, pdf_surface, pdf_worker, selection_guard,
+    single_instance, system_tray, terminal_surface, theme,
 };
 use vibex_desktop_model::{AppearanceUiState, ThemeMode};
 use vibex_terminal::run_terminal_feasibility;
-
-mod acp_lifecycle;
-mod composer_spike;
-mod document_interaction;
-mod native_content;
-mod office_surface;
-mod pdf_controller;
-mod pdf_spike;
-mod pdf_surface;
-mod pdf_worker;
 
 #[derive(Clone)]
 enum LaunchMode {
@@ -79,25 +70,6 @@ fn configure_allocator() {
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn configure_allocator() {}
-
-/// Resolves multicall CLI arguments when `vibex-desktop` is invoked as `vibex`
-/// or `vibex-tui` (e.g. via the macOS bundle symlink) or forwarded through the
-/// Linux multicall launcher (`--vibex-cli`).
-fn multicall_cli_arguments(
-    argv0: Option<&std::ffi::OsStr>,
-    raw_arguments: &[String],
-) -> Option<Vec<String>> {
-    if raw_arguments.first().map(String::as_str) == Some(vibex_client::cli::MULTICALL_CLI_FLAG) {
-        return Some(raw_arguments[1..].to_vec());
-    }
-    if vibex_client::cli::is_multicall_cli_argv0(argv0) {
-        return Some(raw_arguments.to_vec());
-    }
-    if raw_arguments.first().map(String::as_str) == Some("tui") {
-        return Some(raw_arguments.to_vec());
-    }
-    None
-}
 
 /// Runs the computer-use helper until its parent goes away.
 ///
@@ -743,60 +715,4 @@ fn run(raw_arguments: Vec<String>) {
             })
             .detach();
         });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn multicall_cli_arguments_dispatch_launcher_symlinks_and_tui_subcommand() {
-        let flag = vibex_client::cli::MULTICALL_CLI_FLAG.to_string();
-        assert_eq!(
-            multicall_cli_arguments(
-                Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")),
-                &[flag.clone(), "status".to_string()],
-            ),
-            Some(vec!["status".to_string()])
-        );
-        assert_eq!(
-            multicall_cli_arguments(
-                Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")),
-                &[flag]
-            ),
-            Some(Vec::new())
-        );
-        assert_eq!(
-            multicall_cli_arguments(
-                Some(std::ffi::OsStr::new(
-                    "/Applications/Vibex.app/Contents/MacOS/vibex"
-                )),
-                &["--version".to_string()],
-            ),
-            Some(vec!["--version".to_string()])
-        );
-        assert_eq!(
-            multicall_cli_arguments(
-                Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")),
-                &["tui".to_string(), "--local".to_string()],
-            ),
-            Some(vec!["tui".to_string(), "--local".to_string()])
-        );
-        assert_eq!(
-            multicall_cli_arguments(
-                Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")),
-                &["--probe".to_string()],
-            ),
-            None
-        );
-        assert_eq!(
-            multicall_cli_arguments(Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")), &[]),
-            None
-        );
-    }
-
-    #[gpui::test]
-    fn terminal_actions_are_registered_once(cx: &mut gpui::TestAppContext) {
-        cx.update(terminal_surface::bind_terminal_keys);
-    }
 }

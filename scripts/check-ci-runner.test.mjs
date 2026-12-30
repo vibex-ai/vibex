@@ -16,12 +16,15 @@ import {
   stripAnsi
 } from "./check-runner.mjs";
 import {
+  buildTuiPtyTestArgs,
+  buildWorkspaceTestArgs,
   computeExcludedTestPackages,
   formatCompileFailureDetails,
   parseCargoCompileFailures,
   parseCargoTestFailures,
   parseFutureIncompatOutput
 } from "./check-rust-quality.mjs";
+import { computeAffectedPackages, parseAffectedCliArgs } from "./check-affected.mjs";
 import { parseCliArgs } from "./check-all.mjs";
 
 // 1. ANSI stripping and duration formatting.
@@ -156,6 +159,104 @@ assert.deepEqual(parsedTests.failedTargets, [
   "-p vibex-core --lib",
   "-p vibex-tui --test render"
 ]);
+
+// 5b. Cargo nextest failure parsing and command construction.
+const nextestOutput = [
+  "        PASS [   0.015s] ( 1/13) vibex-core path::tests::ok_case",
+  "        FAIL [   0.042s] ( 2/13) vibex-core operator::tests::handles_timeout",
+  "   TIMED OUT [  30.001s] vibex-tui::integration timeline::hangs"
+].join("\n");
+const parsedNextest = parseCargoTestFailures(nextestOutput);
+assert.deepEqual(parsedNextest.failedTests, [
+  "vibex-core operator::tests::handles_timeout",
+  "vibex-tui::integration timeline::hangs"
+]);
+assert.deepEqual(buildWorkspaceTestArgs(["vibex-desktop"], { useNextest: true, ciProfile: true }), [
+  "nextest",
+  "run",
+  "--profile",
+  "ci",
+  "--workspace",
+  "--exclude",
+  "vibex-desktop",
+  "--locked",
+  "--no-fail-fast"
+]);
+assert.deepEqual(buildWorkspaceTestArgs([], { useNextest: false, ciProfile: true }), [
+  "test",
+  "--workspace",
+  "--locked",
+  "--no-fail-fast"
+]);
+assert.deepEqual(buildTuiPtyTestArgs({ useNextest: true, ciProfile: false }), [
+  "nextest",
+  "run",
+  "--package",
+  "vibex-tui",
+  "--features",
+  "pty-harness",
+  "--test",
+  "pty",
+  "--locked",
+  "--no-fail-fast"
+]);
+
+// 5c. Affected-crate detection for `scripts/check-affected.mjs`.
+const affectedWorkspace = [
+  {
+    name: "vibex-core",
+    manifest_path: "/repo/crates/core/Cargo.toml",
+    dependencies: []
+  },
+  {
+    name: "vibex-tui",
+    manifest_path: "/repo/crates/vibex-tui/Cargo.toml",
+    dependencies: [{ name: "vibex-core", kind: null }]
+  },
+  {
+    name: "vibex-desktop",
+    manifest_path: "/repo/apps/desktop/Cargo.toml",
+    dependencies: [{ name: "vibex-tui", kind: null }]
+  },
+  {
+    name: "vibex-mobile",
+    manifest_path: "/repo/apps/mobile/Cargo.toml",
+    dependencies: [{ name: "vibex-core", kind: null }]
+  }
+];
+const tuiAffected = computeAffectedPackages(
+  ["crates/vibex-tui/src/view.rs"],
+  affectedWorkspace,
+  { rootDir: "/repo" }
+);
+assert.equal(tuiAffected.fullWorkspace, false);
+assert.deepEqual(tuiAffected.directlyChanged, ["vibex-tui"]);
+assert.deepEqual(tuiAffected.affected, ["vibex-desktop", "vibex-tui"]);
+assert.deepEqual(tuiAffected.changedRustFiles, ["crates/vibex-tui/src/view.rs"]);
+
+const directOnlyAffected = computeAffectedPackages(
+  ["crates/vibex-tui/src/view.rs"],
+  affectedWorkspace,
+  { rootDir: "/repo", directOnly: true }
+);
+assert.deepEqual(directOnlyAffected.affected, ["vibex-tui"]);
+
+const rootManifestAffected = computeAffectedPackages(["Cargo.toml"], affectedWorkspace, {
+  rootDir: "/repo"
+});
+assert.equal(rootManifestAffected.fullWorkspace, true);
+assert.equal(rootManifestAffected.affected.length, 4);
+
+assert.deepEqual(parseAffectedCliArgs(["--base", "main", "--direct-only", "--no-clippy"]), {
+  base: "main",
+  directOnly: true,
+  listOnly: false,
+  runFmt: true,
+  runClippy: false,
+  runTest: true,
+  failFast: false
+});
+assert.throws(() => parseAffectedCliArgs(["--base"]), /--base requires a git ref/u);
 
 // 6. Future-incompat parser.
 const compat = parseFutureIncompatOutput([

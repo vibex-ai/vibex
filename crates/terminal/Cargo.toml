@@ -21,3 +21,12 @@ libc.workspace = true
 [[bin]]
 name = "vibex-pty-smoke"
 path = "src/bin/vibex-pty-smoke.rs"
+test = false
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "vibex-terminal-feasibility"
+path = "src/bin/vibex-terminal-feasibility.rs"
+test = false

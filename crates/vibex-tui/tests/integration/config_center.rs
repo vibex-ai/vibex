@@ -5271,7 +5271,7 @@ fn a_gateway_that_is_not_there_cannot_be_switched() {
 /// the client draws the snapshot it was handed rather than a guess.
 #[test]
 fn the_gateway_switch_reaches_the_authority() {
-    let source = include_str!("../src/worker.rs");
+    let source = include_str!("../../src/worker.rs");
     let arm = source
         .split_once("Effect::SetGatewayEnabled { enabled } => {")
         .and_then(|(_, tail)| tail.split_once("\n            Effect::"))
@@ -5300,7 +5300,7 @@ fn a_missing_gateway_does_not_remove_the_direct_providers() {
 /// other place to put it before the plan is chosen.
 #[test]
 fn a_plan_preset_shows_its_price_in_the_picker() {
-    let source = include_str!("../src/view.rs");
+    let source = include_str!("../../src/view.rs");
     let picker = source
         .split_once("Overlay::ProviderPresetPicker { selected, .. } => {")
         .and_then(|(_, tail)| tail.split_once("Overlay::WorkspacePicker { selected }"))

@@ -1,5 +1,3 @@
-#![cfg(not(target_family = "wasm"))]
-
 //! A runtime that owns a home can serve clients running on the same machine
 //! without Remote Access being enabled at all.
 //!

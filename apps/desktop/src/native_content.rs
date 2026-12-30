@@ -199,7 +199,7 @@ pub fn native_content_contract_report() -> NativeContentContractReport {
 
 static NATIVE_CONTENT_REPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn write_json_report_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_json_report_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

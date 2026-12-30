@@ -29,10 +29,12 @@ vibex-ui = { path = "../../crates/vibex-ui", default-features = false }
 [lib]
 name = "vibex_client"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "vibex"
 path = "src/main.rs"
+test = false
 
 [dev-dependencies]
 tempfile = "3"

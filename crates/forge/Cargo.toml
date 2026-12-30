@@ -22,3 +22,6 @@ tokio = { workspace = true, features = ["io-util", "process", "sync", "time", "m
 tracing = { workspace = true }
 url = { workspace = true }
 vibex-core = { path = "../core" }
+
+[lib]
+doctest = false

@@ -90,10 +90,67 @@ export function formatCompileFailureDetails(failedPackages) {
     });
 }
 
+export function hasCargoNextest() {
+  if (process.env.VIBEX_NO_NEXTEST === "1") return false;
+  const probe = spawnSync("cargo", ["nextest", "--version"], {
+    cwd: ROOT,
+    stdio: "ignore"
+  });
+  return !probe.error && probe.status === 0;
+}
+
+export function buildWorkspaceTestArgs(
+  excluded = [],
+  { useNextest = false, ciProfile = Boolean(process.env.CI) } = {}
+) {
+  const args = useNextest ? ["nextest", "run"] : ["test"];
+  if (useNextest && ciProfile) {
+    args.push("--profile", "ci");
+  }
+  args.push("--workspace");
+  for (const name of excluded) {
+    args.push("--exclude", name);
+  }
+  args.push("--locked", "--no-fail-fast");
+  return args;
+}
+
+export function buildTuiPtyTestArgs({
+  useNextest = false,
+  ciProfile = Boolean(process.env.CI)
+} = {}) {
+  const args = useNextest ? ["nextest", "run"] : ["test"];
+  if (useNextest && ciProfile) {
+    args.push("--profile", "ci");
+  }
+  args.push(
+    "--package",
+    "vibex-tui",
+    "--features",
+    "pty-harness",
+    "--test",
+    "pty",
+    "--locked",
+    "--no-fail-fast"
+  );
+  return args;
+}
+
 export function recordCargoTestLine(line, tracker) {
   const failedTestMatch = /^test (.+) \.\.\. FAILED$/u.exec(line);
   if (failedTestMatch) {
     const name = failedTestMatch[1].trim();
+    if (!tracker.failedTestSet.has(name)) {
+      tracker.failedTestSet.add(name);
+      tracker.failedTests.push(name);
+    }
+    return;
+  }
+
+  const nextestFailedMatch =
+    /^\s*(?:FAIL|TIMED OUT|ABORT)\s+\[[^\]]+\]\s+(?:\([^)]+\)\s+)?(.+?)\s*$/u.exec(line);
+  if (nextestFailedMatch) {
+    const name = nextestFailedMatch[1].trim();
     if (!tracker.failedTestSet.has(name)) {
       tracker.failedTestSet.add(name);
       tracker.failedTests.push(name);
@@ -660,11 +717,9 @@ async function runWorkspaceTestsStep(workspacePackages, checkState) {
     };
   }
 
-  const args = ["test", "--workspace"];
-  for (const name of exclusion.excluded) {
-    args.push("--exclude", name);
-  }
-  args.push("--locked", "--no-fail-fast");
+  const useNextest = hasCargoNextest();
+  const args = buildWorkspaceTestArgs(exclusion.excluded, { useNextest });
+  const runnerLabel = useNextest ? "cargo nextest" : "cargo test";
 
   const extraNotes = [];
   if (exclusion.excluded.length > 0) {
@@ -688,7 +743,7 @@ async function runWorkspaceTestsStep(workspacePackages, checkState) {
   });
 
   if (result.error) {
-    const message = `cargo test failed to start: ${result.error.message}`;
+    const message = `${runnerLabel} failed to start: ${result.error.message}`;
     console.error(message);
     return {
       outcome: { status: "fail", summary: message, details: [message, ...extraNotes] },
@@ -710,8 +765,8 @@ async function runWorkspaceTestsStep(workspacePackages, checkState) {
       status: "pass",
       summary:
         exclusion.excluded.length > 0
-          ? `${testedCount}/${workspacePackages.length} compilable workspace crates passed (${exclusion.excluded.length} excluded due to compile errors)`
-          : `all ${workspacePackages.length} workspace crates passed`
+          ? `${testedCount}/${workspacePackages.length} compilable workspace crates passed via ${runnerLabel} (${exclusion.excluded.length} excluded due to compile errors)`
+          : `all ${workspacePackages.length} workspace crates passed via ${runnerLabel}`
     },
     excludedSet,
     tuiCompileBlocked
@@ -719,17 +774,9 @@ async function runWorkspaceTestsStep(workspacePackages, checkState) {
 }
 
 async function runTuiPtyTestStep() {
-  const args = [
-    "test",
-    "--package",
-    "vibex-tui",
-    "--features",
-    "pty-harness",
-    "--test",
-    "pty",
-    "--locked",
-    "--no-fail-fast"
-  ];
+  const useNextest = hasCargoNextest();
+  const args = buildTuiPtyTestArgs({ useNextest });
+  const runnerLabel = useNextest ? "cargo nextest" : "cargo test";
   const tracker = {
     failedTests: [],
     failedTestSet: new Set(),
@@ -744,7 +791,7 @@ async function runTuiPtyTestStep() {
   });
 
   if (result.error) {
-    const message = `cargo test (vibex-tui pty) failed to start: ${result.error.message}`;
+    const message = `${runnerLabel} (vibex-tui pty) failed to start: ${result.error.message}`;
     console.error(message);
     return { status: "fail", summary: message, details: [message] };
   }
@@ -753,7 +800,7 @@ async function runTuiPtyTestStep() {
   }
   return {
     status: "pass",
-    summary: "vibex-tui PTY harness tests passed"
+    summary: `vibex-tui PTY harness tests passed via ${runnerLabel}`
   };
 }
 

@@ -8,6 +8,7 @@
   "scripts": {
     "baseline:performance": "cargo run -p vibex-diagnostics --bin vibex-performance-baseline",
     "check": "node scripts/check-all.mjs",
+    "check:affected": "node scripts/check-affected.mjs",
     "check:desktop-ui": "node scripts/generate-tokens.mjs && node scripts/generate-tokens.mjs --self-test && node scripts/lint-desktop-ui.mjs && node scripts/lint-desktop-ui.mjs --self-test",
     "check:mobile-native": "node scripts/check-mobile-native.mjs && node scripts/check-mobile-native.mjs --self-test && node apps/mobile/scripts/check-upgrade.mjs && node apps/mobile/scripts/check-upgrade.mjs --self-test",
     "check:frontend": "node scripts/check-all.mjs --only frontend",

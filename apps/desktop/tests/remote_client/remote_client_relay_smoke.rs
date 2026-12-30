@@ -1,5 +1,3 @@
-#![cfg(not(target_family = "wasm"))]
-
 //! Stack-level smoke for pairing a desktop with another desktop over its
 //! self-hosted Relay: a real Relay server, the host's Relay client bound to a
 //! real gateway, a relay-only `#/pair/` offer claimed by the same function the

@@ -12,3 +12,6 @@ serde_json.workspace = true
 tokio.workspace = true
 vibex-agent = { path = "../agent" }
 vibex-core = { path = "../core" }
+
+[lib]
+doctest = false

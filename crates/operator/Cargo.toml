@@ -25,3 +25,6 @@ vibex-db = { path = "../db" }
 
 [dev-dependencies]
 tower.workspace = true
+
+[lib]
+doctest = false

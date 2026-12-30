@@ -63,7 +63,8 @@ pnpm dev:desktop            # cargo run -p vibex-desktop --locked
 pnpm check:desktop-ui       # sub-second WCAG theme contrast + desktop UI static guard
 pnpm check:mobile-native    # native mobile crate and project contract
 
-pnpm check:rust             # Rust fmt, clippy, and workspace checks
+pnpm check:affected         # fast fmt + clippy + nextest/test on git-changed crates & dependents (--direct-only for inner loop)
+pnpm check:rust             # full Rust fmt, clippy, and workspace checks (uses cargo-nextest when installed)
 pnpm check:frontend         # per-package typecheck, eslint, and desktop UI static guard
 pnpm check:licenses         # license policy and third-party notices
 pnpm lint
@@ -71,7 +72,7 @@ pnpm lint
 
 `apps/` holds no TypeScript since the legacy web/Capacitor host was removed, so `pnpm lint` usually matches nothing; it stays wired up to prevent web code from being reintroduced under `apps/`.
 
-`pnpm check` chains the fast quality gates (Rust fmt/clippy/tests, frontend checks, licenses) — during iteration, run the targeted `cargo test` or gate covering the crates you touched.
+`pnpm check` chains the full quality gates (Rust fmt/clippy/tests, frontend checks, licenses) — during iteration, prefer `pnpm check:affected` (or `pnpm check:affected --direct-only` / targeted `cargo nextest run -p <crate> --locked`) covering the crates you touched.
 
 ### Desktop UI Verification & Hygiene
 

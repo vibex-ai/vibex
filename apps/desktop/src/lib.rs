@@ -1,5 +1,6 @@
 use serde::Serialize;
 
+pub mod acp_lifecycle;
 pub mod actions;
 mod activity_indicator;
 mod agent_auth_bridge;
@@ -15,10 +16,12 @@ pub mod bot_live_pill;
 pub mod browser_surface;
 pub mod browser_transport;
 pub mod code_workbench;
+pub mod composer_spike;
 pub mod computer_surface;
 pub mod config_scope;
 mod context_map;
 pub mod directory_picker;
+pub mod document_interaction;
 pub mod file_hover_preview;
 pub mod file_watch;
 pub mod forge_hub;
@@ -35,14 +38,16 @@ pub mod markdown;
 mod markdown_diagrams;
 mod markdown_math;
 pub mod motion;
+pub mod native_content;
 pub mod nsh_host;
 pub mod office_surface;
 pub mod onboarding;
 pub mod onboarding_nsh;
 pub mod pasted_text_preview;
+pub mod pdf_controller;
+pub mod pdf_spike;
 pub mod pdf_surface;
-#[allow(dead_code)]
-mod pdf_worker;
+pub mod pdf_worker;
 pub mod peer_pool_adapter;
 pub mod performance_log;
 pub mod phone_surface;
@@ -253,6 +258,25 @@ fn compiled_release_identity() -> (&'static str, &'static str, &'static str) {
     }
 }
 
+/// Resolves multicall CLI arguments when `vibex-desktop` is invoked as `vibex`
+/// or `vibex-tui` (e.g. via the macOS bundle symlink) or forwarded through the
+/// Linux multicall launcher (`--vibex-cli`).
+pub fn multicall_cli_arguments(
+    argv0: Option<&std::ffi::OsStr>,
+    raw_arguments: &[String],
+) -> Option<Vec<String>> {
+    if raw_arguments.first().map(String::as_str) == Some(vibex_client::cli::MULTICALL_CLI_FLAG) {
+        return Some(raw_arguments[1..].to_vec());
+    }
+    if vibex_client::cli::is_multicall_cli_argv0(argv0) {
+        return Some(raw_arguments.to_vec());
+    }
+    if raw_arguments.first().map(String::as_str) == Some("tui") {
+        return Some(raw_arguments.to_vec());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,5 +345,56 @@ mod tests {
         // traffic lights, so the named title must not reset those options.
         assert!(titlebar.appears_transparent);
         assert!(titlebar.traffic_light_position.is_some());
+    }
+
+    #[test]
+    fn multicall_cli_arguments_dispatch_launcher_symlinks_and_tui_subcommand() {
+        let flag = vibex_client::cli::MULTICALL_CLI_FLAG.to_string();
+        assert_eq!(
+            multicall_cli_arguments(
+                Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")),
+                &[flag.clone(), "status".to_string()],
+            ),
+            Some(vec!["status".to_string()])
+        );
+        assert_eq!(
+            multicall_cli_arguments(
+                Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")),
+                &[flag]
+            ),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            multicall_cli_arguments(
+                Some(std::ffi::OsStr::new(
+                    "/Applications/Vibex.app/Contents/MacOS/vibex"
+                )),
+                &["--version".to_string()],
+            ),
+            Some(vec!["--version".to_string()])
+        );
+        assert_eq!(
+            multicall_cli_arguments(
+                Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")),
+                &["tui".to_string(), "--local".to_string()],
+            ),
+            Some(vec!["tui".to_string(), "--local".to_string()])
+        );
+        assert_eq!(
+            multicall_cli_arguments(
+                Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")),
+                &["--probe".to_string()],
+            ),
+            None
+        );
+        assert_eq!(
+            multicall_cli_arguments(Some(std::ffi::OsStr::new("/usr/bin/vibex-desktop")), &[]),
+            None
+        );
+    }
+
+    #[gpui::test]
+    fn terminal_actions_are_registered_once(cx: &mut gpui::TestAppContext) {
+        cx.update(terminal_surface::bind_terminal_keys);
     }
 }

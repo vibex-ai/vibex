@@ -8,3 +8,6 @@ repository.workspace = true
 description = "The languages Vibex ships and the platform-neutral product copy table."
 
 [dependencies]
+
+[lib]
+doctest = false

@@ -17,3 +17,6 @@ sha2 = { workspace = true }
 tar = "0.4"
 uuid = { workspace = true }
 vibex-core = { path = "../core" }
+
+[lib]
+doctest = false

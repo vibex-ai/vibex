@@ -49,10 +49,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy
+      - uses: taiki-e/install-action@b3d649289db282fb5cba0b1d9b6407de2aa43a04 # nextest
+      - name: Configure mold linker on Linux
+        if: runner.os == 'Linux'
+        run: |
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: stage0-default-check
-          env-vars: CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
+          env-vars: CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS
           cache-on-failure: "true"
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -62,6 +68,7 @@ jobs:
             clang \
             g++ \
             gcc \
+            mold \
             pkg-config \
             libasound2-dev \
             libfontconfig1-dev \

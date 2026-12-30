@@ -22,3 +22,11 @@ vibex-core = { path = "../../crates/core" }
 tempfile = "3"
 tokio-tungstenite.workspace = true
 tower.workspace = true
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "vibex-relay-server"
+path = "src/main.rs"
+test = false

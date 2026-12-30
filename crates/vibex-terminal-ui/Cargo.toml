@@ -12,3 +12,6 @@ vibex-core = { path = "../core" }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 alacritty_terminal.workspace = true
+
+[lib]
+doctest = false

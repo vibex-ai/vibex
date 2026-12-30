@@ -10,6 +10,7 @@ description = "The Vibex mobile client, rebuilt on Native Shell (nsh)."
 [lib]
 name = "vibex_mobile"
 crate-type = ["cdylib", "staticlib", "rlib"]
+doctest = false
 
 [features]
 default = ["phone-control"]

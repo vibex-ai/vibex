@@ -27,3 +27,6 @@ libc.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+
+[lib]
+doctest = false

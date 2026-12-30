@@ -1,5 +1,3 @@
-#![cfg(not(target_family = "wasm"))]
-
 //! Native diagnostic probe for the E2E gateway harness. Reads the same
 //! credential bundle the browser client uses and attempts the v2 handshake
 //! with the native transport, isolating wasm-specific failures from

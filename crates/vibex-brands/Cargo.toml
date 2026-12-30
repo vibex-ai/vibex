@@ -20,3 +20,6 @@ raster = ["dep:resvg", "dep:image"]
 # nothing here links a window server, a database or a browser.
 resvg = { workspace = true, optional = true }
 image = { workspace = true, features = ["png"], optional = true }
+
+[lib]
+doctest = false

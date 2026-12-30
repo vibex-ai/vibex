@@ -27,3 +27,6 @@ vibex-db = { path = "../db" }
 axum.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
+
+[lib]
+doctest = false

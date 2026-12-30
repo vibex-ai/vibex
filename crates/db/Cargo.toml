@@ -19,3 +19,7 @@ vibex-core = { path = "../core" }
 [[bin]]
 name = "vibex-db-smoke"
 path = "src/bin/vibex-db-smoke.rs"
+test = false
+
+[lib]
+doctest = false

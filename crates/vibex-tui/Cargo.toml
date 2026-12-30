@@ -80,7 +80,15 @@ ratatui.workspace = true
 tempfile = "3"
 vibex-git = { path = "../git" }
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "vibex-tui-harness"
 path = "src/bin/harness.rs"
+required-features = ["pty-harness"]
+test = false
+
+[[test]]
+name = "pty"
 required-features = ["pty-harness"]

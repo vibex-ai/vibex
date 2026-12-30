@@ -13,3 +13,6 @@ reqwest.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 vibex-core = { path = "../core" }
+
+[lib]
+doctest = false

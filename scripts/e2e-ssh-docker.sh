@@ -62,4 +62,4 @@ VIBEX_SSH_E2E=1 \
 VIBEX_SSH_E2E_CONFIG="$ROOT/config" \
 VIBEX_SSH_E2E_IDENTITY="$ROOT/id" \
 VIBEX_SSH_E2E_ARTIFACT="$ARTIFACT" \
-  cargo test -p vibex-desktop --test ssh_provisioning_e2e -- --ignored --nocapture
+  cargo test -p vibex-desktop --features ssh-e2e --test ssh_provisioning_e2e -- --ignored --nocapture

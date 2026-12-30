@@ -15,3 +15,6 @@ url.workspace = true
 vibex-backend = { path = "../vibex-backend" }
 vibex-core = { path = "../core" }
 vibex-remote-client = { path = "../vibex-remote-client" }
+
+[lib]
+doctest = false

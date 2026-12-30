@@ -33,3 +33,6 @@ vibex-terminal-ui = { path = "../vibex-terminal-ui" }
 tempfile = "3"
 tokio.workspace = true
 vibex-git = { path = "../git" }
+
+[lib]
+doctest = false

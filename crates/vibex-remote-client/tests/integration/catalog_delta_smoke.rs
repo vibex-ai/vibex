@@ -1,5 +1,3 @@
-#![cfg(not(target_family = "wasm"))]
-
 //! A session update against a runtime with catalogue revisions costs one
 //! `sidebar` event and one small `ListSessionsSince`, where a client without
 //! them re-reads the whole session list (and the projections next to it).

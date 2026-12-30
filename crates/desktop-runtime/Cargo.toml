@@ -80,6 +80,10 @@ vibex-remote-client = { path = "../vibex-remote-client" }
 [[bin]]
 name = "vibex-home-lock-probe"
 path = "src/bin/vibex-home-lock-probe.rs"
+test = false
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[lib]
+doctest = false

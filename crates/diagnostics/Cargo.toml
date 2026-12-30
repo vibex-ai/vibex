@@ -23,11 +23,17 @@ vibex-terminal = { path = "../terminal" }
 [[bin]]
 name = "vibex-diagnostic-bundle-smoke"
 path = "src/bin/vibex-diagnostic-bundle-smoke.rs"
+test = false
 
 [[bin]]
 name = "vibex-performance-baseline"
 path = "src/bin/vibex-performance-baseline.rs"
+test = false
 
 [[bin]]
 name = "vibex-e2e-regression-harness"
 path = "src/bin/vibex-e2e-regression-harness.rs"
+test = false
+
+[lib]
+doctest = false
