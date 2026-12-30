@@ -4,7 +4,7 @@ impl VibexWorkbench {
     pub(in crate::app) fn render_composer_runtime_cascade(
         &mut self,
         desired: SessionRuntimeSelection,
-        catalog: Rc<SessionRuntimeOptionCatalog>,
+        catalog: Arc<SessionRuntimeOptionCatalog>,
         projection: Rc<RuntimeCascadeProjection>,
         compact: bool,
         cx: &mut Context<Self>,

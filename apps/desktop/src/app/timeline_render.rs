@@ -12497,7 +12497,7 @@ impl VibexWorkbench {
         &mut self,
         runtime_projection: Option<(
             SessionRuntimeSelection,
-            Rc<SessionRuntimeOptionCatalog>,
+            Arc<SessionRuntimeOptionCatalog>,
             Rc<RuntimeCascadeProjection>,
         )>,
         session_uninitialized: bool,

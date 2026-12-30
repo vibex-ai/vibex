@@ -2967,6 +2967,9 @@ pub fn load_fonts(cx: &mut App) -> Result<AssetLoadReport, String> {
             Err(error) => last_error = Some(error),
         }
     }
+    if loaded > 0 {
+        crate::platform::bump_font_table_generation();
+    }
     if loaded == 0 {
         return Err(format!(
             "failed to load bundled desktop fonts: {}",

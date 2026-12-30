@@ -297,6 +297,9 @@ impl PlatformTextSystem for BoundedTextSystem {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        if result.is_ok() {
+            super::bump_font_table_generation();
+        }
         result
     }
 

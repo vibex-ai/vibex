@@ -1112,7 +1112,7 @@ impl VibexWorkbench {
                             // feature controls for the duration of the load.
                             if this.runtime_catalog.is_none() {
                                 this.runtime_catalog =
-                                    Some(Rc::new(build_runtime_option_catalog_for_agents(
+                                    Some(Arc::new(build_runtime_option_catalog_for_agents(
                                         &agents,
                                         &profiles,
                                         &BTreeMap::new(),
@@ -1730,7 +1730,7 @@ impl VibexWorkbench {
                                     && this.runtime_catalog.is_none()
                                 {
                                     this.runtime_catalog =
-                                        Some(Rc::new(build_runtime_option_catalog_for_agents(
+                                        Some(Arc::new(build_runtime_option_catalog_for_agents(
                                             &agents,
                                             &profiles,
                                             &BTreeMap::new(),
@@ -2469,7 +2469,7 @@ impl VibexWorkbench {
                                     .as_deref()
                                     .is_none_or(|existing| existing != &catalog);
                             if catalog_changed {
-                                this.runtime_catalog = Some(Rc::new(catalog));
+                                this.runtime_catalog = Some(Arc::new(catalog));
                                 this.runtime_catalog_is_provisional = false;
                                 should_notify = true;
                             }

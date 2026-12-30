@@ -43,8 +43,8 @@ pub use crate::bridge::{
     BotUiSurfaceSnapshotState, BotWorkspaceChoice, BotWorkspaceFileItem,
     DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH, MIN_BOT_CHAT_PANE_WIDTH,
     MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, PrefillComposerRequest, RevealInspectorRequest,
-    RevealInspectorTarget, SidebarHoverPreview, SidebarHoverTarget, ThemeRgba,
-    clamp_bot_inspector_width,
+    RevealInspectorTarget, SharedMap, SharedVec, SidebarHoverPreview, SidebarHoverTarget,
+    ThemeRgba, clamp_bot_inspector_width,
 };
 pub use crate::live_pill::{
     BotLiveDockEdge, BotLivePillBridge, BotLivePillCommand, BotLivePillRoot, BotLivePillSnapshot,
@@ -83,7 +83,7 @@ pub(crate) fn effective_reduce_motion() -> bool {
         || engine_context::<Arc<BotSpaceBridge>>().is_some_and(|bridge| bridge.reduced_motion())
 }
 
-fn use_bridge_snapshot() -> (Arc<BotSpaceBridge>, Signal<BotSpaceSnapshot>) {
+fn use_bridge_snapshot() -> (Arc<BotSpaceBridge>, Signal<Arc<BotSpaceSnapshot>>) {
     let bridge: Arc<BotSpaceBridge> = engine_context::<Arc<BotSpaceBridge>>()
         .map(|ctx| (*ctx).clone())
         .unwrap_or_else(|| BotSpaceBridge::new(BotSpaceSnapshot::default()).0);
@@ -380,7 +380,7 @@ pub fn BotMainRoot() -> impl IntoElement {
             }),
     );
 
-    let initial_draft_scope = snapshot.with_untracked(resolve_active_draft_scope_key);
+    let initial_draft_scope = snapshot.with_untracked(|s| resolve_active_draft_scope_key(s));
     let initial_composer_text = initial_draft_scope
         .as_deref()
         .map(|scope| snapshot.with_untracked(|s| s.composer_draft_for(scope).to_string()))
@@ -449,9 +449,9 @@ pub fn BotMainRoot() -> impl IntoElement {
         }
     });
 
-    let stage_key = computed(move || snapshot.with(resolve_main_stage_key));
-    let draft_scope_key = computed(move || snapshot.with(resolve_active_draft_scope_key));
-    let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+    let stage_key = computed(move || snapshot.with(|s| resolve_main_stage_key(s)));
+    let draft_scope_key = computed(move || snapshot.with(|s| resolve_active_draft_scope_key(s)));
+    let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
 
     // Keep Right Inspector's narrow-width signal (`< 300px`) synced with live width.
     effect(move || {
@@ -806,9 +806,8 @@ pub fn BotMainRoot() -> impl IntoElement {
                             move || {
                                 let b_i = b_inspector.clone();
                                 let bid = bid_inspector.clone();
-                                let inspector_snap_memo = computed(move || {
-                                    snapshot.with(BotSpaceSnapshot::inspector_projection)
-                                });
+                                let inspector_snap_memo =
+                                    computed(move || snapshot.with(|s| s.inspector_projection()));
                                 dynamic(move || {
                                     let snap = inspector_snap_memo.get();
                                     let theme = SpaceTheme::from_snapshot(&snap);
@@ -891,9 +890,8 @@ pub fn BotMainRoot() -> impl IntoElement {
                             move || {
                                 let b_i = b_inspector.clone();
                                 let rid = rid_inspector.clone();
-                                let inspector_snap_memo = computed(move || {
-                                    snapshot.with(BotSpaceSnapshot::inspector_projection)
-                                });
+                                let inspector_snap_memo =
+                                    computed(move || snapshot.with(|s| s.inspector_projection()));
                                 dynamic(move || {
                                     let snap = inspector_snap_memo.get();
                                     let theme = SpaceTheme::from_snapshot(&snap);
@@ -1194,7 +1192,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                         .find(|s| &s.bot.id == bid)
                         .and_then(|s| s.bot.default_runtime.as_ref());
                     let active_selection = resolve_effective_selection(
-                        snap.runtime_catalog.as_ref(),
+                        snap.runtime_catalog.as_deref(),
                         snap.active_bot_runtime.as_ref().or(default_rt),
                     );
                     RuntimePickerViewInput {
@@ -1601,9 +1599,9 @@ mod tests {
         }
 
         type DrawerSetup = (
-            BotSpaceSnapshot,
+            Arc<BotSpaceSnapshot>,
             Arc<BotSpaceBridge>,
-            Arc<Mutex<Option<BotSpaceSnapshot>>>,
+            Arc<Mutex<Option<Arc<BotSpaceSnapshot>>>>,
             Arc<AtomicBool>,
         );
         thread_local! {
@@ -1620,12 +1618,11 @@ mod tests {
             effect(move || {
                 open_mirror.store(inspector_open.get(), Ordering::SeqCst);
             });
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let inspector_width = signal(DEFAULT_BOT_INSPECTOR_WIDTH);
             let inspector_resizing = signal(false);
             let main_stage_size = signal((900.0f32, 680.0f32));
-            let inspector_snapshot =
-                computed(move || snapshot.with(BotSpaceSnapshot::inspector_projection));
+            let inspector_snapshot = computed(move || snapshot.with(|s| s.inspector_projection()));
 
             view()
                 .size_full()
@@ -1658,12 +1655,12 @@ mod tests {
 
         let initial_snap = BotSpaceSnapshot::default();
         let (bridge, _rx) = BotSpaceBridge::new(initial_snap.clone());
-        let pending_snap: Arc<Mutex<Option<BotSpaceSnapshot>>> = Arc::new(Mutex::new(None));
+        let pending_snap: Arc<Mutex<Option<Arc<BotSpaceSnapshot>>>> = Arc::new(Mutex::new(None));
         let open_mirror = Arc::new(AtomicBool::new(true));
 
         DRAWER_SETUP.with(|slot| {
             *slot.borrow_mut() = Some((
-                initial_snap.clone(),
+                Arc::new(initial_snap.clone()),
                 bridge,
                 pending_snap.clone(),
                 open_mirror.clone(),
@@ -1714,7 +1711,7 @@ mod tests {
                     },
                 ),
             });
-        *pending_snap.lock().unwrap() = Some(streaming_snap);
+        *pending_snap.lock().unwrap() = Some(Arc::new(streaming_snap));
         core.component_event(trigger_id, EventKind::Press, &EventPayload::None);
 
         let mut removed_during_stream = 0usize;
@@ -1961,7 +1958,8 @@ mod tests {
                 correlation_id: None,
                 provider_correlation_id: None,
             },
-        ];
+        ]
+        .into();
 
         let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
         let _ctx = EngineContext::default().with(bridge.clone()).enter();

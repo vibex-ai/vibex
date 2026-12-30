@@ -1223,7 +1223,8 @@ mod tests {
                 id: ProjectId::new(),
                 name: "vibex-core".to_string(),
                 root_path: "/home/dev/code/vibex".to_string(),
-            }],
+            }]
+            .into(),
             ..BotSpaceSnapshot::default()
         };
         snap.statuses.push(status.clone());

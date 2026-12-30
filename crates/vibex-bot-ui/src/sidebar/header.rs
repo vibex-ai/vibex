@@ -130,12 +130,12 @@ fn dispatch_search_hit(hit: SidebarSearchHit, bridge: &Arc<BotSpaceBridge>) {
 /// Renders the persistent sidebar header outside the list `scroll()` viewport,
 /// so opening/closing search or dropdown menus never unmounts or jumps scroll.
 pub(crate) fn render_sidebar_header(
-    snapshot: Signal<BotSpaceSnapshot>,
+    snapshot: Signal<Arc<BotSpaceSnapshot>>,
     theme_memo: Memo<SpaceTheme>,
     bridge: Arc<BotSpaceBridge>,
     signals: BotSidebarSignals,
 ) -> impl IntoElement {
-    let header_memo = computed(move || snapshot.with(derive_header_state));
+    let header_memo = computed(move || snapshot.with(|s| derive_header_state(s)));
     let search_visible_memo = computed(move || {
         let total = header_memo.get().total_items;
         let open = signals.search_open.get();

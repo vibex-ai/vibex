@@ -178,8 +178,9 @@ fn send_bot_reply_card_message(bridge: &Arc<BotSpaceBridge>, text: String) {
         return;
     }
     let snap = bridge.latest_snapshot();
-    match snap.target {
+    match &snap.target {
         BotSpaceViewTarget::Bot(bot_id) => {
+            let bot_id = bot_id.clone();
             let session_id = snap.selected_session_by_bot.get(&bot_id).cloned();
             bridge.send(BotSpaceCommand::SendDirectMessage {
                 bot_id,
@@ -191,7 +192,7 @@ fn send_bot_reply_card_message(bridge: &Arc<BotSpaceBridge>, text: String) {
         }
         BotSpaceViewTarget::Room(room_id) => {
             bridge.send(BotSpaceCommand::SendRoomMessage {
-                room_id,
+                room_id: room_id.clone(),
                 text: trimmed.to_string(),
                 attachments: Vec::new(),
             });
@@ -202,13 +203,13 @@ fn send_bot_reply_card_message(bridge: &Arc<BotSpaceBridge>, text: String) {
         } => {
             let remote_bot_name = snap
                 .remote_peer_bots
-                .get(&instance_id)
-                .and_then(|bots| bots.iter().find(|b| b.bot_id == bot_id))
+                .get(instance_id)
+                .and_then(|bots| bots.iter().find(|b| &b.bot_id == bot_id))
                 .map(|b| b.name.clone())
                 .unwrap_or_default();
             bridge.send(BotSpaceCommand::SendPeerDirectMessage {
-                instance_id,
-                bot_id,
+                instance_id: instance_id.clone(),
+                bot_id: bot_id.clone(),
                 remote_bot_name,
                 text: trimmed.to_string(),
             });

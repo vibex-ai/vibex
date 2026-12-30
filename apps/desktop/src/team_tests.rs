@@ -5707,7 +5707,7 @@ fn remote_enqueue_resolves_runtime_for_unopened_running_session(cx: &mut TestApp
             workbench.session_views.clear();
             workbench.optimistic_runtime_selections.clear();
             workbench.runtime_selection_uninitialized_sessions.clear();
-            workbench.runtime_catalog = Some(std::rc::Rc::new(SessionRuntimeOptionCatalog {
+            workbench.runtime_catalog = Some(std::sync::Arc::new(SessionRuntimeOptionCatalog {
                 revision: 1,
                 agents: Vec::new(),
                 auth_sources: Vec::new(),

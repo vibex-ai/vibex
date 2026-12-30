@@ -684,6 +684,354 @@ pub struct BotDeviceStageCapabilities {
     pub auto_open_stage_on_control: bool,
 }
 
+/// `Arc`-backed immutable-by-default vector with copy-on-write mutation helpers
+/// and an explicit `Arc::ptr_eq` fast path in `PartialEq` (even when `T` only
+/// implements `PartialEq` and not `Eq`).
+#[derive(Debug)]
+pub struct SharedVec<T>(Arc<Vec<T>>);
+
+impl<T> SharedVec<T> {
+    pub fn new() -> Self {
+        Self(Arc::new(Vec::new()))
+    }
+
+    pub fn from_vec(vec: Vec<T>) -> Self {
+        Self(Arc::new(vec))
+    }
+
+    pub fn from_arc(arc: Arc<Vec<T>>) -> Self {
+        Self(arc)
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.0.as_slice()
+    }
+
+    pub fn as_arc(&self) -> &Arc<Vec<T>> {
+        &self.0
+    }
+
+    pub fn into_arc(self) -> Arc<Vec<T>> {
+        self.0
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn make_mut(&mut self) -> &mut Vec<T>
+    where
+        T: Clone,
+    {
+        Arc::make_mut(&mut self.0)
+    }
+
+    pub fn push(&mut self, value: T)
+    where
+        T: Clone,
+    {
+        self.make_mut().push(value);
+    }
+
+    pub fn pop(&mut self) -> Option<T>
+    where
+        T: Clone,
+    {
+        self.make_mut().pop()
+    }
+
+    pub fn clear(&mut self)
+    where
+        T: Clone,
+    {
+        if !self.0.is_empty() {
+            self.make_mut().clear();
+        }
+    }
+
+    pub fn swap(&mut self, a: usize, b: usize)
+    where
+        T: Clone,
+    {
+        self.make_mut().swap(a, b);
+    }
+
+    pub fn remove(&mut self, index: usize) -> T
+    where
+        T: Clone,
+    {
+        self.make_mut().remove(index)
+    }
+
+    pub fn insert(&mut self, index: usize, value: T)
+    where
+        T: Clone,
+    {
+        self.make_mut().insert(index, value);
+    }
+
+    pub fn truncate(&mut self, len: usize)
+    where
+        T: Clone,
+    {
+        if self.0.len() > len {
+            self.make_mut().truncate(len);
+        }
+    }
+
+    pub fn retain<F>(&mut self, f: F)
+    where
+        T: Clone,
+        F: FnMut(&T) -> bool,
+    {
+        self.make_mut().retain(f);
+    }
+
+    pub fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I)
+    where
+        T: Clone,
+    {
+        self.make_mut().extend(iter);
+    }
+
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, T>
+    where
+        T: Clone,
+    {
+        self.make_mut().iter_mut()
+    }
+}
+
+impl<T> Default for SharedVec<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Clone for SharedVec<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> std::ops::Deref for SharedVec<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_slice()
+    }
+}
+
+impl<T> AsRef<[T]> for SharedVec<T> {
+    fn as_ref(&self) -> &[T] {
+        self.0.as_slice()
+    }
+}
+
+impl<T, I: std::slice::SliceIndex<[T]>> std::ops::Index<I> for SharedVec<T> {
+    type Output = I::Output;
+
+    fn index(&self, index: I) -> &Self::Output {
+        &self.0.as_slice()[index]
+    }
+}
+
+impl<T: Clone, I: std::slice::SliceIndex<[T]>> std::ops::IndexMut<I> for SharedVec<T> {
+    fn index_mut(&mut self, index: I) -> &mut Self::Output {
+        &mut self.make_mut().as_mut_slice()[index]
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SharedVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<T> From<Vec<T>> for SharedVec<T> {
+    fn from(vec: Vec<T>) -> Self {
+        Self::from_vec(vec)
+    }
+}
+
+impl<T> From<Arc<Vec<T>>> for SharedVec<T> {
+    fn from(arc: Arc<Vec<T>>) -> Self {
+        Self::from_arc(arc)
+    }
+}
+
+impl<T> FromIterator<T> for SharedVec<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        Self::from_vec(iter.into_iter().collect())
+    }
+}
+
+impl<T: PartialEq> PartialEq for SharedVec<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0.as_slice() == other.0.as_slice()
+    }
+}
+
+impl<T: Eq> Eq for SharedVec<T> {}
+
+impl<T: PartialEq> PartialEq<[T]> for SharedVec<T> {
+    fn eq(&self, other: &[T]) -> bool {
+        self.0.as_slice() == other
+    }
+}
+
+impl<T: PartialEq> PartialEq<&[T]> for SharedVec<T> {
+    fn eq(&self, other: &&[T]) -> bool {
+        self.0.as_slice() == *other
+    }
+}
+
+impl<T: PartialEq> PartialEq<Vec<T>> for SharedVec<T> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        self.0.as_slice() == other.as_slice()
+    }
+}
+
+/// `Arc`-backed immutable-by-default hash map with copy-on-write mutation
+/// helpers and an explicit `Arc::ptr_eq` fast path in `PartialEq` (even when
+/// `V` only implements `PartialEq` and not `Eq`).
+#[derive(Debug)]
+pub struct SharedMap<K, V>(Arc<HashMap<K, V>>);
+
+impl<K, V> SharedMap<K, V> {
+    pub fn new() -> Self {
+        Self(Arc::new(HashMap::new()))
+    }
+
+    pub fn from_map(map: HashMap<K, V>) -> Self {
+        Self(Arc::new(map))
+    }
+
+    pub fn from_arc(arc: Arc<HashMap<K, V>>) -> Self {
+        Self(arc)
+    }
+
+    pub fn as_arc(&self) -> &Arc<HashMap<K, V>> {
+        &self.0
+    }
+
+    pub fn into_arc(self) -> Arc<HashMap<K, V>> {
+        self.0
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn make_mut(&mut self) -> &mut HashMap<K, V>
+    where
+        K: Clone,
+        V: Clone,
+    {
+        Arc::make_mut(&mut self.0)
+    }
+
+    pub fn insert(&mut self, key: K, value: V) -> Option<V>
+    where
+        K: Eq + std::hash::Hash + Clone,
+        V: Clone,
+    {
+        self.make_mut().insert(key, value)
+    }
+
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q> + Eq + std::hash::Hash + Clone,
+        Q: std::hash::Hash + Eq + ?Sized,
+        V: Clone,
+    {
+        self.make_mut().remove(key)
+    }
+
+    pub fn clear(&mut self)
+    where
+        K: Clone,
+        V: Clone,
+    {
+        if !self.0.is_empty() {
+            self.make_mut().clear();
+        }
+    }
+}
+
+impl<K, V> Default for SharedMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V> Clone for SharedMap<K, V> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<K, V> std::ops::Deref for SharedMap<K, V> {
+    type Target = HashMap<K, V>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<K, V> AsRef<HashMap<K, V>> for SharedMap<K, V> {
+    fn as_ref(&self) -> &HashMap<K, V> {
+        &self.0
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a SharedMap<K, V> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = std::collections::hash_map::Iter<'a, K, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<K, V> From<HashMap<K, V>> for SharedMap<K, V> {
+    fn from(map: HashMap<K, V>) -> Self {
+        Self::from_map(map)
+    }
+}
+
+impl<K, V> From<Arc<HashMap<K, V>>> for SharedMap<K, V> {
+    fn from(arc: Arc<HashMap<K, V>>) -> Self {
+        Self::from_arc(arc)
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V> FromIterator<(K, V)> for SharedMap<K, V> {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
+        Self::from_map(iter.into_iter().collect())
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V: PartialEq> PartialEq for SharedMap<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V: Eq> Eq for SharedMap<K, V> {}
+
+#[inline]
+fn option_arc_eq<T: PartialEq>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || **a == **b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Immutable state snapshot pushed from GPUI (`VibexWorkbench`) to NSH Bot roots.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BotSpaceSnapshot {
@@ -733,7 +1081,7 @@ pub struct BotSpaceSnapshot {
 
     pub target: BotSpaceViewTarget,
 
-    pub direct_timeline: Vec<TimelineItem>,
+    pub direct_timeline: SharedVec<TimelineItem>,
     /// True while switching to an uncached Direct Bot session whose initial
     /// timeline history is still loading so the empty hero does not flash.
     pub direct_timeline_loading: bool,
@@ -770,20 +1118,20 @@ pub struct BotSpaceSnapshot {
     pub room_messages_loading_older_id: Option<String>,
     pub room_streaming_replies: Vec<BotRoomStreamingReply>,
 
-    pub projects: Vec<BotProjectChoice>,
-    pub workspaces: Vec<BotWorkspaceChoice>,
+    pub projects: SharedVec<BotProjectChoice>,
+    pub workspaces: SharedVec<BotWorkspaceChoice>,
     pub idle_bots: Vec<BotIdleCandidate>,
     pub idle_review_open: bool,
     pub doc_editor: Option<BotDocEditorSnapshot>,
 
-    pub runtime_catalog: Option<SessionRuntimeOptionCatalog>,
+    pub runtime_catalog: Option<Arc<SessionRuntimeOptionCatalog>>,
     pub saved_runtime_selections_by_agent: BTreeMap<AgentId, SessionRuntimeSelection>,
     pub default_new_bot_runtime: Option<SessionRuntimeSelection>,
     pub active_bot_runtime: Option<SessionRuntimeSelection>,
     pub active_bot_runtime_state: Option<AgentSessionRuntimeSelectionState>,
-    pub runtime_agent_icons: HashMap<AgentId, BotBrandIcon>,
-    pub runtime_model_icons: HashMap<String, BotBrandIcon>,
-    pub runtime_source_icons: HashMap<String, BotBrandIcon>,
+    pub runtime_agent_icons: SharedMap<AgentId, BotBrandIcon>,
+    pub runtime_model_icons: SharedMap<String, BotBrandIcon>,
+    pub runtime_source_icons: SharedMap<String, BotBrandIcon>,
     pub favorite_runtime_models: Vec<BotFavoriteRuntimeModel>,
     /// Shared per-triple usage counts (`agent\x1fsource\x1fmodel` -> count)
     /// from desktop `ComposerUiState` so frequently used providers, routes,
@@ -798,7 +1146,7 @@ pub struct BotSpaceSnapshot {
 
     /// Project sessions (excluding Bot home/thread sessions) available for `@`
     /// mentions and inline token resolution.
-    pub mention_sessions: Vec<BotMentionSessionChoice>,
+    pub mention_sessions: SharedVec<BotMentionSessionChoice>,
     /// Predicted next user input for the active Direct Bot when idle.
     pub direct_predicted_input: Option<BotPredictedInput>,
     /// Staged composer attachments keyed by scope (`"bot:{id}:session:{sid}"` / `"bot:{id}"` / `"room:{id}"`).
@@ -1054,6 +1402,274 @@ pub struct BotCreateRemoteGrantDraft {
 }
 
 impl BotSpaceSnapshot {
+    /// Compares every field of two snapshots while ignoring [`Self::revision`],
+    /// checking pointer identity, cheap scalar fields, and `Arc::ptr_eq`-backed
+    /// heavy fields before deeper comparisons. Exhaustive destructuring ensures
+    /// any newly added field is automatically included at compile time.
+    pub fn content_eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        let Self {
+            revision: _,
+            locale,
+            dark_mode,
+            theme_palette,
+            appearance,
+            left_sidebar_visible,
+            inspector_width,
+            host_label,
+            host_offline,
+            all_paused,
+            is_sending,
+            sending_bot_ids,
+            sending_session_ids,
+            sending_room_ids,
+            direct_session_running,
+            creating_bot,
+            action_error,
+            action_error_revision,
+            copy_notice,
+            export_notice,
+            statuses,
+            rooms,
+            sort_mode,
+            topic_sort_mode,
+            bot_order,
+            pinned_keys,
+            custom_groups,
+            bot_group_assignments,
+            bot_tags,
+            bot_previews,
+            bot_last_activity_ms,
+            selected_session_by_bot,
+            bot_topics,
+            room_previews,
+            room_unread_counts,
+            target,
+            direct_timeline,
+            direct_timeline_loading,
+            direct_timeline_has_older,
+            direct_timeline_loading_older,
+            direct_home_sessions,
+            direct_undo_previous_home_session_id,
+            direct_offers,
+            direct_memory,
+            direct_routines,
+            direct_routine_runs,
+            direct_dream_report,
+            direct_suggestions,
+            direct_today_digest,
+            direct_closed_items,
+            direct_closed_items_loaded,
+            direct_btw,
+            workspace_dir,
+            workspace_files,
+            file_preview,
+            room_messages,
+            room_messages_loading_id,
+            room_messages_has_older,
+            room_messages_loading_older_id,
+            room_streaming_replies,
+            projects,
+            workspaces,
+            idle_bots,
+            idle_review_open,
+            doc_editor,
+            runtime_catalog,
+            saved_runtime_selections_by_agent,
+            default_new_bot_runtime,
+            active_bot_runtime,
+            active_bot_runtime_state,
+            runtime_agent_icons,
+            runtime_model_icons,
+            runtime_source_icons,
+            favorite_runtime_models,
+            runtime_selection_usage,
+            runtime_agent_order,
+            runtime_route_group_order,
+            mention_sessions,
+            direct_predicted_input,
+            composer_attachments,
+            composer_drafts,
+            composer_queue,
+            composer_queue_paused,
+            composer_queue_steering,
+            suppressed_permission_request_ids,
+            peer_instances,
+            remote_grants,
+            remote_delegations,
+            remote_peer_bots,
+            remote_peer_workspaces,
+            room_unreachable_members,
+            peer_inbound_collaborations,
+            bot_peer_link_overrides,
+            room_shared_items,
+            colleague_link_dialog,
+            cloud_assistant_connectors,
+            cloud_assistant_accounts,
+            cloud_assistant_conversations,
+            cloud_assistant_handoffs,
+            cloud_assistant_grants,
+            cloud_assistant_dialog,
+            peer_direct_messages,
+            peer_direct_sending,
+            inbound_peer_links,
+            active_live_copilot,
+            takeoff_pending_live_bot_id,
+            returning_live_bot_id,
+            live_avatar_landed,
+            bot_live_configs,
+            live_platform_capabilities,
+            live_provider_profiles,
+            global_speech_stt,
+            speech_dictation_scope,
+            speech_dictation_transcribing,
+            speech_dictation_elapsed_ms,
+            speech_download_percent,
+            speech_dictation_insert,
+            ui_surface_snapshots,
+            ui_surface_inline_states,
+            inline_canvas_capable,
+            active_canvas_surface_id,
+            active_device_controls,
+            active_stage_modality,
+            device_stage_capabilities,
+            pending_reply_quote,
+            multi_instance_mode,
+            selected_runtime_id,
+            runtime_sections,
+        } = self;
+
+        locale == &other.locale
+            && dark_mode == &other.dark_mode
+            && left_sidebar_visible == &other.left_sidebar_visible
+            && inspector_width == &other.inspector_width
+            && host_offline == &other.host_offline
+            && all_paused == &other.all_paused
+            && is_sending == &other.is_sending
+            && direct_session_running == &other.direct_session_running
+            && action_error_revision == &other.action_error_revision
+            && sort_mode == &other.sort_mode
+            && topic_sort_mode == &other.topic_sort_mode
+            && direct_timeline_loading == &other.direct_timeline_loading
+            && direct_timeline_has_older == &other.direct_timeline_has_older
+            && direct_timeline_loading_older == &other.direct_timeline_loading_older
+            && direct_closed_items_loaded == &other.direct_closed_items_loaded
+            && room_messages_has_older == &other.room_messages_has_older
+            && idle_review_open == &other.idle_review_open
+            && peer_direct_sending == &other.peer_direct_sending
+            && speech_dictation_transcribing == &other.speech_dictation_transcribing
+            && speech_dictation_elapsed_ms == &other.speech_dictation_elapsed_ms
+            && speech_download_percent == &other.speech_download_percent
+            && inline_canvas_capable == &other.inline_canvas_capable
+            && active_stage_modality == &other.active_stage_modality
+            && multi_instance_mode == &other.multi_instance_mode
+            && target == &other.target
+            && theme_palette == &other.theme_palette
+            && appearance == &other.appearance
+            && host_label == &other.host_label
+            && sending_bot_ids == &other.sending_bot_ids
+            && sending_session_ids == &other.sending_session_ids
+            && sending_room_ids == &other.sending_room_ids
+            && creating_bot == &other.creating_bot
+            && action_error == &other.action_error
+            && copy_notice == &other.copy_notice
+            && export_notice == &other.export_notice
+            && direct_timeline == &other.direct_timeline
+            && option_arc_eq(runtime_catalog, &other.runtime_catalog)
+            && runtime_agent_icons == &other.runtime_agent_icons
+            && runtime_model_icons == &other.runtime_model_icons
+            && runtime_source_icons == &other.runtime_source_icons
+            && mention_sessions == &other.mention_sessions
+            && projects == &other.projects
+            && workspaces == &other.workspaces
+            && statuses == &other.statuses
+            && rooms == &other.rooms
+            && bot_order == &other.bot_order
+            && pinned_keys == &other.pinned_keys
+            && custom_groups == &other.custom_groups
+            && bot_group_assignments == &other.bot_group_assignments
+            && bot_tags == &other.bot_tags
+            && bot_previews == &other.bot_previews
+            && bot_last_activity_ms == &other.bot_last_activity_ms
+            && selected_session_by_bot == &other.selected_session_by_bot
+            && bot_topics == &other.bot_topics
+            && room_previews == &other.room_previews
+            && room_unread_counts == &other.room_unread_counts
+            && direct_home_sessions == &other.direct_home_sessions
+            && direct_undo_previous_home_session_id == &other.direct_undo_previous_home_session_id
+            && direct_offers == &other.direct_offers
+            && direct_memory == &other.direct_memory
+            && direct_routines == &other.direct_routines
+            && direct_routine_runs == &other.direct_routine_runs
+            && direct_dream_report == &other.direct_dream_report
+            && direct_suggestions == &other.direct_suggestions
+            && direct_today_digest == &other.direct_today_digest
+            && direct_closed_items == &other.direct_closed_items
+            && direct_btw == &other.direct_btw
+            && workspace_dir == &other.workspace_dir
+            && workspace_files == &other.workspace_files
+            && file_preview == &other.file_preview
+            && room_messages == &other.room_messages
+            && room_messages_loading_id == &other.room_messages_loading_id
+            && room_messages_loading_older_id == &other.room_messages_loading_older_id
+            && room_streaming_replies == &other.room_streaming_replies
+            && idle_bots == &other.idle_bots
+            && doc_editor == &other.doc_editor
+            && saved_runtime_selections_by_agent == &other.saved_runtime_selections_by_agent
+            && default_new_bot_runtime == &other.default_new_bot_runtime
+            && active_bot_runtime == &other.active_bot_runtime
+            && active_bot_runtime_state == &other.active_bot_runtime_state
+            && favorite_runtime_models == &other.favorite_runtime_models
+            && runtime_selection_usage == &other.runtime_selection_usage
+            && runtime_agent_order == &other.runtime_agent_order
+            && runtime_route_group_order == &other.runtime_route_group_order
+            && direct_predicted_input == &other.direct_predicted_input
+            && composer_attachments == &other.composer_attachments
+            && composer_drafts == &other.composer_drafts
+            && composer_queue == &other.composer_queue
+            && composer_queue_paused == &other.composer_queue_paused
+            && composer_queue_steering == &other.composer_queue_steering
+            && suppressed_permission_request_ids == &other.suppressed_permission_request_ids
+            && peer_instances == &other.peer_instances
+            && remote_grants == &other.remote_grants
+            && remote_delegations == &other.remote_delegations
+            && remote_peer_bots == &other.remote_peer_bots
+            && remote_peer_workspaces == &other.remote_peer_workspaces
+            && room_unreachable_members == &other.room_unreachable_members
+            && peer_inbound_collaborations == &other.peer_inbound_collaborations
+            && bot_peer_link_overrides == &other.bot_peer_link_overrides
+            && room_shared_items == &other.room_shared_items
+            && colleague_link_dialog == &other.colleague_link_dialog
+            && cloud_assistant_connectors == &other.cloud_assistant_connectors
+            && cloud_assistant_accounts == &other.cloud_assistant_accounts
+            && cloud_assistant_conversations == &other.cloud_assistant_conversations
+            && cloud_assistant_handoffs == &other.cloud_assistant_handoffs
+            && cloud_assistant_grants == &other.cloud_assistant_grants
+            && cloud_assistant_dialog == &other.cloud_assistant_dialog
+            && peer_direct_messages == &other.peer_direct_messages
+            && inbound_peer_links == &other.inbound_peer_links
+            && active_live_copilot == &other.active_live_copilot
+            && takeoff_pending_live_bot_id == &other.takeoff_pending_live_bot_id
+            && returning_live_bot_id == &other.returning_live_bot_id
+            && live_avatar_landed == &other.live_avatar_landed
+            && bot_live_configs == &other.bot_live_configs
+            && live_platform_capabilities == &other.live_platform_capabilities
+            && live_provider_profiles == &other.live_provider_profiles
+            && global_speech_stt == &other.global_speech_stt
+            && speech_dictation_scope == &other.speech_dictation_scope
+            && speech_dictation_insert == &other.speech_dictation_insert
+            && ui_surface_snapshots == &other.ui_surface_snapshots
+            && ui_surface_inline_states == &other.ui_surface_inline_states
+            && active_canvas_surface_id == &other.active_canvas_surface_id
+            && active_device_controls == &other.active_device_controls
+            && device_stage_capabilities == &other.device_stage_capabilities
+            && pending_reply_quote == &other.pending_reply_quote
+            && selected_runtime_id == &other.selected_runtime_id
+            && runtime_sections == &other.runtime_sections
+    }
+
     pub fn bot_scope_key(bot_id: &BotId) -> String {
         format!("bot:{}", bot_id.as_str())
     }
@@ -2207,8 +2823,8 @@ pub struct PrefillComposerRequest {
 /// and [`crate::BotMainRoot`] can both stream live snapshots from the GPUI host
 /// and dispatch typed commands back.
 pub struct BotSpaceBridge {
-    latest: Mutex<BotSpaceSnapshot>,
-    snapshot_subs: Mutex<Vec<UnboundedSender<BotSpaceSnapshot>>>,
+    latest: Mutex<Arc<BotSpaceSnapshot>>,
+    snapshot_subs: Mutex<Vec<UnboundedSender<Arc<BotSpaceSnapshot>>>>,
     dismiss_subs: Mutex<Vec<UnboundedSender<OverlayDismissScope>>>,
     sidebar_hover_subs: Mutex<Vec<UnboundedSender<Option<SidebarHoverPreview>>>>,
     reveal_inspector_subs: Mutex<Vec<UnboundedSender<RevealInspectorRequest>>>,
@@ -2224,7 +2840,10 @@ pub struct BotSpaceBridge {
 
 impl BotSpaceBridge {
     /// Creates a new bridge and returns `(bridge_for_nsh, command_rx_for_gpui)`.
-    pub fn new(initial: BotSpaceSnapshot) -> (Arc<Self>, UnboundedReceiver<BotSpaceCommand>) {
+    pub fn new(
+        initial: impl Into<Arc<BotSpaceSnapshot>>,
+    ) -> (Arc<Self>, UnboundedReceiver<BotSpaceCommand>) {
+        let initial = initial.into();
         let initial_reduced_motion = initial.appearance.reduced_motion;
         let (command_tx, command_rx) = mpsc::unbounded();
         let bridge = Arc::new(Self {
@@ -2290,16 +2909,17 @@ impl BotSpaceBridge {
     }
 
     /// Called by the GPUI host whenever Bot Space state changes.
-    pub fn push_snapshot(&self, snapshot: BotSpaceSnapshot) {
+    pub fn push_snapshot(&self, snapshot: impl Into<Arc<BotSpaceSnapshot>>) {
+        let snapshot = snapshot.into();
         self.set_reduced_motion(snapshot.appearance.reduced_motion);
         *self
             .latest
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot.clone();
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::clone(&snapshot);
         self.snapshot_subs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
+            .retain(|tx| tx.unbounded_send(Arc::clone(&snapshot)).is_ok());
     }
 
     /// Updates a per-scope composer draft in the latest cached snapshot without
@@ -2310,11 +2930,19 @@ impl BotSpaceBridge {
             .latest
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if text.is_empty() {
-            guard.composer_drafts.remove(scope_key);
+        let unchanged = if text.is_empty() {
+            !guard.composer_drafts.contains_key(scope_key)
         } else {
-            guard
-                .composer_drafts
+            guard.composer_drafts.get(scope_key).map(String::as_str) == Some(text)
+        };
+        if unchanged {
+            return;
+        }
+        let snap = Arc::make_mut(&mut *guard);
+        if text.is_empty() {
+            snap.composer_drafts.remove(scope_key);
+        } else {
+            snap.composer_drafts
                 .insert(scope_key.to_string(), text.to_string());
         }
     }
@@ -2359,15 +2987,17 @@ impl BotSpaceBridge {
     }
 
     /// Returns the most recent snapshot for immediate first-frame mount.
-    pub fn latest_snapshot(&self) -> BotSpaceSnapshot {
-        self.latest
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+    pub fn latest_snapshot(&self) -> Arc<BotSpaceSnapshot> {
+        Arc::clone(
+            &self
+                .latest
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     /// Subscribes an NSH root view to subsequent snapshot updates.
-    pub fn subscribe_snapshots(&self) -> UnboundedReceiver<BotSpaceSnapshot> {
+    pub fn subscribe_snapshots(&self) -> UnboundedReceiver<Arc<BotSpaceSnapshot>> {
         let (tx, rx) = mpsc::unbounded();
         self.snapshot_subs
             .lock()
@@ -3005,5 +3635,199 @@ mod tests {
 
         snap.sending_session_ids.push(sid);
         assert_ne!(snap.sidebar_body_projection(), after_pin);
+    }
+
+    #[test]
+    fn bridge_shares_arc_snapshot_across_latest_and_subscribers_with_cow_drafts() {
+        let mut initial = BotSpaceSnapshot {
+            revision: 1,
+            runtime_catalog: Some(Arc::new(SessionRuntimeOptionCatalog {
+                revision: 7,
+                agents: Vec::new(),
+                auth_sources: Vec::new(),
+                options: Vec::new(),
+            })),
+            ..Default::default()
+        };
+        initial.projects.push(BotProjectChoice {
+            id: ProjectId::new(),
+            name: "vibex".into(),
+            root_path: "/tmp/vibex".into(),
+        });
+        initial.runtime_agent_icons.insert(
+            AgentId::parse("claude").unwrap(),
+            BotBrandIcon {
+                svg_markup: Arc::from("<svg/>"),
+                uses_current_color: true,
+            },
+        );
+        let initial = Arc::new(initial);
+        let (bridge, _rx) = BotSpaceBridge::new(Arc::clone(&initial));
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &initial));
+
+        let mut sub_sidebar = bridge.subscribe_snapshots();
+        let mut sub_main = bridge.subscribe_snapshots();
+
+        let mut next = (*initial).clone();
+        next.revision = 2;
+        let next = Arc::new(next);
+        bridge.push_snapshot(Arc::clone(&next));
+
+        let latest = bridge.latest_snapshot();
+        let recv_sidebar = sub_sidebar.try_recv().expect("sidebar snapshot");
+        let recv_main = sub_main.try_recv().expect("main snapshot");
+        assert!(Arc::ptr_eq(&latest, &next));
+        assert!(Arc::ptr_eq(&recv_sidebar, &next));
+        assert!(Arc::ptr_eq(&recv_main, &next));
+
+        // No-op draft removal keeps the exact shared Arc without CoW cloning.
+        bridge.update_latest_composer_draft("bot:missing", "");
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &next));
+
+        // Updating a draft forks `latest` via Arc::make_mut while leaving
+        // previously delivered subscriber snapshots untouched and keeping
+        // Arc-backed heavy fields shared by pointer identity.
+        bridge.update_latest_composer_draft("bot:alpha", "hello draft");
+        let updated = bridge.latest_snapshot();
+        assert!(!Arc::ptr_eq(&updated, &next));
+        assert_eq!(updated.composer_draft_for("bot:alpha"), "hello draft");
+        assert_eq!(next.composer_draft_for("bot:alpha"), "");
+        assert_eq!(recv_main.composer_draft_for("bot:alpha"), "");
+        assert!(updated.projects.ptr_eq(&next.projects));
+        assert!(updated.direct_timeline.ptr_eq(&next.direct_timeline));
+        assert!(
+            updated
+                .runtime_agent_icons
+                .ptr_eq(&next.runtime_agent_icons)
+        );
+        assert!(Arc::ptr_eq(
+            updated.runtime_catalog.as_ref().unwrap(),
+            next.runtime_catalog.as_ref().unwrap()
+        ));
+
+        // Re-applying the identical draft is a no-op and preserves Arc identity.
+        bridge.update_latest_composer_draft("bot:alpha", "hello draft");
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &updated));
+    }
+
+    #[test]
+    fn shared_vec_and_shared_map_ptr_eq_fast_path_and_cow_mutation_safety() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Intentionally implements PartialEq without Eq (due to f32) to prove
+        // SharedVec and SharedMap short-circuit via Arc::ptr_eq even where std
+        // Arc<T>::eq cannot specialize on T: Eq.
+        #[derive(Debug, Clone)]
+        struct NonEqCounter {
+            value: f32,
+            eq_calls: Arc<AtomicUsize>,
+        }
+
+        impl PartialEq for NonEqCounter {
+            fn eq(&self, other: &Self) -> bool {
+                self.eq_calls.fetch_add(1, Ordering::SeqCst);
+                self.value == other.value
+            }
+        }
+
+        let vec_calls = Arc::new(AtomicUsize::new(0));
+        let v1 = SharedVec::from_vec(vec![
+            NonEqCounter {
+                value: 1.5,
+                eq_calls: Arc::clone(&vec_calls),
+            },
+            NonEqCounter {
+                value: 2.5,
+                eq_calls: Arc::clone(&vec_calls),
+            },
+        ]);
+        let mut v2 = v1.clone();
+        assert!(v1.ptr_eq(&v2));
+        assert_eq!(v1, v2);
+        assert_eq!(
+            vec_calls.load(Ordering::SeqCst),
+            0,
+            "SharedVec::eq must short-circuit via Arc::ptr_eq without touching elements"
+        );
+
+        // Copy-on-write mutation isolates v2 from v1 and falls back to element equality.
+        v2[0].value = 9.0;
+        v2.push(NonEqCounter {
+            value: 3.5,
+            eq_calls: Arc::clone(&vec_calls),
+        });
+        assert!(!v1.ptr_eq(&v2));
+        assert_eq!(v1.len(), 2);
+        assert_eq!(v1[0].value, 1.5);
+        assert_eq!(v2.len(), 3);
+        assert_eq!(v2[0].value, 9.0);
+        assert_ne!(v1, v2);
+
+        // Distinct SharedVec allocations with equal elements still compare equal.
+        let v3 = SharedVec::from_vec(v1.to_vec());
+        assert!(!v1.ptr_eq(&v3));
+        assert_eq!(v1, v3);
+        assert!(vec_calls.load(Ordering::SeqCst) >= 2);
+
+        let map_calls = Arc::new(AtomicUsize::new(0));
+        let mut raw = HashMap::new();
+        raw.insert(
+            "k1".to_string(),
+            NonEqCounter {
+                value: 4.25,
+                eq_calls: Arc::clone(&map_calls),
+            },
+        );
+        let m1 = SharedMap::from_map(raw);
+        let mut m2 = m1.clone();
+        assert!(m1.ptr_eq(&m2));
+        assert_eq!(m1, m2);
+        assert_eq!(
+            map_calls.load(Ordering::SeqCst),
+            0,
+            "SharedMap::eq must short-circuit via Arc::ptr_eq without touching values"
+        );
+
+        m2.insert(
+            "k2".to_string(),
+            NonEqCounter {
+                value: 7.5,
+                eq_calls: Arc::clone(&map_calls),
+            },
+        );
+        assert!(!m1.ptr_eq(&m2));
+        assert_eq!(m1.len(), 1);
+        assert_eq!(m2.len(), 2);
+        assert_ne!(m1, m2);
+    }
+
+    #[test]
+    fn snapshot_content_eq_ignores_revision_and_detects_field_changes() {
+        let mut a = BotSpaceSnapshot {
+            revision: 1,
+            left_sidebar_visible: true,
+            ..Default::default()
+        };
+        let mut b = a.clone();
+        b.revision = 42;
+
+        assert_ne!(a, b, "PartialEq still distinguishes revision");
+        assert!(a.content_eq(&b), "content_eq must ignore revision");
+
+        b.left_sidebar_visible = false;
+        assert!(!a.content_eq(&b));
+
+        b.left_sidebar_visible = true;
+        assert!(a.content_eq(&b));
+
+        b.projects.push(BotProjectChoice {
+            id: ProjectId::new(),
+            name: "added".into(),
+            root_path: "/tmp/added".into(),
+        });
+        assert!(!a.content_eq(&b));
+
+        a.projects = b.projects.clone();
+        assert!(a.content_eq(&b));
     }
 }

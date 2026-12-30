@@ -1222,7 +1222,7 @@ fn a_normalized_mode_is_reported_on_the_next_frame(cx: &mut TestAppContext) {
     persisted.mode_id = Some("default".into());
 
     workbench.update(cx, |this, cx| {
-        this.runtime_catalog = Some(Rc::new(SessionRuntimeOptionCatalog {
+        this.runtime_catalog = Some(Arc::new(SessionRuntimeOptionCatalog {
             revision: 1,
             agents: Vec::new(),
             auth_sources: Vec::new(),
@@ -1276,7 +1276,7 @@ fn runtime_config_degradation_notice_covers_reasoning_and_deduplicates(cx: &mut 
     effective.reasoning_effort = None;
 
     workbench.update(cx, |this, _| {
-        this.runtime_catalog = Some(Rc::new(SessionRuntimeOptionCatalog {
+        this.runtime_catalog = Some(Arc::new(SessionRuntimeOptionCatalog {
             revision: 1,
             agents: Vec::new(),
             auth_sources: Vec::new(),

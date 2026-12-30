@@ -4,7 +4,24 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
+
+/// Monotonic generation bumped whenever runtime fonts are registered into
+/// GPUI's `TextSystem` (such as Linux system font family selection). Embedded
+/// NSH hosts check this atomic counter instead of calling
+/// `cx.text_system().all_font_names()` on every render frame.
+static FONT_TABLE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn font_table_generation() -> u64 {
+    FONT_TABLE_GENERATION.load(Ordering::Acquire)
+}
+
+pub(crate) fn bump_font_table_generation() {
+    FONT_TABLE_GENERATION.fetch_add(1, Ordering::Release);
+}
 
 #[cfg(target_os = "linux")]
 use std::{borrow::Cow, collections::BTreeSet};
@@ -389,6 +406,7 @@ pub fn load_selected_font_families(cx: &mut App, families: &[&str]) -> Result<()
         cx.text_system()
             .add_fonts(font_data)
             .map_err(|error| format!("failed to load selected system fonts: {error}"))?;
+        bump_font_table_generation();
         cx.default_global::<LoadedSystemFontPaths>()
             .0
             .extend(paths_to_mark);

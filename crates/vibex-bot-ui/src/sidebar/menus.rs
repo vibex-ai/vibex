@@ -1597,7 +1597,7 @@ pub(crate) fn render_context_menu_overlay(
 /// `BotSidebarRoot`, so live streaming snapshot ticks never rebuild or drop an
 /// open create/filter popover or context menu mid-click.
 pub(crate) fn render_sidebar_overlays(
-    snapshot: Signal<BotSpaceSnapshot>,
+    snapshot: Signal<Arc<BotSpaceSnapshot>>,
     bridge: Arc<BotSpaceBridge>,
     signals: BotSidebarSignals,
 ) -> impl IntoElement + use<> {

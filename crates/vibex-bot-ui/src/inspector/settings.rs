@@ -495,13 +495,13 @@ fn render_settings_root(
     let bot = &status.bot;
 
     let effective_runtime = resolve_effective_selection(
-        snap.runtime_catalog.as_ref(),
+        snap.runtime_catalog.as_deref(),
         snap.active_bot_runtime
             .as_ref()
             .or(bot.default_runtime.as_ref()),
     );
     let runtime_summary = summarize_runtime(
-        snap.runtime_catalog.as_ref(),
+        snap.runtime_catalog.as_deref(),
         effective_runtime.as_ref(),
         locale,
     );
@@ -848,13 +848,13 @@ fn render_agent_model_subpage(
     let bot = &status.bot;
     let rt_edit_open = sig.runtime_edit_open.get();
     let effective_runtime = resolve_effective_selection(
-        snap.runtime_catalog.as_ref(),
+        snap.runtime_catalog.as_deref(),
         snap.active_bot_runtime
             .as_ref()
             .or(bot.default_runtime.as_ref()),
     );
     let runtime_summary = summarize_runtime(
-        snap.runtime_catalog.as_ref(),
+        snap.runtime_catalog.as_deref(),
         effective_runtime.as_ref(),
         locale,
     );

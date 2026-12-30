@@ -7020,12 +7020,12 @@ impl VibexWorkbench {
     /// projection on every frame.
     pub(in crate::app) fn runtime_cascade_projection_for(
         &mut self,
-        catalog: &Rc<SessionRuntimeOptionCatalog>,
+        catalog: &Arc<SessionRuntimeOptionCatalog>,
         selection: &SessionRuntimeSelection,
     ) -> Rc<RuntimeCascadeProjection> {
         if let Some(index) = self.runtime_cascade_projection.iter().position(
             |(cached_catalog, cached_selection, _)| {
-                Rc::ptr_eq(cached_catalog, catalog) && cached_selection == selection
+                Arc::ptr_eq(cached_catalog, catalog) && cached_selection == selection
             },
         ) {
             let entry = self.runtime_cascade_projection.remove(index);

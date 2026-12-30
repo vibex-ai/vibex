@@ -29,7 +29,7 @@ use vibex_bot_ui::{
     BotSidebarMultiInstanceMode, BotSidebarRoot, BotSidebarSort, BotSpaceAppearance,
     BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette,
     BotSpaceViewTarget, BotTopicSort, BotUiSurfaceSnapshotState, BotWorkspaceChoice,
-    BotWorkspaceFileItem, ThemeRgba,
+    BotWorkspaceFileItem, SharedMap, SharedVec, ThemeRgba,
 };
 use vibex_core::{
     AgentId, AgentSession, AgentSessionRuntimeSelectionState, AgentSessionState, BotAvatar,
@@ -292,6 +292,299 @@ pub(super) enum BotNshSubView {
     MemoryDoc(BotDocEditorSnapshot),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirectTimelineCacheKey {
+    session_id: VibexSessionId,
+    from_active_view: bool,
+    timeline_revision: u64,
+    items_len: usize,
+    items_ptr: usize,
+    first_id: Option<vibex_core::TimelineItemId>,
+    last_id: Option<vibex_core::TimelineItemId>,
+    last_sequence: Option<i64>,
+}
+
+impl DirectTimelineCacheKey {
+    fn from_timeline(
+        session_id: &VibexSessionId,
+        from_active_view: bool,
+        timeline: &vibex_desktop_model::TimelineModel,
+    ) -> Self {
+        Self {
+            session_id: session_id.clone(),
+            from_active_view,
+            timeline_revision: timeline.revision,
+            items_len: timeline.items.len(),
+            items_ptr: timeline.items.as_ptr() as usize,
+            first_id: timeline.items.first().map(|item| item.id.clone()),
+            last_id: timeline.items.last().map(|item| item.id.clone()),
+            last_sequence: timeline.items.last().map(|item| item.sequence),
+        }
+    }
+
+    fn matches(
+        &self,
+        session_id: &VibexSessionId,
+        from_active_view: bool,
+        timeline: &vibex_desktop_model::TimelineModel,
+    ) -> bool {
+        self.from_active_view == from_active_view
+            && self.timeline_revision == timeline.revision
+            && self.items_len == timeline.items.len()
+            && self.items_ptr == timeline.items.as_ptr() as usize
+            && self.last_sequence == timeline.items.last().map(|item| item.sequence)
+            && &self.session_id == session_id
+            && self.first_id.as_ref() == timeline.items.first().map(|item| &item.id)
+            && self.last_id.as_ref() == timeline.items.last().map(|item| &item.id)
+    }
+}
+
+#[derive(Debug, Default)]
+struct BotDirectTimelineCache {
+    key: Option<DirectTimelineCacheKey>,
+    items: SharedVec<vibex_core::TimelineItem>,
+    empty_items: SharedVec<vibex_core::TimelineItem>,
+    has_ui_surface: bool,
+    latest_visible_preview: Option<(String, i64)>,
+}
+
+impl BotDirectTimelineCache {
+    fn resolve(
+        &mut self,
+        target: Option<(&VibexSessionId, bool, &vibex_desktop_model::TimelineModel)>,
+    ) -> (
+        SharedVec<vibex_core::TimelineItem>,
+        bool,
+        Option<&(String, i64)>,
+    ) {
+        let Some((session_id, from_active_view, timeline)) = target else {
+            self.key = None;
+            self.has_ui_surface = false;
+            self.latest_visible_preview = None;
+            return (self.empty_items.clone(), false, None);
+        };
+        if timeline.items.is_empty() {
+            self.key = None;
+            self.has_ui_surface = false;
+            self.latest_visible_preview = None;
+            return (self.empty_items.clone(), false, None);
+        }
+        if self
+            .key
+            .as_ref()
+            .is_some_and(|cached| cached.matches(session_id, from_active_view, timeline))
+        {
+            return (
+                self.items.clone(),
+                self.has_ui_surface,
+                self.latest_visible_preview.as_ref(),
+            );
+        }
+        let items = SharedVec::from_vec(timeline.items.clone());
+        let has_ui_surface = timeline
+            .items
+            .iter()
+            .any(|item| matches!(item.payload, TimelinePayload::UiSurface(_)));
+        let latest_visible_preview = latest_visible_bot_timeline_preview(&timeline.items);
+        self.key = Some(DirectTimelineCacheKey::from_timeline(
+            session_id,
+            from_active_view,
+            timeline,
+        ));
+        self.items = items;
+        self.has_ui_surface = has_ui_surface;
+        self.latest_visible_preview = latest_visible_preview;
+        (
+            self.items.clone(),
+            self.has_ui_surface,
+            self.latest_visible_preview.as_ref(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProviderProfileIconKey {
+    id: vibex_core::ProviderProfileId,
+    display_name: String,
+    default_or_first_model: Option<String>,
+}
+
+fn provider_profile_default_or_first_model(
+    profile: &vibex_core::ProviderProfileSummary,
+) -> Option<&str> {
+    profile
+        .default_model
+        .as_deref()
+        .or_else(|| profile.configured_models.first().map(|m| m.id.as_str()))
+}
+
+fn provider_profiles_icon_keys_match(
+    cached: &[ProviderProfileIconKey],
+    live: &[vibex_core::ProviderProfileSummary],
+) -> bool {
+    cached.len() == live.len()
+        && cached.iter().zip(live).all(|(c, p)| {
+            c.id == p.id
+                && c.display_name == p.display_name
+                && c.default_or_first_model.as_deref() == provider_profile_default_or_first_model(p)
+        })
+}
+
+fn option_arc_ptr_eq<T>(a: &Option<Arc<T>>, b: Option<&Arc<T>>) -> bool {
+    match (a.as_ref(), b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Default)]
+struct BotBrandIconCache {
+    initialized: bool,
+    catalog: Option<Arc<vibex_core::SessionRuntimeOptionCatalog>>,
+    active_runtime: Option<SessionRuntimeSelection>,
+    default_runtime: Option<SessionRuntimeSelection>,
+    provider_profiles: Vec<ProviderProfileIconKey>,
+    agent_icons: SharedMap<AgentId, BotBrandIcon>,
+    model_icons: SharedMap<String, BotBrandIcon>,
+    source_icons: SharedMap<String, BotBrandIcon>,
+}
+
+impl BotBrandIconCache {
+    fn get_or_build(
+        &mut self,
+        catalog: Option<&Arc<vibex_core::SessionRuntimeOptionCatalog>>,
+        active_runtime: Option<&SessionRuntimeSelection>,
+        default_runtime: Option<&SessionRuntimeSelection>,
+        runtime_provider_profiles: &[vibex_core::ProviderProfileSummary],
+        build: impl FnOnce() -> (
+            HashMap<AgentId, BotBrandIcon>,
+            HashMap<String, BotBrandIcon>,
+            HashMap<String, BotBrandIcon>,
+        ),
+    ) -> (
+        SharedMap<AgentId, BotBrandIcon>,
+        SharedMap<String, BotBrandIcon>,
+        SharedMap<String, BotBrandIcon>,
+    ) {
+        if self.initialized
+            && option_arc_ptr_eq(&self.catalog, catalog)
+            && self.active_runtime.as_ref() == active_runtime
+            && self.default_runtime.as_ref() == default_runtime
+            && provider_profiles_icon_keys_match(&self.provider_profiles, runtime_provider_profiles)
+        {
+            return (
+                self.agent_icons.clone(),
+                self.model_icons.clone(),
+                self.source_icons.clone(),
+            );
+        }
+
+        let (agent_icons, model_icons, source_icons) = build();
+        self.initialized = true;
+        self.catalog = catalog.map(Arc::clone);
+        self.active_runtime = active_runtime.cloned();
+        self.default_runtime = default_runtime.cloned();
+        self.provider_profiles = runtime_provider_profiles
+            .iter()
+            .map(|p| ProviderProfileIconKey {
+                id: p.id.clone(),
+                display_name: p.display_name.clone(),
+                default_or_first_model: provider_profile_default_or_first_model(p)
+                    .map(ToOwned::to_owned),
+            })
+            .collect();
+        self.agent_icons = SharedMap::from_map(agent_icons);
+        self.model_icons = SharedMap::from_map(model_icons);
+        self.source_icons = SharedMap::from_map(source_icons);
+        (
+            self.agent_icons.clone(),
+            self.model_icons.clone(),
+            self.source_icons.clone(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BotNshThemeOverridesCacheKey {
+    is_dark: bool,
+    interface_font_family: Option<String>,
+    code_font_family: Option<String>,
+    colors: [ThemeRgba; 18],
+}
+
+#[derive(Debug, Default)]
+struct BotNshThemeOverridesCache {
+    key: Option<BotNshThemeOverridesCacheKey>,
+    json: Option<String>,
+}
+
+impl BotNshThemeOverridesCache {
+    /// Returns `(json, json_changed)` while skipping all string formatting and
+    /// JSON serialization whenever `(is_dark, font families, 18 theme colors)`
+    /// are unchanged.
+    fn get_or_build(
+        &mut self,
+        is_dark: bool,
+        interface_font_family: Option<&str>,
+        code_font_family: Option<&str>,
+        colors: [ThemeRgba; 18],
+        build_json: impl FnOnce() -> String,
+    ) -> (&str, bool) {
+        let hit = self.key.as_ref().is_some_and(|cached| {
+            cached.is_dark == is_dark
+                && cached.colors == colors
+                && cached.interface_font_family.as_deref() == interface_font_family
+                && cached.code_font_family.as_deref() == code_font_family
+        });
+        if hit && self.json.is_some() {
+            return (self.json.as_deref().unwrap_or(""), false);
+        }
+        let next_json = build_json();
+        let json_changed = self.json.as_deref() != Some(next_json.as_str());
+        self.key = Some(BotNshThemeOverridesCacheKey {
+            is_dark,
+            interface_font_family: interface_font_family.map(ToOwned::to_owned),
+            code_font_family: code_font_family.map(ToOwned::to_owned),
+            colors,
+        });
+        if json_changed {
+            self.json = Some(next_json);
+        }
+        (self.json.as_deref().unwrap_or(""), json_changed)
+    }
+}
+
+#[derive(Debug, Default)]
+struct BotNshProjectionCaches {
+    direct_timeline: BotDirectTimelineCache,
+    brand_icons: BotBrandIconCache,
+    theme_overrides: BotNshThemeOverridesCache,
+    projects: SharedVec<BotProjectChoice>,
+    workspaces: SharedVec<BotWorkspaceChoice>,
+    mention_sessions: SharedVec<BotMentionSessionChoice>,
+}
+
+fn sync_bot_nsh_host_composer_draft(host: &mut BotNshHostState, scope_key: &str, text: &str) {
+    if let Some(last) = host.last_snapshot.as_mut() {
+        let unchanged = if text.is_empty() {
+            !last.composer_drafts.contains_key(scope_key)
+        } else {
+            last.composer_drafts.get(scope_key).map(String::as_str) == Some(text)
+        };
+        if !unchanged {
+            let snap = Arc::make_mut(last);
+            if text.is_empty() {
+                snap.composer_drafts.remove(scope_key);
+            } else {
+                snap.composer_drafts
+                    .insert(scope_key.to_string(), text.to_string());
+            }
+        }
+    }
+    host.bridge.update_latest_composer_draft(scope_key, text);
+}
+
 /// Live embedded `nsh_platform_gpui::AppView` state owned by `BotShellState`.
 pub(super) struct BotNshHostState {
     pub sidebar_view: Entity<nsh_platform_gpui::AppView>,
@@ -299,12 +592,15 @@ pub(super) struct BotNshHostState {
     pub bridge: Arc<BotSpaceBridge>,
     pub _command_task: Task<()>,
     pub last_dark: bool,
-    pub last_theme_overrides: Option<String>,
     pub last_ui_scale: f32,
     pub last_font_scale: f32,
     pub last_nsh_locale: Option<nsh_core::platform::Locale>,
+    pub last_font_table_generation: u64,
+    pub last_theme_font_family: gpui::SharedString,
+    pub last_theme_mono_font_family: gpui::SharedString,
     pub text_system_font_count: usize,
-    pub last_snapshot: Option<BotSpaceSnapshot>,
+    pub last_snapshot: Option<Arc<BotSpaceSnapshot>>,
+    caches: Option<BotNshProjectionCaches>,
     pub revision: u64,
     pub last_synced_frame_id: u64,
     pub paused: bool,
@@ -353,18 +649,73 @@ impl VibexWorkbench {
         {
             self.refresh_bot_live_capabilities_from_ui(cx);
         }
-        // Keep the active Direct Bot preview aligned with the loaded session timeline.
+        // On Linux, selecting a previously unloaded system font registers it
+        // into GPUI's TextSystem at runtime. Recreating the embedded NSH host
+        // refreshes GpuiTextEngine's cached font table so the new family resolves.
+        // Guard the `all_font_names()` allocation behind the monotonic font
+        // table generation and configured font family names so normal render
+        // frames pay only an atomic load + two cheap SharedString checks.
+        let font_table_generation = crate::platform::font_table_generation();
+        let theme_font_family = cx.theme().font_family.clone();
+        let theme_mono_font_family = cx.theme().mono_font_family.clone();
+        let should_probe_font_count = self.bot_shell.nsh_host.as_ref().is_some_and(|host| {
+            host.last_font_table_generation != font_table_generation
+                || host.last_theme_font_family != theme_font_family
+                || host.last_theme_mono_font_family != theme_mono_font_family
+        });
+        let mut probed_font_count = None;
+        if should_probe_font_count {
+            let text_system_font_count = cx.text_system().all_font_names().len();
+            probed_font_count = Some(text_system_font_count);
+            if self
+                .bot_shell
+                .nsh_host
+                .as_ref()
+                .is_some_and(|host| host.text_system_font_count != text_system_font_count)
+            {
+                self.stop_bot_nsh_host(cx);
+            } else if let Some(host) = self.bot_shell.nsh_host.as_mut() {
+                host.last_font_table_generation = font_table_generation;
+                host.last_theme_font_family = theme_font_family.clone();
+                host.last_theme_mono_font_family = theme_mono_font_family.clone();
+            }
+        }
+
+        let mut caches = self
+            .bot_shell
+            .nsh_host
+            .as_mut()
+            .and_then(|host| host.caches.take())
+            .unwrap_or_default();
+
+        // Keep the active Direct Bot preview aligned with the loaded session
+        // timeline using the cached timeline projection so unchanged frames do
+        // not rescan `self.timeline.items` or allocate duplicate preview strings.
+        let mut active_timeline_has_ui_surface = None;
         if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() {
             let active_sid = self.bot_shell.active_session_id_for_bot(&bot_id);
-            if active_sid.is_some() && self.view_session_id == active_sid {
-                if let Some((preview, ts)) =
-                    latest_visible_bot_timeline_preview(&self.timeline.items)
-                {
-                    self.bot_shell.bot_previews.insert(bot_id.clone(), preview);
-                    if ts > 0 {
+            if let Some(sid) = active_sid.as_ref()
+                && self.view_session_id.as_ref() == Some(sid)
+            {
+                let (_, has_ui_surface, latest_preview) =
+                    caches
+                        .direct_timeline
+                        .resolve(Some((sid, true, &self.timeline)));
+                active_timeline_has_ui_surface = Some(has_ui_surface);
+                if let Some((preview, ts)) = latest_preview {
+                    if self.bot_shell.bot_previews.get(&bot_id).map(String::as_str)
+                        != Some(preview.as_str())
+                    {
+                        self.bot_shell
+                            .bot_previews
+                            .insert(bot_id.clone(), preview.clone());
+                    }
+                    if *ts > 0
+                        && self.bot_shell.bot_last_activity_ms.get(&bot_id).copied() != Some(*ts)
+                    {
                         self.bot_shell
                             .bot_last_activity_ms
-                            .insert(bot_id.clone(), ts);
+                            .insert(bot_id.clone(), *ts);
                     }
                 } else if self
                     .bot_shell
@@ -376,6 +727,14 @@ impl VibexWorkbench {
                 {
                     self.bot_shell.bot_previews.remove(&bot_id);
                 }
+            } else if let Some(sid) = active_sid.as_ref()
+                && let Some(view) = self.session_views.get(sid.as_str())
+            {
+                let (_, has_ui_surface, _) =
+                    caches
+                        .direct_timeline
+                        .resolve(Some((sid, false, &view.timeline)));
+                active_timeline_has_ui_surface = Some(has_ui_surface);
             }
 
             // Auto-populate the NSH workspace file browser when a Bot's home_dir arrives.
@@ -403,35 +762,38 @@ impl VibexWorkbench {
             }
         }
 
-        // On Linux, selecting a previously unloaded system font registers it
-        // into GPUI's TextSystem at runtime. Recreating the embedded NSH host
-        // refreshes GpuiTextEngine's cached font table so the new family resolves.
-        let text_system_font_count = cx.text_system().all_font_names().len();
-        if self
-            .bot_shell
-            .nsh_host
-            .as_ref()
-            .is_some_and(|host| host.text_system_font_count != text_system_font_count)
-        {
-            self.stop_bot_nsh_host(cx);
-        }
-
-        self.sync_bot_ui_surfaces(cx);
+        self.sync_bot_ui_surfaces_with_hint(cx, active_timeline_has_ui_surface);
 
         let is_dark = cx.theme().is_dark();
         let reduced_motion = crate::motion::reduced_motion(cx);
         let animations_paused =
             reduced_motion || crate::motion::pauses_while_inactive(!window.is_window_active());
-        let snapshot = self.build_bot_space_snapshot(cx);
+        let mut snapshot = self.build_bot_space_snapshot_with_caches(&mut caches, cx);
         let ui_scale = snapshot.appearance.ui_scale();
         let font_scale = snapshot.appearance.font_scale();
         let nsh_locale = bot_locale_to_nsh_locale(snapshot.locale);
-        let theme_overrides_json = build_bot_nsh_theme_overrides_json(&snapshot.appearance, cx);
+        let theme_override_colors = build_bot_nsh_theme_override_colors_key(cx);
+        let (theme_overrides_json_ref, theme_overrides_changed) =
+            caches.theme_overrides.get_or_build(
+                is_dark,
+                snapshot.appearance.interface_font_family.as_deref(),
+                snapshot.appearance.code_font_family.as_deref(),
+                theme_override_colors,
+                || {
+                    build_bot_nsh_theme_overrides_json_from_colors(
+                        &snapshot.appearance,
+                        &theme_override_colors,
+                    )
+                },
+            );
 
         if self.bot_shell.nsh_host.is_none() {
-            let mut initial = snapshot.clone();
-            initial.revision = 1;
-            let (bridge, mut command_rx) = BotSpaceBridge::new(initial);
+            let text_system_font_count =
+                probed_font_count.unwrap_or_else(|| cx.text_system().all_font_names().len());
+            let theme_overrides_init = theme_overrides_json_ref.to_owned();
+            snapshot.revision = 1;
+            let initial = Arc::new(snapshot);
+            let (bridge, mut command_rx) = BotSpaceBridge::new(Arc::clone(&initial));
             bridge.set_animations_paused(animations_paused);
             bridge.set_reduced_motion(reduced_motion);
 
@@ -449,7 +811,7 @@ impl VibexWorkbench {
                 context: nsh_core::element::EngineContext::default().with(bridge.clone()),
                 ..Default::default()
             };
-            let sidebar_overrides = theme_overrides_json.clone();
+            let sidebar_overrides = theme_overrides_init.clone();
             let sidebar_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(sidebar_options, window, cx);
                 view.set_appearance(appearance, cx);
@@ -474,7 +836,7 @@ impl VibexWorkbench {
                 context: nsh_core::element::EngineContext::default().with(bridge.clone()),
                 ..Default::default()
             };
-            let main_overrides = theme_overrides_json.clone();
+            let main_overrides = theme_overrides_init;
             let canvas_factory = self.bot_shell.canvas_manager.component_factory();
             let main_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(main_options, window, cx);
@@ -510,12 +872,15 @@ impl VibexWorkbench {
                 bridge,
                 _command_task: command_task,
                 last_dark: is_dark,
-                last_theme_overrides: Some(theme_overrides_json),
                 last_ui_scale: ui_scale,
                 last_font_scale: font_scale,
                 last_nsh_locale: nsh_locale,
+                last_font_table_generation: font_table_generation,
+                last_theme_font_family: theme_font_family,
+                last_theme_mono_font_family: theme_mono_font_family,
                 text_system_font_count,
-                last_snapshot: Some(snapshot),
+                last_snapshot: Some(initial),
+                caches: Some(caches),
                 revision: 1,
                 last_synced_frame_id: frame_id,
                 paused: false,
@@ -540,13 +905,13 @@ impl VibexWorkbench {
                 });
             }
 
-            if host.last_theme_overrides.as_deref() != Some(theme_overrides_json.as_str()) {
-                host.last_theme_overrides = Some(theme_overrides_json.clone());
+            if theme_overrides_changed {
+                let updated_overrides = theme_overrides_json_ref;
                 host.sidebar_view.update(cx, |v, cx| {
-                    let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
+                    let _ = v.set_theme_overrides(Some(updated_overrides), cx);
                 });
                 host.main_view.update(cx, |v, cx| {
-                    let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
+                    let _ = v.set_theme_overrides(Some(updated_overrides), cx);
                 });
             }
 
@@ -580,11 +945,17 @@ impl VibexWorkbench {
                 });
             }
 
-            if host.last_snapshot.as_ref() != Some(&snapshot) {
-                host.last_snapshot = Some(snapshot.clone());
+            host.caches = Some(caches);
+
+            let snapshot_changed = host
+                .last_snapshot
+                .as_deref()
+                .is_none_or(|prev| !prev.content_eq(&snapshot));
+            if snapshot_changed {
                 host.revision = host.revision.saturating_add(1);
-                let mut next_snap = snapshot;
-                next_snap.revision = host.revision;
+                snapshot.revision = host.revision;
+                let next_snap = Arc::new(snapshot);
+                host.last_snapshot = Some(Arc::clone(&next_snap));
                 host.bridge.push_snapshot(next_snap);
             }
         }
@@ -602,7 +973,7 @@ impl VibexWorkbench {
             host.paused = true;
             // Preserve any synchronous draft edits cached in the bridge so
             // switching away from Bots never drops un-drained keystrokes.
-            self.bot_shell.composer_drafts = host.bridge.latest_snapshot().composer_drafts;
+            self.bot_shell.composer_drafts = host.bridge.latest_snapshot().composer_drafts.clone();
             host.bridge
                 .dismiss_overlays(vibex_bot_ui::OverlayDismissScope::All);
             host.bridge.set_animations_paused(true);
@@ -616,7 +987,7 @@ impl VibexWorkbench {
             // Preserve any synchronous draft edits cached in the bridge before
             // tearing down the NSH host so switching away from Bots never drops
             // un-drained keystrokes.
-            self.bot_shell.composer_drafts = host.bridge.latest_snapshot().composer_drafts;
+            self.bot_shell.composer_drafts = host.bridge.latest_snapshot().composer_drafts.clone();
             host.bridge.set_animations_paused(true);
             host.sidebar_view.read(cx).stop();
             host.main_view.read(cx).stop();
@@ -924,7 +1295,166 @@ impl VibexWorkbench {
         }
     }
 
-    fn build_bot_space_snapshot(&self, cx: &Context<Self>) -> BotSpaceSnapshot {
+    fn resolve_bot_projects_cached(
+        &self,
+        cache: &mut SharedVec<BotProjectChoice>,
+    ) -> SharedVec<BotProjectChoice> {
+        let mut refs: Vec<&vibex_core::ProjectRecord> = Vec::new();
+        for (project, workspace) in &self.workspaces {
+            if self.is_bot_home_workspace_record(workspace) {
+                continue;
+            }
+            if !refs.iter().any(|existing| existing.id == project.id) {
+                refs.push(project);
+            }
+        }
+        if cache.len() == refs.len()
+            && cache.iter().zip(&refs).all(|(cached, project)| {
+                cached.id == project.id
+                    && cached.name == project.name
+                    && cached.root_path == project.root_path
+            })
+        {
+            return cache.clone();
+        }
+        let next = SharedVec::from_vec(
+            refs.into_iter()
+                .map(|p| BotProjectChoice {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    root_path: p.root_path.clone(),
+                })
+                .collect(),
+        );
+        *cache = next;
+        cache.clone()
+    }
+
+    fn resolve_bot_workspaces_cached(
+        &self,
+        cache: &mut SharedVec<BotWorkspaceChoice>,
+    ) -> SharedVec<BotWorkspaceChoice> {
+        let mut idx = 0usize;
+        let mut all_match = true;
+        for (project, ws) in &self.workspaces {
+            if self.is_bot_home_workspace_record(ws)
+                || self.bot_shell.bot_owned_workspace_ids.contains(&ws.id)
+            {
+                continue;
+            }
+            let label = Path::new(&ws.root_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|name| *name != project.name)
+                .unwrap_or("");
+            if !cache.get(idx).is_some_and(|cached| {
+                cached.workspace_id == ws.id
+                    && cached.project_id == project.id
+                    && cached.project_name == project.name
+                    && cached.label == label
+                    && cached.root_path == ws.root_path
+            }) {
+                all_match = false;
+                break;
+            }
+            idx += 1;
+        }
+        if all_match && idx == cache.len() {
+            return cache.clone();
+        }
+        let next = SharedVec::from_vec(
+            self.workspaces
+                .iter()
+                .filter(|(_, ws)| {
+                    !self.is_bot_home_workspace_record(ws)
+                        && !self.bot_shell.bot_owned_workspace_ids.contains(&ws.id)
+                })
+                .map(|(project, ws)| {
+                    let label = Path::new(&ws.root_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|name| *name != project.name)
+                        .map(ToString::to_string)
+                        .unwrap_or_default();
+                    BotWorkspaceChoice {
+                        workspace_id: ws.id.clone(),
+                        project_id: project.id.clone(),
+                        project_name: project.name.clone(),
+                        label,
+                        root_path: ws.root_path.clone(),
+                    }
+                })
+                .collect(),
+        );
+        *cache = next;
+        cache.clone()
+    }
+
+    fn resolve_bot_mention_sessions_cached(
+        &self,
+        projects: &[BotProjectChoice],
+        cache: &mut SharedVec<BotMentionSessionChoice>,
+    ) -> SharedVec<BotMentionSessionChoice> {
+        let mut project_names: HashMap<&ProjectId, &str> =
+            HashMap::with_capacity(projects.len() + self.workspaces.len());
+        for p in projects {
+            project_names.insert(&p.id, p.name.as_str());
+        }
+        for (p, _) in &self.workspaces {
+            project_names.entry(&p.id).or_insert(p.name.as_str());
+        }
+        let mut candidates: Vec<(&AgentSession, &str, i64)> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.deleted_at_ms.is_none()
+                    && s.archived_at_ms.is_none()
+                    && !self.is_bot_session_record(s)
+            })
+            .map(|s| {
+                let project_name = project_names.get(&s.project_id).copied().unwrap_or("");
+                let updated_at_ms = s.last_message_at_ms.max(s.updated_at_ms);
+                (s, project_name, updated_at_ms)
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.title.cmp(&b.0.title)));
+        candidates.truncate(40);
+
+        if cache.len() == candidates.len()
+            && cache.iter().zip(&candidates).all(
+                |(cached, (session, project_name, updated_at_ms))| {
+                    cached.id == session.id
+                        && cached.title == session.title
+                        && cached.project_name == *project_name
+                        && cached.state == session.state
+                        && cached.updated_at_ms == *updated_at_ms
+                },
+            )
+        {
+            return cache.clone();
+        }
+
+        let next = SharedVec::from_vec(
+            candidates
+                .into_iter()
+                .map(|(s, project_name, updated_at_ms)| BotMentionSessionChoice {
+                    id: s.id.clone(),
+                    title: s.title.clone(),
+                    project_name: project_name.to_string(),
+                    state: s.state,
+                    updated_at_ms,
+                })
+                .collect(),
+        );
+        *cache = next;
+        cache.clone()
+    }
+
+    fn build_bot_space_snapshot_with_caches(
+        &self,
+        caches: &mut BotNshProjectionCaches,
+        cx: &Context<Self>,
+    ) -> BotSpaceSnapshot {
         let locale = current_bot_locale();
         let dark_mode = cx.theme().is_dark();
         let theme_palette = Some(build_bot_theme_palette(
@@ -1007,27 +1537,29 @@ impl VibexWorkbench {
 
         let (
             direct_timeline,
+            direct_timeline_has_ui_surface,
             direct_timeline_loading,
             direct_timeline_has_older,
             direct_timeline_loading_older,
         ) = if let Some(active_sid) = active_session_id.as_ref() {
             let has_cached_view = self.session_views.contains_key(active_sid.as_str());
-            let (items, has_older, older_in_flight) =
+            let (timeline_target, has_older, older_in_flight) =
                 if self.view_session_id.as_ref() == Some(active_sid) {
                     (
-                        self.timeline.items.clone(),
+                        Some((active_sid, true, &self.timeline)),
                         self.timeline_has_older,
                         self.timeline_older_in_flight > 0,
                     )
                 } else if let Some(view) = self.session_views.get(active_sid.as_str()) {
                     (
-                        view.timeline.items.clone(),
+                        Some((active_sid, false, &view.timeline)),
                         view.timeline_has_older,
                         view.timeline_older_in_flight > 0,
                     )
                 } else {
-                    (Vec::new(), false, false)
+                    (None, false, false)
                 };
+            let (items, has_ui_surface, _) = caches.direct_timeline.resolve(timeline_target);
             let loading = is_direct_timeline_loading(
                 Some(active_sid),
                 self.view_session_id.as_ref(),
@@ -1036,41 +1568,44 @@ impl VibexWorkbench {
                 self.agent_loading,
                 items.is_empty(),
             );
-            (items, loading, has_older, older_in_flight)
+            (items, has_ui_surface, loading, has_older, older_in_flight)
         } else {
-            (Vec::new(), false, false, false)
+            let (items, _, _) = caches.direct_timeline.resolve(None);
+            (items, false, false, false, false)
         };
 
         let mut ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState> = BTreeMap::new();
-        for item in &direct_timeline {
-            if let TimelinePayload::UiSurface(surface) = &item.payload
-                && matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp)
-            {
-                let key = format!("{}:{}", surface.surface_id, surface.revision);
-                if let Some(entry) = self.ui_surface_snapshots.get(&key) {
-                    let projected = match entry {
-                        super::ui_surface_card::UiSurfaceSnapshotEntry::Loading => {
-                            BotUiSurfaceSnapshotState::Loading
-                        }
-                        super::ui_surface_card::UiSurfaceSnapshotEntry::Ready {
-                            cache_path: Some(path),
-                            width,
-                            height,
-                            ..
-                        } => BotUiSurfaceSnapshotState::Ready {
-                            path: path.clone(),
-                            width: *width,
-                            height: *height,
-                        },
-                        super::ui_surface_card::UiSurfaceSnapshotEntry::Ready {
-                            cache_path: None,
-                            ..
-                        }
-                        | super::ui_surface_card::UiSurfaceSnapshotEntry::Failed => {
-                            BotUiSurfaceSnapshotState::Failed
-                        }
-                    };
-                    ui_surface_snapshots.insert(key, projected);
+        if direct_timeline_has_ui_surface {
+            for item in &direct_timeline {
+                if let TimelinePayload::UiSurface(surface) = &item.payload
+                    && matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp)
+                {
+                    let key = format!("{}:{}", surface.surface_id, surface.revision);
+                    if let Some(entry) = self.ui_surface_snapshots.get(&key) {
+                        let projected = match entry {
+                            super::ui_surface_card::UiSurfaceSnapshotEntry::Loading => {
+                                BotUiSurfaceSnapshotState::Loading
+                            }
+                            super::ui_surface_card::UiSurfaceSnapshotEntry::Ready {
+                                cache_path: Some(path),
+                                width,
+                                height,
+                                ..
+                            } => BotUiSurfaceSnapshotState::Ready {
+                                path: path.clone(),
+                                width: *width,
+                                height: *height,
+                            },
+                            super::ui_surface_card::UiSurfaceSnapshotEntry::Ready {
+                                cache_path: None,
+                                ..
+                            }
+                            | super::ui_surface_card::UiSurfaceSnapshotEntry::Failed => {
+                                BotUiSurfaceSnapshotState::Failed
+                            }
+                        };
+                        ui_surface_snapshots.insert(key, projected);
+                    }
                 }
             }
         }
@@ -1141,39 +1676,8 @@ impl VibexWorkbench {
             .filter(|b| active_bot_id.as_ref() == Some(&b.bot_id))
             .cloned();
 
-        let projects: Vec<BotProjectChoice> = self
-            .projects_for_bot_ui()
-            .into_iter()
-            .map(|p| BotProjectChoice {
-                id: p.id,
-                name: p.name,
-                root_path: p.root_path,
-            })
-            .collect();
-
-        let workspaces: Vec<BotWorkspaceChoice> = self
-            .workspaces
-            .iter()
-            .filter(|(_, ws)| {
-                !self.is_bot_home_workspace_record(ws)
-                    && !self.bot_shell.bot_owned_workspace_ids.contains(&ws.id)
-            })
-            .map(|(project, ws)| {
-                let label = Path::new(&ws.root_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|name| *name != project.name)
-                    .map(ToString::to_string)
-                    .unwrap_or_default();
-                BotWorkspaceChoice {
-                    workspace_id: ws.id.clone(),
-                    project_id: project.id.clone(),
-                    project_name: project.name.clone(),
-                    label,
-                    root_path: ws.root_path.clone(),
-                }
-            })
-            .collect();
+        let projects = self.resolve_bot_projects_cached(&mut caches.projects);
+        let workspaces = self.resolve_bot_workspaces_cached(&mut caches.workspaces);
 
         let idle_bots = collect_idle_bot_candidates(
             &self.bot_shell.bots,
@@ -1182,17 +1686,25 @@ impl VibexWorkbench {
             unix_timestamp_ms(),
         );
 
-        let runtime_catalog = self.runtime_catalog.as_ref().map(|c| (**c).clone());
+        let runtime_catalog = self.runtime_catalog.clone();
         let default_new_bot_runtime = self.default_new_bot_runtime_fallback();
         let active_bot_runtime =
             active_bot.and_then(|bot| self.resolve_active_bot_runtime(&bot.id));
         let active_bot_runtime_state =
             active_bot.and_then(|bot| self.active_bot_runtime_state_for(bot));
-        let (runtime_agent_icons, runtime_model_icons, runtime_source_icons) = self
-            .collect_bot_runtime_brand_icons(
+        let (runtime_agent_icons, runtime_model_icons, runtime_source_icons) =
+            caches.brand_icons.get_or_build(
                 runtime_catalog.as_ref(),
                 active_bot_runtime.as_ref(),
                 default_new_bot_runtime.as_ref(),
+                &self.runtime_provider_profiles,
+                || {
+                    self.collect_bot_runtime_brand_icons(
+                        runtime_catalog.as_deref(),
+                        active_bot_runtime.as_ref(),
+                        default_new_bot_runtime.as_ref(),
+                    )
+                },
             );
         let favorite_runtime_models = self
             .ui_state
@@ -1321,40 +1833,8 @@ impl VibexWorkbench {
             bot_last_activity_ms.insert(status.bot.id.clone(), resolved_ts);
         }
 
-        let mut project_names: HashMap<ProjectId, String> = HashMap::new();
-        for p in &projects {
-            project_names.insert(p.id.clone(), p.name.clone());
-        }
-        for (p, _) in &self.workspaces {
-            project_names
-                .entry(p.id.clone())
-                .or_insert_with(|| p.name.clone());
-        }
-        let mut mention_sessions: Vec<BotMentionSessionChoice> = self
-            .sessions
-            .iter()
-            .filter(|s| {
-                s.deleted_at_ms.is_none()
-                    && s.archived_at_ms.is_none()
-                    && !self.is_bot_session_record(s)
-            })
-            .map(|s| BotMentionSessionChoice {
-                id: s.id.clone(),
-                title: s.title.clone(),
-                project_name: project_names
-                    .get(&s.project_id)
-                    .cloned()
-                    .unwrap_or_default(),
-                state: s.state,
-                updated_at_ms: s.last_message_at_ms.max(s.updated_at_ms),
-            })
-            .collect();
-        mention_sessions.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
-                .then_with(|| a.title.cmp(&b.title))
-        });
-        mention_sessions.truncate(40);
+        let mention_sessions =
+            self.resolve_bot_mention_sessions_cached(&projects, &mut caches.mention_sessions);
 
         let direct_busy = active_bot.is_some_and(|bot| {
             active_session_id
@@ -2203,14 +2683,7 @@ impl VibexWorkbench {
                         .insert(scope_key.clone(), text.clone());
                 }
                 if let Some(host) = self.bot_shell.nsh_host.as_mut() {
-                    if let Some(last) = host.last_snapshot.as_mut() {
-                        if text.is_empty() {
-                            last.composer_drafts.remove(&scope_key);
-                        } else {
-                            last.composer_drafts.insert(scope_key.clone(), text.clone());
-                        }
-                    }
-                    host.bridge.update_latest_composer_draft(&scope_key, &text);
+                    sync_bot_nsh_host_composer_draft(host, &scope_key, &text);
                 }
             }
             BotSpaceCommand::EnqueueComposerMessage {
@@ -3025,10 +3498,7 @@ impl VibexWorkbench {
     fn clear_bot_composer_draft(&mut self, scope_key: &str) {
         self.bot_shell.composer_drafts.remove(scope_key);
         if let Some(host) = self.bot_shell.nsh_host.as_mut() {
-            if let Some(last) = host.last_snapshot.as_mut() {
-                last.composer_drafts.remove(scope_key);
-            }
-            host.bridge.update_latest_composer_draft(scope_key, "");
+            sync_bot_nsh_host_composer_draft(host, scope_key, "");
         }
     }
 
@@ -3451,11 +3921,7 @@ impl VibexWorkbench {
                 .composer_drafts
                 .insert(scope_key.to_string(), text.to_string());
             if let Some(host) = self.bot_shell.nsh_host.as_mut() {
-                if let Some(last) = host.last_snapshot.as_mut() {
-                    last.composer_drafts
-                        .insert(scope_key.to_string(), text.to_string());
-                }
-                host.bridge.update_latest_composer_draft(scope_key, text);
+                sync_bot_nsh_host_composer_draft(host, scope_key, text);
             }
         }
         if !attachments.is_empty() {
@@ -5266,7 +5732,11 @@ impl VibexWorkbench {
         }));
     }
 
-    fn sync_bot_ui_surfaces(&mut self, cx: &mut Context<Self>) {
+    fn sync_bot_ui_surfaces_with_hint(
+        &mut self,
+        cx: &mut Context<Self>,
+        has_ui_surface_hint: Option<bool>,
+    ) {
         if !self.bot_shell.bot_mode {
             return;
         }
@@ -5280,6 +5750,10 @@ impl VibexWorkbench {
         };
         self.reclaim_bot_canvases_outside_session(Some(&active_session_id), cx);
 
+        if has_ui_surface_hint == Some(false) {
+            return;
+        }
+
         let timeline_items = if self.view_session_id.as_ref() == Some(&active_session_id) {
             self.timeline.items.as_slice()
         } else if let Some(view) = self.session_views.get(active_session_id.as_str()) {
@@ -5287,9 +5761,10 @@ impl VibexWorkbench {
         } else {
             return;
         };
-        if !timeline_items
-            .iter()
-            .any(|item| matches!(item.payload, TimelinePayload::UiSurface(_)))
+        if has_ui_surface_hint.is_none()
+            && !timeline_items
+                .iter()
+                .any(|item| matches!(item.payload, TimelinePayload::UiSurface(_)))
         {
             return;
         }
@@ -8980,19 +9455,6 @@ fn bot_locale_to_nsh_locale(locale: BotSpaceLocale) -> Option<nsh_core::platform
     nsh_core::platform::Locale::parse(tag)
 }
 
-fn hsla_to_css_hex(color: gpui::Hsla) -> String {
-    let rgba: gpui::Rgba = color.into();
-    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u8;
-    if a >= 254 {
-        format!("#{r:02x}{g:02x}{b:02x}")
-    } else {
-        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
-    }
-}
-
 struct NshThemeOverrideColors {
     background: String,
     foreground: String,
@@ -9122,32 +9584,67 @@ fn format_bot_nsh_theme_overrides_json(
     .to_string()
 }
 
-fn build_bot_nsh_theme_overrides_json<T>(
-    appearance: &BotSpaceAppearance,
-    cx: &Context<T>,
-) -> String {
+fn theme_rgba_to_css_hex(color: ThemeRgba) -> String {
+    let r = ((color.0 >> 24) & 0xff) as u8;
+    let g = ((color.0 >> 16) & 0xff) as u8;
+    let b = ((color.0 >> 8) & 0xff) as u8;
+    let a = (color.0 & 0xff) as u8;
+    if a >= 254 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    }
+}
+
+fn build_bot_nsh_theme_override_colors_key<T>(cx: &Context<T>) -> [ThemeRgba; 18] {
     let t = cx.theme();
     let is_dark = t.is_dark();
+    [
+        hsla_to_theme_rgba(t.background),
+        hsla_to_theme_rgba(t.foreground),
+        hsla_to_theme_rgba(crate::theme::semantic_color("card", is_dark)),
+        hsla_to_theme_rgba(t.popover),
+        hsla_to_theme_rgba(t.popover_foreground),
+        hsla_to_theme_rgba(t.primary),
+        hsla_to_theme_rgba(t.primary_foreground),
+        hsla_to_theme_rgba(t.secondary),
+        hsla_to_theme_rgba(t.secondary_foreground),
+        hsla_to_theme_rgba(t.muted),
+        hsla_to_theme_rgba(t.muted_foreground),
+        hsla_to_theme_rgba(t.accent),
+        hsla_to_theme_rgba(t.accent_foreground),
+        hsla_to_theme_rgba(t.danger),
+        hsla_to_theme_rgba(t.danger_foreground),
+        hsla_to_theme_rgba(t.border),
+        hsla_to_theme_rgba(t.input),
+        hsla_to_theme_rgba(t.ring),
+    ]
+}
+
+fn build_bot_nsh_theme_overrides_json_from_colors(
+    appearance: &BotSpaceAppearance,
+    key: &[ThemeRgba; 18],
+) -> String {
     let colors = NshThemeOverrideColors {
-        background: hsla_to_css_hex(t.background),
-        foreground: hsla_to_css_hex(t.foreground),
-        card: hsla_to_css_hex(crate::theme::semantic_color("card", is_dark)),
-        card_foreground: hsla_to_css_hex(t.foreground),
-        popover: hsla_to_css_hex(t.popover),
-        popover_foreground: hsla_to_css_hex(t.popover_foreground),
-        primary: hsla_to_css_hex(t.primary),
-        primary_foreground: hsla_to_css_hex(t.primary_foreground),
-        secondary: hsla_to_css_hex(t.secondary),
-        secondary_foreground: hsla_to_css_hex(t.secondary_foreground),
-        muted: hsla_to_css_hex(t.muted),
-        muted_foreground: hsla_to_css_hex(t.muted_foreground),
-        accent: hsla_to_css_hex(t.accent),
-        accent_foreground: hsla_to_css_hex(t.accent_foreground),
-        destructive: hsla_to_css_hex(t.danger),
-        destructive_foreground: hsla_to_css_hex(t.danger_foreground),
-        border: hsla_to_css_hex(t.border),
-        input: hsla_to_css_hex(t.input),
-        ring: hsla_to_css_hex(t.ring),
+        background: theme_rgba_to_css_hex(key[0]),
+        foreground: theme_rgba_to_css_hex(key[1]),
+        card: theme_rgba_to_css_hex(key[2]),
+        card_foreground: theme_rgba_to_css_hex(key[1]),
+        popover: theme_rgba_to_css_hex(key[3]),
+        popover_foreground: theme_rgba_to_css_hex(key[4]),
+        primary: theme_rgba_to_css_hex(key[5]),
+        primary_foreground: theme_rgba_to_css_hex(key[6]),
+        secondary: theme_rgba_to_css_hex(key[7]),
+        secondary_foreground: theme_rgba_to_css_hex(key[8]),
+        muted: theme_rgba_to_css_hex(key[9]),
+        muted_foreground: theme_rgba_to_css_hex(key[10]),
+        accent: theme_rgba_to_css_hex(key[11]),
+        accent_foreground: theme_rgba_to_css_hex(key[12]),
+        destructive: theme_rgba_to_css_hex(key[13]),
+        destructive_foreground: theme_rgba_to_css_hex(key[14]),
+        border: theme_rgba_to_css_hex(key[15]),
+        input: theme_rgba_to_css_hex(key[16]),
+        ring: theme_rgba_to_css_hex(key[17]),
     };
     format_bot_nsh_theme_overrides_json(appearance, &colors)
 }
@@ -11512,5 +12009,338 @@ mod tests {
                 "symlinked topic doc must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn bot_nsh_theme_overrides_cache_hits_on_unchanged_inputs_and_invalidates_exactly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let opaque = gpui::hsla(217.0 / 360.0, 0.88, 0.50, 1.0);
+        let translucent = gpui::hsla(217.0 / 360.0, 0.88, 0.50, 0.5);
+        assert_eq!(
+            super::theme_rgba_to_css_hex(super::hsla_to_theme_rgba(opaque)),
+            crate::nsh_host::hsla_to_css_hex(opaque)
+        );
+        assert_eq!(
+            super::theme_rgba_to_css_hex(super::hsla_to_theme_rgba(translucent)),
+            crate::nsh_host::hsla_to_css_hex(translucent)
+        );
+
+        let mut cache = super::BotNshThemeOverridesCache::default();
+        let builds = AtomicUsize::new(0);
+        let mut appearance = BotSpaceAppearance {
+            interface_font_family: Some("Inter".into()),
+            code_font_family: Some("JetBrains Mono".into()),
+            ..Default::default()
+        };
+        let mut colors = [ThemeRgba(0x112233ff); 18];
+
+        let (json1, changed1) = cache.get_or_build(
+            true,
+            appearance.interface_font_family.as_deref(),
+            appearance.code_font_family.as_deref(),
+            colors,
+            || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                super::build_bot_nsh_theme_overrides_json_from_colors(&appearance, &colors)
+            },
+        );
+        assert!(changed1);
+        assert!(json1.contains("\"font-sans\":\"Inter\""));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // Identical inputs hit cache without invoking build_json.
+        let (json2, changed2) = cache.get_or_build(
+            true,
+            appearance.interface_font_family.as_deref(),
+            appearance.code_font_family.as_deref(),
+            colors,
+            || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                super::build_bot_nsh_theme_overrides_json_from_colors(&appearance, &colors)
+            },
+        );
+        assert!(!changed2);
+        assert!(json2.contains("\"font-sans\":\"Inter\""));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // Changing interface font family invalidates immediately.
+        appearance.interface_font_family = Some("IBM Plex Sans".into());
+        let (json3, changed3) = cache.get_or_build(
+            true,
+            appearance.interface_font_family.as_deref(),
+            appearance.code_font_family.as_deref(),
+            colors,
+            || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                super::build_bot_nsh_theme_overrides_json_from_colors(&appearance, &colors)
+            },
+        );
+        assert!(changed3);
+        assert!(json3.contains("\"font-sans\":\"IBM Plex Sans\""));
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+
+        // Changing a single theme color slot (e.g. ring) invalidates immediately.
+        colors[17] = ThemeRgba(0xaabbccff);
+        let (json4, changed4) = cache.get_or_build(
+            true,
+            appearance.interface_font_family.as_deref(),
+            appearance.code_font_family.as_deref(),
+            colors,
+            || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                super::build_bot_nsh_theme_overrides_json_from_colors(&appearance, &colors)
+            },
+        );
+        assert!(changed4);
+        assert!(json4.contains("\"ring\":\"#aabbcc\""));
+        assert_eq!(builds.load(Ordering::SeqCst), 3);
+
+        // Changing polarity (is_dark) invalidates cache key.
+        let (_json5, _changed5) = cache.get_or_build(
+            false,
+            appearance.interface_font_family.as_deref(),
+            appearance.code_font_family.as_deref(),
+            colors,
+            || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                super::build_bot_nsh_theme_overrides_json_from_colors(&appearance, &colors)
+            },
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn bot_brand_icon_cache_reuses_shared_maps_and_invalidates_on_catalog_runtime_or_profile_change()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let claude = AgentId::parse("claude").unwrap();
+        let codex = AgentId::parse("codex").unwrap();
+        let catalog_a = Arc::new(vibex_core::SessionRuntimeOptionCatalog {
+            revision: 1,
+            agents: Vec::new(),
+            auth_sources: Vec::new(),
+            options: Vec::new(),
+        });
+        let active_a = SessionRuntimeSelection {
+            agent_id: claude.clone(),
+            auth_source: vibex_core::RuntimeAuthSource::AgentAccount {
+                auth_context_id: vibex_core::AgentAuthContextId::new(),
+            },
+            model: vibex_core::RuntimeModelSelection::AgentDefault,
+            reasoning_effort: None,
+            mode_id: None,
+            config_values: BTreeMap::new(),
+        };
+        let default_a = active_a.clone();
+        let mut profiles = vec![vibex_core::ProviderProfileSummary {
+            id: vibex_core::ProviderProfileId::parse("provider_1").unwrap(),
+            agent_id: claude.clone(),
+            kind: vibex_core::ProviderKind::Claude,
+            display_name: "Alpha Gateway".into(),
+            status: vibex_core::ProviderProfileStatus::Enabled,
+            account_alias: None,
+            default_model: Some("gpt-5".into()),
+            configured_models: Vec::new(),
+            secret_setup_state: vibex_core::ProviderSecretSetupState::Available,
+            updated_at_ms: 1_000,
+            launch_revision: 1,
+        }];
+
+        let mut cache = super::BotBrandIconCache::default();
+        let builds = AtomicUsize::new(0);
+        let make_maps = |tag: &str| {
+            let mut agent = HashMap::new();
+            agent.insert(
+                claude.clone(),
+                BotBrandIcon {
+                    svg_markup: Arc::from(format!("<svg>{tag}</svg>")),
+                    uses_current_color: true,
+                },
+            );
+            (agent, HashMap::new(), HashMap::new())
+        };
+
+        let (a1, m1, s1) = cache.get_or_build(
+            Some(&catalog_a),
+            Some(&active_a),
+            Some(&default_a),
+            &profiles,
+            || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                make_maps("v1")
+            },
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // Exact cache hit returns pointer-identical SharedMaps without rebuilding.
+        let (a2, m2, s2) = cache.get_or_build(
+            Some(&catalog_a),
+            Some(&active_a),
+            Some(&default_a),
+            &profiles,
+            || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                make_maps("should-not-run")
+            },
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!(a1.ptr_eq(&a2));
+        assert!(m1.ptr_eq(&m2));
+        assert!(s1.ptr_eq(&s2));
+
+        // Replacing catalog Arc invalidates even if revision/content were identical.
+        let catalog_b = Arc::new((*catalog_a).clone());
+        let (a3, _, _) = cache.get_or_build(
+            Some(&catalog_b),
+            Some(&active_a),
+            Some(&default_a),
+            &profiles,
+            || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                make_maps("v2")
+            },
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+        assert!(!a1.ptr_eq(&a3));
+
+        // Changing active runtime invalidates.
+        let mut active_b = active_a.clone();
+        active_b.agent_id = codex;
+        let _ = cache.get_or_build(
+            Some(&catalog_b),
+            Some(&active_b),
+            Some(&default_a),
+            &profiles,
+            || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                make_maps("v3")
+            },
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 3);
+
+        // Mutating a provider profile display_name/default_model with the same catalog Arc invalidates.
+        profiles[0].default_model = Some("claude-sonnet".into());
+        let _ = cache.get_or_build(
+            Some(&catalog_b),
+            Some(&active_b),
+            Some(&default_a),
+            &profiles,
+            || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                make_maps("v4")
+            },
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn bot_direct_timeline_cache_reuses_shared_vec_and_invalidates_on_revision_or_in_place_mutation()
+     {
+        let sid = VibexSessionId::parse("session_cache_test").unwrap();
+        let make_msg = |seq: i64, ts: i64, text: &str| vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::parse(format!("timeline_cache_{seq}")).unwrap(),
+            session_id: sid.clone(),
+            sequence: seq,
+            timestamp_ms: ts,
+            source: vibex_core::TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::AgentMessage,
+            payload: TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: text.to_string(),
+                is_final: true,
+            }),
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+        };
+
+        let mut model = vibex_desktop_model::TimelineModel::default();
+        model.replace_authoritative(sid.clone(), vec![make_msg(1, 1_000, "Initial reply")]);
+
+        let mut cache = super::BotDirectTimelineCache::default();
+        let (items1, has_ui1, preview1) = cache.resolve(Some((&sid, true, &model)));
+        assert!(!has_ui1);
+        assert_eq!(preview1, Some(&("Initial reply".to_string(), 1_000)));
+
+        // Unchanged timeline returns the exact same SharedVec allocation via Arc::clone.
+        let (items2, has_ui2, preview2) = cache.resolve(Some((&sid, true, &model)));
+        assert!(items1.ptr_eq(&items2));
+        assert!(!has_ui2);
+        assert_eq!(preview2, Some(&("Initial reply".to_string(), 1_000)));
+
+        // Appending a live item bumps model.revision and invalidates the cache.
+        let live_ui = vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::parse("timeline_cache_ui_2").unwrap(),
+            session_id: sid.clone(),
+            sequence: 2,
+            timestamp_ms: 2_000,
+            source: vibex_core::TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::UiSurface,
+            payload: TimelinePayload::UiSurface(vibex_core::UiSurfacePayload {
+                surface_id: vibex_core::UiSurfaceId::parse("uisurf_cache_1").unwrap(),
+                revision: 1,
+                mode: UiSurfaceMode::Html,
+                interaction: vibex_core::UiInteractionMode::Passive,
+                status: UiSurfaceStatus::Active,
+                title: "Chart".into(),
+                subtitle: None,
+                origin_label: "test".into(),
+                spec: None,
+                html_meta: None,
+                fallback_markdown: String::new(),
+                pinned: false,
+            }),
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+        };
+        assert!(model.apply_live(vibex_core::TimelineLiveEvent {
+            session_id: sid.clone(),
+            sequence: 2,
+            item: live_ui,
+        }));
+        let (items3, has_ui3, preview3) = cache.resolve(Some((&sid, true, &model)));
+        assert!(!items2.ptr_eq(&items3));
+        assert!(has_ui3);
+        assert_eq!(items3.len(), 2);
+        assert_eq!(preview3, Some(&("Initial reply".to_string(), 1_000)));
+
+        // In-place replacement of item at sequence 1 bumps revision and must NEVER serve stale content.
+        assert!(model.apply_live(vibex_core::TimelineLiveEvent {
+            session_id: sid.clone(),
+            sequence: 1,
+            item: make_msg(1, 1_000, "Edited reply"),
+        }));
+        let (items4, has_ui4, preview4) = cache.resolve(Some((&sid, true, &model)));
+        assert!(!items3.ptr_eq(&items4));
+        assert!(has_ui4);
+        assert_eq!(preview4, Some(&("Edited reply".to_string(), 1_000)));
+
+        // Empty / None resolutions share a single empty SharedVec allocation.
+        let (empty1, has_ui_e1, preview_e1_is_none) = {
+            let (items, has_ui, preview) = cache.resolve(None);
+            (items, has_ui, preview.is_none())
+        };
+        let (empty2, has_ui_e2, preview_e2_is_none) = {
+            let (items, has_ui, preview) = cache.resolve(None);
+            (items, has_ui, preview.is_none())
+        };
+        assert!(empty1.is_empty());
+        assert!(empty1.ptr_eq(&empty2));
+        assert!(!has_ui_e1 && !has_ui_e2);
+        assert!(preview_e1_is_none && preview_e2_is_none);
+    }
+
+    #[test]
+    fn font_table_generation_bumps_monotonically_for_nsh_host_probe_gating() {
+        let before = crate::platform::font_table_generation();
+        crate::platform::bump_font_table_generation();
+        let after = crate::platform::font_table_generation();
+        assert!(after > before);
     }
 }

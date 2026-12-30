@@ -2617,8 +2617,9 @@ mod tests {
                     state: AgentSessionState::Running,
                     updated_at_ms: 3_000,
                 },
-            ],
-            runtime_catalog: Some(SessionRuntimeOptionCatalog {
+            ]
+            .into(),
+            runtime_catalog: Some(std::sync::Arc::new(SessionRuntimeOptionCatalog {
                 revision: 1,
                 agents: vec![
                     RuntimeAgentSummary {
@@ -2632,7 +2633,7 @@ mod tests {
                 ],
                 auth_sources: Vec::new(),
                 options: Vec::new(),
-            }),
+            })),
             ..Default::default()
         };
 
@@ -2674,7 +2675,8 @@ mod tests {
         snap.statuses.swap(0, 1);
         snap.statuses[0].bot.name = "UnrelatedRenamed".into();
         snap.statuses[0].bot.avatar.tile_color = BotAvatarColor::Amber;
-        snap.runtime_catalog.as_mut().unwrap().agents[0].label = "Claude Renamed".into();
+        std::sync::Arc::make_mut(snap.runtime_catalog.as_mut().unwrap()).agents[0].label =
+            "Claude Renamed".into();
 
         let (known_after_churn, visuals_after_churn) =
             build_referenced_inline_context(&snap, texts);

@@ -7,6 +7,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
     time::Duration,
 };
 
@@ -21,7 +22,7 @@ use vibex_core::{
 };
 
 use crate::{
-    bridge::{BotBrandIcon, BotFavoriteRuntimeModel, BotSpaceLocale},
+    bridge::{BotBrandIcon, BotFavoriteRuntimeModel, BotSpaceLocale, SharedMap},
     controls::{badge_pill, choice_pill, pill_button, toggle_switch},
     icons,
     theme::{SpaceTheme, with_alpha},
@@ -934,12 +935,12 @@ fn render_feature_control(
 /// Snapshot projection consumed by [`render_reactive_runtime_popover_card`].
 #[derive(Clone)]
 pub struct RuntimePickerViewInput {
-    pub catalog: Option<SessionRuntimeOptionCatalog>,
+    pub catalog: Option<Arc<SessionRuntimeOptionCatalog>>,
     pub active_selection: Option<SessionRuntimeSelection>,
     pub saved_runtime_selections_by_agent: BTreeMap<AgentId, SessionRuntimeSelection>,
-    pub agent_icons: HashMap<AgentId, BotBrandIcon>,
-    pub model_icons: HashMap<String, BotBrandIcon>,
-    pub source_icons: HashMap<String, BotBrandIcon>,
+    pub agent_icons: SharedMap<AgentId, BotBrandIcon>,
+    pub model_icons: SharedMap<String, BotBrandIcon>,
+    pub source_icons: SharedMap<String, BotBrandIcon>,
     pub favorites: Vec<BotFavoriteRuntimeModel>,
     pub runtime_selection_usage: BTreeMap<String, u64>,
     pub runtime_agent_order: Vec<AgentId>,
@@ -2320,8 +2321,10 @@ pub fn render_reactive_runtime_popover_card(
     on_close: impl Fn() + Clone + 'static,
 ) -> impl IntoElement {
     let initial = read_state_untracked();
-    let initial_effective =
-        resolve_effective_selection(initial.catalog.as_ref(), initial.active_selection.as_ref());
+    let initial_effective = resolve_effective_selection(
+        initial.catalog.as_deref(),
+        initial.active_selection.as_ref(),
+    );
     sig.prepare_open(&initial.scope_key, initial_effective.as_ref());
     // Freeze frequency counts for the lifetime of this open popover so clicking
     // a model highlights it cleanly in place without teleporting rows under the
@@ -2347,9 +2350,11 @@ pub fn render_reactive_runtime_popover_card(
         let read = read_state.clone();
         move || {
             let data = read();
-            let effective =
-                resolve_effective_selection(data.catalog.as_ref(), data.active_selection.as_ref());
-            has_docked_options_for_selection(data.catalog.as_ref(), effective.as_ref())
+            let effective = resolve_effective_selection(
+                data.catalog.as_deref(),
+                data.active_selection.as_ref(),
+            );
+            has_docked_options_for_selection(data.catalog.as_deref(), effective.as_ref())
         }
     });
 
@@ -2369,7 +2374,7 @@ pub fn render_reactive_runtime_popover_card(
         let usage_nav = open_usage.clone();
         move || -> Option<(RuntimePickerViewInput, Option<SessionRuntimeSelection>, Vec<VisibleModelRow>)> {
             let data = read_untracked();
-            let catalog = data.catalog.as_ref()?;
+            let catalog = data.catalog.as_deref()?;
             let agents = agents_for_catalog_ordered(catalog, &data.runtime_agent_order);
             if agents.is_empty() {
                 return None;
@@ -2540,7 +2545,7 @@ pub fn render_reactive_runtime_popover_card(
         let usage_tab = open_usage.clone();
         move |target_agent: Option<AgentId>, to_favorites: bool| {
             let data = read_untracked();
-            let Some(catalog) = data.catalog.as_ref() else {
+            let Some(catalog) = data.catalog.as_deref() else {
                 sig.list_scroll_y.set(0.0);
                 list_scroll_ref.scroll_to(Point::new(px(0.0), px(0.0)), false);
                 return;
@@ -2556,7 +2561,7 @@ pub fn render_reactive_runtime_popover_card(
             let usage_timer = usage_tab.clone();
             set_timeout(Duration::from_millis(16), move || {
                 let data = read_for_timer();
-                let Some(catalog) = data.catalog.as_ref() else {
+                let Some(catalog) = data.catalog.as_deref() else {
                     return;
                 };
                 let agents = agents_for_catalog_ordered(catalog, &data.runtime_agent_order);
@@ -2603,7 +2608,7 @@ pub fn render_reactive_runtime_popover_card(
                 dynamic(move || {
                     let data = read_f();
                     render_empty_or_loading_panel(
-                        data.catalog.as_ref(),
+                        data.catalog.as_deref(),
                         data.locale,
                         data.theme,
                         on_ref_f.clone(),
@@ -2635,7 +2640,7 @@ pub fn render_reactive_runtime_popover_card(
                     set_timeout(Duration::from_millis(16), move || {
                         let data = read_u();
                         search_input_ref.focus();
-                        let Some(catalog) = data.catalog.as_ref() else {
+                        let Some(catalog) = data.catalog.as_deref() else {
                             return;
                         };
                         let agents = agents_for_catalog_ordered(catalog, &data.runtime_agent_order);
@@ -2698,7 +2703,7 @@ pub fn render_reactive_runtime_popover_card(
                     let on_switch = on_tab_switched.clone();
                     dynamic(move || {
                         let data = read();
-                        let Some(catalog) = data.catalog.as_ref() else {
+                        let Some(catalog) = data.catalog.as_deref() else {
                             return view().into_element();
                         };
                         let agents = agents_for_catalog_ordered(catalog, &data.runtime_agent_order);
@@ -2852,7 +2857,7 @@ pub fn render_reactive_runtime_popover_card(
                     let usage_list = usage_main.clone();
                     dynamic(move || {
                         let data = read();
-                        let Some(catalog) = data.catalog.as_ref() else {
+                        let Some(catalog) = data.catalog.as_deref() else {
                             return view().into_element();
                         };
                         let agents = agents_for_catalog_ordered(catalog, &data.runtime_agent_order);
@@ -2924,7 +2929,7 @@ pub fn render_reactive_runtime_popover_card(
                     let on_cl = on_cl_main.clone();
                     dynamic(move || {
                         let data = read();
-                        let Some(catalog) = data.catalog.as_ref() else {
+                        let Some(catalog) = data.catalog.as_deref() else {
                             return view().into_element();
                         };
                         let agents = agents_for_catalog_ordered(catalog, &data.runtime_agent_order);
@@ -2977,7 +2982,7 @@ pub fn render_reactive_runtime_popover_card(
 
                             let header_el = dynamic(move || {
                                 let data = read_h();
-                                let Some(catalog) = data.catalog.as_ref() else {
+                                let Some(catalog) = data.catalog.as_deref() else {
                                     return view().into_element();
                                 };
                                 let Some(sel) = resolve_effective_selection(
@@ -3000,7 +3005,7 @@ pub fn render_reactive_runtime_popover_card(
 
                             let body_el = dynamic(move || {
                                 let data = read_o();
-                                let Some(catalog) = data.catalog.as_ref() else {
+                                let Some(catalog) = data.catalog.as_deref() else {
                                     return view().into_element();
                                 };
                                 let Some(sel) = resolve_effective_selection(
@@ -4289,20 +4294,20 @@ mod tests {
             sig.collapsed_groups
                 .set(HashSet::from([active_group_key.clone()]));
 
-            let cat_read = setup.catalog.clone();
-            let cat_untracked = setup.catalog;
+            let cat_read = Arc::new(setup.catalog.clone());
+            let cat_untracked = Arc::new(setup.catalog);
             let sel_holder = setup.selected_holder;
             let close_cnt = setup.close_count;
             let cfg_cnt = setup.configure_count;
 
             let card = render_reactive_runtime_popover_card(
                 move || RuntimePickerViewInput {
-                    catalog: Some(cat_read.clone()),
+                    catalog: Some(Arc::clone(&cat_read)),
                     active_selection: active_sel.get(),
                     saved_runtime_selections_by_agent: BTreeMap::new(),
-                    agent_icons: HashMap::new(),
-                    model_icons: HashMap::new(),
-                    source_icons: HashMap::new(),
+                    agent_icons: SharedMap::new(),
+                    model_icons: SharedMap::new(),
+                    source_icons: SharedMap::new(),
                     favorites: vec![],
                     runtime_selection_usage: BTreeMap::new(),
                     runtime_agent_order: vec![],
@@ -4312,12 +4317,12 @@ mod tests {
                     theme: SpaceTheme::for_mode(false),
                 },
                 move || RuntimePickerViewInput {
-                    catalog: Some(cat_untracked.clone()),
+                    catalog: Some(Arc::clone(&cat_untracked)),
                     active_selection: active_sel.get_untracked(),
                     saved_runtime_selections_by_agent: BTreeMap::new(),
-                    agent_icons: HashMap::new(),
-                    model_icons: HashMap::new(),
-                    source_icons: HashMap::new(),
+                    agent_icons: SharedMap::new(),
+                    model_icons: SharedMap::new(),
+                    source_icons: SharedMap::new(),
                     favorites: vec![],
                     runtime_selection_usage: BTreeMap::new(),
                     runtime_agent_order: vec![],

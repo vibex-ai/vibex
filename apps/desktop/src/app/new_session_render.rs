@@ -975,7 +975,7 @@ impl VibexWorkbench {
     pub(in crate::app) fn render_new_session_runtime_cascade(
         &mut self,
         selection: Option<SessionRuntimeSelection>,
-        catalog: Option<Rc<SessionRuntimeOptionCatalog>>,
+        catalog: Option<Arc<SessionRuntimeOptionCatalog>>,
         compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {

@@ -463,7 +463,7 @@ pub fn render_create_bot_studio(
         .get()
         .or_else(|| snap.default_new_bot_runtime.clone());
     let resolved_runtime =
-        resolve_effective_selection(snap.runtime_catalog.as_ref(), cur_runtime.as_ref());
+        resolve_effective_selection(snap.runtime_catalog.as_deref(), cur_runtime.as_ref());
 
     // Lower body: Phase 0 (Browsing invitation) vs Phase 1 (Minimalist Adoption Sheet)
     let lower_content = if let Some(active_preset) = selected_preset {
@@ -669,7 +669,7 @@ pub fn render_create_bot_studio(
         };
 
         let runtime_summary = summarize_runtime(
-            snap.runtime_catalog.as_ref(),
+            snap.runtime_catalog.as_deref(),
             resolved_runtime.as_ref(),
             locale,
         );
@@ -1560,7 +1560,7 @@ pub fn render_create_bot_studio(
                 .p(px(24.0))
                 .on_press(move || sig.open_tray.set(None))
                 .child(render_runtime_popover_card(
-                    snap.runtime_catalog.as_ref(),
+                    snap.runtime_catalog.as_deref(),
                     resolved_runtime.as_ref(),
                     &snap.saved_runtime_selections_by_agent,
                     &snap.runtime_agent_icons,

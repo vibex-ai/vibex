@@ -6549,7 +6549,7 @@ fn switching_authorities_keeps_preferred_agent_and_agent_account_over_codex_and_
             this.agent_snapshots = agents.clone();
 
             // Frame 1: provisional profile-only catalog arrives (only Magpie, no AgentAccount).
-            this.runtime_catalog = Some(Rc::new(provisional_dev_catalog));
+            this.runtime_catalog = Some(Arc::new(provisional_dev_catalog));
             this.runtime_catalog_is_provisional = true;
             this.open_new_session(None, window, cx);
             assert_eq!(this.new_session_agent_id.as_ref(), Some(&antigravity));
@@ -6565,7 +6565,7 @@ fn switching_authorities_keeps_preferred_agent_and_agent_account_over_codex_and_
             assert!(this.new_session_runtime_selection_provisional);
 
             // Frame 2: authoritative catalog arrives with dev's AgentAccount + Gemini Neon.
-            this.runtime_catalog = Some(Rc::new(enriched_dev_catalog));
+            this.runtime_catalog = Some(Arc::new(enriched_dev_catalog));
             this.runtime_catalog_is_provisional = false;
             if this.new_session_runtime_selection_provisional {
                 this.new_session_runtime_selection = None;

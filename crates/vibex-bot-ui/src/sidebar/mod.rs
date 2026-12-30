@@ -1370,14 +1370,13 @@ fn active_search_highlight_target(
 /// across search toggles, menu opens, and live snapshot updates so scroll
 /// offset, input focus, and topic fold state are never lost.
 pub fn render_sidebar_root(
-    snapshot: Signal<BotSpaceSnapshot>,
+    snapshot: Signal<Arc<BotSpaceSnapshot>>,
     bridge: Arc<BotSpaceBridge>,
     signals: BotSidebarSignals,
     avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement + use<> {
-    let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
-    let sidebar_body_memo =
-        computed(move || snapshot.with(BotSpaceSnapshot::sidebar_body_projection));
+    let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
+    let sidebar_body_memo = computed(move || snapshot.with(|s| s.sidebar_body_projection()));
 
     let b_header = bridge.clone();
     let b_fav = bridge.clone();
@@ -4726,7 +4725,7 @@ mod tests {
             let (initial_snap, bridge, step_counter) = SIDEBAR_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("sidebar setup populated");
-            let snapshot = signal(initial_snap);
+            let snapshot = signal(Arc::new(initial_snap));
             let signals = BotSidebarSignals::new();
             let avatar_clock = crate::avatar::use_avatar_clock();
 
@@ -5203,7 +5202,7 @@ mod tests {
             let (initial_snap, bridge, pending_snap) = FAV_HARNESS_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("favorites harness setup");
-            let snapshot = signal(initial_snap);
+            let snapshot = signal(Arc::new(initial_snap));
             let signals = BotSidebarSignals::new();
             let avatar_clock = crate::avatar::use_avatar_clock();
 
@@ -5212,7 +5211,7 @@ mod tests {
                 .size_full()
                 .on_press(move || {
                     if let Some(next) = pending_snap.lock().unwrap().take() {
-                        snapshot.set(next);
+                        snapshot.set(Arc::new(next));
                     }
                 })
                 .child(render_sidebar_root(
@@ -5416,7 +5415,7 @@ mod tests {
             let (initial_snap, bridge) = LINKED_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("linked colleagues harness setup");
-            let snapshot = signal(initial_snap);
+            let snapshot = signal(Arc::new(initial_snap));
             let signals = BotSidebarSignals::new();
             let avatar_clock = crate::avatar::use_avatar_clock();
 

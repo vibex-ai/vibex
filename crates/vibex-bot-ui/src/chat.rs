@@ -49,7 +49,7 @@ use crate::{
         BotBrandIcon, BotComposerQueueItem, BotDeviceAttentionState, BotLiveDeviceControl,
         BotRoomStreamingReply, BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale,
         BotSpaceSnapshot, BotStageModality, BotUiSurfaceInlineState, BotUiSurfaceSnapshotState,
-        OverlayDismissScope,
+        OverlayDismissScope, SharedVec,
     },
     composer_extras::{
         BotComposerInlineAttachmentState, BotMentionCandidate, BotSlashCommandKind,
@@ -165,7 +165,7 @@ fn render_bubble_menu_row(
 /// `Select all`), using sibling backdrop + menu card so clicks inside the menu
 /// never bubble to the dismiss backdrop.
 pub(crate) fn render_bubble_context_menu_overlay(
-    snapshot: Signal<BotSpaceSnapshot>,
+    snapshot: Signal<Arc<BotSpaceSnapshot>>,
     bridge: Arc<BotSpaceBridge>,
     bubble_context_menu: Signal<Option<BubbleContextMenuState>>,
     stage_size: Signal<(f32, f32)>,
@@ -632,7 +632,7 @@ fn bot_composer_full_line_height(active_font_scale: f32) -> f32 {
 fn bot_composer_sync_inline_attachments(
     scope_key: &str,
     atts: &[vibex_core::MessageAttachment],
-    snapshot: Signal<BotSpaceSnapshot>,
+    snapshot: Signal<Arc<BotSpaceSnapshot>>,
     composer_text: Signal<String>,
     inline_attachments: Stored<BotComposerInlineAttachmentState>,
     inline_bindings_version: Signal<u64>,
@@ -752,7 +752,7 @@ fn bot_composer_apply_inline_text_edit(
     scope_key: &str,
     prev: &str,
     next: &str,
-    snapshot: Signal<BotSpaceSnapshot>,
+    snapshot: Signal<Arc<BotSpaceSnapshot>>,
     composer_text: Signal<String>,
     inline_attachments: Stored<BotComposerInlineAttachmentState>,
     inline_bindings_version: Signal<u64>,
@@ -816,7 +816,7 @@ fn bot_composer_inline_attachments_overlay_slot(
     composer_input_viewport: Signal<(f32, f32)>,
     is_slim_memo: Memo<bool>,
     theme_memo: Memo<SpaceTheme>,
-    snapshot: Signal<BotSpaceSnapshot>,
+    snapshot: Signal<Arc<BotSpaceSnapshot>>,
     bridge: Arc<BotSpaceBridge>,
 ) -> impl IntoElement {
     let overlay_content = dynamic(move || {
@@ -1372,28 +1372,48 @@ fn is_direct_timeline_settled(snap: &BotSpaceSnapshot, bot_id: &BotId) -> bool {
         })
 }
 
-/// Projects raw direct-session timeline items into visible render entries,
-/// preserving each distinct assistant message block across tool/activity
-/// boundaries, provider message IDs, and phase transitions while coalescing
-/// trailing open [`TimelinePayload::AgentMessageDelta`] chunks into live
-/// streaming Bot bubble(s). Internal host continuation triggers (greetings,
-/// worker wakes, timers, routines), subagent transcripts, and `[[QUIET]]`
-/// replies are hidden, `[[NEXT]]` bursts split into consecutive bubbles, and
-/// interactive elicitation forms and deduplicated `UiSurface` cards are
-/// surfaced inline.
-#[cfg(test)]
-fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEntry>, bool) {
-    collect_direct_chat_entries_with_state(timeline, false)
+/// Shared single-pass projection of a direct Bot session timeline, computed
+/// once per `(direct_timeline, session_settled)` change and shared across all
+/// reactive memos and event handlers in [`render_direct_chat_stage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirectTimelineProjection {
+    entries: Vec<DirectRenderEntry>,
+    has_active_streaming: bool,
+    persisted_user_count: usize,
+    persisted_reply_count: usize,
 }
 
-fn collect_direct_chat_entries_with_state(
+#[derive(Clone)]
+struct DirectTimelineProjectionInput {
+    timeline: SharedVec<TimelineItem>,
+    session_settled: bool,
+}
+
+impl PartialEq for DirectTimelineProjectionInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.session_settled == other.session_settled && self.timeline == other.timeline
+    }
+}
+
+/// Projects raw direct-session timeline items into visible render entries and
+/// persisted user/reply counts in a single pass, preserving each distinct
+/// assistant message block across tool/activity boundaries, provider message
+/// IDs, and phase transitions while coalescing trailing open
+/// [`TimelinePayload::AgentMessageDelta`] chunks into live streaming Bot
+/// bubble(s). Internal host continuation triggers (greetings, worker wakes,
+/// timers, routines), subagent transcripts, and `[[QUIET]]` replies are hidden,
+/// `[[NEXT]]` bursts split into consecutive bubbles, and interactive
+/// elicitation forms and deduplicated `UiSurface` cards are surfaced inline.
+fn project_direct_timeline_with_state(
     timeline: &[TimelineItem],
     session_settled: bool,
-) -> (Vec<DirectRenderEntry>, bool) {
+) -> DirectTimelineProjection {
     let mut entries = Vec::new();
     let mut ui_surface_positions: HashMap<UiSurfaceId, usize> = HashMap::new();
     let mut open_run: Option<OpenBotTextRun> = None;
     let mut unreset_sealed_prefix = String::new();
+    let mut persisted_user_count = 0usize;
+    let mut error_count = 0usize;
 
     let seal_open_run = |entries: &mut Vec<DirectRenderEntry>,
                          open_run: &mut Option<OpenBotTextRun>,
@@ -1431,6 +1451,7 @@ fn collect_direct_chat_entries_with_state(
                 {
                     continue;
                 }
+                persisted_user_count += 1;
                 entries.push(DirectRenderEntry::TimelineItem {
                     orig_idx: idx,
                     kind: DirectEntryKind::User,
@@ -1613,6 +1634,7 @@ fn collect_direct_chat_entries_with_state(
                 });
             }
             TimelinePayload::Error(_) => {
+                error_count += 1;
                 seal_open_run(
                     &mut entries,
                     &mut open_run,
@@ -1647,7 +1669,39 @@ fn collect_direct_chat_entries_with_state(
 
     let has_active_streaming =
         matches!(entries.last(), Some(DirectRenderEntry::StreamingBot { .. }));
-    (entries, has_active_streaming)
+    let bot_reply_count = entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                DirectRenderEntry::BotBubble { .. }
+                    | DirectRenderEntry::TimelineItem {
+                        kind: DirectEntryKind::Bot,
+                        ..
+                    }
+            )
+        })
+        .count();
+    DirectTimelineProjection {
+        entries,
+        has_active_streaming,
+        persisted_user_count,
+        persisted_reply_count: bot_reply_count + error_count,
+    }
+}
+
+#[cfg(test)]
+fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEntry>, bool) {
+    collect_direct_chat_entries_with_state(timeline, false)
+}
+
+#[cfg(test)]
+fn collect_direct_chat_entries_with_state(
+    timeline: &[TimelineItem],
+    session_settled: bool,
+) -> (Vec<DirectRenderEntry>, bool) {
+    let proj = project_direct_timeline_with_state(timeline, session_settled);
+    (proj.entries, proj.has_active_streaming)
 }
 
 /// Collects humanized tool/worker activity for the current open turn so the
@@ -3376,41 +3430,13 @@ fn restore_rejected_bot_messages_to_composer(
     }
 }
 
+#[cfg(test)]
 fn direct_timeline_counts_with_state(
     timeline: &[TimelineItem],
     session_settled: bool,
 ) -> (usize, usize) {
-    let mut user_count = 0usize;
-    let mut error_count = 0usize;
-    for item in timeline {
-        match &item.payload {
-            TimelinePayload::UserMessage(msg)
-                if !is_hidden_internal_bot_trigger(msg)
-                    && (!msg.text.trim().is_empty() || !msg.attachments.is_empty()) =>
-            {
-                user_count += 1;
-            }
-            TimelinePayload::Error(_) => {
-                error_count += 1;
-            }
-            _ => {}
-        }
-    }
-    let (entries, _) = collect_direct_chat_entries_with_state(timeline, session_settled);
-    let bot_reply_count = entries
-        .iter()
-        .filter(|entry| {
-            matches!(
-                entry,
-                DirectRenderEntry::BotBubble { .. }
-                    | DirectRenderEntry::TimelineItem {
-                        kind: DirectEntryKind::Bot,
-                        ..
-                    }
-            )
-        })
-        .count();
-    (user_count, bot_reply_count + error_count)
+    let proj = project_direct_timeline_with_state(timeline, session_settled);
+    (proj.persisted_user_count, proj.persisted_reply_count)
 }
 
 #[cfg(test)]
@@ -4321,10 +4347,23 @@ struct DirectStreamMemo {
     theme: SpaceTheme,
 }
 
+#[cfg(test)]
 fn direct_stream_memo(
     snap: &BotSpaceSnapshot,
     bot_id: &BotId,
     pending: &PendingOutgoingState,
+    theme: SpaceTheme,
+) -> Option<DirectStreamMemo> {
+    let session_settled = is_direct_timeline_settled(snap, bot_id);
+    let projection = project_direct_timeline_with_state(&snap.direct_timeline, session_settled);
+    direct_stream_memo_with_projection(snap, bot_id, pending, &projection, theme)
+}
+
+fn direct_stream_memo_with_projection(
+    snap: &BotSpaceSnapshot,
+    bot_id: &BotId,
+    pending: &PendingOutgoingState,
+    projection: &DirectTimelineProjection,
     theme: SpaceTheme,
 ) -> Option<DirectStreamMemo> {
     let status = snap.statuses.iter().find(|s| s.bot.id == *bot_id)?;
@@ -4335,11 +4374,10 @@ fn direct_stream_memo(
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
         snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
 
-    let session_settled = is_direct_timeline_settled(snap, bot_id);
-    let (visible_entries, has_active_streaming) =
-        collect_direct_chat_entries_with_state(&snap.direct_timeline, session_settled);
-    let (persisted_user_count, persisted_reply_count) =
-        direct_timeline_counts_with_state(&snap.direct_timeline, session_settled);
+    let visible_entries = projection.entries.as_slice();
+    let has_active_streaming = projection.has_active_streaming;
+    let persisted_user_count = projection.persisted_user_count;
+    let persisted_reply_count = projection.persisted_reply_count;
     let effective_pending = pending.effective_direct(
         persisted_user_count,
         persisted_reply_count,
@@ -4380,15 +4418,18 @@ fn direct_stream_memo(
     for entry in visible_entries {
         match entry {
             DirectRenderEntry::UiSurface { surface_id, ts_ms } => {
-                if let Some(surface) = resolved_ui_surfaces.get(&surface_id).cloned() {
+                if let Some(surface) = resolved_ui_surfaces.get(surface_id).cloned() {
                     entries.push(DirectStreamEntry::UiSurface {
                         surface: Box::new(surface),
-                        ts_ms,
+                        ts_ms: *ts_ms,
                     });
                 }
             }
             DirectRenderEntry::StreamingBot { text, ts_ms } => {
-                entries.push(DirectStreamEntry::StreamingBot { text, ts_ms });
+                entries.push(DirectStreamEntry::StreamingBot {
+                    text: text.clone(),
+                    ts_ms: *ts_ms,
+                });
             }
             DirectRenderEntry::BotBubble {
                 orig_idx,
@@ -4396,22 +4437,23 @@ fn direct_stream_memo(
                 ts_ms,
             } => {
                 let bubble_idx = {
-                    let next = bubble_counts.entry(orig_idx).or_insert(0);
+                    let next = bubble_counts.entry(*orig_idx).or_insert(0);
                     let cur = *next;
                     *next += 1;
                     cur
                 };
                 entries.push(DirectStreamEntry::BotBubble {
-                    item_id: snap.direct_timeline[orig_idx].id.as_str().to_string(),
+                    item_id: snap.direct_timeline[*orig_idx].id.as_str().to_string(),
                     bubble_idx,
-                    text,
-                    ts_ms,
+                    text: text.clone(),
+                    ts_ms: *ts_ms,
                 });
             }
             DirectRenderEntry::TimelineItem {
                 orig_idx, ts_ms, ..
             } => {
-                let item = &snap.direct_timeline[orig_idx];
+                let item = &snap.direct_timeline[*orig_idx];
+                let ts_ms = *ts_ms;
                 match &item.payload {
                     TimelinePayload::UserMessage(msg) => {
                         let item_id = item.id.as_str().to_string();
@@ -5211,19 +5253,30 @@ struct DirectActivityPillMemo {
     theme: SpaceTheme,
 }
 
+#[cfg(test)]
 fn direct_activity_pill_memo(
     snap: &BotSpaceSnapshot,
     bot_id: &BotId,
+    theme: SpaceTheme,
+) -> Option<DirectActivityPillMemo> {
+    let has_active_streaming = project_direct_timeline_with_state(
+        &snap.direct_timeline,
+        is_direct_timeline_settled(snap, bot_id),
+    )
+    .has_active_streaming;
+    direct_activity_pill_memo_with_streaming(snap, bot_id, has_active_streaming, theme)
+}
+
+fn direct_activity_pill_memo_with_streaming(
+    snap: &BotSpaceSnapshot,
+    bot_id: &BotId,
+    has_active_streaming: bool,
     theme: SpaceTheme,
 ) -> Option<DirectActivityPillMemo> {
     let status = snap.statuses.iter().find(|s| s.bot.id == *bot_id)?;
     let active_session_id = snap.active_session_id_for(bot_id);
     let locale = snap.locale;
     let is_working = snap.is_direct_session_generating(bot_id, active_session_id.as_ref(), status);
-    let (_, has_active_streaming) = collect_direct_chat_entries_with_state(
-        &snap.direct_timeline,
-        is_direct_timeline_settled(snap, bot_id),
-    );
     let has_pending_approval = status.needs_you.iter().any(|entry| {
         entry.approval_request_id.is_some()
             && active_session_id
@@ -5275,11 +5328,11 @@ fn direct_runtime_chip_memo(
         .find(|s| s.bot.id == *bot_id)
         .and_then(|s| s.bot.default_runtime.as_ref());
     let effective = resolve_effective_selection(
-        snap.runtime_catalog.as_ref(),
+        snap.runtime_catalog.as_deref(),
         snap.active_bot_runtime.as_ref().or(bot_default),
     );
     let summary = summarize_runtime(
-        snap.runtime_catalog.as_ref(),
+        snap.runtime_catalog.as_deref(),
         effective.as_ref(),
         snap.locale,
     );
@@ -7309,7 +7362,7 @@ fn render_direct_persisted_row(
 #[allow(clippy::too_many_arguments)]
 pub fn render_direct_chat_stage(
     bot_id: BotId,
-    snapshot: Signal<BotSpaceSnapshot>,
+    snapshot: Signal<Arc<BotSpaceSnapshot>>,
     theme_memo: Memo<SpaceTheme>,
     bridge: Arc<BotSpaceBridge>,
     composer_text: Signal<String>,
@@ -7401,6 +7454,23 @@ pub fn render_direct_chat_stage(
         let bot_id = bot_id.clone();
         computed(move || snapshot.with(|snap| snap.direct_scope_key_for(&bot_id)))
     };
+    let direct_timeline_input_memo = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            snapshot.with(|snap| DirectTimelineProjectionInput {
+                timeline: snap.direct_timeline.clone(),
+                session_settled: is_direct_timeline_settled(snap, &bot_id),
+            })
+        })
+    };
+    let direct_timeline_projection_memo = computed(move || {
+        direct_timeline_input_memo.with(|input| {
+            Arc::new(project_direct_timeline_with_state(
+                &input.timeline,
+                input.session_settled,
+            ))
+        })
+    });
     let last_requested_older_cursor = stored(Option::<(VibexSessionId, i64)>::None);
 
     // Clear transient chat state, bubble selections, and overlays whenever the
@@ -7468,11 +7538,10 @@ pub fn render_direct_chat_stage(
             let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
                 return;
             };
-            let session_settled = is_direct_timeline_settled(&snap, &bot_id);
-            let (_, has_active_streaming) =
-                collect_direct_chat_entries_with_state(&snap.direct_timeline, session_settled);
-            let (persisted_user_count, persisted_reply_count) =
-                direct_timeline_counts_with_state(&snap.direct_timeline, session_settled);
+            let projection = direct_timeline_projection_memo.get();
+            let has_active_streaming = projection.has_active_streaming;
+            let persisted_user_count = projection.persisted_user_count;
+            let persisted_reply_count = projection.persisted_reply_count;
             let active_session_id = snap.active_session_id_for(&bot_id);
             let backend_busy =
                 snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
@@ -7577,10 +7646,8 @@ pub fn render_direct_chat_stage(
                     let (active_session_id, is_busy, locale) = snapshot.with_untracked(|snap| {
                         let sid = snap.active_session_id_for(&bot_id);
                         let status = snap.statuses.iter().find(|s| s.bot.id == bot_id);
-                        let (_, has_streaming) = collect_direct_chat_entries_with_state(
-                            &snap.direct_timeline,
-                            is_direct_timeline_settled(snap, &bot_id),
-                        );
+                        let has_streaming = direct_timeline_projection_memo
+                            .with_untracked(|proj| proj.has_active_streaming);
                         let has_blocking_input =
                             has_direct_blocking_input(&snap.direct_timeline, status, sid.as_ref());
                         let busy = status.is_some_and(|st| {
@@ -7754,17 +7821,19 @@ pub fn render_direct_chat_stage(
                 action_error_revision,
                 is_generating,
             ) = snapshot.with_untracked(|snap| {
-                let session_settled = is_direct_timeline_settled(snap, &bot_id);
-                let (u, r) =
-                    direct_timeline_counts_with_state(&snap.direct_timeline, session_settled);
+                let (u, r, has_streaming) = direct_timeline_projection_memo.with_untracked(|p| {
+                    (
+                        p.persisted_user_count,
+                        p.persisted_reply_count,
+                        p.has_active_streaming,
+                    )
+                });
                 let status = snap.statuses.iter().find(|s| s.bot.id == bot_id);
                 let bot_default = status.and_then(|s| s.bot.default_runtime.as_ref());
                 let rt = resolve_effective_selection(
-                    snap.runtime_catalog.as_ref(),
+                    snap.runtime_catalog.as_deref(),
                     snap.active_bot_runtime.as_ref().or(bot_default),
                 );
-                let (_, has_streaming) =
-                    collect_direct_chat_entries_with_state(&snap.direct_timeline, session_settled);
                 let busy = status.is_some_and(|st| {
                     snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), st)
                 }) || has_streaming
@@ -7887,10 +7956,8 @@ pub fn render_direct_chat_stage(
                         .direct_memory
                         .as_ref()
                         .is_some_and(|m| m.soul_drift.is_some());
-                let (_, has_active_streaming) = collect_direct_chat_entries_with_state(
-                    &snap.direct_timeline,
-                    is_direct_timeline_settled(snap, &bot_id),
-                );
+                let has_active_streaming =
+                    direct_timeline_projection_memo.with(|p| p.has_active_streaming);
                 let (motion_state, base_mood, gaze) =
                     derive_direct_avatar_behavior_with_session_state(
                         status,
@@ -7972,15 +8039,15 @@ pub fn render_direct_chat_stage(
         let bot_id = bot_id.clone();
         computed(move || {
             let pending = pending_outgoing.get();
+            let projection = direct_timeline_projection_memo.get();
             snapshot.with(|snap| {
                 let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
                     return false;
                 };
-                let session_settled = is_direct_timeline_settled(snap, &bot_id);
-                let (visible_entries, has_active_streaming) =
-                    collect_direct_chat_entries_with_state(&snap.direct_timeline, session_settled);
-                let (persisted_user_count, persisted_reply_count) =
-                    direct_timeline_counts_with_state(&snap.direct_timeline, session_settled);
+                let visible_entries = projection.entries.as_slice();
+                let has_active_streaming = projection.has_active_streaming;
+                let persisted_user_count = projection.persisted_user_count;
+                let persisted_reply_count = projection.persisted_reply_count;
                 let active_session_id = snap.active_session_id_for(&bot_id);
                 let is_working =
                     snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
@@ -8102,7 +8169,11 @@ pub fn render_direct_chat_stage(
         let bot_id = bot_id.clone();
         computed(move || {
             let theme = theme_memo.get();
-            snapshot.with(|snap| direct_activity_pill_memo(snap, &bot_id, theme))
+            let has_active_streaming =
+                direct_timeline_projection_memo.with(|p| p.has_active_streaming);
+            snapshot.with(|snap| {
+                direct_activity_pill_memo_with_streaming(snap, &bot_id, has_active_streaming, theme)
+            })
         })
     };
     {
@@ -9263,7 +9334,10 @@ pub fn render_direct_chat_stage(
         computed(move || {
             let theme = theme_memo.get();
             let pending = pending_outgoing.get();
-            snapshot.with(|snap| direct_stream_memo(snap, &bot_id, &pending, theme))
+            let projection = direct_timeline_projection_memo.get();
+            snapshot.with(|snap| {
+                direct_stream_memo_with_projection(snap, &bot_id, &pending, &projection, theme)
+            })
         })
     };
 
@@ -9718,6 +9792,7 @@ pub fn render_direct_chat_stage(
         computed(move || {
             let theme = theme_memo.get();
             let pending = pending_outgoing.get();
+            let projection = direct_timeline_projection_memo.get();
             snapshot.with(|snap| {
                 let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
                     return Vec::new();
@@ -9725,11 +9800,10 @@ pub fn render_direct_chat_stage(
                 let active_session_id = snap.active_session_id_for(&bot_id);
                 let is_working =
                     snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
-                let session_settled = is_direct_timeline_settled(snap, &bot_id);
-                let (visible_entries, has_active_streaming) =
-                    collect_direct_chat_entries_with_state(&snap.direct_timeline, session_settled);
-                let (persisted_user_count, persisted_reply_count) =
-                    direct_timeline_counts_with_state(&snap.direct_timeline, session_settled);
+                let visible_entries = projection.entries.as_slice();
+                let has_active_streaming = projection.has_active_streaming;
+                let persisted_user_count = projection.persisted_user_count;
+                let persisted_reply_count = projection.persisted_reply_count;
                 let (keyed_optimistic, _) = pending.effective_direct_keyed(
                     persisted_user_count,
                     persisted_reply_count,
@@ -12989,13 +13063,10 @@ pub fn render_direct_chat_stage(
             if awaiting {
                 return true;
             }
+            let has_streaming = direct_timeline_projection_memo.with(|p| p.has_active_streaming);
             snapshot.with(|snap| {
                 let status = snap.statuses.iter().find(|s| s.bot.id == bot_id);
                 let active_session_id = snap.active_session_id_for(&bot_id);
-                let (_, has_streaming) = collect_direct_chat_entries_with_state(
-                    &snap.direct_timeline,
-                    is_direct_timeline_settled(snap, &bot_id),
-                );
                 status.is_some_and(|st| {
                     snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), st)
                 }) || has_streaming
@@ -15253,7 +15324,7 @@ pub fn render_direct_chat_stage(
                         .find(|s| &s.bot.id == bid)
                         .and_then(|s| s.bot.default_runtime.as_ref());
                     let active_selection = resolve_effective_selection(
-                        snap.runtime_catalog.as_ref(),
+                        snap.runtime_catalog.as_deref(),
                         snap.active_bot_runtime.as_ref().or(default_rt),
                     );
                     RuntimePickerViewInput {
@@ -15449,7 +15520,7 @@ struct RoomHeaderStatusMemo {
 #[allow(clippy::too_many_arguments)]
 pub fn render_room_chat_stage(
     room_id: String,
-    snapshot: Signal<BotSpaceSnapshot>,
+    snapshot: Signal<Arc<BotSpaceSnapshot>>,
     theme_memo: Memo<SpaceTheme>,
     bridge: Arc<BotSpaceBridge>,
     composer_text: Signal<String>,
@@ -19491,7 +19562,7 @@ struct PeerBotCapsuleIdentityMemo {
 pub fn render_peer_bot_chat_stage(
     instance_id: String,
     remote_bot_id: BotId,
-    snapshot: Signal<BotSpaceSnapshot>,
+    snapshot: Signal<Arc<BotSpaceSnapshot>>,
     theme_memo: Memo<SpaceTheme>,
     bridge: Arc<BotSpaceBridge>,
     draft_sig: Signal<String>,
@@ -22067,8 +22138,8 @@ mod tests {
                     .cloned()
                     .expect("test fixture initialized")
             });
-            let snapshot = signal(snap.clone());
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap.clone()));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let (bridge, _rx) = BotSpaceBridge::new(snap);
             let composer_text = signal(String::new());
             let reply_quote = signal(None);
@@ -22196,7 +22267,8 @@ mod tests {
             ),
             long_user_item,
             reaction_item,
-        ];
+        ]
+        .into();
 
         FIXTURE.with(|cell| {
             *cell.borrow_mut() = Some((snap.clone(), status.clone()));
@@ -23033,8 +23105,8 @@ mod tests {
                     }),
                 ));
             }
-            let snapshot = signal(snap.clone());
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap.clone()));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let (bridge, _rx) = BotSpaceBridge::new(snap);
             let composer_text = signal(String::new());
             let reply_quote = signal(None);
@@ -23519,8 +23591,8 @@ mod tests {
                 pending_offers: Vec::new(),
                 managed_sessions: Vec::new(),
             });
-            let snapshot = signal(snap.clone());
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap.clone()));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let (bridge, _rx) = BotSpaceBridge::new(snap);
             let composer_text = signal(String::new());
             let reply_quote = signal(None);
@@ -23826,8 +23898,8 @@ mod tests {
                     text: pred,
                 });
             }
-            let snapshot = signal(snap.clone());
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap.clone()));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let (bridge, _rx) = BotSpaceBridge::new(snap);
             let composer_text = signal(String::new());
             let reply_quote = signal(None);
@@ -24169,8 +24241,8 @@ mod tests {
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
             });
-            let snapshot = signal(snap.clone());
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap.clone()));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let (bridge, _rx) = BotSpaceBridge::new(snap);
             let composer_text = signal(String::new());
             let reply_quote = signal(None);
@@ -24415,8 +24487,8 @@ mod tests {
                     }),
                 ));
             }
-            let snapshot = signal(snap.clone());
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap.clone()));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let (bridge, _rx) = BotSpaceBridge::new(snap);
             let composer_text = signal(String::new());
             let reply_quote = signal(None);
@@ -24621,8 +24693,8 @@ mod tests {
                     }),
                 ));
             }
-            let snapshot = signal(snap.clone());
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap.clone()));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let (bridge, _rx) = BotSpaceBridge::new(snap);
             let composer_text = signal(String::new());
             let reply_quote = signal(None);
@@ -24872,8 +24944,8 @@ mod tests {
                     snap.active_live_copilot = Some(sample_live_snapshot(BotId::new(), "OtherBot"));
                 }
             }
-            let snapshot = signal(snap.clone());
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap.clone()));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let (bridge, _rx) = BotSpaceBridge::new(snap);
             let avatar_clock = use_avatar_clock();
 
@@ -25076,8 +25148,8 @@ mod tests {
                     ..Default::default()
                 }),
             ));
-            let snapshot = signal(snap.clone());
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap.clone()));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let (bridge, _rx) = BotSpaceBridge::new(snap);
             let avatar_clock = use_avatar_clock();
 
@@ -26011,8 +26083,8 @@ mod tests {
             let (bot_id, snap, bridge) = STAGE_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("stage setup populated");
-            let snapshot = signal(snap);
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let composer_text = signal(String::new());
             let reply_quote = signal(None);
             let quick_menu_open = signal(false);
@@ -26274,7 +26346,7 @@ mod tests {
                 }),
             ));
 
-            let snapshot = signal(snap.clone());
+            let snapshot = signal(Arc::new(snap.clone()));
             let history_menu_open = signal(false);
             let open_flag = Arc::new(AtomicBool::new(false));
             HISTORY_OPEN_FLAG.with(|cell| {
@@ -26283,7 +26355,7 @@ mod tests {
             effect(move || {
                 open_flag.store(history_menu_open.get(), Ordering::SeqCst);
             });
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let (bridge, _rx) = BotSpaceBridge::new(snap);
             let avatar_clock = use_avatar_clock();
 
@@ -26295,6 +26367,7 @@ mod tests {
                     button()
                         .on_press(move || {
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.left_sidebar_visible = !s.left_sidebar_visible;
                             });
                         })
@@ -26741,7 +26814,7 @@ mod tests {
             let main_sid = MAIN_SID_HOLDER.with(|c| c.borrow().clone().unwrap());
             let snapshot = signal(bridge.latest_snapshot());
             let composer_text = signal(String::new());
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let avatar_clock = use_avatar_clock();
 
             let bid_act = bot_id.clone();
@@ -26762,6 +26835,7 @@ mod tests {
                                 }
                                 StageAction::PendingReset => {
                                     snapshot.update(|s| {
+                                        let s = Arc::make_mut(s);
                                         for t in s.direct_home_sessions.iter_mut() {
                                             t.pending_context_reset_at_ms = Some(5_000);
                                         }
@@ -26774,12 +26848,14 @@ mod tests {
                                 }
                                 StageAction::SendFailed => {
                                     snapshot.update(|s| {
+                                        let s = Arc::make_mut(s);
                                         s.action_error =
                                             Some("Simulated pre-dispatch failure".into());
                                     });
                                 }
                                 StageAction::CommittedReset => {
                                     snapshot.update(|s| {
+                                        let s = Arc::make_mut(s);
                                         s.action_error = None;
                                         for t in s.direct_home_sessions.iter_mut() {
                                             t.pending_context_reset_at_ms = None;
@@ -26826,6 +26902,7 @@ mod tests {
                                 }
                                 StageAction::Running => {
                                     snapshot.update(|s| {
+                                        let s = Arc::make_mut(s);
                                         s.direct_session_running = Some(true);
                                         for t in s.direct_home_sessions.iter_mut() {
                                             t.state = AgentSessionState::Running;
@@ -26840,6 +26917,7 @@ mod tests {
                                 }
                                 StageAction::NeedsInput => {
                                     snapshot.update(|s| {
+                                        let s = Arc::make_mut(s);
                                         s.direct_session_running = Some(false);
                                         for t in s.direct_home_sessions.iter_mut() {
                                             t.state = AgentSessionState::NeedsInput;
@@ -27380,7 +27458,7 @@ mod tests {
         fn RoomResetTestStage() -> impl IntoElement {
             let bridge = ROOM_BRIDGE.with(|c| c.borrow().clone().unwrap());
             let snapshot = signal(bridge.latest_snapshot());
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let avatar_clock = use_avatar_clock();
             super::render_room_chat_stage(
                 "room_reset_test".to_string(),
@@ -27750,8 +27828,8 @@ mod tests {
             let (bot_id, initial_snap, bridge, pending_snap) = OFFER_STAGE_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("offer stage setup populated");
-            let snapshot = signal(initial_snap);
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(initial_snap));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let composer_text = signal(String::new());
             let reply_quote = signal(None);
             let quick_menu_open = signal(false);
@@ -27767,7 +27845,7 @@ mod tests {
                 .overflow_hidden()
                 .on_press(move || {
                     if let Some(next) = pending_snap.lock().unwrap().take() {
-                        snapshot.set(next);
+                        snapshot.set(Arc::new(next));
                     }
                 })
                 .child(super::render_direct_chat_stage(
@@ -28608,8 +28686,8 @@ mod tests {
                 }],
             );
 
-            let snapshot = signal(snap.clone());
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap.clone()));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let (bridge, _rx) = BotSpaceBridge::new(snap);
             let avatar_clock = use_avatar_clock();
 
@@ -28621,6 +28699,7 @@ mod tests {
                     button()
                         .on_press(move || {
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.revision += 1;
                                 s.statuses[1].expression = BotExpressionState::Working;
                                 s.statuses[1].unread_count += 1;
@@ -28634,6 +28713,7 @@ mod tests {
                     button()
                         .on_press(move || {
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.revision += 1;
                                 s.direct_session_running = Some(true);
                                 s.direct_timeline.push(make_item(
@@ -28979,8 +29059,8 @@ mod tests {
             let (bot_id, snap, bridge) = PILL_STAGE_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("pill stage setup");
-            let snapshot = signal(snap);
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let avatar_clock = use_avatar_clock();
 
             view()
@@ -28991,6 +29071,7 @@ mod tests {
                     button()
                         .on_press(move || {
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.revision += 1;
                                 s.direct_session_running = Some(true);
                                 s.statuses[0].expression = BotExpressionState::Working;
@@ -29002,6 +29083,7 @@ mod tests {
                     button()
                         .on_press(move || {
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.revision += 1;
                                 s.direct_timeline.push(make_item(
                                     3,
@@ -29024,6 +29106,7 @@ mod tests {
                     button()
                         .on_press(move || {
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.revision += 1;
                                 s.direct_session_running = Some(false);
                                 s.statuses[0].expression = BotExpressionState::Idle;
@@ -29556,8 +29639,8 @@ mod tests {
             let (bot_id, snap, bridge) = DRAWER_OVERLAY_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("drawer overlay setup");
-            let snapshot = signal(snap);
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let quick_menu_open = signal(false);
             let runtime_menu_open = signal(false);
             let renaming_topic = signal(false);
@@ -30066,8 +30149,8 @@ mod tests {
             let (bot_id, snap, bridge) = INLINE_STAGE_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("inline stage setup");
-            let snapshot = signal(snap);
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let avatar_clock = use_avatar_clock();
             let composer_text = signal("这是图片".to_string());
             view()
@@ -30350,8 +30433,8 @@ mod tests {
             let (bot_id, snap, bridge) = PREDICTED_DISMISS_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("predicted dismiss setup");
-            let snapshot = signal(snap);
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let avatar_clock = use_avatar_clock();
 
             view()
@@ -30887,8 +30970,9 @@ mod tests {
                 state: AgentSessionState::Running,
                 updated_at_ms: 3_000,
             },
-        ];
-        snap.runtime_catalog = Some(SessionRuntimeOptionCatalog {
+        ]
+        .into();
+        snap.runtime_catalog = Some(std::sync::Arc::new(SessionRuntimeOptionCatalog {
             revision: 1,
             agents: vec![
                 RuntimeAgentSummary {
@@ -30902,7 +30986,7 @@ mod tests {
             ],
             auth_sources: Vec::new(),
             options: Vec::new(),
-        });
+        }));
 
         let msg_with_tokens = "Check vibex://session/session_ref_doc with @Reviewer and @Codex";
         snap.direct_timeline = vec![
@@ -30922,7 +31006,8 @@ mod tests {
                     is_final: true,
                 }),
             ),
-        ];
+        ]
+        .into();
 
         snap.rooms.push(BotRoomRecord {
             id: "room_1".into(),
@@ -30995,7 +31080,8 @@ mod tests {
         });
         snap.statuses[2].bot.name = "UnrelatedBotRenamed".into();
         snap.statuses[2].bot.avatar.tile_color = BotAvatarColor::Amber;
-        snap.runtime_catalog.as_mut().unwrap().agents[0].label = "Claude Code v2".into();
+        std::sync::Arc::make_mut(snap.runtime_catalog.as_mut().unwrap()).agents[0].label =
+            "Claude Code v2".into();
 
         let direct_after_mentions =
             super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
@@ -31353,7 +31439,8 @@ mod tests {
                 state: AgentSessionState::Running,
                 updated_at_ms: 3_000,
             },
-        ];
+        ]
+        .into();
         snap.direct_timeline = vec![
             make_item(
                 1,
@@ -31371,7 +31458,8 @@ mod tests {
                     is_final: true,
                 }),
             ),
-        ];
+        ]
+        .into();
 
         let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
 
@@ -31409,8 +31497,8 @@ mod tests {
                 STABILITY_SETUP
                     .with(|slot| slot.borrow_mut().take())
                     .expect("stability setup");
-            let snapshot = signal(snap);
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let avatar_clock = use_avatar_clock();
 
             let sid_w3_btn = sid_w3.clone();
@@ -31435,6 +31523,7 @@ mod tests {
                             button()
                                 .on_press(move || {
                                     snapshot.update(|s| {
+                                        let s = Arc::make_mut(s);
                                         s.revision += 1;
                                         s.mention_sessions.swap(0, 2);
                                         s.mention_sessions[0].title = "Worker Beta Ticked".into();
@@ -31454,6 +31543,7 @@ mod tests {
                             button()
                                 .on_press(move || {
                                     snapshot.update(|s| {
+                                        let s = Arc::make_mut(s);
                                         s.revision += 1;
                                         s.statuses[0].active_workers = vec![
                                             BotWorkerSummary {
@@ -31495,6 +31585,7 @@ mod tests {
                             button()
                                 .on_press(move || {
                                     snapshot.update(|s| {
+                                        let s = Arc::make_mut(s);
                                         s.revision += 1;
                                         if let Some(first) =
                                             s.statuses[0].active_workers.first_mut()
@@ -31509,6 +31600,7 @@ mod tests {
                             button()
                                 .on_press(move || {
                                     snapshot.update(|s| {
+                                        let s = Arc::make_mut(s);
                                         s.revision += 1;
                                         s.statuses[0].active_workers.clear();
                                     });
@@ -31519,6 +31611,7 @@ mod tests {
                             button()
                                 .on_press(move || {
                                     snapshot.update(|s| {
+                                        let s = Arc::make_mut(s);
                                         s.revision += 1;
                                         s.statuses[0].needs_you = vec![
                                             BotNeedsYouEntry {
@@ -31580,6 +31673,7 @@ mod tests {
                             button()
                                 .on_press(move || {
                                     snapshot.update(|s| {
+                                        let s = Arc::make_mut(s);
                                         s.revision += 1;
                                         s.statuses[0].needs_you.clear();
                                     });
@@ -31590,6 +31684,7 @@ mod tests {
                             button()
                                 .on_press(move || {
                                     snapshot.update(|s| {
+                                        let s = Arc::make_mut(s);
                                         s.revision += 1;
                                         if let Some(entry) = s
                                             .mention_sessions
@@ -32303,8 +32398,8 @@ mod tests {
             let (bot_id, snap, bridge) = TRAY_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("tray setup");
-            let snapshot = signal(snap);
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let avatar_clock = use_avatar_clock();
             super::render_direct_chat_stage(
                 bot_id,
@@ -32625,8 +32720,8 @@ mod tests {
             let (bot_id, snap, bridge) = SLIM_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("slim setup");
-            let snapshot = signal(snap);
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let avatar_clock = use_avatar_clock();
             super::render_direct_chat_stage(
                 bot_id,
@@ -33028,12 +33123,12 @@ mod tests {
             let (bot_id, snap, bridge, observed_draft) = TRAY_PR_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("tray pr setup");
-            let snapshot = signal(snap);
+            let snapshot = signal(Arc::new(snap));
             let draft_sig = signal("unsent composer draft".to_string());
             effect(move || {
                 *observed_draft.lock().unwrap() = draft_sig.get();
             });
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let avatar_clock = use_avatar_clock();
             super::render_direct_chat_stage(
                 bot_id,
@@ -33368,8 +33463,8 @@ mod tests {
             let (bot_id, snap, bridge) = WRAP_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("wrap setup");
-            let snapshot = signal(snap);
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let avatar_clock = use_avatar_clock();
             super::render_direct_chat_stage(
                 bot_id,
@@ -33876,8 +33971,8 @@ mod tests {
             let (room_id, alpha_id, snap, bridge) = ROOM_STABLE_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("room stable setup");
-            let snapshot = signal(snap);
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let avatar_clock = use_avatar_clock();
             let rid_p1 = room_id.clone();
             let rid_p2 = room_id.clone();
@@ -33893,6 +33988,7 @@ mod tests {
                         .on_press(move || {
                             let rid = rid_p1.clone();
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.revision += 1;
                                 s.sending_room_ids.push(rid);
                             });
@@ -33905,6 +34001,7 @@ mod tests {
                             let rid = rid_p2.clone();
                             let bid = alpha_p2.clone();
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.revision += 1;
                                 s.room_streaming_replies.push(BotRoomStreamingReply {
                                     room_id: rid,
@@ -33920,6 +34017,7 @@ mod tests {
                     button()
                         .on_press(move || {
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.revision += 1;
                                 s.room_streaming_replies[0].text =
                                     "First chunk, second chunk, third chunk!".into();
@@ -33933,6 +34031,7 @@ mod tests {
                             let rid = rid_p4.clone();
                             let bid = alpha_p4.clone();
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.revision += 1;
                                 s.sending_room_ids.clear();
                                 s.room_streaming_replies.clear();
@@ -34472,9 +34571,9 @@ mod tests {
             let (bot_id, sid, snap, bridge) = DIRECT_STABLE_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("direct stable setup");
-            let snapshot = signal(snap);
+            let snapshot = signal(Arc::new(snap));
             let composer_text = signal(String::new());
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let avatar_clock = use_avatar_clock();
             let sid_loaded = sid.clone();
             let sid_s1 = sid.clone();
@@ -34499,6 +34598,7 @@ mod tests {
                         .on_press(move || {
                             let s_id = sid_loaded.clone();
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.revision += 1;
                                 s.direct_timeline_loading = false;
                                 s.direct_timeline.push(mk(
@@ -34528,6 +34628,7 @@ mod tests {
                         .on_press(move || {
                             composer_text.set("typing changes gaze".to_string());
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.revision += 1;
                                 s.left_sidebar_visible = !s.left_sidebar_visible;
                                 s.statuses[0].expression = BotExpressionState::Working;
@@ -34550,6 +34651,7 @@ mod tests {
                     button()
                         .on_press(move || {
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.revision += 1;
                                 s.direct_timeline.push(mk(
                                     &sid_s2,
@@ -34569,6 +34671,7 @@ mod tests {
                     button()
                         .on_press(move || {
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.revision += 1;
                                 s.statuses[0].expression = BotExpressionState::Idle;
                                 s.direct_session_running = Some(false);
@@ -34994,7 +35097,8 @@ mod tests {
                         trigger_event_id: String::new(),
                     },
                 }),
-            )],
+            )]
+            .into(),
             direct_timeline_has_older: true,
             ..Default::default()
         };
@@ -35028,8 +35132,8 @@ mod tests {
             let (bot_id, sid, snap, bridge) = OLDER_SETUP
                 .with(|slot| slot.borrow_mut().take())
                 .expect("older setup");
-            let snapshot = signal(snap);
-            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let snapshot = signal(Arc::new(snap));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
             let avatar_clock = use_avatar_clock();
             let sid_page = sid.clone();
 
@@ -35042,6 +35146,7 @@ mod tests {
                         .on_press(move || {
                             let s_id = sid_page.clone();
                             snapshot.update(|s| {
+                                let s = Arc::make_mut(s);
                                 s.revision += 1;
                                 s.direct_timeline_loading_older = false;
                                 s.direct_timeline_has_older = true;
@@ -36087,5 +36192,356 @@ mod tests {
                 .is_other_topic
         );
         assert!(memo_b.has_active_topic_cards);
+    }
+
+    #[test]
+    fn direct_timeline_projection_matches_entries_and_counts_across_all_item_kinds() {
+        use vibex_core::{
+            AgentMessageDeltaPayload, AgentMessagePayload, AgentMessagePhase, MessageProvenance,
+            ReasoningPayload, TimelineErrorPayload, ToolCallPayload, ToolCallStatus,
+            UiInteractionMode, UiSurfaceId, UiSurfaceMode, UiSurfacePayload, UiSurfaceStatus,
+            UserMessagePayload,
+        };
+
+        let timeline = vec![
+            make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "[From Routine] hidden system trigger".into(),
+                    provenance: MessageProvenance::SystemContinuation {
+                        policy_id: "bot:routine".into(),
+                        trigger_event_id: "evt-1".into(),
+                    },
+                    ..Default::default()
+                }),
+            ),
+            make_item(
+                2,
+                1_100,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "Run diagnostics".into(),
+                    ..Default::default()
+                }),
+            ),
+            make_item(
+                3,
+                1_200,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "Checking now...".into(),
+                    chunk_index: 0,
+                    phase: Some(AgentMessagePhase::Commentary),
+                }),
+            ),
+            make_item(
+                4,
+                1_250,
+                TimelinePayload::ToolCall(ToolCallPayload {
+                    tool_call_id: "tc-1".into(),
+                    tool_name: "run_command".into(),
+                    summary: "cargo test".into(),
+                    status: ToolCallStatus::Completed,
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+            make_item(
+                5,
+                1_300,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "First bubble[[NEXT]]Second bubble".into(),
+                    is_final: true,
+                }),
+            ),
+            make_item(
+                6,
+                1_350,
+                TimelinePayload::UiSurface(UiSurfacePayload {
+                    surface_id: UiSurfaceId::parse("uisurf_test_1").unwrap(),
+                    revision: 1,
+                    mode: UiSurfaceMode::Spec,
+                    interaction: UiInteractionMode::Passive,
+                    status: UiSurfaceStatus::Active,
+                    title: "Summary".into(),
+                    subtitle: None,
+                    origin_label: "test".into(),
+                    spec: None,
+                    html_meta: None,
+                    fallback_markdown: String::new(),
+                    pinned: false,
+                }),
+            ),
+            make_item(
+                7,
+                1_400,
+                TimelinePayload::Error(TimelineErrorPayload {
+                    code: "transient".into(),
+                    message: "Temporary timeout".into(),
+                    recoverable: true,
+                }),
+            ),
+            make_item(
+                8,
+                1_450,
+                TimelinePayload::Reasoning(ReasoningPayload {
+                    text: "thinking".into(),
+                    is_final: true,
+                }),
+            ),
+            make_item(
+                9,
+                1_500,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "Live trailing ".into(),
+                    chunk_index: 0,
+                    phase: Some(AgentMessagePhase::FinalAnswer),
+                }),
+            ),
+            make_item(
+                10,
+                1_550,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "stream token".into(),
+                    chunk_index: 1,
+                    phase: Some(AgentMessagePhase::FinalAnswer),
+                }),
+            ),
+        ];
+
+        for settled in [false, true] {
+            let proj = super::project_direct_timeline_with_state(&timeline, settled);
+            let (entries, has_streaming) =
+                super::collect_direct_chat_entries_with_state(&timeline, settled);
+            let (user_count, reply_count) =
+                super::direct_timeline_counts_with_state(&timeline, settled);
+
+            assert_eq!(proj.entries, entries);
+            assert_eq!(proj.has_active_streaming, has_streaming);
+            assert_eq!(proj.persisted_user_count, user_count);
+            assert_eq!(proj.persisted_reply_count, reply_count);
+        }
+
+        let streaming_proj = super::project_direct_timeline_with_state(&timeline, false);
+        assert!(streaming_proj.has_active_streaming);
+        assert_eq!(streaming_proj.persisted_user_count, 1);
+        // 1 sealed pre-tool bubble + 2 [[NEXT]] bubbles + 1 Error = 4 (trailing streaming excluded)
+        assert_eq!(streaming_proj.persisted_reply_count, 4);
+
+        let settled_proj = super::project_direct_timeline_with_state(&timeline, true);
+        assert!(!settled_proj.has_active_streaming);
+        assert_eq!(settled_proj.persisted_user_count, 1);
+        // Trailing delta run seals into a persisted BotBubble when session is settled -> 5
+        assert_eq!(settled_proj.persisted_reply_count, 5);
+    }
+
+    #[test]
+    fn direct_timeline_projection_memo_recomputes_once_per_timeline_change_and_skips_unrelated_updates()
+     {
+        use crate::bridge::{BotSpaceSnapshot, BotSpaceViewTarget};
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use std::cell::RefCell;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use vibex_core::{AgentMessageDeltaPayload, AgentMessagePhase, BotId, UserMessagePayload};
+
+        struct DummyEngine;
+        impl TextEngine for DummyEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.len()
+            }
+            fn measure(&self, &len: &usize, _: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points((len as f32) * 7.0),
+                    height: Points(16.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        type MemoSetup = (
+            BotId,
+            Arc<BotSpaceSnapshot>,
+            Arc<Mutex<Option<Arc<BotSpaceSnapshot>>>>,
+            Arc<AtomicUsize>,
+            Arc<Mutex<(bool, usize, usize)>>,
+        );
+        thread_local! {
+            static MEMO_SETUP: RefCell<Option<MemoSetup>> = const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn DirectTimelineMemoHarness() -> impl IntoElement {
+            let (bot_id, initial, pending, projections, observed) = MEMO_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("memo setup");
+            let snapshot = signal(initial);
+            let input_memo = {
+                let bot_id = bot_id.clone();
+                computed(move || {
+                    snapshot.with(|snap| super::DirectTimelineProjectionInput {
+                        timeline: snap.direct_timeline.clone(),
+                        session_settled: super::is_direct_timeline_settled(snap, &bot_id),
+                    })
+                })
+            };
+            let proj_counter = Arc::clone(&projections);
+            let projection_memo = computed(move || {
+                input_memo.with(|input| {
+                    proj_counter.fetch_add(1, Ordering::SeqCst);
+                    Arc::new(super::project_direct_timeline_with_state(
+                        &input.timeline,
+                        input.session_settled,
+                    ))
+                })
+            });
+
+            // Simulate 4 independent downstream reactive consumers reading the shared memo.
+            let m_streaming = computed(move || projection_memo.with(|p| p.has_active_streaming));
+            let m_users = computed(move || projection_memo.with(|p| p.persisted_user_count));
+            let m_replies = computed(move || projection_memo.with(|p| p.persisted_reply_count));
+            let m_entries = computed(move || projection_memo.with(|p| p.entries.len()));
+
+            let obs = Arc::clone(&observed);
+            effect(move || {
+                let _ = m_entries.get();
+                *obs.lock().unwrap() = (m_streaming.get(), m_users.get(), m_replies.get());
+            });
+
+            view().size_full().on_press(move || {
+                if let Some(next) = pending.lock().unwrap().take() {
+                    snapshot.set(next);
+                }
+            })
+        }
+
+        let bot_id = BotId::parse("bot_memo_dedup").unwrap();
+        let mut snap = BotSpaceSnapshot {
+            revision: 1,
+            direct_session_running: Some(true),
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            ..Default::default()
+        };
+        snap.direct_timeline.push(make_item(
+            1,
+            1_000,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "Hello".into(),
+                ..Default::default()
+            }),
+        ));
+
+        let projections = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new((false, 0usize, 0usize)));
+        let pending: Arc<Mutex<Option<Arc<BotSpaceSnapshot>>>> = Arc::new(Mutex::new(None));
+        let base_arc = Arc::new(snap);
+
+        MEMO_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((
+                bot_id.clone(),
+                Arc::clone(&base_arc),
+                Arc::clone(&pending),
+                Arc::clone(&projections),
+                Arc::clone(&observed),
+            ));
+        });
+
+        let mut core = Core::new(
+            DummyEngine,
+            Size {
+                width: Points(400.0),
+                height: Points(300.0),
+            },
+        );
+        let root = Root::new::<DirectTimelineMemoHarness>(|| ());
+        core.mount_root(&root);
+        let mut root_id: Option<NodeId> = None;
+        for _ in 0..3 {
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    if let MountItem::Create { id, .. } = item
+                        && root_id.is_none()
+                    {
+                        root_id = Some(id);
+                    }
+                }
+            }
+        }
+        let trigger = root_id.expect("root view node");
+
+        // Initial mount computes the shared projection exactly once for all 4 readers.
+        assert_eq!(projections.load(Ordering::SeqCst), 1);
+        assert_eq!(*observed.lock().unwrap(), (false, 1, 0));
+
+        // Unrelated snapshot ticks sharing the same direct_timeline Arc cause ZERO recomputations.
+        for rev in 2..=4 {
+            let mut unrelated = (*base_arc).clone();
+            unrelated.revision = rev;
+            unrelated
+                .bot_previews
+                .insert(bot_id.clone(), format!("preview {rev}"));
+            *pending.lock().unwrap() = Some(Arc::new(unrelated));
+            core.component_event(trigger, EventKind::Press, &EventPayload::None);
+            let _ = core.commit();
+        }
+        assert_eq!(
+            projections.load(Ordering::SeqCst),
+            1,
+            "unrelated snapshot updates with unchanged SharedVec<TimelineItem> must not rescan timeline"
+        );
+
+        // Two streaming token deltas recompute the shared projection exactly ONCE per token.
+        let mut streaming = (*base_arc).clone();
+        streaming.revision = 5;
+        streaming.direct_timeline.push(make_item(
+            2,
+            1_100,
+            TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                text_delta: "Hi ".into(),
+                chunk_index: 0,
+                phase: Some(AgentMessagePhase::FinalAnswer),
+            }),
+        ));
+        *pending.lock().unwrap() = Some(Arc::new(streaming.clone()));
+        core.component_event(trigger, EventKind::Press, &EventPayload::None);
+        let _ = core.commit();
+        assert_eq!(projections.load(Ordering::SeqCst), 2);
+        assert_eq!(*observed.lock().unwrap(), (true, 1, 0));
+
+        streaming.revision = 6;
+        streaming.direct_timeline.push(make_item(
+            3,
+            1_150,
+            TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                text_delta: "there!".into(),
+                chunk_index: 1,
+                phase: Some(AgentMessagePhase::FinalAnswer),
+            }),
+        ));
+        *pending.lock().unwrap() = Some(Arc::new(streaming.clone()));
+        core.component_event(trigger, EventKind::Press, &EventPayload::None);
+        let _ = core.commit();
+        assert_eq!(projections.load(Ordering::SeqCst), 3);
+        assert_eq!(*observed.lock().unwrap(), (true, 1, 0));
+
+        // Settling the session (same timeline Arc, session_settled false -> true) recomputes once.
+        let mut settled = streaming;
+        settled.revision = 7;
+        settled.direct_session_running = Some(false);
+        *pending.lock().unwrap() = Some(Arc::new(settled));
+        core.component_event(trigger, EventKind::Press, &EventPayload::None);
+        let _ = core.commit();
+        assert_eq!(projections.load(Ordering::SeqCst), 4);
+        assert_eq!(*observed.lock().unwrap(), (false, 1, 1));
     }
 }

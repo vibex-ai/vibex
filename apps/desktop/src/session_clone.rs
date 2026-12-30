@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -4358,7 +4357,7 @@ impl VibexWorkbench {
         let switch_candidates: Vec<(String, SessionRuntimeSelection)> = self
             .runtime_catalog
             .as_ref()
-            .map(|catalog: &Rc<_>| {
+            .map(|catalog: &Arc<_>| {
                 let mut by_agent: BTreeMap<AgentId, (String, SessionRuntimeSelection)> =
                     BTreeMap::new();
                 for option in &catalog.options {

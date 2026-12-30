@@ -100,7 +100,7 @@ pub fn clamp_hover_card_top(anchor_y_px: f32, card_height_px: f32, stage_height_
 /// Mounted inside `BotMainRoot` (`lib.rs`) at `z_index: 35` so the Hover
 /// Summary Card floats unclipped over the left edge of the main stage.
 pub(crate) fn render_sidebar_hover_overlay(
-    snapshot: Signal<BotSpaceSnapshot>,
+    snapshot: Signal<Arc<BotSpaceSnapshot>>,
     bridge: Arc<BotSpaceBridge>,
     main_stage_size: Signal<(f32, f32)>,
 ) -> impl IntoElement + use<> {

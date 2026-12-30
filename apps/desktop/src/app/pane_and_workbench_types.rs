@@ -1591,7 +1591,7 @@ impl NewSessionLogoSwap {
 pub(in crate::app) struct CachedAuthorityNewSessionState {
     pub(in crate::app) agent_snapshots: Vec<AgentSnapshotEntry>,
     pub(in crate::app) runtime_provider_profiles: Vec<ProviderProfileSummary>,
-    pub(in crate::app) runtime_catalog: Option<Rc<SessionRuntimeOptionCatalog>>,
+    pub(in crate::app) runtime_catalog: Option<Arc<SessionRuntimeOptionCatalog>>,
     pub(in crate::app) agent_auth_contexts: BTreeMap<String, AgentAuthContext>,
     pub(in crate::app) agent_subscription_quotas: BTreeMap<String, AgentSubscriptionQuota>,
     pub(in crate::app) new_session_agent_id: Option<AgentId>,

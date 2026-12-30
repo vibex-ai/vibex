@@ -1982,7 +1982,7 @@ pub struct VibexWorkbench {
     /// option (with its labels) per Agent/auth-source/model combination. Handing
     /// out a shared handle keeps a split from deep-copying that list N times a
     /// frame.
-    runtime_catalog: Option<Rc<SessionRuntimeOptionCatalog>>,
+    runtime_catalog: Option<Arc<SessionRuntimeOptionCatalog>>,
     /// Whether `runtime_catalog` is currently a provisional configured-model
     /// catalog built from profiles alone (before `AgentAccount` and route
     /// options arrive from `list_runtime_options`).
@@ -1999,7 +1999,7 @@ pub struct VibexWorkbench {
     /// different runtimes keeps one projection each instead of thrashing a
     /// single slot.
     runtime_cascade_projection: Vec<(
-        Rc<SessionRuntimeOptionCatalog>,
+        Arc<SessionRuntimeOptionCatalog>,
         SessionRuntimeSelection,
         Rc<RuntimeCascadeProjection>,
     )>,
