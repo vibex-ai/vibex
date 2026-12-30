@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::extract::{Query, State};
@@ -22,8 +23,8 @@ use vibex_core::{
     CloudAssistantHandoffGrantRequest, CloudAssistantHandoffOrigin, CloudAssistantHandoffPhase,
     CloudAssistantMessageOrigin, CloudAssistantNeedsYouKind, CloudAssistantOpenConversationRequest,
     CloudAssistantPollProfile, CloudAssistantResolveApprovalRequest,
-    CloudAssistantResolveHandoffConsentRequest, TimelinePayload, VibexSessionId, WorkspaceMode,
-    decode_cloud_message_origin, unix_timestamp_ms,
+    CloudAssistantResolveHandoffConsentRequest, TimelineItemId, TimelinePayload, VibexSessionId,
+    WorkspaceMode, decode_cloud_message_origin, unix_timestamp_ms,
 };
 use vibex_db::{
     BotRepository, CloudAssistantRepository, SessionRepository, TimelineRepository,
@@ -33,8 +34,8 @@ use vibex_db::{
 use super::manus::ManusConnector;
 use super::{
     CloudAssistantCallbacks, CloudAssistantConnector, CloudAssistantHandle, CloudConnectorContext,
-    CloudConnectorError, CloudConversationRead, CloudOutboundMessage, CloudRemoteAccountInfo,
-    CloudRemoteConversation, CloudSendReceipt,
+    CloudConnectorError, CloudConversationRead, CloudNormalizedMessage, CloudNormalizedMessageKind,
+    CloudOutboundMessage, CloudRemoteAccountInfo, CloudRemoteConversation, CloudSendReceipt,
 };
 
 #[derive(Default)]
@@ -176,6 +177,15 @@ async fn spawn_mock_manus(state: Arc<Mutex<MockManusState>>) -> String {
 
 type TestEventLog = Arc<Mutex<Vec<BotEvent>>>;
 type TestWakeLog = Arc<Mutex<Vec<(BotId, VibexSessionId, String)>>>;
+type TestRoomDeliveryLog = Arc<
+    Mutex<
+        Vec<(
+            String,
+            vibex_core::CloudAssistantHandoffRecord,
+            Option<String>,
+        )>,
+    >,
+>;
 
 fn setup_test_service(
     mock_url: Option<&str>,
@@ -185,6 +195,21 @@ fn setup_test_service(
     CloudAssistantHandle,
     TestEventLog,
     TestWakeLog,
+) {
+    let (dir, db_path, handle, events, wakes, _room_deliveries) =
+        setup_test_service_with_rooms(mock_url);
+    (dir, db_path, handle, events, wakes)
+}
+
+fn setup_test_service_with_rooms(
+    mock_url: Option<&str>,
+) -> (
+    TempDir,
+    std::path::PathBuf,
+    CloudAssistantHandle,
+    TestEventLog,
+    TestWakeLog,
+    TestRoomDeliveryLog,
 ) {
     let dir = TempDir::new().unwrap();
     let home_dir = dir.path().join("home");
@@ -201,8 +226,10 @@ fn setup_test_service(
     }
     let events = Arc::new(Mutex::new(Vec::new()));
     let wakes = Arc::new(Mutex::new(Vec::new()));
+    let room_deliveries = Arc::new(Mutex::new(Vec::new()));
     let events_ref = Arc::clone(&events);
     let wakes_ref = Arc::clone(&wakes);
+    let rooms_ref = Arc::clone(&room_deliveries);
     handle.attach_callbacks(CloudAssistantCallbacks {
         emit_bot_event: Arc::new(move |ev| {
             events_ref.lock().unwrap().push(ev);
@@ -210,8 +237,14 @@ fn setup_test_service(
         wake_bot_info_only: Arc::new(move |bot_id, sid, prompt| {
             wakes_ref.lock().unwrap().push((bot_id, sid, prompt));
         }),
+        deliver_room_handoff: Arc::new(move |room_id, handoff, full_reply| {
+            rooms_ref
+                .lock()
+                .unwrap()
+                .push((room_id, handoff, full_reply));
+        }),
     });
-    (dir, db_path, handle, events, wakes)
+    (dir, db_path, handle, events, wakes, room_deliveries)
 }
 
 fn seed_local_bot(db_path: &std::path::Path) -> (BotRecord, VibexSessionId) {
@@ -2045,4 +2078,572 @@ async fn connect_account_persists_custom_silhouette_and_hex_accent_color() {
         .await
         .unwrap_err();
     assert_eq!(err.code, "invalid_bot_silhouette");
+}
+
+struct MockRoomConnector {
+    connector_id: CloudAssistantConnectorId,
+    create_conversation: bool,
+    sent_requests: Mutex<Vec<(Option<String>, String)>>,
+    conversations: Mutex<HashMap<String, Vec<CloudNormalizedMessage>>>,
+    working_override: Mutex<Option<bool>>,
+    next_conv_seq: std::sync::atomic::AtomicUsize,
+}
+
+impl MockRoomConnector {
+    fn new(id: &str, create_conversation: bool) -> Self {
+        Self {
+            connector_id: CloudAssistantConnectorId::parse(id).unwrap(),
+            create_conversation,
+            sent_requests: Mutex::new(Vec::new()),
+            conversations: Mutex::new(HashMap::new()),
+            working_override: Mutex::new(Some(false)),
+            next_conv_seq: std::sync::atomic::AtomicUsize::new(1),
+        }
+    }
+
+    fn push_assistant_reply(&self, conv_id: &str, msg_id: &str, text: &str, streaming: bool) {
+        self.conversations
+            .lock()
+            .unwrap()
+            .entry(conv_id.to_string())
+            .or_default()
+            .push(CloudNormalizedMessage {
+                remote_message_id: msg_id.to_string(),
+                at_ms: Some(unix_timestamp_ms()),
+                kind: CloudNormalizedMessageKind::Assistant {
+                    text: text.to_string(),
+                    attachments: Vec::new(),
+                    streaming,
+                    proactive: false,
+                },
+            });
+    }
+}
+
+#[async_trait]
+impl CloudAssistantConnector for MockRoomConnector {
+    fn summary(&self) -> CloudAssistantConnectorSummary {
+        CloudAssistantConnectorSummary {
+            connector_id: self.connector_id.clone(),
+            display_name: "Muse".to_string(),
+            description: "Mock room connector".to_string(),
+            description_locales: Default::default(),
+            auth_kind: CloudAssistantAuthKind::ApiKey,
+            capabilities: self.capabilities(),
+            account_help_url: None,
+            service_home_url: None,
+            is_builtin: false,
+            plugin_id: None,
+            allowed_hosts: Vec::new(),
+            oauth_connected: false,
+            icon_data_uri: None,
+            icon_light_data_uri: None,
+            icon_dark_data_uri: None,
+        }
+    }
+
+    fn capabilities(&self) -> CloudAssistantCapabilities {
+        CloudAssistantCapabilities {
+            create_conversation: self.create_conversation,
+            ..Default::default()
+        }
+    }
+
+    fn poll_profile(&self) -> CloudAssistantPollProfile {
+        CloudAssistantPollProfile {
+            turn_poll_ms: 60_000,
+            idle_poll_ms: 60_000,
+            long_turn_threshold_ms: 180_000,
+        }
+    }
+
+    async fn verify_account(
+        &self,
+        _ctx: &CloudConnectorContext,
+    ) -> Result<CloudRemoteAccountInfo, CloudConnectorError> {
+        Ok(CloudRemoteAccountInfo {
+            remote_account_id: "usr_room_1".to_string(),
+            display_name: Some("Muse".to_string()),
+            email: None,
+        })
+    }
+
+    async fn list_conversations(
+        &self,
+        _ctx: &CloudConnectorContext,
+    ) -> Result<Vec<CloudRemoteConversation>, CloudConnectorError> {
+        Ok(Vec::new())
+    }
+
+    async fn read_conversation(
+        &self,
+        _ctx: &CloudConnectorContext,
+        remote_conversation_id: &str,
+        _limit: usize,
+    ) -> Result<CloudConversationRead, CloudConnectorError> {
+        let messages = self
+            .conversations
+            .lock()
+            .unwrap()
+            .get(remote_conversation_id)
+            .cloned()
+            .unwrap_or_default();
+        let working = *self.working_override.lock().unwrap();
+        Ok(CloudConversationRead {
+            messages,
+            working,
+            approvals: Vec::new(),
+        })
+    }
+
+    async fn send_message(
+        &self,
+        _ctx: &CloudConnectorContext,
+        remote_conversation_id: Option<&str>,
+        payload: CloudOutboundMessage,
+    ) -> Result<CloudSendReceipt, CloudConnectorError> {
+        self.sent_requests.lock().unwrap().push((
+            remote_conversation_id.map(ToString::to_string),
+            payload.text.clone(),
+        ));
+        let conv_id = match remote_conversation_id {
+            Some(existing) => existing.to_string(),
+            None => {
+                let seq = self
+                    .next_conv_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                format!("remote_room_conv_{seq}")
+            }
+        };
+        self.conversations
+            .lock()
+            .unwrap()
+            .entry(conv_id.clone())
+            .or_default()
+            .push(CloudNormalizedMessage {
+                remote_message_id: format!("u_{}", TimelineItemId::new().as_str()),
+                at_ms: Some(unix_timestamp_ms()),
+                kind: CloudNormalizedMessageKind::User {
+                    text: payload.text,
+                    attachments: Vec::new(),
+                    client_ref: payload.client_ref.clone(),
+                },
+            });
+        Ok(CloudSendReceipt {
+            remote_conversation_id: conv_id,
+            remote_message_id: None,
+            client_ref: payload.client_ref,
+        })
+    }
+}
+
+#[tokio::test]
+async fn room_handoff_delivers_reply_to_room_without_stale_capture_or_dm_leakage() {
+    let (_dir, db_path, handle, events, wakes, room_deliveries) =
+        setup_test_service_with_rooms(None);
+    let connector = Arc::new(MockRoomConnector::new("builtin:muse-single", false));
+    // Pre-populate an earlier DM assistant reply on `primary` to verify the new
+    // room handoff never prematurely settles with stale DM replies.
+    connector.push_assistant_reply(
+        CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+        "old_dm_reply",
+        "Earlier standalone DM message",
+        false,
+    );
+    *connector.working_override.lock().unwrap() = None;
+    handle.register_connector(connector.clone());
+
+    let connected = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id: CloudAssistantConnectorId::parse("builtin:muse-single").unwrap(),
+            api_key: Some("sk-muse".to_string()),
+            display_name: Some("Muse".to_string()),
+            accent_color: None,
+            custom_silhouette: None,
+        })
+        .await
+        .unwrap();
+    // Initial sync brings in the stale earlier DM reply.
+    let _ = handle
+        .sync_conversation_once(
+            &connected.account.account_id,
+            CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let (local_bot, local_session_id) = seed_local_bot(&db_path);
+    handle
+        .update_handoff_grant(CloudAssistantHandoffGrantRequest {
+            source_bot_id: local_bot.id.clone(),
+            target_account_id: connected.account.account_id.clone(),
+            auto_approve_handoff: true,
+            allow_in_routines: false,
+            max_routine_runs_day: 5,
+        })
+        .unwrap();
+
+    let handoff = handle
+        .initiate_room_handoff(
+            Some(local_bot.id.clone()),
+            local_session_id.clone(),
+            "room_poetry_1".to_string(),
+            CloudAssistantHandoffOrigin::RoomTurn,
+            connected.bot.id.as_str(),
+            "Room Poetry: @Muse".to_string(),
+            "Write a short poem about a warm winter drink.".to_string(),
+            "- Owner: Ask Muse to write a poem".to_string(),
+            CloudAssistantHandoffConversationMode::NewIfSupported,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(handoff.phase, CloudAssistantHandoffPhase::Running);
+    assert_eq!(handoff.source_room_id.as_deref(), Some("room_poetry_1"));
+    assert!(events.lock().unwrap().iter().any(|ev| matches!(
+        ev,
+        BotEvent::RoomReplyStreaming { room_id, bot_id, .. }
+            if room_id == "room_poetry_1" && *bot_id == connected.bot.id
+    )));
+
+    // First poll with `working: None` and no new assistant reply MUST keep waiting
+    // rather than grabbing "Earlier standalone DM message" or settling empty.
+    let still_working = handle
+        .sync_conversation_once(
+            &connected.account.account_id,
+            CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(still_working);
+    assert!(room_deliveries.lock().unwrap().is_empty());
+
+    // Streaming chunk updates the room live without settling prematurely.
+    connector.push_assistant_reply(
+        CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+        "poem_reply_1",
+        "Steam rises softly by the window...",
+        true,
+    );
+    let still_working = handle
+        .sync_conversation_once(
+            &connected.account.account_id,
+            CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(still_working);
+    assert!(room_deliveries.lock().unwrap().is_empty());
+
+    // Final non-streaming update settles the room handoff and delivers straight to the room.
+    {
+        let mut convs = connector.conversations.lock().unwrap();
+        let msgs = convs
+            .get_mut(CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID)
+            .unwrap();
+        msgs.last_mut().unwrap().kind = CloudNormalizedMessageKind::Assistant {
+            text: "The last warm cup of the year, glowing by the old window.".to_string(),
+            attachments: Vec::new(),
+            streaming: false,
+            proactive: false,
+        };
+    }
+    let still_working = handle
+        .sync_conversation_once(
+            &connected.account.account_id,
+            CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(!still_working);
+
+    let deliveries = room_deliveries.lock().unwrap().clone();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].0, "room_poetry_1");
+    assert_eq!(deliveries[0].1.phase, CloudAssistantHandoffPhase::Completed);
+    assert_eq!(
+        deliveries[0].2.as_deref(),
+        Some("The last warm cup of the year, glowing by the old window.")
+    );
+    // Private DM of the delegating local Bot MUST NOT be woken or polluted with handoff cards.
+    assert!(wakes.lock().unwrap().is_empty());
+    let conn = open_database(&db_path).unwrap();
+    let dm_items = TimelineRepository::fetch_before(&conn, &local_session_id, None, 20)
+        .unwrap()
+        .items;
+    assert!(dm_items.is_empty());
+}
+
+#[tokio::test]
+async fn room_handoff_uses_dedicated_conversation_when_create_conversation_supported() {
+    let (_dir, db_path, handle, _events, _wakes, room_deliveries) =
+        setup_test_service_with_rooms(None);
+    let connector = Arc::new(MockRoomConnector::new("builtin:muse-multi", true));
+    handle.register_connector(connector.clone());
+
+    let connected = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id: CloudAssistantConnectorId::parse("builtin:muse-multi").unwrap(),
+            api_key: Some("sk-muse-multi".to_string()),
+            display_name: Some("Muse".to_string()),
+            accent_color: None,
+            custom_silhouette: None,
+        })
+        .await
+        .unwrap();
+    let (local_bot, local_session_id) = seed_local_bot(&db_path);
+    handle
+        .update_handoff_grant(CloudAssistantHandoffGrantRequest {
+            source_bot_id: local_bot.id.clone(),
+            target_account_id: connected.account.account_id.clone(),
+            auto_approve_handoff: true,
+            allow_in_routines: false,
+            max_routine_runs_day: 5,
+        })
+        .unwrap();
+
+    // Turn 1 in room_iso_1 -> must pass `None` to create a dedicated remote conversation.
+    let h1 = handle
+        .initiate_room_handoff(
+            Some(local_bot.id.clone()),
+            local_session_id.clone(),
+            "room_iso_1".to_string(),
+            CloudAssistantHandoffOrigin::RoomTurn,
+            connected.bot.id.as_str(),
+            "Room Iso: @Muse".to_string(),
+            "Draft a haiku".to_string(),
+            String::new(),
+            CloudAssistantHandoffConversationMode::NewIfSupported,
+            None,
+        )
+        .await
+        .unwrap();
+    let dedicated_conv = h1
+        .remote_conversation_id
+        .clone()
+        .expect("dedicated remote conversation created");
+    assert_ne!(dedicated_conv, CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID);
+    assert_eq!(connector.sent_requests.lock().unwrap()[0].0, None);
+
+    connector.push_assistant_reply(
+        &dedicated_conv,
+        "a_iso_1",
+        "Winter cup steams bright.",
+        false,
+    );
+    let _ = handle
+        .sync_conversation_once(&connected.account.account_id, &dedicated_conv, true)
+        .await
+        .unwrap();
+
+    // Standalone primary DM session MUST stay completely clean!
+    let conn = open_database(&db_path).unwrap();
+    let primary_sid = connected.bot.home_session_id.clone().unwrap();
+    let primary_items = TimelineRepository::fetch_before(&conn, &primary_sid, None, 20)
+        .unwrap()
+        .items;
+    assert!(
+        primary_items.is_empty(),
+        "primary DM should not receive room messages when create_conversation is supported"
+    );
+
+    // Turn 2 in the SAME room MUST reuse `dedicated_conv` for room continuity!
+    let h2 = handle
+        .initiate_room_handoff(
+            Some(local_bot.id.clone()),
+            local_session_id,
+            "room_iso_1".to_string(),
+            CloudAssistantHandoffOrigin::RoomTurn,
+            connected.bot.id.as_str(),
+            "Room Iso: @Muse".to_string(),
+            "Write a second stanza".to_string(),
+            String::new(),
+            CloudAssistantHandoffConversationMode::NewIfSupported,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h2.remote_conversation_id.as_deref(),
+        Some(dedicated_conv.as_str())
+    );
+    assert_eq!(
+        connector.sent_requests.lock().unwrap()[1].0.as_deref(),
+        Some(dedicated_conv.as_str())
+    );
+    connector.push_assistant_reply(
+        &dedicated_conv,
+        "a_iso_2",
+        "Snow fades on warm glass.",
+        false,
+    );
+    let _ = handle
+        .sync_conversation_once(&connected.account.account_id, &dedicated_conv, true)
+        .await
+        .unwrap();
+
+    let deliveries = room_deliveries.lock().unwrap().clone();
+    assert_eq!(deliveries.len(), 2);
+    assert_eq!(
+        deliveries[0].2.as_deref(),
+        Some("Winter cup steams bright.")
+    );
+    assert_eq!(
+        deliveries[1].2.as_deref(),
+        Some("Snow fades on warm glass.")
+    );
+}
+
+#[tokio::test]
+async fn bot_handle_room_handoff_posts_cloud_reply_into_bot_room_messages() {
+    use crate::DesktopRuntimeFacade;
+    use vibex_core::{BotRoomReplyMode, BotRoomSenderKind, CreateBotRoomRequest};
+
+    let dir = TempDir::new().unwrap();
+    let config = crate::DesktopRuntimeConfig::isolated_test(dir.path().join("home"));
+    let db_path = config.database_path.clone();
+    let runtime = crate::DesktopRuntime::start(config).await.unwrap();
+    let bots = runtime.bots();
+    let cloud = runtime.cloud_assistants();
+    let connector = Arc::new(MockRoomConnector::new("builtin:muse-e2e", false));
+    cloud.register_connector(connector.clone());
+
+    let (local_bot, local_session_id) = seed_local_bot(&db_path);
+    let connected = cloud
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id: CloudAssistantConnectorId::parse("builtin:muse-e2e").unwrap(),
+            api_key: Some("sk-muse-e2e".to_string()),
+            display_name: Some("Muse".to_string()),
+            accent_color: None,
+            custom_silhouette: None,
+        })
+        .await
+        .unwrap();
+
+    let room = bots
+        .create_bot_room(CreateBotRoomRequest {
+            title: "Poetry Club".to_string(),
+            member_bot_ids: vec![local_bot.id.clone(), connected.bot.id.clone()],
+            member_refs: None,
+            lead_bot_id: Some(local_bot.id.clone()),
+            group_id: None,
+            reply_mode: Some(BotRoomReplyMode::MentionsOnly),
+        })
+        .unwrap();
+
+    // 1. Without auto-approve grant, Bot -> Cloud room handoff pauses in AwaitingConsent,
+    // then after owner approval delivers the cloud reply directly into bot_room_messages!
+    let held = cloud
+        .initiate_room_handoff(
+            Some(local_bot.id.clone()),
+            local_session_id,
+            room.id.clone(),
+            CloudAssistantHandoffOrigin::RoomTurn,
+            connected.bot.id.as_str(),
+            format!("Room {}: @Muse", room.title),
+            "Write a poem about warm tea.".to_string(),
+            String::new(),
+            CloudAssistantHandoffConversationMode::NewIfSupported,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(held.phase, CloudAssistantHandoffPhase::AwaitingConsent);
+
+    let running = cloud
+        .resolve_handoff_consent(CloudAssistantResolveHandoffConsentRequest {
+            handoff_id: held.handoff_id.clone(),
+            decision: CloudAssistantHandoffConsentDecision::SendAndAlwaysAllow,
+            edited_prompt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(running.phase, CloudAssistantHandoffPhase::Running);
+
+    connector.push_assistant_reply(
+        CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+        "poem_e2e_1",
+        "Warm tea by the window light.",
+        false,
+    );
+    let still_working = cloud
+        .sync_conversation_once(
+            &connected.account.account_id,
+            CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(!still_working);
+
+    let mut found_handoff_reply = false;
+    for _ in 0..40 {
+        let room_msgs = bots.list_bot_room_messages(&room.id, Some(20)).unwrap();
+        if room_msgs.iter().any(|m| {
+            m.sender_kind == BotRoomSenderKind::Bot
+                && m.sender_bot_id.as_ref() == Some(&connected.bot.id)
+                && m.text.contains("Warm tea by the window light.")
+        }) {
+            found_handoff_reply = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        found_handoff_reply,
+        "Cloud Assistant reply must be inserted into bot_room_messages for the originating room"
+    );
+
+    // 2. Owner directly mentioning @Muse in the room routes through the unified durable
+    // room handoff pipeline and posts the cloud reply straight into the room as well.
+    let route_outcome = bots
+        .route_bot_room_message(
+            &room.id,
+            "Owner",
+            "@Muse Write one more line about winter.".to_string(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_outcome.target_bot_ids, vec![connected.bot.id.clone()]);
+
+    connector.push_assistant_reply(
+        CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+        "poem_e2e_2",
+        "Snow hushes the quiet courtyard.",
+        false,
+    );
+    let still_working = cloud
+        .sync_conversation_once(
+            &connected.account.account_id,
+            CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(!still_working);
+
+    let mut found_direct_reply = false;
+    for _ in 0..40 {
+        let room_msgs = bots.list_bot_room_messages(&room.id, Some(20)).unwrap();
+        if room_msgs.iter().any(|m| {
+            m.sender_kind == BotRoomSenderKind::Bot
+                && m.sender_bot_id.as_ref() == Some(&connected.bot.id)
+                && m.text.contains("Snow hushes the quiet courtyard.")
+        }) {
+            found_direct_reply = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        found_direct_reply,
+        "Direct @CloudBot room mention reply must also land in bot_room_messages"
+    );
+
+    let _ = runtime.shutdown().await;
 }

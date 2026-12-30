@@ -566,6 +566,11 @@ pub struct CloudAssistantHandoffRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_bot_id: Option<BotId>,
     pub source_session_id: VibexSessionId,
+    /// When set, this handoff originated in a `BotRoom` group chat and its
+    /// settled reply / terminal status MUST be delivered back into that room
+    /// instead of waking a local Bot's private home DM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_room_id: Option<String>,
     pub source_origin: CloudAssistantHandoffOrigin,
     pub target_account_id: CloudAssistantAccountId,
     pub target_bot_id: BotId,

@@ -8023,19 +8023,60 @@ impl VibexUseService {
             }
             _ => vibex_core::CloudAssistantHandoffOrigin::BotAutonomous,
         };
-        let handoff = cloud
-            .initiate_handoff(
-                Some(caller_bot.id),
-                actor.session_id.clone(),
-                origin,
-                &target_bot,
-                title,
-                prompt,
-                context_summary,
-                conversation_mode,
-                idempotency_key,
-            )
-            .await?;
+        // If the caller Bot is running inside a BotRoom thread and delegates via
+        // tool call to a Cloud Assistant that is a member of that room, bind the
+        // handoff to `source_room_id` so the reply lands in the group chat.
+        let room_target = if origin != vibex_core::CloudAssistantHandoffOrigin::RoutineRun
+            && let Ok(conn) = self.open()
+            && let Ok(Some(link)) =
+                vibex_db::BotSessionRepository::get_by_session(&conn, &actor.session_id)
+            && let Some(room_id) = link
+                .external_ref
+                .as_deref()
+                .and_then(|r| r.strip_prefix("bot_room:"))
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            && let Ok(target_bot_id) = cloud.resolve_target_bot_id(&target_bot)
+            && let Ok(Some(room)) = vibex_db::BotRoomRepository::get(&conn, room_id)
+            && room
+                .effective_member_refs()
+                .iter()
+                .any(|m| m.is_local() && m.bot_id == target_bot_id)
+        {
+            Some(room_id.to_string())
+        } else {
+            None
+        };
+        let handoff = if let Some(room_id) = room_target {
+            cloud
+                .initiate_room_handoff(
+                    Some(caller_bot.id),
+                    actor.session_id.clone(),
+                    room_id,
+                    vibex_core::CloudAssistantHandoffOrigin::RoomTurn,
+                    &target_bot,
+                    title,
+                    prompt,
+                    context_summary,
+                    conversation_mode,
+                    idempotency_key,
+                )
+                .await?
+        } else {
+            cloud
+                .initiate_handoff(
+                    Some(caller_bot.id),
+                    actor.session_id.clone(),
+                    origin,
+                    &target_bot,
+                    title,
+                    prompt,
+                    context_summary,
+                    conversation_mode,
+                    idempotency_key,
+                )
+                .await?
+        };
         serde_json::to_value(handoff).map_err(|err| {
             VibexError::storage(
                 "cloud_assistant_handoff_encode_failed",
