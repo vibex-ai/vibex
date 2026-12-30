@@ -54,6 +54,77 @@ pub fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
 }
 
 #[inline]
+fn srgb_channel_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn composite_rgba_over(fg: Rgba, bg: Rgba) -> Rgba {
+    let a = fg.a.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    Rgba {
+        r: fg.r * a + bg.r * inv,
+        g: fg.g * a + bg.g * inv,
+        b: fg.b * a + bg.b * inv,
+        a: 1.0,
+    }
+}
+
+#[inline]
+fn rgba_relative_luminance(c: Rgba) -> f32 {
+    0.2126 * srgb_channel_linear(c.r)
+        + 0.7152 * srgb_channel_linear(c.g)
+        + 0.0722 * srgb_channel_linear(c.b)
+}
+
+/// Computes the WCAG 2.x contrast ratio of `fg` rendered over `bg` (composited
+/// over opaque `backdrop` if `bg` is translucent).
+pub fn wcag_contrast_ratio_over(fg: Hsla, bg: Hsla, backdrop: Hsla) -> f32 {
+    let resolved_bg = composite_rgba_over(bg.into(), backdrop.into());
+    let resolved_fg = composite_rgba_over(fg.into(), resolved_bg);
+    let l1 = rgba_relative_luminance(resolved_fg);
+    let l2 = rgba_relative_luminance(resolved_bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Preserves `candidate`'s hue when it already meets `min_ratio` against `bg`,
+/// otherwise progressively mixes toward `anchor_fg` (and if a muted theme's
+/// native foreground still falls short on a tinted fill, gently boosts toward
+/// high-contrast ink) until WCAG contrast passes.
+fn ensure_min_contrast_over(
+    candidate: Hsla,
+    bg: Hsla,
+    backdrop: Hsla,
+    anchor_fg: Hsla,
+    min_ratio: f32,
+) -> Hsla {
+    if wcag_contrast_ratio_over(candidate, bg, backdrop) >= min_ratio {
+        return candidate;
+    }
+    for step in 1..=20 {
+        let mixed = mix_hsla(candidate, anchor_fg, step as f32 / 20.0);
+        if wcag_contrast_ratio_over(mixed, bg, backdrop) >= min_ratio {
+            return mixed;
+        }
+    }
+    let resolved_bg: Hsla = composite_rgba_over(bg.into(), backdrop.into()).into();
+    let high_contrast = contrast_fg(resolved_bg);
+    for step in 1..=20 {
+        let boosted = mix_hsla(anchor_fg, high_contrast, step as f32 / 20.0);
+        if wcag_contrast_ratio_over(boosted, bg, backdrop) >= min_ratio {
+            return boosted;
+        }
+    }
+    high_contrast
+}
+
+#[inline]
 fn to_hsla(c: ThemeRgba) -> Hsla {
     rgba(c.0).into()
 }
@@ -172,6 +243,133 @@ impl SpaceTheme {
         } else {
             self.border_subtle
         }
+    }
+
+    /// Resolve the active theme's chromatic accent color.
+    ///
+    /// Built-in neutral themes keep `primary` achromatic (near-black in light
+    /// mode, near-white in dark mode) and carry their accent hue on `info`,
+    /// whereas chromatic themes provide a saturated `primary`.
+    #[inline]
+    pub fn theme_accent(&self) -> Hsla {
+        let p: Rgba = self.primary.into();
+        let chroma = p.r.max(p.g).max(p.b) - p.r.min(p.g).min(p.b);
+        if chroma >= 0.12 {
+            self.primary
+        } else {
+            self.info
+        }
+    }
+
+    /// Recessed tray fill for wrapped multi-select capsule groups inside a card.
+    ///
+    /// Uses a softly sunken dark well in dark mode and `surface_subtle` in light
+    /// mode so inactive capsules read as cleanly lifted pills in both modes.
+    #[inline]
+    pub fn capsule_tray_bg(&self) -> Hsla {
+        if self.dark {
+            mix_hsla(self.canvas_bg, self.surface_card, 0.45)
+        } else {
+            self.surface_subtle
+        }
+    }
+
+    /// Tinted accent fill for selected multi-select capsules.
+    #[inline]
+    pub fn capsule_active_bg(&self) -> Hsla {
+        mix_hsla(
+            self.surface_card,
+            self.theme_accent(),
+            if self.dark { 0.22 } else { 0.14 },
+        )
+    }
+
+    /// Hover fill for selected multi-select capsules.
+    #[inline]
+    pub fn capsule_active_hover_bg(&self) -> Hsla {
+        mix_hsla(
+            self.surface_card,
+            self.theme_accent(),
+            if self.dark { 0.30 } else { 0.21 },
+        )
+    }
+
+    /// Accent hairline border framing selected multi-select capsules.
+    #[inline]
+    pub fn capsule_active_border(&self) -> Hsla {
+        with_alpha(self.theme_accent(), if self.dark { 0.56 } else { 0.48 })
+    }
+
+    /// WCAG AA (`>= 4.5:1`) chromatic ink paired with [`Self::capsule_active_bg`].
+    #[inline]
+    pub fn capsule_active_fg(&self) -> Hsla {
+        let base = mix_hsla(
+            self.theme_accent(),
+            self.fg,
+            if self.dark { 0.34 } else { 0.30 },
+        );
+        ensure_min_contrast_over(
+            base,
+            self.capsule_active_bg(),
+            self.surface_card,
+            self.fg,
+            4.5,
+        )
+    }
+
+    /// WCAG AA (`>= 4.5:1`) chromatic accent ink on `surface_card` (e.g. count badges).
+    #[inline]
+    pub fn capsule_accent_text_fg(&self) -> Hsla {
+        let base = mix_hsla(
+            self.theme_accent(),
+            self.fg,
+            if self.dark { 0.20 } else { 0.18 },
+        );
+        ensure_min_contrast_over(base, self.surface_card, self.canvas_bg, self.fg, 4.5)
+    }
+
+    /// Lifted quiet neutral fill for unselected capsules sitting inside [`Self::capsule_tray_bg`].
+    #[inline]
+    pub fn capsule_inactive_bg(&self) -> Hsla {
+        if self.dark {
+            mix_hsla(self.surface_card, self.fg, 0.045)
+        } else {
+            self.surface_card
+        }
+    }
+
+    /// Hover fill for unselected capsules.
+    #[inline]
+    pub fn capsule_inactive_hover_bg(&self) -> Hsla {
+        mix_hsla(
+            self.capsule_inactive_bg(),
+            self.fg,
+            if self.dark { 0.07 } else { 0.045 },
+        )
+    }
+
+    /// Hairline border for unselected capsules with reliable visibility in both
+    /// Light and Dark themes.
+    #[inline]
+    pub fn capsule_inactive_border(&self) -> Hsla {
+        if self.dark {
+            with_alpha(self.fg, 0.14)
+        } else {
+            self.border
+        }
+    }
+
+    /// WCAG AA (`>= 4.5:1`) quiet secondary ink paired with [`Self::capsule_inactive_bg`].
+    #[inline]
+    pub fn capsule_inactive_fg(&self) -> Hsla {
+        let base = mix_hsla(self.fg_secondary, self.fg_muted, 0.25);
+        ensure_min_contrast_over(
+            base,
+            self.capsule_inactive_bg(),
+            self.surface_card,
+            self.fg,
+            4.5,
+        )
     }
 
     /// Resolve `SpaceTheme` from the desktop snapshot's active Vibex theme
@@ -655,5 +853,101 @@ pub fn autonomy_label(preset: BotAutonomyPreset, locale: BotSpaceLocale) -> &'st
         BotAutonomyPreset::Cautious => locale.tr("Cautious", "谨慎确认", "謹慎確認"),
         BotAutonomyPreset::StandardEngineering => locale.tr("Standard", "标准工程", "標準工程"),
         BotAutonomyPreset::HighAutonomy => locale.tr("High Autonomy", "高自治", "高自治"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vibex_ui::{GpuiThemeDefinition, THEMES};
+
+    use super::*;
+
+    fn token_hsla(def: &GpuiThemeDefinition, name: &str, fallback: Hsla) -> Hsla {
+        def.tokens
+            .iter()
+            .find(|t| t.name == name)
+            .map(|t| {
+                let mut c: Hsla = rgb(t.rgb).into();
+                c.a = t.alpha;
+                c
+            })
+            .unwrap_or(fallback)
+    }
+
+    fn space_theme_from_builtin(def: &GpuiThemeDefinition) -> SpaceTheme {
+        let is_dark = def.mode.is_dark();
+        let mut t = SpaceTheme::for_mode(is_dark);
+        t.canvas_bg = token_hsla(def, "background", t.canvas_bg);
+        t.surface_card = token_hsla(def, "card", t.surface_card);
+        let muted = token_hsla(def, "muted", t.surface_subtle);
+        t.surface_subtle = with_alpha(muted, if is_dark { 0.45 } else { 0.55 });
+        t.border = token_hsla(def, "border", t.border);
+        t.border_subtle = with_alpha(t.border, 0.60);
+        t.fg = token_hsla(def, "foreground", t.fg);
+        t.fg_secondary = token_hsla(def, "secondary-foreground", t.fg_secondary);
+        t.fg_muted = token_hsla(def, "muted-foreground", t.fg_muted);
+        t.primary = token_hsla(def, "primary", t.primary);
+        t.info = token_hsla(def, "chart-category-1", t.info);
+        t
+    }
+
+    #[test]
+    fn capsule_tokens_meet_wcag_aa_contrast_across_all_builtin_themes() {
+        assert!(!THEMES.is_empty());
+        for def in THEMES {
+            let theme = space_theme_from_builtin(def);
+            let active_ratio = wcag_contrast_ratio_over(
+                theme.capsule_active_fg(),
+                theme.capsule_active_bg(),
+                theme.surface_card,
+            );
+            assert!(
+                active_ratio >= 4.5,
+                "theme `{}` ({:?}) capsule_active_fg contrast {active_ratio:.2} < 4.5",
+                def.id,
+                def.mode
+            );
+
+            let inactive_ratio = wcag_contrast_ratio_over(
+                theme.capsule_inactive_fg(),
+                theme.capsule_inactive_bg(),
+                theme.surface_card,
+            );
+            assert!(
+                inactive_ratio >= 4.5,
+                "theme `{}` ({:?}) capsule_inactive_fg contrast {inactive_ratio:.2} < 4.5",
+                def.id,
+                def.mode
+            );
+
+            let accent_text_ratio = wcag_contrast_ratio_over(
+                theme.capsule_accent_text_fg(),
+                theme.surface_card,
+                theme.canvas_bg,
+            );
+            assert!(
+                accent_text_ratio >= 4.5,
+                "theme `{}` ({:?}) capsule_accent_text_fg contrast {accent_text_ratio:.2} < 4.5",
+                def.id,
+                def.mode
+            );
+
+            // In dark mode, inactive capsules must lift above the recessed tray.
+            if def.mode.is_dark() {
+                let tray_lum = rgba_relative_luminance(composite_rgba_over(
+                    theme.capsule_tray_bg().into(),
+                    theme.surface_card.into(),
+                ));
+                let pill_lum = rgba_relative_luminance(composite_rgba_over(
+                    theme.capsule_inactive_bg().into(),
+                    theme.surface_card.into(),
+                ));
+                assert!(
+                    pill_lum > tray_lum,
+                    "dark theme `{}` inactive capsule ({pill_lum:.4}) should lift above tray ({tray_lum:.4})",
+                    def.id
+                );
+            }
+        }
     }
 }

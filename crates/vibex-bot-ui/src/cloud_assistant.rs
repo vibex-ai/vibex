@@ -33,9 +33,7 @@ use crate::controls::{
 };
 use crate::icons;
 use crate::inspector::primitives::{card_box, card_section_static_header, info_row, styled_input};
-use crate::theme::{
-    ALL_AVATAR_COLORS, SpaceTheme, avatar_color_label, bot_palette, mix_hsla, with_alpha,
-};
+use crate::theme::{ALL_AVATAR_COLORS, SpaceTheme, avatar_color_label, bot_palette, with_alpha};
 
 /// Local ephemeral state for the 1-step Connect / Reconnect Cloud Assistant dialog.
 #[derive(Clone, Copy)]
@@ -2682,36 +2680,24 @@ fn render_bot_delegation_capsule(
     on_toggle: impl Fn() + 'static,
 ) -> AnyElement {
     let base_bg = if enabled {
-        mix_hsla(
-            theme.surface_card,
-            theme.primary,
-            if theme.dark { 0.22 } else { 0.14 },
-        )
+        theme.capsule_active_bg()
     } else {
-        theme.surface_card
+        theme.capsule_inactive_bg()
     };
     let hover_bg = if enabled {
-        mix_hsla(
-            theme.surface_card,
-            theme.primary,
-            if theme.dark { 0.30 } else { 0.21 },
-        )
+        theme.capsule_active_hover_bg()
     } else {
-        theme.surface_hover
+        theme.capsule_inactive_hover_bg()
     };
     let border = if enabled {
-        with_alpha(theme.primary, if theme.dark { 0.54 } else { 0.48 })
+        theme.capsule_active_border()
     } else {
-        theme.border
+        theme.capsule_inactive_border()
     };
     let fg = if enabled {
-        mix_hsla(
-            theme.primary,
-            theme.fg,
-            if theme.dark { 0.32 } else { 0.28 },
-        )
+        theme.capsule_active_fg()
     } else {
-        theme.fg_muted
+        theme.capsule_inactive_fg()
     };
 
     let mut btn = button()
@@ -2721,8 +2707,9 @@ fn render_bot_delegation_capsule(
         .flex_shrink_0()
         .max_w(relative(1.0))
         .gap(px(6.0))
-        .h(px(28.0))
-        .px(px(8.0))
+        .h(px(30.0))
+        .pl(px(7.0))
+        .pr(px(9.0))
         .rounded(px(8.0))
         .bg(base_bg)
         .border_1()
@@ -2736,7 +2723,7 @@ fn render_bot_delegation_capsule(
                 .flex_shrink_0()
                 .items_center()
                 .justify_center()
-                .opacity(if enabled { 1.0 } else { 0.65 })
+                .opacity(if enabled { 1.0 } else { 0.78 })
                 .child(bot_avatar_circle(
                     &row.avatar,
                     BotExpressionState::Idle,
@@ -2747,6 +2734,8 @@ fn render_bot_delegation_capsule(
         )
         .child(
             text(row.bot_name.clone())
+                .min_w(px(0.0))
+                .flex_shrink(1.0)
                 .text_size(px(11.5))
                 .font_weight(if enabled {
                     FontWeight::MEDIUM
@@ -2797,13 +2786,13 @@ fn render_delegation_scope_section(
             view()
                 .w_full()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap_x(px(8.0))
+                .gap_y(px(2.0))
                 .child(
                     view()
-                        .flex_1()
-                        .min_w(px(0.0))
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
@@ -2811,14 +2800,14 @@ fn render_delegation_scope_section(
                             text(title)
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg)
-                                .truncate(),
+                                .text_color(theme.fg),
                         )
                         .child(
                             text(format!("{enabled_count}/{total}"))
                                 .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(if any_enabled {
-                                    theme.primary
+                                    theme.capsule_accent_text_fg()
                                 } else {
                                     theme.fg_muted
                                 }),
@@ -2868,14 +2857,15 @@ fn render_delegation_scope_section(
 
     let mut tray = view()
         .w_full()
-        .p(px(9.0))
-        .rounded(px(10.0))
-        .bg(theme.surface_subtle)
+        .p(px(10.0))
+        .rounded(px(11.0))
+        .bg(theme.capsule_tray_bg())
         .border_1()
         .border_color(theme.border_subtle)
         .flex_row()
         .flex_wrap()
-        .gap(px(7.0));
+        .gap_x(px(7.0))
+        .gap_y(px(8.0));
 
     for row in rows {
         let enabled = row.is_enabled(scope);
@@ -2895,7 +2885,7 @@ fn render_delegation_scope_section(
 
     view()
         .w_full()
-        .gap(px(7.0))
+        .gap(px(6.0))
         .child(header)
         .child(tray)
         .into_element()
@@ -2993,6 +2983,12 @@ pub(crate) fn render_cloud_bot_delegation_tab(
                     theme,
                     &bridge,
                 ))
+                .child(
+                    view()
+                        .w_full()
+                        .py(px(2.0))
+                        .child(view().w_full().h(px(1.0)).bg(theme.border_subtle)),
+                )
                 .child(render_delegation_scope_section(
                     locale.tr(
                         "Allow in scheduled routines",
@@ -3017,12 +3013,12 @@ pub(crate) fn render_cloud_bot_delegation_tab(
             if !routine_rows.is_empty() {
                 let mut quota_list = view()
                     .w_full()
-                    .p(px(9.0))
-                    .rounded(px(10.0))
-                    .bg(theme.surface_subtle)
+                    .p(px(10.0))
+                    .rounded(px(11.0))
+                    .bg(theme.capsule_tray_bg())
                     .border_1()
                     .border_color(theme.border_subtle)
-                    .gap(px(6.0))
+                    .gap(px(7.0))
                     .child(
                         text(locale.tr(
                             "Routine daily caps",
