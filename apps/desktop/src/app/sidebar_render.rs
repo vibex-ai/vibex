@@ -489,10 +489,12 @@ impl VibexWorkbench {
         let layout_style = self.ui_state.sidebar.layout_style;
         if layout_style.is_activity_rail() {
             let has_multi_instances = !self.runtime_registry.runtimes.is_empty();
+            let left_pad = self.sidebar_inner_left_pad();
             let top_nav = if has_multi_instances {
                 div()
                     .flex_none()
-                    .px_4()
+                    .pl(left_pad)
+                    .pr_4()
                     .pt_2()
                     .child(self.render_sidebar_instance_switcher(window, cx))
                     .into_any_element()
@@ -1019,6 +1021,8 @@ impl VibexWorkbench {
             || self.sidebar_picker_task.is_some()
             || (is_aggregated && multi_instance_layout.is_tabs() && !toolbar_target_editable);
 
+        let left_pad = self.sidebar_inner_left_pad();
+
         v_flex()
             .flex_none()
             .w_full()
@@ -1031,7 +1035,8 @@ impl VibexWorkbench {
                     .flex_none()
                     .items_center()
                     .justify_between()
-                    .px_4()
+                    .pl(left_pad)
+                    .pr_4()
                     .pt_2()
                     .child(
                         div()
@@ -1149,7 +1154,8 @@ impl VibexWorkbench {
                     v_flex()
                         .flex_none()
                         .gap_2()
-                        .mx_4()
+                        .ml(left_pad)
+                        .mr_4()
                         .mt_2()
                         .rounded(px(12.0))
                         .border_1()
@@ -1522,7 +1528,8 @@ impl VibexWorkbench {
                 }
                 cx.stop_propagation();
             }))
-            .px_4()
+            .pl(self.sidebar_inner_left_pad())
+            .pr_4()
             .py_3()
             .child(motion::hover_track_rows_prepaint_marker(
                 cx.entity_id(),
