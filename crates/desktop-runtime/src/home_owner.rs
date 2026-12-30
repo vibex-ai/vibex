@@ -1027,7 +1027,11 @@ impl ControlClientSlotGuard {
     fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
         active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < MAX_CONCURRENT_CONTROL_CLIENTS).then_some(current + 1)
+                if current < MAX_CONCURRENT_CONTROL_CLIENTS {
+                    current.checked_add(1)
+                } else {
+                    None
+                }
             })
             .ok()
             .map(|_| Self {

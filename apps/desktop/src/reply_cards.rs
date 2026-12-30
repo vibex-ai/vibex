@@ -966,7 +966,10 @@ fn compare_numeric_winner(row: &[String], option_count: usize) -> Option<usize> 
         .enumerate()
         .filter_map(|(i, &v)| ((v - min_val).abs() < 1e-9).then_some(i))
         .collect();
-    (winners.len() == 1).then_some(winners[0])
+    match winners.as_slice() {
+        [winner] => Some(*winner),
+        _ => None,
+    }
 }
 
 fn render_stats_card(card: &ReplyCard, cx: &App) -> AnyElement {

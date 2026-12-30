@@ -644,7 +644,11 @@ fn trim_incomplete_truncated_tail(raw_patch: &str) -> Option<&str> {
             return Some(&raw_patch[..last_line_start]);
         }
     }
-    (end < raw_patch.len()).then_some(&raw_patch[..end])
+    if end < raw_patch.len() {
+        raw_patch.get(..end)
+    } else {
+        None
+    }
 }
 
 /// Parse a working-tree file containing Git conflict markers (`<<<<<<<`,

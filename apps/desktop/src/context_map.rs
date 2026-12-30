@@ -1154,7 +1154,10 @@ pub fn layout_context_treemap(
                 part.items.iter().filter(|it| it.tokens > 0).collect();
 
             if !opts.allow_subtiles || items.len() <= 1 || area < opts.min_subtile_area * 1.8 {
-                let single = (items.len() == 1).then_some(items[0]);
+                let single = match items.as_slice() {
+                    [only] => Some(*only),
+                    _ => None,
+                };
                 tiles.push(TreemapTile {
                     key: format!("part:{:?}", part.category),
                     category: Some(part.category),
@@ -1723,5 +1726,52 @@ mod tests {
             );
         }
         assert!(waffle.iter().any(|c| c.category.is_none()));
+    }
+
+    #[test]
+    fn treemap_handles_nonzero_part_with_empty_or_zero_token_items() {
+        let map = SessionContextMap {
+            used_tokens: 4_000,
+            window_size_tokens: Some(100_000),
+            free_tokens: Some(96_000),
+            calibrated: true,
+            compacted: false,
+            cache_read_tokens: None,
+            uncached_input_tokens: None,
+            cache_hit_ratio: None,
+            turn_count: 1,
+            tool_call_count: 0,
+            parts: vec![
+                ContextMapPart {
+                    category: ContextMapCategory::System,
+                    tokens: 2_500,
+                    items: vec![],
+                },
+                ContextMapPart {
+                    category: ContextMapCategory::Files,
+                    tokens: 1_500,
+                    items: vec![ContextMapItem {
+                        key: "empty".into(),
+                        name: "empty.rs".into(),
+                        category: ContextMapCategory::Files,
+                        tag: ContextItemTag::Read,
+                        tokens: 0,
+                        count: 1,
+                    }],
+                },
+            ],
+        };
+
+        let tiles = layout_context_treemap(&map, TreemapLayoutOptions::full(436.0, 144.0));
+        assert!(
+            tiles
+                .iter()
+                .any(|t| t.category == Some(ContextMapCategory::System))
+        );
+        assert!(
+            tiles
+                .iter()
+                .any(|t| t.category == Some(ContextMapCategory::Files))
+        );
     }
 }

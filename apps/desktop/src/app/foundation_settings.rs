@@ -7624,13 +7624,10 @@ impl Render for VibexWorkbench {
                     && !window.has_active_dialog(cx)
                     && !window.has_active_sheet(cx)
                     && !this.runtime_registry.runtimes.is_empty()
-                    && let Some(digit) = event
-                        .keystroke
-                        .key
-                        .as_bytes()
-                        .first()
-                        .filter(|_| event.keystroke.key.len() == 1)
-                        .and_then(|b| (b'1'..=b'9').contains(b).then_some((b - b'0') as usize))
+                    && let Some(digit) = match event.keystroke.key.as_bytes() {
+                        [b @ b'1'..=b'9'] => Some(usize::from(*b - b'0')),
+                        _ => None,
+                    }
                     && let Some(action) = this.runtime_shortcut_action(digit)
                 {
                     match action {
