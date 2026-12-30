@@ -836,12 +836,18 @@ impl AgentBackend for NativeBackend {
         Box::pin(async move {
             request.validate()?;
             runtime.ensure_accepting_actions()?;
-            runtime
+            let permission_request_id = request.payload.resolution.request_id.clone();
+            let resolution_note = request.payload.resolution.note.clone();
+            let item = runtime
                 .agent()
                 .manager()
                 .resolve_permission(request.payload)
-                .await
-                .map_err(Into::into)
+                .await?;
+            runtime
+                .management()
+                .automation()
+                .auto_resume_for_permission(&permission_request_id, resolution_note);
+            Ok(item)
         })
     }
 

@@ -4,29 +4,43 @@
 //! Mounts [`crate::workflow_nsh::WorkflowNshRoot`] via
 //! [`crate::nsh_host::mount_nsh_view`], pushing dirty-gated
 //! [`WorkflowNshSnapshot`] updates over [`WorkflowNshBridge`] and executing
-//! [`WorkflowNshCommand`] mutations against [`BackendFacade::management()`]
-//! with 6-second optimistic Undo toasts.
+//! [`WorkflowNshCommand`] mutations against [`BackendFacade`] with live run
+//! polling, full runtime catalog selection, user-controlled safety/YOLO
+//! posture, and 6-second optimistic Undo toasts.
+
+use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use gpui::{
-    Context, EventEmitter, IntoElement, ParentElement as _, Render, Styled as _, Task, Window, div,
+    ClipboardItem, Context, EventEmitter, IntoElement, ParentElement as _, Render, Styled as _,
+    Task, Window, div,
 };
-use vibex_backend::{BackendFacade, MutationRequest};
+use vibex_backend::{BackendFacade, MutationRequest, WorkspaceSummary};
 use vibex_core::{
-    AutomationAgentPromptConfig, AutomationApprovalGateConfig, AutomationEdgeCondition,
-    AutomationEdgeConditionKind, AutomationEdgeCreateRequest, AutomationFileCheckConfig,
-    AutomationGitCheckConfig, AutomationGraph, AutomationGraphDefinitionUpdateRequest,
-    AutomationGraphId, AutomationGraphListRequest, AutomationGraphStatus, AutomationNode,
-    AutomationNodeConfig, AutomationNodeCreateRequest, AutomationNodeId, AutomationNodeKind,
-    AutomationRun, AutomationRunCancelRequest, AutomationRunListRequest,
+    AgentSessionSafety, ApprovalResponder, AutomationAgentPromptConfig,
+    AutomationApprovalGateConfig, AutomationEdgeCondition, AutomationEdgeConditionKind,
+    AutomationEdgeCreateRequest, AutomationFileCheckConfig, AutomationGitCheckConfig,
+    AutomationGraph, AutomationGraphDefinitionUpdateRequest, AutomationGraphId,
+    AutomationGraphListRequest, AutomationGraphScheduledTaskTrigger, AutomationGraphStatus,
+    AutomationGraphTrigger, AutomationGraphUpdateRequest, AutomationNode, AutomationNodeConfig,
+    AutomationNodeCreateRequest, AutomationNodeId, AutomationNodeKind, AutomationRun,
+    AutomationRunCancelRequest, AutomationRunId, AutomationRunListRequest,
     AutomationRunResumeRequest, AutomationRunStartRequest, AutomationRunStatus, AutomationRunStep,
     AutomationRunStepListRequest, AutomationRunStepStatus, AutomationRunTrigger,
-    AutomationTerminalCheckConfig, PermissionResponseKind, PermissionRiskCategory, ProjectId,
-    ProviderKind, VibexSessionId, WorkspaceId, WorkspaceMode, unix_timestamp_ms,
+    AutomationTerminalCheckConfig, PermissionMode, PermissionResolution, PermissionResponseKind,
+    PermissionRiskCategory, ProjectId, ProviderKind, RequestId, ResolvePermissionRequest,
+    ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskDailySchedule,
+    ScheduledTaskIntervalSchedule, ScheduledTaskListRequest, ScheduledTaskSchedule,
+    SessionRuntimeOptionCatalog, SessionRuntimeSelection, VibexSessionId, WorkspaceId,
+    WorkspaceMode, unix_timestamp_ms,
 };
 use vibex_ui::{
-    WorkflowTemplateKind, append_workflow_followup_note, build_workflow_template_request,
-    effective_node_provider, layout_workflow_flowchart,
+    WorkflowTemplateKind, add_parallel_branch_node, append_workflow_followup_note,
+    build_blank_workflow_request, build_workflow_template_request, duplicate_workflow_request,
+    effective_node_agent_id, effective_node_provider, export_workflow_json,
+    generate_workflow_from_brief, import_workflow_json, insert_step_after_node,
+    layout_workflow_flowchart, nudge_node_position, reorder_step_with_neighbor, reset_auto_layout,
+    set_step_loopback_edge, toggle_forward_edge,
 };
 
 use crate::{
@@ -38,12 +52,15 @@ use crate::{
     undo_toast,
     workflow_nsh::{
         WorkflowInspectorSnapshot, WorkflowNshBridge, WorkflowNshCommand, WorkflowNshRoot,
-        WorkflowNshSnapshot, WorkflowNshViewMode, WorkflowRailItem,
+        WorkflowNshSnapshot, WorkflowNshViewMode, WorkflowRailItem, WorkflowRunHistoryItem,
+        WorkflowRuntimeAgentItem, WorkflowRuntimeOptionItem, WorkflowSafetyPreset,
+        WorkflowSchedulePreset, WorkflowWorkspaceOption,
     },
 };
 
 const MIN_ZOOM: f32 = 0.65;
 const MAX_ZOOM: f32 = 1.45;
+const LIVE_POLL_INTERVAL_MS: u64 = 1_500;
 
 struct WorkflowUndoNotification;
 
@@ -83,7 +100,12 @@ pub struct WorkflowFlowchartView {
     graphs: Vec<AutomationGraph>,
     selected_graph_id: Option<AutomationGraphId>,
     runs: Vec<AutomationRun>,
+    selected_run_id: Option<AutomationRunId>,
     steps: Vec<AutomationRunStep>,
+
+    runtime_catalog: Option<SessionRuntimeOptionCatalog>,
+    workspaces: Vec<WorkspaceSummary>,
+    scheduled_tasks: Vec<ScheduledTask>,
 
     view_mode: WorkflowNshViewMode,
     selected_node_id: Option<AutomationNodeId>,
@@ -93,8 +115,10 @@ pub struct WorkflowFlowchartView {
     loading: bool,
     mutating: bool,
     error: Option<String>,
+    status_notice: Option<String>,
     generation: u64,
     refresh_task: Option<Task<()>>,
+    poll_task: Option<Task<()>>,
 
     nsh_host: Option<NshSurfaceHost<WorkflowNshSnapshot, WorkflowNshCommand>>,
     snapshot_dirty: bool,
@@ -114,7 +138,11 @@ impl WorkflowFlowchartView {
             graphs: Vec::new(),
             selected_graph_id: None,
             runs: Vec::new(),
+            selected_run_id: None,
             steps: Vec::new(),
+            runtime_catalog: None,
+            workspaces: Vec::new(),
+            scheduled_tasks: Vec::new(),
             view_mode: WorkflowNshViewMode::Flowchart,
             selected_node_id: None,
             inspector_open: false,
@@ -122,8 +150,10 @@ impl WorkflowFlowchartView {
             loading: false,
             mutating: false,
             error: None,
+            status_notice: None,
             generation: 0,
             refresh_task: None,
+            poll_task: None,
             nsh_host: None,
             snapshot_dirty: true,
         }
@@ -135,10 +165,16 @@ impl WorkflowFlowchartView {
             self.graphs.clear();
             self.runs.clear();
             self.steps.clear();
+            self.workspaces.clear();
+            self.scheduled_tasks.clear();
+            self.runtime_catalog = None;
             self.selected_graph_id = None;
+            self.selected_run_id = None;
             self.selected_node_id = None;
             self.loading = false;
             self.error = None;
+            self.status_notice = None;
+            self.poll_task = None;
             self.snapshot_dirty = true;
             self.emit_summary(cx);
             cx.notify();
@@ -214,16 +250,28 @@ impl WorkflowFlowchartView {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_inner(true, cx);
+    }
+
+    fn refresh_silent(&mut self, cx: &mut Context<Self>) {
+        self.refresh_inner(false, cx);
+    }
+
+    fn refresh_inner(&mut self, show_loading: bool, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        self.loading = true;
-        self.error = None;
-        self.snapshot_dirty = true;
+        if show_loading {
+            self.loading = true;
+            self.error = None;
+            self.snapshot_dirty = true;
+            cx.notify();
+        }
         let preferred_graph_id = self.selected_graph_id.clone();
-        cx.notify();
+        let preferred_run_id = self.selected_run_id.clone();
+        let fetch_catalog = show_loading || self.runtime_catalog.is_none();
 
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
             let graphs_res = backend
@@ -269,7 +317,11 @@ impl WorkflowFlowchartView {
                 None => Vec::new(),
             };
 
-            let steps = match runs.first().map(|r| r.id.clone()) {
+            let selected_run_id = preferred_run_id
+                .filter(|rid| runs.iter().any(|r| r.id == *rid))
+                .or_else(|| runs.first().map(|r| r.id.clone()));
+
+            let steps = match selected_run_id.clone() {
                 Some(run_id) => backend
                     .management()
                     .automation_run_steps(AutomationRunStepListRequest {
@@ -283,6 +335,31 @@ impl WorkflowFlowchartView {
                 None => Vec::new(),
             };
 
+            let catalog_opt = if fetch_catalog {
+                backend.agent().list_runtime_options().await.ok()
+            } else {
+                None
+            };
+            let workspaces_opt = if fetch_catalog {
+                backend.workspace().list_workspaces().await.ok()
+            } else {
+                None
+            };
+            let scheduled_opt = if fetch_catalog {
+                backend
+                    .management()
+                    .scheduled_tasks(ScheduledTaskListRequest {
+                        workspace_id: None,
+                        status: None,
+                        include_deleted: false,
+                        limit: Some(100),
+                    })
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -291,7 +368,17 @@ impl WorkflowFlowchartView {
                 this.graphs = graphs;
                 this.selected_graph_id = selected_id;
                 this.runs = runs;
+                this.selected_run_id = selected_run_id;
                 this.steps = steps;
+                if let Some(catalog) = catalog_opt {
+                    this.runtime_catalog = Some(catalog);
+                }
+                if let Some(workspaces) = workspaces_opt {
+                    this.workspaces = workspaces;
+                }
+                if let Some(scheduled) = scheduled_opt {
+                    this.scheduled_tasks = scheduled;
+                }
                 if let Some(graph) = this.selected_graph() {
                     let still_valid = this
                         .selected_node_id
@@ -303,6 +390,7 @@ impl WorkflowFlowchartView {
                 } else {
                     this.selected_node_id = None;
                 }
+                this.ensure_live_polling(cx);
                 this.snapshot_dirty = true;
                 this.emit_summary(cx);
                 cx.notify();
@@ -310,9 +398,64 @@ impl WorkflowFlowchartView {
         }));
     }
 
+    fn ensure_live_polling(&mut self, cx: &mut Context<Self>) {
+        let should_poll = self.runs.first().is_some_and(|run| {
+            matches!(
+                run.status,
+                AutomationRunStatus::Queued
+                    | AutomationRunStatus::Running
+                    | AutomationRunStatus::WaitingForApproval
+            )
+        });
+        if !should_poll {
+            self.poll_task = None;
+            return;
+        }
+        if self.poll_task.is_some() {
+            return;
+        }
+        self.poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(LIVE_POLL_INTERVAL_MS))
+                    .await;
+                let keep_going = this.update(cx, |this, cx| {
+                    let active = this.runs.first().is_some_and(|run| {
+                        matches!(
+                            run.status,
+                            AutomationRunStatus::Queued
+                                | AutomationRunStatus::Running
+                                | AutomationRunStatus::WaitingForApproval
+                        )
+                    });
+                    if active {
+                        this.refresh_silent(cx);
+                        true
+                    } else {
+                        this.poll_task = None;
+                        false
+                    }
+                });
+                match keep_going {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        }));
+    }
+
     fn selected_graph(&self) -> Option<&AutomationGraph> {
         let id = self.selected_graph_id.as_ref()?;
         self.graphs.iter().find(|g| &g.id == id)
+    }
+
+    fn selected_run(&self) -> Option<&AutomationRun> {
+        if let Some(id) = self.selected_run_id.as_ref()
+            && let Some(found) = self.runs.iter().find(|r| &r.id == id)
+        {
+            return Some(found);
+        }
+        self.runs.first()
     }
 
     fn latest_run(&self) -> Option<&AutomationRun> {
@@ -327,6 +470,26 @@ impl WorkflowFlowchartView {
         });
     }
 
+    fn resolve_schedule_preset(&self, graph: &AutomationGraph) -> WorkflowSchedulePreset {
+        let AutomationGraphTrigger::ScheduledTask(trigger) = &graph.trigger else {
+            return WorkflowSchedulePreset::Manual;
+        };
+        let Some(task) = self.scheduled_tasks.iter().find(|t| {
+            t.id == trigger.scheduled_task_id
+                && t.status != vibex_core::ScheduledTaskStatus::Deleted
+        }) else {
+            return WorkflowSchedulePreset::Manual;
+        };
+        match &task.schedule {
+            ScheduledTaskSchedule::Interval(iv) if iv.every_seconds <= 3_600 => {
+                WorkflowSchedulePreset::EveryHour
+            }
+            ScheduledTaskSchedule::Interval(_) => WorkflowSchedulePreset::Every6Hours,
+            ScheduledTaskSchedule::Daily(_) => WorkflowSchedulePreset::Daily9Am,
+            ScheduledTaskSchedule::OneShot(_) => WorkflowSchedulePreset::Manual,
+        }
+    }
+
     fn build_snapshot(&self, revision: u64, cx: &mut Context<Self>) -> WorkflowNshSnapshot {
         let reduced_motion = crate::motion::reduced_motion(cx);
         let locale = current_nsh_locale();
@@ -335,16 +498,17 @@ impl WorkflowFlowchartView {
 
         let selected_graph = self.selected_graph();
         let latest_run = self.latest_run();
+        let viewing_run = self.selected_run();
 
         let graphs = self
             .graphs
             .iter()
             .map(|graph| {
                 let is_selected = self.selected_graph_id.as_ref() == Some(&graph.id);
-                let providers: std::collections::HashSet<ProviderKind> = graph
+                let agents: std::collections::HashSet<String> = graph
                     .nodes
                     .iter()
-                    .filter_map(|n| effective_node_provider(n, graph.provider_kind))
+                    .filter_map(|n| effective_node_agent_id(n, graph.provider_kind))
                     .collect();
                 let running = is_selected
                     && latest_run.is_some_and(|r| {
@@ -356,13 +520,16 @@ impl WorkflowFlowchartView {
                 let waiting_approval = is_selected
                     && latest_run
                         .is_some_and(|r| r.status == AutomationRunStatus::WaitingForApproval);
+                let has_schedule =
+                    matches!(graph.trigger, AutomationGraphTrigger::ScheduledTask(_));
                 WorkflowRailItem {
                     id: graph.id.clone(),
                     title: graph.title.clone(),
                     step_count: graph.nodes.len(),
-                    has_cross_agent: providers.len() > 1,
+                    has_cross_agent: agents.len() > 1,
                     running,
                     waiting_approval,
+                    has_schedule,
                 }
             })
             .collect();
@@ -370,43 +537,183 @@ impl WorkflowFlowchartView {
         let layout = selected_graph
             .map(|graph| layout_workflow_flowchart(graph, &self.steps, unix_timestamp_ms()));
 
+        let runtime_agents: Vec<WorkflowRuntimeAgentItem> = self
+            .runtime_catalog
+            .as_ref()
+            .map(|cat| {
+                cat.agents
+                    .iter()
+                    .map(|a| WorkflowRuntimeAgentItem {
+                        agent_id: a.agent_id.as_str().to_string(),
+                        label: a.label.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let runtime_options: Vec<WorkflowRuntimeOptionItem> = self
+            .runtime_catalog
+            .as_ref()
+            .map(|cat| {
+                cat.options
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, opt)| WorkflowRuntimeOptionItem {
+                        key: format!("opt_{idx}"),
+                        agent_id: opt.selection.agent_id.as_str().to_string(),
+                        agent_label: opt.agent_label.clone(),
+                        auth_source_label: opt.auth_source_label.clone(),
+                        model_label: opt.model_label.clone(),
+                        selection: opt.selection.clone(),
+                        reasoning_efforts: opt
+                            .reasoning_efforts
+                            .iter()
+                            .map(|v| {
+                                (
+                                    v.value.clone(),
+                                    v.label.clone().unwrap_or_else(|| v.value.clone()),
+                                )
+                            })
+                            .collect(),
+                        modes: opt
+                            .modes
+                            .iter()
+                            .map(|v| {
+                                (
+                                    v.value.clone(),
+                                    v.label.clone().unwrap_or_else(|| v.value.clone()),
+                                )
+                            })
+                            .collect(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let workspaces: Vec<WorkflowWorkspaceOption> = self
+            .workspaces
+            .iter()
+            .map(|ws| WorkflowWorkspaceOption {
+                project_id: ws.project.id.clone(),
+                workspace_id: ws.workspace.id.clone(),
+                label: if ws.project.name.trim().is_empty() {
+                    ws.workspace.root_path.clone()
+                } else {
+                    ws.project.name.clone()
+                },
+                root_path: ws.workspace.root_path.clone(),
+                mode: ws.workspace.mode,
+            })
+            .collect();
+
+        let runs_history: Vec<WorkflowRunHistoryItem> = self
+            .runs
+            .iter()
+            .map(|run| WorkflowRunHistoryItem {
+                run_id: run.id.clone(),
+                status: run.status,
+                trigger: run.trigger,
+                input_preview: run.input.clone(),
+                error_message: run.error_message.clone(),
+                started_at_ms: run.started_at_ms.unwrap_or(run.created_at_ms),
+                ended_at_ms: run.ended_at_ms,
+                is_selected: viewing_run.is_some_and(|v| v.id == run.id),
+            })
+            .collect();
+
         let inspector = selected_graph.and_then(|graph| {
             let node_id = self.selected_node_id.as_ref()?;
             let node = graph.nodes.iter().find(|n| &n.id == node_id)?;
             let provider =
                 effective_node_provider(node, graph.provider_kind).unwrap_or(ProviderKind::Claude);
-            let prompt_body = match &node.config {
-                AutomationNodeConfig::AgentPrompt(cfg) => cfg.prompt_template.clone(),
-                AutomationNodeConfig::ApprovalGate(cfg) => cfg.details.clone(),
-                AutomationNodeConfig::FileCheck(cfg) => cfg.path_pattern.clone(),
-                AutomationNodeConfig::GitCheck(cfg) => cfg.condition.clone(),
-                AutomationNodeConfig::TerminalCheck(cfg) => cfg.command_preview.clone(),
-            };
-            let has_retry_loop = graph.edges.iter().any(|e| {
+            let (prompt_body, check_condition, runtime_selection, safety_preset) =
+                match &node.config {
+                    AutomationNodeConfig::AgentPrompt(cfg) => (
+                        cfg.prompt_template.clone(),
+                        String::new(),
+                        cfg.runtime_selection.clone(),
+                        WorkflowSafetyPreset::from_safety(cfg.safety.as_ref()),
+                    ),
+                    AutomationNodeConfig::ApprovalGate(cfg) => (
+                        cfg.details.clone(),
+                        String::new(),
+                        None,
+                        WorkflowSafetyPreset::WorkspaceWrite,
+                    ),
+                    AutomationNodeConfig::FileCheck(cfg) => (
+                        cfg.path_pattern.clone(),
+                        cfg.condition.clone(),
+                        None,
+                        WorkflowSafetyPreset::WorkspaceWrite,
+                    ),
+                    AutomationNodeConfig::GitCheck(cfg) => (
+                        cfg.path_pattern.clone().unwrap_or_default(),
+                        cfg.condition.clone(),
+                        None,
+                        WorkflowSafetyPreset::WorkspaceWrite,
+                    ),
+                    AutomationNodeConfig::TerminalCheck(cfg) => (
+                        cfg.command_preview.clone(),
+                        cfg.condition.clone(),
+                        None,
+                        WorkflowSafetyPreset::WorkspaceWrite,
+                    ),
+                };
+            let retry_edge = graph.edges.iter().find(|e| {
                 e.source_node_id == node.id
                     && e.condition.kind == AutomationEdgeConditionKind::OnFailure
             });
-            let session_id = self
+            let forward_targets: Vec<AutomationNodeId> = graph
+                .edges
+                .iter()
+                .filter(|e| {
+                    e.source_node_id == node.id
+                        && e.condition.kind != AutomationEdgeConditionKind::OnFailure
+                })
+                .map(|e| e.target_node_id.clone())
+                .collect();
+            let latest_step = self
                 .steps
                 .iter()
-                .find(|s| s.node_id == node.id)
-                .and_then(|s| s.session_id.clone());
+                .filter(|s| s.node_id == node.id)
+                .max_by_key(|s| (s.attempt, s.created_at_ms));
+            let node_choices: Vec<(AutomationNodeId, String)> = layout
+                .as_ref()
+                .map(|l| {
+                    l.nodes
+                        .iter()
+                        .filter(|n| n.node_id != node.id)
+                        .map(|n| (n.node_id.clone(), n.title.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
 
             Some(WorkflowInspectorSnapshot {
                 node_id: node.id.clone(),
                 title: node.title.clone(),
                 kind: node.kind,
                 provider,
+                runtime_selection,
+                safety_preset,
                 prompt_body,
-                has_retry_loop,
-                session_id,
+                check_condition,
+                has_retry_loop: retry_edge.is_some(),
+                retry_target_id: retry_edge.map(|e| e.target_node_id.clone()),
+                retry_max_retries: retry_edge
+                    .map(|e| e.condition.effective_max_retries())
+                    .unwrap_or(3),
+                forward_targets,
+                node_choices,
+                session_id: latest_step.and_then(|s| s.session_id.clone()),
+                output_summary: latest_step.and_then(|s| s.output_summary.clone()),
+                error_message: latest_step.and_then(|s| s.error_message.clone()),
                 can_delete: graph.nodes.len() > 1,
             })
         });
 
-        let workspace_label = self
-            .branch_label
-            .clone()
+        let workspace_label = selected_graph
+            .map(|g| g.workspace_root.clone())
+            .or_else(|| self.branch_label.clone())
             .unwrap_or_else(|| self.workspace_root.clone());
 
         WorkflowNshSnapshot {
@@ -417,19 +724,35 @@ impl WorkflowFlowchartView {
             loading: self.loading,
             mutating: self.mutating,
             error: self.error.clone(),
+            status_notice: self.status_notice.clone(),
             graphs,
             selected_graph_id: self.selected_graph_id.clone(),
             selected_graph_title: selected_graph.map(|g| g.title.clone()),
             selected_graph_description: selected_graph.and_then(|g| g.description.clone()),
-            latest_run_status: latest_run.map(|r| r.status),
+            selected_graph_workspace_root: selected_graph
+                .map(|g| g.workspace_root.clone())
+                .unwrap_or_else(|| self.workspace_root.clone()),
+            selected_graph_workspace_mode: selected_graph
+                .map(|g| g.workspace_mode)
+                .unwrap_or(self.workspace_mode),
+            selected_graph_schedule: selected_graph
+                .map(|g| self.resolve_schedule_preset(g))
+                .unwrap_or(WorkflowSchedulePreset::Manual),
+            latest_run_status: viewing_run.map(|r| r.status),
+            viewing_run_id: viewing_run.map(|r| r.id.clone()),
+            viewing_run_input: viewing_run.and_then(|r| r.input.clone()),
+            viewing_run_is_latest: viewing_run.map(|r| &r.id) == latest_run.map(|r| &r.id),
+            runs_history,
             layout,
             view_mode: self.view_mode,
             selected_node_id: self.selected_node_id.clone(),
             inspector_open: self.inspector_open,
             inspector,
+            runtime_agents,
+            runtime_options,
+            workspaces,
             zoom: self.zoom,
             workspace_label,
-            followup_draft: String::new(),
         }
     }
 
@@ -501,16 +824,42 @@ impl WorkflowFlowchartView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.status_notice = None;
         match cmd {
             WorkflowNshCommand::SelectGraph(id) => {
                 if self.selected_graph_id.as_ref() != Some(&id) {
                     self.selected_graph_id = Some(id);
+                    self.selected_run_id = None;
                     self.selected_node_id = None;
                     self.inspector_open = false;
                     self.refresh(cx);
                 }
             }
+            WorkflowNshCommand::CreateBlankWorkflow { title, description } => {
+                self.create_blank_workflow(title, description, cx);
+            }
             WorkflowNshCommand::CreateTemplate(kind) => self.create_from_template(kind, cx),
+            WorkflowNshCommand::DuplicateGraph(id) => self.duplicate_graph(id, cx),
+            WorkflowNshCommand::GenerateFromBrief(brief) => self.generate_from_brief(brief, cx),
+            WorkflowNshCommand::ImportJson(raw) => self.import_json(raw, cx),
+            WorkflowNshCommand::ExportJson => self.export_current_json(cx),
+            WorkflowNshCommand::UpdateGraphMeta {
+                title,
+                description,
+                workspace_root,
+                workspace_id,
+                project_id,
+                workspace_mode,
+            } => self.update_graph_meta(
+                title,
+                description,
+                workspace_root,
+                workspace_id,
+                project_id,
+                workspace_mode,
+                cx,
+            ),
+            WorkflowNshCommand::SetGraphSchedule(preset) => self.set_graph_schedule(preset, cx),
             WorkflowNshCommand::ArchiveGraph(id) => self.archive_graph_with_undo(id, window, cx),
             WorkflowNshCommand::SetViewMode(mode) => {
                 if self.view_mode != mode {
@@ -519,6 +868,11 @@ impl WorkflowFlowchartView {
                     cx.notify();
                 }
             }
+            WorkflowNshCommand::SelectRun(run_id) => {
+                self.selected_run_id = Some(run_id);
+                self.refresh(cx);
+            }
+            WorkflowNshCommand::Refresh => self.refresh(cx),
             WorkflowNshCommand::SelectNode(node_id) => {
                 self.selected_node_id = Some(node_id);
                 self.inspector_open = true;
@@ -547,8 +901,33 @@ impl WorkflowFlowchartView {
                 cx.notify();
             }
             WorkflowNshCommand::AddStep => self.add_step(cx),
-            WorkflowNshCommand::StartOrResumeRun => self.start_or_resume_run(cx),
+            WorkflowNshCommand::InsertStepAfter(node_id) => self.insert_step_after(node_id, cx),
+            WorkflowNshCommand::AddParallelBranch(node_id) => {
+                self.add_parallel_branch(node_id, cx);
+            }
+            WorkflowNshCommand::MoveStep { node_id, move_up } => {
+                self.move_step(node_id, move_up, cx);
+            }
+            WorkflowNshCommand::NudgeNodePosition { node_id, dx, dy } => {
+                self.nudge_node(node_id, dx, dy, cx);
+            }
+            WorkflowNshCommand::ResetAutoLayout => self.reset_layout(cx),
+            WorkflowNshCommand::ToggleForwardEdge {
+                source_id,
+                target_id,
+            } => self.toggle_forward(source_id, target_id, cx),
+            WorkflowNshCommand::StartRun { input } => self.start_run(input, None, cx),
+            WorkflowNshCommand::RetryRunFromFailed { run_id } => {
+                self.start_run(String::new(), Some(run_id), cx);
+            }
+            WorkflowNshCommand::ResumeRun { note } => self.resume_run(note, cx),
             WorkflowNshCommand::CancelRun => self.cancel_active_run(cx),
+            WorkflowNshCommand::ApproveWaitingStep {
+                session_id,
+                permission_request_id,
+                approve,
+                note,
+            } => self.resolve_waiting_step(session_id, permission_request_id, approve, note, cx),
             WorkflowNshCommand::OpenStepSession(sid) => {
                 cx.emit(WorkflowFlowchartEvent::OpenStepSession(sid));
             }
@@ -557,11 +936,26 @@ impl WorkflowFlowchartView {
                 title,
                 kind,
                 provider,
+                runtime_selection,
+                safety_preset,
                 body,
-            } => self.save_step(node_id, title, kind, provider, body, cx),
-            WorkflowNshCommand::ToggleRetryLoop(node_id) => {
-                self.toggle_retry_loop(node_id, cx);
-            }
+                check_condition,
+            } => self.save_step(
+                node_id,
+                title,
+                kind,
+                provider,
+                runtime_selection,
+                safety_preset,
+                body,
+                check_condition,
+                cx,
+            ),
+            WorkflowNshCommand::SetRetryLoop {
+                node_id,
+                target_id,
+                max_retries,
+            } => self.set_retry_loop(node_id, target_id, max_retries, cx),
             WorkflowNshCommand::DeleteStep(node_id) => {
                 self.delete_step_with_undo(node_id, window, cx);
             }
@@ -571,17 +965,47 @@ impl WorkflowFlowchartView {
         }
     }
 
-    fn create_from_template(&mut self, kind: WorkflowTemplateKind, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let req = build_workflow_template_request(
-            kind,
+    fn effective_creation_workspace(
+        &self,
+    ) -> (
+        String,
+        WorkspaceMode,
+        Option<ProjectId>,
+        Option<WorkspaceId>,
+    ) {
+        if self.workspace_root != "." {
+            return (
+                self.workspace_root.clone(),
+                self.workspace_mode,
+                self.project_id.clone(),
+                self.workspace_id.clone(),
+            );
+        }
+        if let Some(ws) = self.workspaces.first() {
+            return (
+                ws.workspace.root_path.clone(),
+                ws.workspace.mode,
+                Some(ws.project.id.clone()),
+                Some(ws.workspace.id.clone()),
+            );
+        }
+        (
             self.workspace_root.clone(),
             self.workspace_mode,
             self.project_id.clone(),
             self.workspace_id.clone(),
-        );
+        )
+    }
+
+    fn create_graph_request(
+        &mut self,
+        req: vibex_core::AutomationGraphCreateRequest,
+        open_inspector: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
         self.mutating = true;
         self.error = None;
         self.snapshot_dirty = true;
@@ -597,7 +1021,11 @@ impl WorkflowFlowchartView {
                 match result {
                     Ok(graph) => {
                         this.selected_graph_id = Some(graph.id.clone());
+                        this.selected_run_id = None;
                         this.selected_node_id = graph.nodes.first().map(|n| n.id.clone());
+                        if open_inspector {
+                            this.inspector_open = true;
+                        }
                         this.refresh(cx);
                     }
                     Err(error) => {
@@ -606,6 +1034,277 @@ impl WorkflowFlowchartView {
                         cx.notify();
                     }
                 }
+            });
+        })
+        .detach();
+    }
+
+    fn create_blank_workflow(
+        &mut self,
+        title: String,
+        description: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (root, mode, pid, wid) = self.effective_creation_workspace();
+        let req = build_blank_workflow_request(title, Some(description), root, mode, pid, wid);
+        self.create_graph_request(req, true, cx);
+    }
+
+    fn create_from_template(&mut self, kind: WorkflowTemplateKind, cx: &mut Context<Self>) {
+        let (root, mode, pid, wid) = self.effective_creation_workspace();
+        let req = build_workflow_template_request(kind, root, mode, pid, wid);
+        self.create_graph_request(req, false, cx);
+    }
+
+    fn duplicate_graph(&mut self, graph_id: AutomationGraphId, cx: &mut Context<Self>) {
+        let Some(source) = self.graphs.iter().find(|g| g.id == graph_id).cloned() else {
+            return;
+        };
+        let copy_title = match locale::current_locale() {
+            locale::ResolvedLocale::ZhCn => format!("{}（副本）", source.title),
+            locale::ResolvedLocale::ZhTw => format!("{}（副本）", source.title),
+            _ => format!("{} (Copy)", source.title),
+        };
+        let req = duplicate_workflow_request(&source, copy_title);
+        self.create_graph_request(req, false, cx);
+    }
+
+    fn generate_from_brief(&mut self, brief: String, cx: &mut Context<Self>) {
+        let trimmed = brief.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (root, mode, pid, wid) = self.effective_creation_workspace();
+        let req = generate_workflow_from_brief(trimmed, root, mode, pid, wid);
+        self.create_graph_request(req, false, cx);
+    }
+
+    fn import_json(&mut self, raw: String, cx: &mut Context<Self>) {
+        let (root, mode, pid, wid) = self.effective_creation_workspace();
+        match import_workflow_json(&raw, root, mode, pid, wid) {
+            Ok(req) => self.create_graph_request(req, false, cx),
+            Err(err) => {
+                self.error = Some(err);
+                self.snapshot_dirty = true;
+                cx.notify();
+            }
+        }
+    }
+
+    fn export_current_json(&mut self, cx: &mut Context<Self>) {
+        let Some(graph) = self.selected_graph() else {
+            return;
+        };
+        match export_workflow_json(graph) {
+            Ok(json) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(json));
+                self.status_notice = Some(
+                    locale::text(
+                        "Workflow JSON copied to clipboard",
+                        "已复制工作流 JSON 到剪贴板",
+                        "已複製工作流 JSON 到剪貼簿",
+                    )
+                    .to_string(),
+                );
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        self.snapshot_dirty = true;
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_graph_meta(
+        &mut self,
+        title: String,
+        description: String,
+        workspace_root: Option<String>,
+        workspace_id: Option<WorkspaceId>,
+        project_id: Option<ProjectId>,
+        workspace_mode: Option<WorkspaceMode>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(graph) = self.selected_graph().cloned() else {
+            return;
+        };
+        let trimmed_title = title.trim().to_string();
+        let trimmed_desc = description.trim().to_string();
+        let req = AutomationGraphUpdateRequest {
+            id: graph.id,
+            title: (!trimmed_title.is_empty()).then_some(trimmed_title),
+            description: (!trimmed_desc.is_empty()).then_some(trimmed_desc.clone()),
+            clear_description: trimmed_desc.is_empty(),
+            project_id,
+            clear_project_id: false,
+            workspace_id,
+            clear_workspace_id: false,
+            workspace_root,
+            workspace_mode,
+            provider_kind: None,
+            clear_provider_kind: false,
+            provider_profile_id: None,
+            clear_provider_profile_id: false,
+            trigger: None,
+            status: None,
+        };
+        self.mutating = true;
+        self.error = None;
+        self.snapshot_dirty = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = backend
+                .management()
+                .update_automation_graph(MutationRequest::new(req))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.mutating = false;
+                if let Err(err) = result {
+                    this.error = Some(err.message);
+                } else {
+                    this.status_notice = Some(
+                        locale::text(
+                            "Workflow settings saved",
+                            "工作流设置已保存",
+                            "工作流設定已儲存",
+                        )
+                        .to_string(),
+                    );
+                }
+                this.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn set_graph_schedule(&mut self, preset: WorkflowSchedulePreset, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(graph) = self.selected_graph().cloned() else {
+            return;
+        };
+        let existing_task_id = match &graph.trigger {
+            AutomationGraphTrigger::ScheduledTask(t) => Some(t.scheduled_task_id.clone()),
+            AutomationGraphTrigger::Manual => None,
+        };
+
+        self.mutating = true;
+        self.error = None;
+        self.snapshot_dirty = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result: Result<(), String> = async {
+                if let Some(old_id) = existing_task_id {
+                    let _ = backend.management().delete_scheduled_task(old_id).await;
+                }
+                let now = unix_timestamp_ms();
+                let new_trigger = match preset {
+                    WorkflowSchedulePreset::Manual => AutomationGraphTrigger::Manual,
+                    WorkflowSchedulePreset::EveryHour
+                    | WorkflowSchedulePreset::Every6Hours
+                    | WorkflowSchedulePreset::Daily9Am => {
+                        let (schedule, next_run_at_ms) = match preset {
+                            WorkflowSchedulePreset::EveryHour => (
+                                ScheduledTaskSchedule::Interval(ScheduledTaskIntervalSchedule {
+                                    every_seconds: 3_600,
+                                    start_at_ms: now,
+                                    end_at_ms: None,
+                                }),
+                                Some(now + 3_600_000),
+                            ),
+                            WorkflowSchedulePreset::Every6Hours => (
+                                ScheduledTaskSchedule::Interval(ScheduledTaskIntervalSchedule {
+                                    every_seconds: 21_600,
+                                    start_at_ms: now,
+                                    end_at_ms: None,
+                                }),
+                                Some(now + 21_600_000),
+                            ),
+                            WorkflowSchedulePreset::Daily9Am => (
+                                ScheduledTaskSchedule::Daily(ScheduledTaskDailySchedule {
+                                    local_time_minutes: 9 * 60,
+                                    timezone: "UTC".to_string(),
+                                    start_at_ms: now,
+                                    end_at_ms: None,
+                                }),
+                                Some(now + 86_400_000),
+                            ),
+                            WorkflowSchedulePreset::Manual => unreachable!(),
+                        };
+                        let created = backend
+                            .management()
+                            .create_scheduled_task(MutationRequest::new(
+                                ScheduledTaskCreateRequest {
+                                    title: format!("Workflow: {}", graph.title),
+                                    prompt: graph.description.clone().unwrap_or_default(),
+                                    project_id: graph.project_id.clone(),
+                                    workspace_id: graph.workspace_id.clone(),
+                                    workspace_root: graph.workspace_root.clone(),
+                                    workspace_mode: graph.workspace_mode,
+                                    provider_kind: graph
+                                        .provider_kind
+                                        .unwrap_or(ProviderKind::Claude),
+                                    provider_profile_id: graph.provider_profile_id.clone(),
+                                    schedule,
+                                    safety: None,
+                                    next_run_at_ms,
+                                },
+                            ))
+                            .await
+                            .map_err(|e| e.message)?;
+                        AutomationGraphTrigger::ScheduledTask(AutomationGraphScheduledTaskTrigger {
+                            scheduled_task_id: created.id,
+                        })
+                    }
+                };
+                backend
+                    .management()
+                    .update_automation_graph(MutationRequest::new(AutomationGraphUpdateRequest {
+                        id: graph.id,
+                        title: None,
+                        description: None,
+                        clear_description: false,
+                        project_id: None,
+                        clear_project_id: false,
+                        workspace_id: None,
+                        clear_workspace_id: false,
+                        workspace_root: None,
+                        workspace_mode: None,
+                        provider_kind: None,
+                        clear_provider_kind: false,
+                        provider_profile_id: None,
+                        clear_provider_profile_id: false,
+                        trigger: Some(new_trigger),
+                        status: None,
+                    }))
+                    .await
+                    .map_err(|e| e.message)?;
+                Ok(())
+            }
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.mutating = false;
+                if let Err(err) = result {
+                    this.error = Some(err);
+                } else {
+                    this.status_notice = Some(
+                        locale::text(
+                            "Workflow trigger updated",
+                            "工作流触发计划已更新",
+                            "工作流觸發計畫已更新",
+                        )
+                        .to_string(),
+                    );
+                }
+                this.refresh(cx);
             });
         })
         .detach();
@@ -626,6 +1325,7 @@ impl WorkflowFlowchartView {
         let removed = self.graphs.remove(idx);
         if self.selected_graph_id.as_ref() == Some(&graph_id) {
             self.selected_graph_id = self.graphs.first().map(|g| g.id.clone());
+            self.selected_run_id = None;
             self.selected_node_id = None;
             self.inspector_open = false;
         }
@@ -686,45 +1386,151 @@ impl WorkflowFlowchartView {
         );
     }
 
-    fn start_or_resume_run(&mut self, cx: &mut Context<Self>) {
+    fn start_run(
+        &mut self,
+        input: String,
+        retry_from_run_id: Option<AutomationRunId>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
         let Some(graph) = self.selected_graph().cloned() else {
             return;
         };
-        let resume_id = self.latest_run().and_then(|run| {
-            matches!(run.status, AutomationRunStatus::WaitingForApproval).then(|| run.id.clone())
-        });
-        self.mutating = true;
+        let trimmed_input = input.trim().to_string();
         self.error = None;
         self.snapshot_dirty = true;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let result = if let Some(run_id) = resume_id {
-                backend
+            let result = backend
+                .management()
+                .start_automation_run(MutationRequest::new(AutomationRunStartRequest {
+                    graph_id: graph.id.clone(),
+                    trigger: AutomationRunTrigger::Manual,
+                    scheduled_task_id: None,
+                    input: (!trimmed_input.is_empty()).then_some(trimmed_input),
+                    retry_from_run_id,
+                    from_node_id: None,
+                    now_ms: Some(unix_timestamp_ms()),
+                }))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(run) => {
+                        this.selected_run_id = Some(run.id);
+                        this.view_mode = WorkflowNshViewMode::Flowchart;
+                    }
+                    Err(error) => {
+                        this.error = Some(error.message);
+                    }
+                }
+                this.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn resume_run(&mut self, note: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(run) = self.latest_run().cloned() else {
+            return;
+        };
+        let trimmed_note = note.trim().to_string();
+        self.error = None;
+        self.snapshot_dirty = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = backend
+                .management()
+                .resume_automation_run(MutationRequest::new(AutomationRunResumeRequest {
+                    run_id: run.id,
+                    note: (!trimmed_note.is_empty()).then_some(trimmed_note),
+                    now_ms: Some(unix_timestamp_ms()),
+                }))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.error = Some(error.message);
+                }
+                this.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn resolve_waiting_step(
+        &mut self,
+        session_id: VibexSessionId,
+        permission_request_id: RequestId,
+        approve: bool,
+        note: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(run_id) = self.latest_run().map(|r| r.id.clone()) else {
+            return;
+        };
+        let trimmed_note = note.trim().to_string();
+        self.error = None;
+        self.snapshot_dirty = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let resolve_res = backend
+                .agent()
+                .resolve_permission(MutationRequest::new(ResolvePermissionRequest {
+                    session_id: session_id.clone(),
+                    request_id: permission_request_id.clone(),
+                    resolution: PermissionResolution {
+                        request_id: permission_request_id,
+                        session_id,
+                        response: if approve {
+                            PermissionResponseKind::Approve
+                        } else {
+                            PermissionResponseKind::Deny
+                        },
+                        responder_device_id: None,
+                        provider_resolution_id: None,
+                        note: (!trimmed_note.is_empty()).then_some(trimmed_note.clone()),
+                        resolved_at_ms: unix_timestamp_ms(),
+                        responder: Some(ApprovalResponder::Human),
+                    },
+                }))
+                .await;
+
+            let resume_res = match resolve_res {
+                Ok(_) => match backend
                     .management()
                     .resume_automation_run(MutationRequest::new(AutomationRunResumeRequest {
                         run_id,
+                        note: (!trimmed_note.is_empty()).then_some(trimmed_note),
                         now_ms: Some(unix_timestamp_ms()),
                     }))
                     .await
-            } else {
-                backend
-                    .management()
-                    .start_automation_run(MutationRequest::new(AutomationRunStartRequest {
-                        graph_id: graph.id.clone(),
-                        trigger: AutomationRunTrigger::Manual,
-                        scheduled_task_id: None,
-                        now_ms: Some(unix_timestamp_ms()),
-                    }))
-                    .await
+                {
+                    Ok(_) => Ok(()),
+                    // Permission resolution already triggers automatic background resume.
+                    Err(err)
+                        if err.code == "automation_run_not_waiting_for_approval"
+                            || err.code == "mutation_in_progress" =>
+                    {
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                },
+                Err(err) => Err(err),
             };
+
             let _ = this.update(cx, |this, cx| {
-                this.mutating = false;
-                if let Err(error) = result {
-                    this.error = Some(error.message);
+                if let Err(err) = resume_res {
+                    this.error = Some(err.message);
                 }
                 this.refresh(cx);
             });
@@ -739,7 +1545,6 @@ impl WorkflowFlowchartView {
         let Some(run) = self.latest_run().cloned() else {
             return;
         };
-        self.mutating = true;
         self.error = None;
         self.snapshot_dirty = true;
         cx.notify();
@@ -754,7 +1559,6 @@ impl WorkflowFlowchartView {
                 }))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.mutating = false;
                 if let Err(error) = result {
                     this.error = Some(error.message);
                 }
@@ -762,6 +1566,36 @@ impl WorkflowFlowchartView {
             });
         })
         .detach();
+    }
+
+    fn build_new_agent_step(
+        &self,
+        graph: &AutomationGraph,
+        title: String,
+        anchor_node: Option<&AutomationNode>,
+    ) -> AutomationNodeCreateRequest {
+        let next_provider = anchor_node
+            .and_then(|n| effective_node_provider(n, graph.provider_kind))
+            .map(|p| match p {
+                ProviderKind::Claude => ProviderKind::Codex,
+                ProviderKind::Codex | ProviderKind::Acp => ProviderKind::Claude,
+            })
+            .unwrap_or(ProviderKind::Claude);
+        AutomationNodeCreateRequest {
+            id: Some(AutomationNodeId::new()),
+            kind: AutomationNodeKind::AgentPrompt,
+            title,
+            config: AutomationNodeConfig::AgentPrompt(AutomationAgentPromptConfig {
+                prompt_template: "Review upstream output and complete this step.".to_string(),
+                provider_kind: Some(next_provider),
+                provider_profile_id: None,
+                runtime_selection: None,
+                safety: None,
+                workspace_root: None,
+                workspace_mode: None,
+            }),
+            position: None,
+        }
     }
 
     fn add_step(&mut self, cx: &mut Context<Self>) {
@@ -776,33 +1610,14 @@ impl WorkflowFlowchartView {
             .or_else(|| graph.nodes.last())
             .cloned();
 
-        let new_id = AutomationNodeId::new();
         let next_idx = graph.nodes.len() + 1;
-        let next_provider = last_node
-            .as_ref()
-            .and_then(|n| effective_node_provider(n, graph.provider_kind))
-            .map(|p| match p {
-                ProviderKind::Claude => ProviderKind::Codex,
-                ProviderKind::Codex | ProviderKind::Acp => ProviderKind::Claude,
-            })
-            .unwrap_or(ProviderKind::Claude);
+        let new_step =
+            self.build_new_agent_step(&graph, format!("Step {next_idx}"), last_node.as_ref());
+        let new_id = new_step.id.clone().expect("new step id");
 
         let mut nodes: Vec<AutomationNodeCreateRequest> =
             graph.nodes.iter().map(node_to_create_request).collect();
-        nodes.push(AutomationNodeCreateRequest {
-            id: Some(new_id.clone()),
-            kind: AutomationNodeKind::AgentPrompt,
-            title: format!("Step {next_idx}"),
-            config: AutomationNodeConfig::AgentPrompt(AutomationAgentPromptConfig {
-                prompt_template: "Review upstream output and complete this step.".to_string(),
-                provider_kind: Some(next_provider),
-                provider_profile_id: None,
-                safety: None,
-                workspace_root: None,
-                workspace_mode: None,
-            }),
-            position: None,
-        });
+        nodes.push(new_step);
 
         let mut edges: Vec<AutomationEdgeCreateRequest> = graph
             .edges
@@ -820,6 +1635,7 @@ impl WorkflowFlowchartView {
                 condition: AutomationEdgeCondition {
                     kind: AutomationEdgeConditionKind::OnSuccess,
                     expression: None,
+                    max_retries: None,
                 },
             });
         }
@@ -829,13 +1645,86 @@ impl WorkflowFlowchartView {
         self.persist_graph_definition(&graph, nodes, edges, cx);
     }
 
+    fn insert_step_after(&mut self, after_node_id: AutomationNodeId, cx: &mut Context<Self>) {
+        let Some(graph) = self.selected_graph().cloned() else {
+            return;
+        };
+        let anchor = graph.nodes.iter().find(|n| n.id == after_node_id);
+        let new_step =
+            self.build_new_agent_step(&graph, format!("Step {}", graph.nodes.len() + 1), anchor);
+        let new_id = new_step.id.clone().expect("new step id");
+        let (nodes, edges) = insert_step_after_node(&graph, &after_node_id, new_step);
+        self.selected_node_id = Some(new_id);
+        self.inspector_open = true;
+        self.persist_graph_definition(&graph, nodes, edges, cx);
+    }
+
+    fn add_parallel_branch(&mut self, anchor_node_id: AutomationNodeId, cx: &mut Context<Self>) {
+        let Some(graph) = self.selected_graph().cloned() else {
+            return;
+        };
+        let anchor = graph.nodes.iter().find(|n| n.id == anchor_node_id);
+        let new_step = self.build_new_agent_step(
+            &graph,
+            format!("Parallel {}", graph.nodes.len() + 1),
+            anchor,
+        );
+        let new_id = new_step.id.clone().expect("new step id");
+        let (nodes, edges) = add_parallel_branch_node(&graph, &anchor_node_id, new_step);
+        self.selected_node_id = Some(new_id);
+        self.inspector_open = true;
+        self.persist_graph_definition(&graph, nodes, edges, cx);
+    }
+
+    fn move_step(&mut self, node_id: AutomationNodeId, move_up: bool, cx: &mut Context<Self>) {
+        let Some(graph) = self.selected_graph().cloned() else {
+            return;
+        };
+        if let Some((nodes, edges)) = reorder_step_with_neighbor(&graph, &node_id, move_up) {
+            self.persist_graph_definition(&graph, nodes, edges, cx);
+        }
+    }
+
+    fn nudge_node(&mut self, node_id: AutomationNodeId, dx: i32, dy: i32, cx: &mut Context<Self>) {
+        let Some(graph) = self.selected_graph().cloned() else {
+            return;
+        };
+        let (nodes, edges) = nudge_node_position(&graph, &node_id, dx, dy);
+        self.persist_graph_definition(&graph, nodes, edges, cx);
+    }
+
+    fn reset_layout(&mut self, cx: &mut Context<Self>) {
+        let Some(graph) = self.selected_graph().cloned() else {
+            return;
+        };
+        let (nodes, edges) = reset_auto_layout(&graph);
+        self.persist_graph_definition(&graph, nodes, edges, cx);
+    }
+
+    fn toggle_forward(
+        &mut self,
+        source_id: AutomationNodeId,
+        target_id: AutomationNodeId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(graph) = self.selected_graph().cloned() else {
+            return;
+        };
+        let (nodes, edges) = toggle_forward_edge(&graph, &source_id, &target_id);
+        self.persist_graph_definition(&graph, nodes, edges, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn save_step(
         &mut self,
         node_id: AutomationNodeId,
         title: String,
         kind: AutomationNodeKind,
         provider: ProviderKind,
+        runtime_selection: Option<SessionRuntimeSelection>,
+        safety_preset: WorkflowSafetyPreset,
         body: String,
+        check_condition: String,
         cx: &mut Context<Self>,
     ) {
         let Some(graph) = self.selected_graph().cloned() else {
@@ -855,11 +1744,28 @@ impl WorkflowFlowchartView {
                 };
                 let config = match kind {
                     AutomationNodeKind::AgentPrompt => {
+                        let derived_provider = runtime_selection
+                            .as_ref()
+                            .map(|sel| {
+                                let slug = sel.agent_id.as_str().to_ascii_lowercase();
+                                if slug.contains("claude") {
+                                    ProviderKind::Claude
+                                } else if slug.contains("codex") {
+                                    ProviderKind::Codex
+                                } else {
+                                    ProviderKind::Acp
+                                }
+                            })
+                            .unwrap_or(provider);
+                        let derived_profile = runtime_selection
+                            .as_ref()
+                            .and_then(|sel| sel.provider_profile_id().cloned());
                         AutomationNodeConfig::AgentPrompt(AutomationAgentPromptConfig {
                             prompt_template: body.clone(),
-                            provider_kind: Some(provider),
-                            provider_profile_id: None,
-                            safety: None,
+                            provider_kind: Some(derived_provider),
+                            provider_profile_id: derived_profile,
+                            runtime_selection: runtime_selection.clone(),
+                            safety: Some(safety_preset.to_safety()),
                             workspace_root: None,
                             workspace_mode: None,
                         })
@@ -878,19 +1784,32 @@ impl WorkflowFlowchartView {
                     AutomationNodeKind::FileCheck => {
                         AutomationNodeConfig::FileCheck(AutomationFileCheckConfig {
                             path_pattern: body.clone(),
-                            condition: "exists".to_string(),
+                            condition: if check_condition.trim().is_empty() {
+                                "exists".to_string()
+                            } else {
+                                check_condition.trim().to_string()
+                            },
                         })
                     }
                     AutomationNodeKind::GitCheck => {
                         AutomationNodeConfig::GitCheck(AutomationGitCheckConfig {
-                            condition: body.clone(),
-                            path_pattern: None,
+                            condition: if check_condition.trim().is_empty() {
+                                "has_changes".to_string()
+                            } else {
+                                check_condition.trim().to_string()
+                            },
+                            path_pattern: (!body.trim().is_empty())
+                                .then(|| body.trim().to_string()),
                         })
                     }
                     AutomationNodeKind::TerminalCheck => {
                         AutomationNodeConfig::TerminalCheck(AutomationTerminalCheckConfig {
                             command_preview: body.clone(),
-                            condition: "exit_code == 0".to_string(),
+                            condition: if check_condition.trim().is_empty() {
+                                "exit_code == 0".to_string()
+                            } else {
+                                check_condition.trim().to_string()
+                            },
                         })
                     }
                 };
@@ -917,49 +1836,17 @@ impl WorkflowFlowchartView {
         self.persist_graph_definition(&graph, nodes, edges, cx);
     }
 
-    fn toggle_retry_loop(&mut self, node_id: AutomationNodeId, cx: &mut Context<Self>) {
+    fn set_retry_loop(
+        &mut self,
+        node_id: AutomationNodeId,
+        target_id: Option<AutomationNodeId>,
+        max_retries: u8,
+        cx: &mut Context<Self>,
+    ) {
         let Some(graph) = self.selected_graph().cloned() else {
             return;
         };
-        let mut edges: Vec<AutomationEdgeCreateRequest> = graph
-            .edges
-            .iter()
-            .map(|e| AutomationEdgeCreateRequest {
-                source_node_id: e.source_node_id.clone(),
-                target_node_id: e.target_node_id.clone(),
-                condition: e.condition.clone(),
-            })
-            .collect();
-
-        let existing = edges.iter().position(|e| {
-            e.source_node_id == node_id
-                && e.condition.kind == AutomationEdgeConditionKind::OnFailure
-        });
-        if let Some(pos) = existing {
-            edges.remove(pos);
-        } else {
-            let target = graph
-                .edges
-                .iter()
-                .find(|e| {
-                    e.target_node_id == node_id
-                        && e.condition.kind != AutomationEdgeConditionKind::OnFailure
-                })
-                .map(|e| e.source_node_id.clone());
-            if let Some(target_id) = target {
-                edges.push(AutomationEdgeCreateRequest {
-                    source_node_id: node_id,
-                    target_node_id: target_id,
-                    condition: AutomationEdgeCondition {
-                        kind: AutomationEdgeConditionKind::OnFailure,
-                        expression: Some("Changes needed · up to 3".to_string()),
-                    },
-                });
-            }
-        }
-
-        let nodes: Vec<AutomationNodeCreateRequest> =
-            graph.nodes.iter().map(node_to_create_request).collect();
+        let (nodes, edges) = set_step_loopback_edge(&graph, &node_id, target_id, max_retries);
         self.persist_graph_definition(&graph, nodes, edges, cx);
     }
 
@@ -1037,6 +1924,7 @@ impl WorkflowFlowchartView {
                         condition: AutomationEdgeCondition {
                             kind: AutomationEdgeConditionKind::OnSuccess,
                             expression: None,
+                            max_retries: None,
                         },
                     });
                 }
@@ -1164,5 +2052,14 @@ fn node_to_create_request(node: &AutomationNode) -> AutomationNodeCreateRequest 
         title: node.title.clone(),
         config: node.config.clone(),
         position: node.position.clone(),
+    }
+}
+
+#[allow(dead_code)]
+fn _safety_preset_check() -> AgentSessionSafety {
+    AgentSessionSafety {
+        permission_mode: PermissionMode::BypassAll,
+        ask_on_risk: false,
+        bypass_all_permissions: true,
     }
 }

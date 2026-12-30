@@ -7202,21 +7202,6 @@ impl AgentManager {
             VibexError::validation("session_not_found", "Agent session was not found")
         })?;
         self.reject_late_user_input_resolution(&conn, &session.id)?;
-        let (selection, binding, _identity, route_key) =
-            self.resolve_user_input_execution(&conn, &session)?;
-        let provider = self.runtime(&route_key)?;
-        // The selection's auth source, not its Profile id: a route group
-        // launches through a resolved Profile but names none, so asking by
-        // Profile fell back to the conservative static set and refused every
-        // approval on every route-group session.
-        let capabilities = provider
-            .capabilities_for_auth_source(Some(&selection.agent_id), &selection.auth_source);
-        if !capabilities.permission_requests {
-            return Err(VibexError::capability(
-                "acp_permission_resolution_unsupported",
-                "this provider profile does not support permission resolution callbacks",
-            ));
-        }
         let existing_permission =
             PermissionRepository::get_request(&conn, &request.resolution.request_id)?.ok_or_else(
                 || {
@@ -7227,6 +7212,30 @@ impl AgentManager {
                     .with_diagnostic("requestId", request.resolution.request_id.as_str())
                 },
             )?;
+        let is_automation_approval_gate = existing_permission
+            .provider_request_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("automation:"));
+        let provider_dispatch = if is_automation_approval_gate {
+            None
+        } else {
+            let (selection, binding, _identity, route_key) =
+                self.resolve_user_input_execution(&conn, &session)?;
+            let provider = self.runtime(&route_key)?;
+            // The selection's auth source, not its Profile id: a route group
+            // launches through a resolved Profile but names none, so asking by
+            // Profile fell back to the conservative static set and refused every
+            // approval on every route-group session.
+            let capabilities = provider
+                .capabilities_for_auth_source(Some(&selection.agent_id), &selection.auth_source);
+            if !capabilities.permission_requests {
+                return Err(VibexError::capability(
+                    "acp_permission_resolution_unsupported",
+                    "this provider profile does not support permission resolution callbacks",
+                ));
+            }
+            Some((provider, binding))
+        };
         if existing_permission.status != vibex_core::PermissionRequestStatus::Pending {
             return self.append_timeline_item(
                 &mut conn,
@@ -7285,13 +7294,15 @@ impl AgentManager {
         )?;
         drop(conn);
 
-        provider
-            .resolve_permission(ProviderPermissionResolution {
-                session_id: session.id.clone(),
-                binding,
-                resolution: request.resolution,
-            })
-            .await?;
+        if let Some((provider, binding)) = provider_dispatch {
+            provider
+                .resolve_permission(ProviderPermissionResolution {
+                    session_id: session.id.clone(),
+                    binding,
+                    resolution: request.resolution,
+                })
+                .await?;
+        }
 
         // A running provider turn finalizes its own session state once the
         // turn completes; only sessions parked in NeedsInput flip back to Idle

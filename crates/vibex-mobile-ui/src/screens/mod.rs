@@ -17,3 +17,4 @@ pub mod settings;
 pub mod team;
 pub mod terminal;
 pub mod usage;
+pub mod workflow;

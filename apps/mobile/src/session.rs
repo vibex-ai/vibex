@@ -927,6 +927,7 @@ pub struct SessionService {
     forge: crate::forge::ForgeController,
     management: crate::management::ManagementController,
     usage: crate::usage::UsageController,
+    workflow: crate::workflow::WorkflowController,
     sidebar_sync: Rc<futures_util::lock::Mutex<()>>,
     sidebar_snapshot: Rc<RefCell<RemoteSidebarOrganizationSnapshot>>,
     sidebar_collapsed: Rc<RefCell<sidebar::LocalSidebarCollapseState>>,
@@ -1535,6 +1536,13 @@ impl SessionService {
         );
         let usage =
             crate::usage::UsageController::new(backend.clone(), runtime_signal, alive.clone());
+        let workflow = crate::workflow::WorkflowController::new(
+            web.clone(),
+            backend.clone(),
+            runtime_signal,
+            workspace_records,
+            alive.clone(),
+        );
         let initial_pins = load_pins(&host_id);
         let service = Self {
             bundle_host_id: Rc::new(host_id),
@@ -1549,6 +1557,7 @@ impl SessionService {
             forge,
             management,
             usage,
+            workflow,
             sidebar_sync: Rc::new(futures_util::lock::Mutex::new(())),
             sidebar_snapshot: Rc::new(RefCell::new(Default::default())),
             sidebar_collapsed: Rc::new(RefCell::new(sidebar_collapsed)),
@@ -1897,6 +1906,7 @@ impl SessionService {
         self.forge.reset();
         self.management.reset();
         self.usage.reset();
+        self.workflow.reset();
         self.connection_wake.notify_one();
         self.refresh_wake.notify_one();
         self.live_scope_wake.notify_one();
@@ -3153,6 +3163,10 @@ impl SessionService {
             }),
             management: self.management.host(),
             usage: self.usage.host(),
+            workflow: self.workflow.host({
+                let service = self.clone();
+                Rc::new(move |id: String| service.open(&id))
+            }),
         }
     }
 
@@ -5536,6 +5550,7 @@ impl SessionService {
                 // stale and only fetch now if a runtime picker or the
                 // new-session sheet is currently visible.
                 self.management.mark_stale();
+                self.workflow.mark_stale();
                 self.runtime_catalog_stale.set(true);
                 let runtime_visible = self.runtime_open.get_untracked();
                 let new_session_visible = self.new_session_open.get_untracked();

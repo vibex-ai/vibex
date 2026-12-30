@@ -41,6 +41,7 @@ pub mod theme_gen;
 mod timeline_image_cache;
 mod usage;
 mod whats_new;
+mod workflow;
 
 use std::{
     ffi::OsStr,

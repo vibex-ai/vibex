@@ -501,6 +501,12 @@ pub static DEFAULT_BINDINGS: &[Binding] = &[
     ),
     binding(
         Scope::Global,
+        Chord::new(KeyCode::Char('w'), KeyModifiers::ALT),
+        Intent::OpenWorkflows,
+        |strings| Intent::OpenWorkflows.label(strings),
+    ),
+    binding(
+        Scope::Global,
         Chord::plain(KeyCode::Char('?')),
         Intent::ToggleHelp,
         |strings| strings.row_contextual_help(),

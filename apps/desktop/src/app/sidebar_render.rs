@@ -1,5 +1,92 @@
 use super::*;
 
+fn workflow_session_drawer_state() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static EXPANDED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    EXPANDED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn is_workflow_automation_session_title(title: &str) -> bool {
+    title.starts_with("Automation: ") || title.starts_with("Automation approval: ")
+}
+
+fn is_workflow_drawer_expanded(drawer_key: &str) -> bool {
+    workflow_session_drawer_state()
+        .lock()
+        .map(|set| set.contains(drawer_key))
+        .unwrap_or(false)
+}
+
+fn toggle_workflow_drawer_expanded(drawer_key: &str) {
+    if let Ok(mut set) = workflow_session_drawer_state().lock()
+        && !set.remove(drawer_key)
+    {
+        set.insert(drawer_key.to_string());
+    }
+}
+
+fn render_workflow_sessions_drawer_row(
+    drawer_key: String,
+    count: usize,
+    expanded: bool,
+    cx: &mut Context<VibexWorkbench>,
+) -> AnyElement {
+    let toggle_key = drawer_key.clone();
+    let label = locale::text("Workflow sessions", "工作流会话", "工作流會話");
+    h_flex()
+        .id(ElementId::Name(SharedString::from(drawer_key)))
+        .w_full()
+        .h(px(26.0))
+        .px_2()
+        .mt_1()
+        .gap_1p5()
+        .items_center()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_color(cx.theme().muted_foreground)
+        .hover(|s| {
+            s.bg(cx.theme().sidebar_accent.opacity(0.6))
+                .text_color(cx.theme().sidebar_foreground)
+        })
+        .on_click(cx.listener(move |_, _, _, cx| {
+            toggle_workflow_drawer_expanded(&toggle_key);
+            cx.notify();
+        }))
+        .child(
+            Icon::new(if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .size(px(12.0)),
+        )
+        .child(
+            Icon::default()
+                .path("icons/vibex/workflow.svg")
+                .size(px(12.5)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.5))
+                .font_medium()
+                .child(label),
+        )
+        .child(
+            div()
+                .px_1p5()
+                .py(px(0.5))
+                .rounded_full()
+                .bg(cx.theme().muted.opacity(0.75))
+                .text_size(px(10.0))
+                .font_semibold()
+                .child(count.to_string()),
+        )
+        .into_any_element()
+}
+
 struct SidebarSessionContextMenuSpec {
     workbench: WeakEntity<VibexWorkbench>,
     runtime_id: String,
@@ -2597,6 +2684,9 @@ impl VibexWorkbench {
         }
         let entity = cx.weak_entity();
         let mut run = Vec::new();
+        let mut workflow_run = Vec::new();
+        let mut workflow_contains_selected = false;
+        let fold_workflow_sessions = parent_folder_id.is_none() && include_root_sessions;
         let mut elements = Vec::with_capacity(items.len());
         for item in items {
             match item {
@@ -2696,6 +2786,20 @@ impl VibexWorkbench {
                 SidebarOrganizationItem::Session(session_id)
                     if parent_folder_id.is_some() || include_root_sessions =>
                 {
+                    let is_wf_session = fold_workflow_sessions
+                        && session_indices
+                            .get(session_id.as_str())
+                            .and_then(|&idx| group.compact_sessions.get(idx))
+                            .is_some_and(|s| is_workflow_automation_session_title(&s.title));
+                    if is_wf_session {
+                        if selected_session == Some(session_id.as_str()) {
+                            workflow_contains_selected = true;
+                        }
+                        if let Some(index) = session_indices.get(session_id.as_str()) {
+                            workflow_run.push(*index);
+                        }
+                        continue;
+                    }
                     if rt.is_focal {
                         self.sidebar_visible_session_ids.push(session_id.clone());
                     }
@@ -2744,6 +2848,39 @@ impl VibexWorkbench {
             selected_session,
             strings,
         );
+        if !workflow_run.is_empty() {
+            let drawer_key = format!("wf-drawer:{}:{project_id}", rt.runtime_id);
+            let expanded = is_workflow_drawer_expanded(&drawer_key) || workflow_contains_selected;
+            let count = workflow_run.len();
+            elements.push(render_workflow_sessions_drawer_row(
+                drawer_key, count, expanded, cx,
+            ));
+            if expanded {
+                if rt.is_focal {
+                    for &idx in &workflow_run {
+                        if let Some(s) = group.compact_sessions.get(idx) {
+                            self.sidebar_visible_session_ids
+                                .push(s.id.as_str().to_string());
+                        }
+                    }
+                }
+                push_sidebar_session_run(
+                    rt,
+                    &mut elements,
+                    &mut workflow_run,
+                    &entity,
+                    groups,
+                    project_index,
+                    None,
+                    project_id,
+                    false,
+                    true,
+                    rename_target,
+                    selected_session,
+                    strings,
+                );
+            }
+        }
         elements
     }
 
@@ -2804,6 +2941,9 @@ impl VibexWorkbench {
             })
             .flatten();
         let mut run = Vec::new();
+        let mut workflow_run = Vec::new();
+        let mut workflow_contains_selected = false;
+        let fold_workflow_sessions = parent_folder_id.is_none();
         let mut elements = Vec::with_capacity(items.len());
         for item in items {
             match item {
@@ -2892,6 +3032,20 @@ impl VibexWorkbench {
                     ));
                 }
                 SidebarOrganizationItem::Session(session_id) => {
+                    let is_wf_session = fold_workflow_sessions
+                        && session_indices
+                            .get(session_id.as_str())
+                            .and_then(|&idx| projection.sessions.get(idx))
+                            .is_some_and(|s| is_workflow_automation_session_title(&s.title));
+                    if is_wf_session {
+                        if selected_session.as_deref() == Some(session_id.as_str()) {
+                            workflow_contains_selected = true;
+                        }
+                        if let Some(index) = session_indices.get(session_id.as_str()) {
+                            workflow_run.push(*index);
+                        }
+                        continue;
+                    }
                     if rt.is_focal {
                         self.sidebar_visible_session_ids.push(session_id.clone());
                     }
@@ -2941,6 +3095,39 @@ impl VibexWorkbench {
             selected_session.as_deref(),
             strings,
         );
+        if !workflow_run.is_empty() {
+            let drawer_key = format!("wf-drawer:{}:{project_id}:{workspace_id}", rt.runtime_id);
+            let expanded = is_workflow_drawer_expanded(&drawer_key) || workflow_contains_selected;
+            let count = workflow_run.len();
+            elements.push(render_workflow_sessions_drawer_row(
+                drawer_key, count, expanded, cx,
+            ));
+            if expanded {
+                if rt.is_focal {
+                    for &idx in &workflow_run {
+                        if let Some(s) = projection.sessions.get(idx) {
+                            self.sidebar_visible_session_ids
+                                .push(s.id.as_str().to_string());
+                        }
+                    }
+                }
+                push_sidebar_session_run(
+                    rt,
+                    &mut elements,
+                    &mut workflow_run,
+                    &entity,
+                    groups,
+                    project_index,
+                    Some(workspace_index),
+                    &project_id,
+                    false,
+                    false,
+                    rename_target.as_deref(),
+                    selected_session.as_deref(),
+                    strings,
+                );
+            }
+        }
         elements
     }
 

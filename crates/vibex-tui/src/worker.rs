@@ -85,6 +85,19 @@ pub enum AppMessage {
     Bots(BackendResult<Vec<vibex_core::BotRecord>>),
     BotStatuses(BackendResult<Vec<vibex_core::BotStatusSnapshot>>),
     BotEvent(vibex_core::BotEvent),
+    WorkflowsLoaded {
+        graphs: BackendResult<Vec<vibex_core::AutomationGraph>>,
+        selected_graph_id: Option<vibex_core::AutomationGraphId>,
+        runs: Vec<vibex_core::AutomationRun>,
+        selected_run_id: Option<vibex_core::AutomationRunId>,
+        steps: Vec<vibex_core::AutomationRunStep>,
+    },
+    WorkflowActionResult {
+        message: String,
+        error: Option<String>,
+        refresh_graph_id: Option<vibex_core::AutomationGraphId>,
+        refresh_run_id: Option<vibex_core::AutomationRunId>,
+    },
     /// One page of the session ownership tree: the children of one session, or
     /// the ownership roots themselves.
     ///
@@ -1328,6 +1341,267 @@ impl Dispatch {
             Effect::RefreshBotNeedsYou => {
                 let statuses = self.facade.bot().list_bot_statuses().await;
                 self.send(AppMessage::BotStatuses(statuses));
+            }
+            Effect::RefreshWorkflows { graph_id, run_id } => {
+                let graphs_res = self
+                    .facade
+                    .management()
+                    .automation_graphs(vibex_core::AutomationGraphListRequest {
+                        workspace_id: None,
+                        status: None,
+                        include_deleted: false,
+                        limit: Some(100),
+                    })
+                    .await;
+                match graphs_res {
+                    Ok(graphs) => {
+                        let selected_graph_id = graph_id
+                            .filter(|id| graphs.iter().any(|g| g.id == *id))
+                            .or_else(|| graphs.first().map(|g| g.id.clone()));
+                        let runs = match selected_graph_id.clone() {
+                            Some(gid) => self
+                                .facade
+                                .management()
+                                .automation_runs(vibex_core::AutomationRunListRequest {
+                                    graph_id: Some(gid),
+                                    status: None,
+                                    limit: Some(25),
+                                })
+                                .await
+                                .unwrap_or_default(),
+                            None => Vec::new(),
+                        };
+                        let selected_run_id = run_id
+                            .filter(|rid| runs.iter().any(|r| r.id == *rid))
+                            .or_else(|| runs.first().map(|r| r.id.clone()));
+                        let steps = match selected_run_id.clone() {
+                            Some(rid) => self
+                                .facade
+                                .management()
+                                .automation_run_steps(vibex_core::AutomationRunStepListRequest {
+                                    run_id: Some(rid),
+                                    node_id: None,
+                                    status: None,
+                                    limit: Some(200),
+                                })
+                                .await
+                                .unwrap_or_default(),
+                            None => Vec::new(),
+                        };
+                        self.send(AppMessage::WorkflowsLoaded {
+                            graphs: Ok(graphs),
+                            selected_graph_id,
+                            runs,
+                            selected_run_id,
+                            steps,
+                        });
+                    }
+                    Err(err) => {
+                        self.send(AppMessage::WorkflowsLoaded {
+                            graphs: Err(err),
+                            selected_graph_id: None,
+                            runs: Vec::new(),
+                            selected_run_id: None,
+                            steps: Vec::new(),
+                        });
+                    }
+                }
+            }
+            Effect::StartWorkflowRun {
+                graph_id,
+                input,
+                retry_from_run_id,
+            } => {
+                let res = self
+                    .facade
+                    .management()
+                    .start_automation_run(MutationRequest::new(
+                        vibex_core::AutomationRunStartRequest {
+                            graph_id: graph_id.clone(),
+                            trigger: vibex_core::AutomationRunTrigger::Manual,
+                            scheduled_task_id: None,
+                            input,
+                            retry_from_run_id,
+                            from_node_id: None,
+                            now_ms: Some(vibex_core::unix_timestamp_ms()),
+                        },
+                    ))
+                    .await;
+                match res {
+                    Ok(run) => self.send(AppMessage::WorkflowActionResult {
+                        message: "Workflow run started.".to_string(),
+                        error: None,
+                        refresh_graph_id: Some(graph_id),
+                        refresh_run_id: Some(run.id),
+                    }),
+                    Err(err) => self.send(AppMessage::WorkflowActionResult {
+                        message: String::new(),
+                        error: Some(err.message),
+                        refresh_graph_id: Some(graph_id),
+                        refresh_run_id: None,
+                    }),
+                }
+            }
+            Effect::CancelWorkflowRun { run_id } => {
+                let res = self
+                    .facade
+                    .management()
+                    .cancel_automation_run(MutationRequest::new(
+                        vibex_core::AutomationRunCancelRequest {
+                            run_id: run_id.clone(),
+                            now_ms: Some(vibex_core::unix_timestamp_ms()),
+                            reason: Some("Canceled from Vibex TUI".to_string()),
+                        },
+                    ))
+                    .await;
+                match res {
+                    Ok(_) => self.send(AppMessage::WorkflowActionResult {
+                        message: "Workflow run canceled.".to_string(),
+                        error: None,
+                        refresh_graph_id: None,
+                        refresh_run_id: Some(run_id),
+                    }),
+                    Err(err) => self.send(AppMessage::WorkflowActionResult {
+                        message: String::new(),
+                        error: Some(err.message),
+                        refresh_graph_id: None,
+                        refresh_run_id: Some(run_id),
+                    }),
+                }
+            }
+            Effect::ResumeWorkflowRun { run_id, note } => {
+                let res = self
+                    .facade
+                    .management()
+                    .resume_automation_run(MutationRequest::new(
+                        vibex_core::AutomationRunResumeRequest {
+                            run_id: run_id.clone(),
+                            note,
+                            now_ms: Some(vibex_core::unix_timestamp_ms()),
+                        },
+                    ))
+                    .await;
+                match res {
+                    Ok(_) => self.send(AppMessage::WorkflowActionResult {
+                        message: "Workflow run resumed.".to_string(),
+                        error: None,
+                        refresh_graph_id: None,
+                        refresh_run_id: Some(run_id),
+                    }),
+                    Err(err) => self.send(AppMessage::WorkflowActionResult {
+                        message: String::new(),
+                        error: Some(err.message),
+                        refresh_graph_id: None,
+                        refresh_run_id: Some(run_id),
+                    }),
+                }
+            }
+            Effect::DecideWorkflowApproval {
+                run_id,
+                session_id,
+                permission_request_id,
+                approve,
+                note,
+            } => {
+                let resolve_res = self
+                    .facade
+                    .agent()
+                    .resolve_permission(MutationRequest::new(
+                        vibex_core::ResolvePermissionRequest {
+                            session_id: session_id.clone(),
+                            request_id: permission_request_id.clone(),
+                            resolution: vibex_core::PermissionResolution {
+                                request_id: permission_request_id,
+                                session_id,
+                                response: if approve {
+                                    vibex_core::PermissionResponseKind::Approve
+                                } else {
+                                    vibex_core::PermissionResponseKind::Deny
+                                },
+                                responder_device_id: None,
+                                provider_resolution_id: None,
+                                note: note.clone(),
+                                resolved_at_ms: vibex_core::unix_timestamp_ms(),
+                                responder: Some(vibex_core::ApprovalResponder::Human),
+                            },
+                        },
+                    ))
+                    .await;
+                let final_res = match resolve_res {
+                    Ok(_) => match self
+                        .facade
+                        .management()
+                        .resume_automation_run(MutationRequest::new(
+                            vibex_core::AutomationRunResumeRequest {
+                                run_id: run_id.clone(),
+                                note,
+                                now_ms: Some(vibex_core::unix_timestamp_ms()),
+                            },
+                        ))
+                        .await
+                    {
+                        Ok(_) => Ok(()),
+                        Err(err)
+                            if err.code == "automation_run_not_waiting_for_approval"
+                                || err.code == "mutation_in_progress" =>
+                        {
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    },
+                    Err(err) => Err(err),
+                };
+                match final_res {
+                    Ok(()) => self.send(AppMessage::WorkflowActionResult {
+                        message: if approve {
+                            "Approved — workflow continuing.".to_string()
+                        } else {
+                            "Revision feedback sent.".to_string()
+                        },
+                        error: None,
+                        refresh_graph_id: None,
+                        refresh_run_id: Some(run_id),
+                    }),
+                    Err(err) => self.send(AppMessage::WorkflowActionResult {
+                        message: String::new(),
+                        error: Some(err.message),
+                        refresh_graph_id: None,
+                        refresh_run_id: Some(run_id),
+                    }),
+                }
+            }
+            Effect::CreateWorkflowTemplate {
+                workspace_root,
+                workspace_mode,
+                project_id,
+                workspace_id,
+            } => {
+                let req = vibex_ui::build_workflow_template_request(
+                    vibex_ui::WorkflowTemplateKind::FeatureDevelopment,
+                    workspace_root,
+                    workspace_mode,
+                    project_id,
+                    workspace_id,
+                );
+                let res = self
+                    .facade
+                    .management()
+                    .create_automation_graph(MutationRequest::new(req))
+                    .await;
+                match res {
+                    Ok(graph) => self.send(AppMessage::WorkflowActionResult {
+                        message: format!("Created workflow: {}", graph.title),
+                        error: None,
+                        refresh_graph_id: Some(graph.id),
+                        refresh_run_id: None,
+                    }),
+                    Err(err) => self.send(AppMessage::WorkflowActionResult {
+                        message: String::new(),
+                        error: Some(err.message),
+                        refresh_graph_id: None,
+                        refresh_run_id: None,
+                    }),
+                }
             }
             Effect::ApproveBotNeedsYou {
                 bot_id,

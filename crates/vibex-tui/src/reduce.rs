@@ -182,6 +182,14 @@ impl App {
                 self.overlay = Some(Overlay::BotNeedsYou(state));
                 Outcome::effects(vec![Effect::RefreshBotNeedsYou])
             }
+            Intent::OpenWorkflows => {
+                let state = crate::workflow::TuiWorkflowsOverlayState::default();
+                self.overlay = Some(Overlay::Workflows(Box::new(state)));
+                Outcome::effects(vec![Effect::RefreshWorkflows {
+                    graph_id: None,
+                    run_id: None,
+                }])
+            }
             Intent::ToggleHelp => {
                 self.overlay = Some(Overlay::Help {
                     query: String::new(),
@@ -5237,6 +5245,16 @@ impl App {
                     Outcome::quiet()
                 }
             },
+            Overlay::Workflows(state) => match intent {
+                Intent::CloseOverlay | Intent::Back => {
+                    self.overlay = None;
+                    Outcome::quiet()
+                }
+                _ => {
+                    self.overlay = Some(Overlay::Workflows(state));
+                    Outcome::quiet()
+                }
+            },
             Overlay::Elicitation { .. } => match intent {
                 // `Enter` is the card's one key: it confirms the answer on a
                 // question tab and sends the form from the Confirm tab. `s`
@@ -7743,6 +7761,149 @@ impl App {
             *choice = index;
         }
         self.toggle_elicitation_choice()
+    }
+
+    /// Route raw keyboard events through [`crate::workflow::TuiWorkflowsOverlayState`]
+    /// while `Overlay::Workflows` is active.
+    pub fn handle_workflows_key(&mut self, key: crossterm::event::KeyEvent) -> Outcome {
+        let Some(Overlay::Workflows(mut state)) = self.overlay.take() else {
+            return Outcome::quiet();
+        };
+        let action = state.handle_key(key);
+        match action {
+            crate::workflow::TuiWorkflowAction::None => {
+                self.overlay = Some(Overlay::Workflows(state));
+                Outcome::quiet()
+            }
+            crate::workflow::TuiWorkflowAction::Close => Outcome::quiet(),
+            crate::workflow::TuiWorkflowAction::Refresh { graph_id, run_id } => {
+                self.overlay = Some(Overlay::Workflows(state));
+                Outcome::effects(vec![Effect::RefreshWorkflows { graph_id, run_id }])
+            }
+            crate::workflow::TuiWorkflowAction::StartRun {
+                graph_id,
+                input,
+                retry_from_run_id,
+            } => {
+                let trimmed = input.trim().to_string();
+                self.overlay = Some(Overlay::Workflows(state));
+                Outcome::effects(vec![Effect::StartWorkflowRun {
+                    graph_id,
+                    input: (!trimmed.is_empty()).then_some(trimmed),
+                    retry_from_run_id,
+                }])
+            }
+            crate::workflow::TuiWorkflowAction::CancelRun { run_id } => {
+                self.overlay = Some(Overlay::Workflows(state));
+                Outcome::effects(vec![Effect::CancelWorkflowRun { run_id }])
+            }
+            crate::workflow::TuiWorkflowAction::ResumeRun { run_id, note } => {
+                self.overlay = Some(Overlay::Workflows(state));
+                Outcome::effects(vec![Effect::ResumeWorkflowRun { run_id, note }])
+            }
+            crate::workflow::TuiWorkflowAction::DecideApproval {
+                run_id,
+                session_id,
+                permission_request_id,
+                approve,
+                note,
+            } => {
+                let trimmed = note.trim().to_string();
+                self.overlay = Some(Overlay::Workflows(state));
+                Outcome::effects(vec![Effect::DecideWorkflowApproval {
+                    run_id,
+                    session_id,
+                    permission_request_id,
+                    approve,
+                    note: (!trimmed.is_empty()).then_some(trimmed),
+                }])
+            }
+            crate::workflow::TuiWorkflowAction::OpenSession { session_id } => {
+                self.open_session_effects(session_id)
+            }
+            crate::workflow::TuiWorkflowAction::CreateTemplate => {
+                let active_ws = self.active_workspace_id();
+                let picked = active_ws
+                    .as_ref()
+                    .and_then(|id| self.workspace_rows.iter().find(|w| &w.workspace.id == id))
+                    .or_else(|| self.workspace_rows.first());
+                let (workspace_root, workspace_mode, project_id, workspace_id) = match picked {
+                    Some(ws) => (
+                        ws.workspace.root_path.clone(),
+                        ws.workspace.mode,
+                        Some(ws.project.id.clone()),
+                        Some(ws.workspace.id.clone()),
+                    ),
+                    None => (
+                        ".".to_string(),
+                        vibex_core::WorkspaceMode::CurrentCheckout,
+                        None,
+                        None,
+                    ),
+                };
+                self.overlay = Some(Overlay::Workflows(state));
+                Outcome::effects(vec![Effect::CreateWorkflowTemplate {
+                    workspace_root,
+                    workspace_mode,
+                    project_id,
+                    workspace_id,
+                }])
+            }
+        }
+    }
+
+    pub fn apply_workflows_loaded(
+        &mut self,
+        graphs: vibex_backend::BackendResult<Vec<vibex_core::AutomationGraph>>,
+        selected_graph_id: Option<vibex_core::AutomationGraphId>,
+        runs: Vec<vibex_core::AutomationRun>,
+        selected_run_id: Option<vibex_core::AutomationRunId>,
+        steps: Vec<vibex_core::AutomationRunStep>,
+    ) {
+        if let Some(Overlay::Workflows(state)) = self.overlay.as_mut() {
+            match graphs {
+                Ok(list) => {
+                    state.apply_loaded(list, selected_graph_id, runs, selected_run_id, steps);
+                }
+                Err(err) => {
+                    state.loading = false;
+                    state.status_line = Some(err.message);
+                }
+            }
+        }
+    }
+
+    pub fn apply_workflow_action_result(
+        &mut self,
+        message: String,
+        error: Option<String>,
+        refresh_graph_id: Option<vibex_core::AutomationGraphId>,
+        refresh_run_id: Option<vibex_core::AutomationRunId>,
+    ) -> Outcome {
+        if let Some(err) = error {
+            if let Some(Overlay::Workflows(state)) = self.overlay.as_mut() {
+                state.status_line = Some(err.clone());
+            }
+            self.toast(Toast::danger(err));
+            return Outcome::quiet();
+        }
+        if !message.is_empty() {
+            if let Some(Overlay::Workflows(state)) = self.overlay.as_mut() {
+                state.status_line = Some(message.clone());
+            }
+            self.toast(Toast::success(message));
+        }
+        let (gid, rid) = match self.overlay.as_ref() {
+            Some(Overlay::Workflows(state)) => (
+                refresh_graph_id.or_else(|| state.selected_graph().map(|g| g.id.clone())),
+                refresh_run_id.or_else(|| state.selected_run().map(|r| r.id.clone())),
+            ),
+            _ => (refresh_graph_id, refresh_run_id),
+        };
+        Outcome::effects(vec![Effect::RefreshWorkflows {
+            graph_id: gid,
+            run_id: rid,
+        }])
     }
 
     /// Route raw keyboard events through [`crate::bot::TuiNeedsYouOverlayState`]

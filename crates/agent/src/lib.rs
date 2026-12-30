@@ -35,7 +35,7 @@ pub use adapter::{
     legacy_provider_runtime_binding_id, materialize_provider_attachments,
     provider_error_allows_runtime_rebuild_retry, validate_legacy_provider_turn_execution_identity,
 };
-pub use automation::{AutomationGraphRunner, DEFAULT_AUTOMATION_STALE_AFTER_MS};
+pub use automation::{AutomationGraphRunner, DEFAULT_AUTOMATION_STALE_AFTER_MS, ResumePreparation};
 pub use context_bridge::{CONTEXT_BRIDGE_VERSION, ContextBridgeService, PreparedContextBridge};
 pub use delegation::{
     AGENT_DELEGATION_MCP_SERVER_ID, run_delegation_mcp_stdio, run_forge_git_credential_helper,

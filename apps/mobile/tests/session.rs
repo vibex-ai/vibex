@@ -1785,6 +1785,13 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
             u.on_select_range = Rc::new(move |next| range.set(next));
             u
         },
+        workflow: {
+            let mut wf = vibex_mobile_ui::screens::workflow::WorkflowHost::empty();
+            let open = wf.open;
+            wf.on_open = Rc::new(move || open.set(true));
+            wf.on_close = Rc::new(move || open.set(false));
+            wf
+        },
         session_actions,
         session_rename,
         session_busy,

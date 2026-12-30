@@ -73,7 +73,11 @@ pub enum AgentSessionCallerOrigin {
     /// Triggered by a background scheduled task or routine.
     Scheduler,
     /// Triggered by a multi-step automation graph node.
-    AutomationGraph,
+    ///
+    /// Users can explicitly configure full-access / auto-approve posture per
+    /// workflow step; `allow_full_access` preserves that choice without silent
+    /// downgrading.
+    AutomationGraph { allow_full_access: bool },
 }
 
 /// Returns the maximum [`AgentModeRank`] allowed for `origin`.
@@ -82,15 +86,20 @@ pub fn effective_mode_ceiling(origin: AgentSessionCallerOrigin) -> AgentModeRank
         AgentSessionCallerOrigin::InteractiveUser => AgentModeRank::FullAccess,
         AgentSessionCallerOrigin::SameProjectDelegation {
             parent_allows_full_access: true,
+        }
+        | AgentSessionCallerOrigin::AutomationGraph {
+            allow_full_access: true,
         } => AgentModeRank::FullAccess,
         AgentSessionCallerOrigin::SameProjectDelegation {
             parent_allows_full_access: false,
         }
+        | AgentSessionCallerOrigin::AutomationGraph {
+            allow_full_access: false,
+        }
         | AgentSessionCallerOrigin::CrossProjectDelegation
         | AgentSessionCallerOrigin::Bot
         | AgentSessionCallerOrigin::ImChannel
-        | AgentSessionCallerOrigin::Scheduler
-        | AgentSessionCallerOrigin::AutomationGraph => AgentModeRank::AutoEdit,
+        | AgentSessionCallerOrigin::Scheduler => AgentModeRank::AutoEdit,
     }
 }
 
@@ -472,7 +481,9 @@ mod tests {
             AgentSessionCallerOrigin::Bot,
             AgentSessionCallerOrigin::ImChannel,
             AgentSessionCallerOrigin::Scheduler,
-            AgentSessionCallerOrigin::AutomationGraph,
+            AgentSessionCallerOrigin::AutomationGraph {
+                allow_full_access: false,
+            },
             AgentSessionCallerOrigin::SameProjectDelegation {
                 parent_allows_full_access: false,
             },
@@ -492,6 +503,15 @@ mod tests {
         );
         assert!(same_project.bypass_all_permissions);
         assert_eq!(same_project.permission_mode, PermissionMode::BypassAll);
+
+        let automation_yolo = clamp_safety_for_caller(
+            unrestricted.clone(),
+            AgentSessionCallerOrigin::AutomationGraph {
+                allow_full_access: true,
+            },
+        );
+        assert!(automation_yolo.bypass_all_permissions);
+        assert_eq!(automation_yolo.permission_mode, PermissionMode::BypassAll);
     }
 
     #[test]

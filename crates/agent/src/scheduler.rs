@@ -772,6 +772,104 @@ impl<'a> ScheduledTaskRunner<'a> {
                 }
             }
             vibex_core::ScheduledTaskTarget::FreshWorkspaceSession => {
+                // If an active AutomationGraph is bound to this scheduled task,
+                // execute the full workflow graph instead of a single prompt.
+                let bound_graph = {
+                    let conn = self.manager.open_migrated()?;
+                    vibex_db::AutomationGraphRepository::find_active_by_scheduled_task_id(
+                        &conn, &task.id,
+                    )?
+                };
+                if let Some(graph) = bound_graph {
+                    let wf_res = crate::automation::AutomationGraphRunner::new(self.manager)
+                        .start_graph(vibex_core::AutomationRunStartRequest {
+                            graph_id: graph.id,
+                            trigger: vibex_core::AutomationRunTrigger::ScheduledTask,
+                            scheduled_task_id: Some(task.id.clone()),
+                            input: (!task.prompt.trim().is_empty()).then(|| task.prompt.clone()),
+                            retry_from_run_id: None,
+                            from_node_id: None,
+                            now_ms: Some(now_ms),
+                        })
+                        .await;
+                    let completed = match wf_res {
+                        Ok(wf_run) => match wf_run.status {
+                            vibex_core::AutomationRunStatus::Succeeded
+                            | vibex_core::AutomationRunStatus::Running
+                            | vibex_core::AutomationRunStatus::Queued => {
+                                let conn = self.manager.open_migrated()?;
+                                let updated = ScheduledTaskRepository::update_run(
+                                    &conn,
+                                    ScheduledTaskRunUpdateRequest {
+                                        id: run.id,
+                                        status: Some(ScheduledTaskRunStatus::Succeeded),
+                                        session_id: wf_run.session_id.clone(),
+                                        clear_session_id: false,
+                                        started_at_ms: None,
+                                        clear_started_at_ms: false,
+                                        ended_at_ms: Some(vibex_core::unix_timestamp_ms()),
+                                        clear_ended_at_ms: false,
+                                        attempt: None,
+                                        error_code: None,
+                                        clear_error_code: true,
+                                        error_message: None,
+                                        clear_error_message: true,
+                                        redacted_diagnostics: Some(Vec::new()),
+                                    },
+                                )?;
+                                let now = vibex_core::unix_timestamp_ms();
+                                let (next_run_at_ms, next_status, _) =
+                                    next_task_state_after_run(Some(&task), run.due_at_ms, now);
+                                ScheduledTaskRepository::mark_task_after_run(
+                                    &conn,
+                                    &task.id,
+                                    next_status,
+                                    next_run_at_ms,
+                                    now,
+                                )?;
+                                updated
+                            }
+                            vibex_core::AutomationRunStatus::WaitingForApproval => self
+                                .complete_run_with_error(
+                                    &task,
+                                    run,
+                                    ScheduledTaskRunStatus::Skipped,
+                                    vibex_core::unix_timestamp_ms(),
+                                    &VibexError::new(
+                                        ErrorCategory::Permission,
+                                        "scheduler/permission_required",
+                                        "scheduled workflow requires user approval",
+                                    ),
+                                )?,
+                            _ => self.complete_run_with_error(
+                                &task,
+                                run,
+                                ScheduledTaskRunStatus::Failed,
+                                vibex_core::unix_timestamp_ms(),
+                                &VibexError::new(
+                                    ErrorCategory::Provider,
+                                    wf_run
+                                        .error_code
+                                        .as_deref()
+                                        .unwrap_or("automation/run_failed"),
+                                    wf_run
+                                        .error_message
+                                        .as_deref()
+                                        .unwrap_or("scheduled workflow execution failed"),
+                                ),
+                            )?,
+                        },
+                        Err(err) => self.complete_run_with_error(
+                            &task,
+                            run,
+                            ScheduledTaskRunStatus::Failed,
+                            vibex_core::unix_timestamp_ms(),
+                            &err,
+                        )?,
+                    };
+                    return Ok(outcome_from_run(completed));
+                }
+
                 let mut scheduled_runtime = match self.resolve_task_fallback_runtime(&task) {
                     Ok(runtime) => runtime,
                     Err(err) => {

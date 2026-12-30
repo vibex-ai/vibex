@@ -240,6 +240,9 @@ pub const PALETTE: &[PaletteEntry] = &[
         intent: Intent::OpenBotNeedsYou,
     },
     PaletteEntry {
+        intent: Intent::OpenWorkflows,
+    },
+    PaletteEntry {
         intent: Intent::NewSession,
     },
     PaletteEntry {
@@ -318,6 +321,7 @@ pub const fn palette_group(intent: Intent) -> PaletteGroup {
         | Intent::GotoManagement
         | Intent::OpenSettings
         | Intent::OpenBotNeedsYou
+        | Intent::OpenWorkflows
         | Intent::ToggleHelp
         | Intent::ToggleSidebar
         | Intent::FocusNext
@@ -10418,6 +10422,9 @@ fn render_overlay(
         Overlay::Approval { selected } => render_approval(frame, area, app, *selected, theme),
         Overlay::BotNeedsYou(state) => {
             crate::bot::render_tui_needs_you_overlay_for_locale(frame, area, state, strings.locale);
+        }
+        Overlay::Workflows(state) => {
+            crate::workflow::render_tui_workflows_overlay(frame, area, state, strings.locale);
         }
         // The question card is not a box over the page: it is drawn in the
         // composer's band, which the frame paints before it gets here.

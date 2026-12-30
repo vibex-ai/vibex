@@ -228,7 +228,7 @@ pub use runtime::{
     SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 116;
+pub const CURRENT_SCHEMA_VERSION: i64 = 117;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -7831,6 +7831,28 @@ impl AutomationGraphRepository {
         })
     }
 
+    pub fn find_active_by_scheduled_task_id(
+        conn: &Connection,
+        scheduled_task_id: &ScheduledTaskId,
+    ) -> VibexResult<Option<AutomationGraph>> {
+        let graphs = Self::list(
+            conn,
+            AutomationGraphListRequest {
+                workspace_id: None,
+                status: Some(AutomationGraphStatus::Active),
+                include_deleted: false,
+                limit: Some(200),
+            },
+        )?;
+        Ok(graphs.into_iter().find(|graph| {
+            matches!(
+                &graph.trigger,
+                vibex_core::AutomationGraphTrigger::ScheduledTask(t)
+                    if &t.scheduled_task_id == scheduled_task_id
+            )
+        }))
+    }
+
     pub fn create_run(
         conn: &Connection,
         request: AutomationRunCreateRequest,
@@ -7843,6 +7865,10 @@ impl AutomationGraphRepository {
             trigger: request.trigger,
             scheduled_task_id: request.scheduled_task_id,
             session_id: request.session_id,
+            input: request
+                .input
+                .map(|value| truncate_chars(&value, 8_000))
+                .filter(|value| !value.trim().is_empty()),
             started_at_ms: request.started_at_ms,
             ended_at_ms: request.ended_at_ms,
             error_code: request
@@ -7931,7 +7957,7 @@ impl AutomationGraphRepository {
                 SELECT automation_run_id, automation_graph_id, status, trigger,
                     scheduled_task_id, session_id, started_at_ms, ended_at_ms,
                     error_code, error_message, redacted_diagnostics_json,
-                    created_at_ms, updated_at_ms
+                    created_at_ms, updated_at_ms, input_text
                 FROM automation_graph_runs
                 WHERE (?1 IS NULL OR automation_graph_id = ?1)
                     AND (?2 IS NULL OR status = ?2)
@@ -7968,6 +7994,11 @@ impl AutomationGraphRepository {
             status: request.status,
             session_id: request.session_id,
             permission_request_id: request.permission_request_id,
+            attempt: request.attempt.max(1),
+            output_summary: request
+                .output_summary
+                .map(|value| truncate_chars(&value, 4_000))
+                .filter(|value| !value.trim().is_empty()),
             started_at_ms: request.started_at_ms,
             ended_at_ms: request.ended_at_ms,
             error_code: request
@@ -8008,6 +8039,15 @@ impl AutomationGraphRepository {
             step.permission_request_id = Some(permission_request_id);
         } else if request.clear_permission_request_id {
             step.permission_request_id = None;
+        }
+        if let Some(attempt) = request.attempt {
+            step.attempt = attempt.max(1);
+        }
+        if let Some(output_summary) = request.output_summary {
+            let trimmed = truncate_chars(&output_summary, 4_000);
+            step.output_summary = (!trimmed.trim().is_empty()).then_some(trimmed);
+        } else if request.clear_output_summary {
+            step.output_summary = None;
         }
         if let Some(started_at_ms) = request.started_at_ms {
             step.started_at_ms = Some(started_at_ms);
@@ -8057,12 +8097,12 @@ impl AutomationGraphRepository {
                 SELECT automation_run_step_id, automation_run_id, automation_node_id,
                     status, session_id, permission_request_id, started_at_ms, ended_at_ms,
                     error_code, error_message, redacted_diagnostics_json,
-                    created_at_ms, updated_at_ms
+                    created_at_ms, updated_at_ms, attempt, output_summary
                 FROM automation_graph_run_steps
                 WHERE (?1 IS NULL OR automation_run_id = ?1)
                     AND (?2 IS NULL OR automation_node_id = ?2)
                     AND (?3 IS NULL OR status = ?3)
-                ORDER BY created_at_ms DESC, automation_run_step_id DESC
+                ORDER BY attempt DESC, created_at_ms DESC, automation_run_step_id DESC
                 LIMIT ?4
                 ",
             )
@@ -14225,7 +14265,90 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_bot_peer_direct_messages(conn, &mut applied)?;
     cloud_assistant::apply_cloud_assistants(conn, &mut applied)?;
     cloud_assistant::apply_cloud_assistants_phase2(conn, &mut applied)?;
+    apply_automation_graph_runtime_v2(conn, &mut applied)?;
     Ok(applied)
+}
+
+/// Extends automation run and step rows with per-run task input, step retry
+/// attempt numbers, and bounded step output summaries for upstream-to-downstream
+/// handoff.
+fn apply_automation_graph_runtime_v2(
+    conn: &mut Connection,
+    applied: &mut Vec<String>,
+) -> VibexResult<()> {
+    const VERSION: i64 = 117;
+    const NAME: &str = "automation_graph_runtime_v2";
+    if migration_applied(conn, VERSION)? {
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start automation_graph_runtime_v2 migration transaction",
+    ))?;
+    let has_col = |table: &str, col: &str| -> VibexResult<bool> {
+        let mut stmt = tx
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(storage_err(
+                "migration_probe_failed",
+                "failed to inspect automation table columns",
+            ))?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(storage_err(
+                "migration_probe_failed",
+                "failed to read automation table columns",
+            ))?;
+        for name in names {
+            if name.map_err(storage_err(
+                "migration_probe_failed",
+                "failed to decode automation table column name",
+            ))? == col
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if !has_col("automation_graph_runs", "input_text")? {
+        tx.execute_batch("ALTER TABLE automation_graph_runs ADD COLUMN input_text TEXT NULL;")
+            .map_err(storage_err(
+                "migration_apply_failed",
+                "failed to add input_text column to automation_graph_runs",
+            ))?;
+    }
+    if !has_col("automation_graph_run_steps", "attempt")? {
+        tx.execute_batch(
+            "ALTER TABLE automation_graph_run_steps ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1;",
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add attempt column to automation_graph_run_steps",
+        ))?;
+    }
+    if !has_col("automation_graph_run_steps", "output_summary")? {
+        tx.execute_batch(
+            "ALTER TABLE automation_graph_run_steps ADD COLUMN output_summary TEXT NULL;",
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add output_summary column to automation_graph_run_steps",
+        ))?;
+    }
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record automation_graph_runtime_v2 migration",
+    ))?;
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit automation_graph_runtime_v2 migration",
+    ))?;
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
 }
 
 /// Records side-chat ownership in `session_side_chats` so side chats stay
@@ -18983,9 +19106,9 @@ fn insert_automation_run(conn: &Connection, run: &AutomationRun) -> VibexResult<
         INSERT INTO automation_graph_runs (
             automation_run_id, automation_graph_id, status, trigger, scheduled_task_id,
             session_id, started_at_ms, ended_at_ms, error_code, error_message,
-            redacted_diagnostics_json, created_at_ms, updated_at_ms
+            redacted_diagnostics_json, created_at_ms, updated_at_ms, input_text
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
         ",
         params![
             run.id.as_str(),
@@ -19000,7 +19123,8 @@ fn insert_automation_run(conn: &Connection, run: &AutomationRun) -> VibexResult<
             run.error_message,
             json_to_db(&run.redacted_diagnostics)?,
             run.created_at_ms,
-            run.updated_at_ms
+            run.updated_at_ms,
+            run.input,
         ],
     )
     .map_err(storage_err(
@@ -19022,7 +19146,8 @@ fn update_automation_run(conn: &Connection, run: &AutomationRun) -> VibexResult<
             error_code = ?7,
             error_message = ?8,
             redacted_diagnostics_json = ?9,
-            updated_at_ms = ?10
+            updated_at_ms = ?10,
+            input_text = ?11
         WHERE automation_run_id = ?1
         ",
         params![
@@ -19035,7 +19160,8 @@ fn update_automation_run(conn: &Connection, run: &AutomationRun) -> VibexResult<
             run.error_code,
             run.error_message,
             json_to_db(&run.redacted_diagnostics)?,
-            run.updated_at_ms
+            run.updated_at_ms,
+            run.input,
         ],
     )
     .map_err(storage_err(
@@ -19054,7 +19180,7 @@ fn get_automation_run(
         SELECT automation_run_id, automation_graph_id, status, trigger,
             scheduled_task_id, session_id, started_at_ms, ended_at_ms,
             error_code, error_message, redacted_diagnostics_json,
-            created_at_ms, updated_at_ms
+            created_at_ms, updated_at_ms, input_text
         FROM automation_graph_runs
         WHERE automation_run_id = ?1
         ",
@@ -19087,9 +19213,10 @@ fn insert_automation_run_step(conn: &Connection, step: &AutomationRunStep) -> Vi
         INSERT INTO automation_graph_run_steps (
             automation_run_step_id, automation_run_id, automation_node_id, status,
             session_id, permission_request_id, started_at_ms, ended_at_ms, error_code,
-            error_message, redacted_diagnostics_json, created_at_ms, updated_at_ms
+            error_message, redacted_diagnostics_json, created_at_ms, updated_at_ms,
+            attempt, output_summary
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
         ",
         params![
             step.id.as_str(),
@@ -19104,7 +19231,9 @@ fn insert_automation_run_step(conn: &Connection, step: &AutomationRunStep) -> Vi
             step.error_message,
             json_to_db(&step.redacted_diagnostics)?,
             step.created_at_ms,
-            step.updated_at_ms
+            step.updated_at_ms,
+            i64::from(step.attempt),
+            step.output_summary,
         ],
     )
     .map_err(storage_err(
@@ -19126,7 +19255,9 @@ fn update_automation_run_step(conn: &Connection, step: &AutomationRunStep) -> Vi
             error_code = ?7,
             error_message = ?8,
             redacted_diagnostics_json = ?9,
-            updated_at_ms = ?10
+            updated_at_ms = ?10,
+            attempt = ?11,
+            output_summary = ?12
         WHERE automation_run_step_id = ?1
         ",
         params![
@@ -19139,7 +19270,9 @@ fn update_automation_run_step(conn: &Connection, step: &AutomationRunStep) -> Vi
             step.error_code,
             step.error_message,
             json_to_db(&step.redacted_diagnostics)?,
-            step.updated_at_ms
+            step.updated_at_ms,
+            i64::from(step.attempt),
+            step.output_summary,
         ],
     )
     .map_err(storage_err(
@@ -19158,7 +19291,7 @@ fn get_automation_run_step(
         SELECT automation_run_step_id, automation_run_id, automation_node_id,
             status, session_id, permission_request_id, started_at_ms, ended_at_ms,
             error_code, error_message, redacted_diagnostics_json,
-            created_at_ms, updated_at_ms
+            created_at_ms, updated_at_ms, attempt, output_summary
         FROM automation_graph_run_steps
         WHERE automation_run_step_id = ?1
         ",
@@ -19306,6 +19439,7 @@ fn map_automation_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRun
             ScheduledTaskId::parse,
         )?,
         session_id: parse_optional_id_sql(row.get::<_, Option<String>>(5)?, VibexSessionId::parse)?,
+        input: row.get(13)?,
         started_at_ms: row.get(6)?,
         ended_at_ms: row.get(7)?,
         error_code: row.get(8)?,
@@ -19327,6 +19461,8 @@ fn map_automation_run_step(row: &rusqlite::Row<'_>) -> rusqlite::Result<Automati
             row.get::<_, Option<String>>(5)?,
             RequestId::parse,
         )?,
+        attempt: u32_from_sql(row.get::<_, i64>(13).unwrap_or(1))?.max(1),
+        output_summary: row.get(14)?,
         started_at_ms: row.get(6)?,
         ended_at_ms: row.get(7)?,
         error_code: row.get(8)?,
@@ -21873,6 +22009,7 @@ mod tests {
                 "114:bot_peer_direct_messages",
                 "115:cloud_assistants_phase1",
                 "116:cloud_assistants_phase2",
+                "117:automation_graph_runtime_v2",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -22073,6 +22210,7 @@ mod tests {
                 "114:bot_peer_direct_messages",
                 "115:cloud_assistants_phase1",
                 "116:cloud_assistants_phase2",
+                "117:automation_graph_runtime_v2",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -22258,6 +22396,7 @@ mod tests {
                 "114:bot_peer_direct_messages",
                 "115:cloud_assistants_phase1",
                 "116:cloud_assistants_phase2",
+                "117:automation_graph_runtime_v2",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -22477,6 +22616,7 @@ mod tests {
                 "114:bot_peer_direct_messages",
                 "115:cloud_assistants_phase1",
                 "116:cloud_assistants_phase2",
+                "117:automation_graph_runtime_v2",
             ]
         );
         assert_eq!(
@@ -22716,6 +22856,7 @@ mod tests {
                 prompt_template: format!("Run {title}"),
                 provider_kind: Some(ProviderKind::Codex),
                 provider_profile_id: None,
+                runtime_selection: None,
                 safety: None,
                 workspace_root: None,
                 workspace_mode: Some(WorkspaceMode::CurrentCheckout),
@@ -22811,6 +22952,7 @@ mod tests {
                     condition: AutomationEdgeCondition {
                         kind: AutomationEdgeConditionKind::OnSuccess,
                         expression: Some("safe_to_continue".to_string()),
+                        max_retries: None,
                     },
                 }],
             },
@@ -22961,6 +23103,7 @@ mod tests {
                 trigger: AutomationRunTrigger::Manual,
                 scheduled_task_id: None,
                 session_id: None,
+                input: Some("Implement feature X".to_string()),
                 started_at_ms: Some(1_800_000_000_100),
                 ended_at_ms: Some(1_800_000_000_200),
                 error_code: Some("e".repeat(SCHEDULED_TASK_ERROR_CODE_MAX_CHARS + 1)),
@@ -23026,6 +23169,8 @@ mod tests {
                 status: AutomationRunStepStatus::WaitingForApproval,
                 session_id: None,
                 permission_request_id: Some(permission_id.clone()),
+                attempt: 1,
+                output_summary: None,
                 started_at_ms: Some(1_800_000_000_150),
                 ended_at_ms: None,
                 error_code: None,
@@ -23045,6 +23190,9 @@ mod tests {
                 clear_session_id: false,
                 permission_request_id: None,
                 clear_permission_request_id: true,
+                attempt: None,
+                output_summary: Some("All checks passed".to_string()),
+                clear_output_summary: false,
                 started_at_ms: None,
                 clear_started_at_ms: false,
                 ended_at_ms: Some(1_800_000_000_250),
@@ -24304,6 +24452,7 @@ mod tests {
                 "114:bot_peer_direct_messages",
                 "115:cloud_assistants_phase1",
                 "116:cloud_assistants_phase2",
+                "117:automation_graph_runtime_v2",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)

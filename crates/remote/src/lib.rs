@@ -10028,6 +10028,7 @@ async fn dispatch_agent_request_part_4(
             request.request.resolution.responder_device_id = Some(auth.device_id);
             let device_id = request.request.resolution.responder_device_id.clone();
             let permission_request_id = request.request.request_id.clone();
+            let resolution_note = request.request.resolution.note.clone();
             let item_result = manager.resolve_permission(request.request).await;
             audit_agent_mutation(
                 &manager,
@@ -10040,6 +10041,28 @@ async fn dispatch_agent_request_part_4(
                 correlation_id,
             )?;
             let item = item_result?;
+            if let Ok(Some(run_id)) = vibex_agent::AutomationGraphRunner::new(&manager)
+                .find_waiting_run_for_permission(&permission_request_id)
+                && let Ok(vibex_agent::ResumePreparation::Ready {
+                    graph,
+                    run,
+                    initial_loopbacks,
+                }) = vibex_agent::AutomationGraphRunner::new(&manager).prepare_resume_run(
+                    vibex_core::AutomationRunResumeRequest {
+                        run_id,
+                        note: resolution_note,
+                        now_ms: None,
+                    },
+                )
+            {
+                let bg_manager = Arc::clone(&manager);
+                let now_ms = unix_timestamp_ms();
+                tokio::spawn(async move {
+                    let _ = vibex_agent::AutomationGraphRunner::new(&bg_manager)
+                        .execute_run_with_initial_loopbacks(*graph, run, now_ms, initial_loopbacks)
+                        .await;
+                });
+            }
             serde_json::to_value(RemoteAgentResolvePermissionResponse { item })
                 .map_err(remote_payload_encode_error)
         }

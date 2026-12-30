@@ -1076,6 +1076,15 @@ fn handle_key(
             dispatch_all(worker, &outcome);
             return Ok(false);
         }
+        if matches!(app.overlay, Some(Overlay::Workflows(_)))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            let outcome = app.handle_workflows_key(key);
+            dispatch_all(worker, &outcome);
+            return Ok(false);
+        }
         // The elicitation form is a set of controls, and two of its keys are
         // also text: a character the cursor's field types, and a digit that
         // chooses an option when the field offers them. Both are answered
@@ -2350,6 +2359,25 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
             if let Ok(statuses) = result {
                 app.apply_bot_statuses(&statuses);
             }
+        }
+        AppMessage::WorkflowsLoaded {
+            graphs,
+            selected_graph_id,
+            runs,
+            selected_run_id,
+            steps,
+        } => {
+            app.apply_workflows_loaded(graphs, selected_graph_id, runs, selected_run_id, steps);
+        }
+        AppMessage::WorkflowActionResult {
+            message,
+            error,
+            refresh_graph_id,
+            refresh_run_id,
+        } => {
+            let outcome =
+                app.apply_workflow_action_result(message, error, refresh_graph_id, refresh_run_id);
+            dispatch_all(worker, &outcome);
         }
         AppMessage::BotEvent(event) => {
             if matches!(

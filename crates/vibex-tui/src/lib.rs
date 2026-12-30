@@ -93,6 +93,7 @@ pub mod ui_surface;
 pub mod user_home;
 pub mod view;
 pub mod worker;
+pub mod workflow;
 
 pub use app::{App, AppOptions, Effect, Page};
 pub use locale::{Locale, Strings};

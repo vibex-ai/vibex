@@ -8,7 +8,12 @@ use crate::ids::{
 };
 use crate::permission::{PermissionResponseKind, PermissionRiskCategory};
 use crate::provider::ProviderKind;
+use crate::runtime::SessionRuntimeSelection;
 use crate::workspace::WorkspaceMode;
+
+fn default_automation_step_attempt() -> u32 {
+    1
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +52,8 @@ pub struct AutomationAgentPromptConfig {
     pub prompt_template: String,
     pub provider_kind: Option<ProviderKind>,
     pub provider_profile_id: Option<ProviderProfileId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_selection: Option<SessionRuntimeSelection>,
     pub safety: Option<AgentSessionSafety>,
     pub workspace_root: Option<String>,
     pub workspace_mode: Option<WorkspaceMode>,
@@ -126,6 +133,30 @@ pub enum AutomationEdgeConditionKind {
 pub struct AutomationEdgeCondition {
     pub kind: AutomationEdgeConditionKind,
     pub expression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u8>,
+}
+
+impl AutomationEdgeCondition {
+    /// Resolves the effective retry cap for a failure/loopback edge from either
+    /// the structured `max_retries` field or a legacy `"up to N"` label.
+    pub fn effective_max_retries(&self) -> u8 {
+        if let Some(cap) = self.max_retries.filter(|&n| n > 0) {
+            return cap;
+        }
+        if let Some(expr) = self.expression.as_deref() {
+            let lower = expr.to_ascii_lowercase();
+            if let Some(tail) = lower.split("up to ").nth(1) {
+                let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(parsed) = digits.parse::<u8>()
+                    && parsed > 0
+                {
+                    return parsed;
+                }
+            }
+        }
+        3
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +303,8 @@ pub struct AutomationRun {
     pub trigger: AutomationRunTrigger,
     pub scheduled_task_id: Option<ScheduledTaskId>,
     pub session_id: Option<VibexSessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
     pub started_at_ms: Option<i64>,
     pub ended_at_ms: Option<i64>,
     pub error_code: Option<String>,
@@ -289,6 +322,8 @@ pub struct AutomationRunCreateRequest {
     pub trigger: AutomationRunTrigger,
     pub scheduled_task_id: Option<ScheduledTaskId>,
     pub session_id: Option<VibexSessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
     pub started_at_ms: Option<i64>,
     pub ended_at_ms: Option<i64>,
     pub error_code: Option<String>,
@@ -330,6 +365,12 @@ pub struct AutomationRunStartRequest {
     pub graph_id: AutomationGraphId,
     pub trigger: AutomationRunTrigger,
     pub scheduled_task_id: Option<ScheduledTaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_from_run_id: Option<AutomationRunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_node_id: Option<AutomationNodeId>,
     pub now_ms: Option<i64>,
 }
 
@@ -337,6 +378,8 @@ pub struct AutomationRunStartRequest {
 #[serde(rename_all = "camelCase")]
 pub struct AutomationRunResumeRequest {
     pub run_id: AutomationRunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub now_ms: Option<i64>,
 }
 
@@ -369,6 +412,10 @@ pub struct AutomationRunStep {
     pub status: AutomationRunStepStatus,
     pub session_id: Option<VibexSessionId>,
     pub permission_request_id: Option<RequestId>,
+    #[serde(default = "default_automation_step_attempt")]
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_summary: Option<String>,
     pub started_at_ms: Option<i64>,
     pub ended_at_ms: Option<i64>,
     pub error_code: Option<String>,
@@ -386,6 +433,10 @@ pub struct AutomationRunStepCreateRequest {
     pub status: AutomationRunStepStatus,
     pub session_id: Option<VibexSessionId>,
     pub permission_request_id: Option<RequestId>,
+    #[serde(default = "default_automation_step_attempt")]
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_summary: Option<String>,
     pub started_at_ms: Option<i64>,
     pub ended_at_ms: Option<i64>,
     pub error_code: Option<String>,
@@ -402,6 +453,12 @@ pub struct AutomationRunStepUpdateRequest {
     pub clear_session_id: bool,
     pub permission_request_id: Option<RequestId>,
     pub clear_permission_request_id: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_summary: Option<String>,
+    #[serde(default)]
+    pub clear_output_summary: bool,
     pub started_at_ms: Option<i64>,
     pub clear_started_at_ms: bool,
     pub ended_at_ms: Option<i64>,
@@ -444,6 +501,7 @@ mod tests {
             prompt_template: "Summarize current diff".to_string(),
             provider_kind: Some(ProviderKind::Codex),
             provider_profile_id: None,
+            runtime_selection: None,
             safety: Some(AgentSessionSafety {
                 permission_mode: PermissionMode::WorkspaceWrite,
                 ask_on_risk: true,
@@ -495,12 +553,16 @@ mod tests {
             graph_id: AutomationGraphId::parse("automation_graph_mock").unwrap(),
             trigger: AutomationRunTrigger::Manual,
             scheduled_task_id: None,
+            input: Some("Ship OAuth PKCE".to_string()),
+            retry_from_run_id: None,
+            from_node_id: None,
             now_ms: Some(42),
         };
 
         let json = serde_json::to_value(request).unwrap();
         assert_eq!(json["graphId"], "automation_graph_mock");
         assert_eq!(json["trigger"], "manual");
+        assert_eq!(json["input"], "Ship OAuth PKCE");
         assert_eq!(json["nowMs"], 42);
         assert!(json.get("graph_id").is_none());
     }

@@ -250,6 +250,8 @@ pub enum Overlay {
     Approval { selected: usize },
     /// Pending Bot `Needs you` approvals and offer cards (`Alt+N`).
     BotNeedsYou(crate::bot::TuiNeedsYouOverlayState),
+    /// Multi-agent Workflows overlay (`Alt+W`).
+    Workflows(Box<crate::workflow::TuiWorkflowsOverlayState>),
     /// The pending elicitation form.
     ///
     /// The card is not a modal box in the middle of the screen: it is drawn in
@@ -4875,6 +4877,7 @@ impl App {
             | Some(Overlay::Prompt { .. })
             | Some(Overlay::Approval { .. })
             | Some(Overlay::BotNeedsYou(_))
+            | Some(Overlay::Workflows(_))
             | Some(Overlay::RuntimePicker {
                 view: RuntimePickerView::Choices,
                 ..
@@ -6229,6 +6232,14 @@ impl App {
             {
                 effects.push(Effect::PairingPublications);
             }
+        }
+        if let Some(Overlay::Workflows(state)) = self.overlay.as_mut()
+            && state.tick_poll_due()
+        {
+            effects.push(Effect::RefreshWorkflows {
+                graph_id: state.selected_graph().map(|g| g.id.clone()),
+                run_id: state.selected_run().map(|r| r.id.clone()),
+            });
         }
         // An install is watched rather than awaited: the authority answers the
         // request with nothing and changes the record when it is done, so the
@@ -10042,6 +10053,41 @@ pub enum Effect {
     /// Fetch all Bot statuses so pending `Needs you` items and approval offers
     /// stay fresh in the TUI status band and approval overlay.
     RefreshBotNeedsYou,
+    /// Load workflows, runs, and steps for `Overlay::Workflows`.
+    RefreshWorkflows {
+        graph_id: Option<vibex_core::AutomationGraphId>,
+        run_id: Option<vibex_core::AutomationRunId>,
+    },
+    /// Start or retry a workflow run from the TUI overlay.
+    StartWorkflowRun {
+        graph_id: vibex_core::AutomationGraphId,
+        input: Option<String>,
+        retry_from_run_id: Option<vibex_core::AutomationRunId>,
+    },
+    /// Cancel an active workflow run from the TUI overlay.
+    CancelWorkflowRun {
+        run_id: vibex_core::AutomationRunId,
+    },
+    /// Resume a waiting workflow run from the TUI overlay.
+    ResumeWorkflowRun {
+        run_id: vibex_core::AutomationRunId,
+        note: Option<String>,
+    },
+    /// Approve or deny a waiting workflow approval gate from the TUI overlay.
+    DecideWorkflowApproval {
+        run_id: vibex_core::AutomationRunId,
+        session_id: VibexSessionId,
+        permission_request_id: vibex_core::RequestId,
+        approve: bool,
+        note: Option<String>,
+    },
+    /// Create a starter multi-agent workflow template in the active workspace.
+    CreateWorkflowTemplate {
+        workspace_root: String,
+        workspace_mode: vibex_core::WorkspaceMode,
+        project_id: Option<vibex_core::ProjectId>,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+    },
     /// Approve a pending Bot `Needs you` entry, offer card, or colleague peer decision (`a`).
     ApproveBotNeedsYou {
         bot_id: vibex_core::BotId,
@@ -10535,6 +10581,12 @@ impl Effect {
             Effect::ListSessions { .. } => "sessions",
             Effect::ListBots => "bots",
             Effect::RefreshBotNeedsYou => "bot_needs_you",
+            Effect::RefreshWorkflows { .. } => "workflows_refresh",
+            Effect::StartWorkflowRun { .. } => "workflow_start",
+            Effect::CancelWorkflowRun { .. } => "workflow_cancel",
+            Effect::ResumeWorkflowRun { .. } => "workflow_resume",
+            Effect::DecideWorkflowApproval { .. } => "workflow_approval",
+            Effect::CreateWorkflowTemplate { .. } => "workflow_create",
             Effect::ApproveBotNeedsYou { .. } => "bot_needs_you_approve",
             Effect::DismissBotNeedsYou { .. } => "bot_needs_you_dismiss",
             Effect::LoadSessionTree { .. } => "session_tree",

@@ -1239,9 +1239,16 @@ impl AutomationHandle {
         let _claim = self
             .mutation_guard
             .claim(format!("automation:run:{}", request.graph_id))?;
-        AutomationGraphRunner::new(&self.manager)
-            .start_graph(request)
-            .await
+        let now_ms = request.now_ms.unwrap_or_else(vibex_core::unix_timestamp_ms);
+        let (graph, run) = AutomationGraphRunner::new(&self.manager).prepare_run(request)?;
+        let manager = Arc::clone(&self.manager);
+        let run_for_task = run.clone();
+        tokio::spawn(async move {
+            let _ = AutomationGraphRunner::new(&manager)
+                .execute_run(graph, run_for_task, now_ms)
+                .await;
+        });
+        Ok(run)
     }
 
     pub async fn resume_run(
@@ -1251,16 +1258,76 @@ impl AutomationHandle {
         let _claim = self
             .mutation_guard
             .claim(format!("automation:resume-run:{}", request.run_id))?;
-        AutomationGraphRunner::new(&self.manager)
-            .resume_run(request)
-            .await
+        let now_ms = request.now_ms.unwrap_or_else(vibex_core::unix_timestamp_ms);
+        match AutomationGraphRunner::new(&self.manager).prepare_resume_run(request)? {
+            vibex_agent::ResumePreparation::Finished(run) => Ok(run),
+            vibex_agent::ResumePreparation::Ready {
+                graph,
+                run,
+                initial_loopbacks,
+            } => {
+                let manager = Arc::clone(&self.manager);
+                let run_for_task = run.clone();
+                tokio::spawn(async move {
+                    let runner = AutomationGraphRunner::new(&manager);
+                    let _ = runner
+                        .execute_run_with_initial_loopbacks(
+                            *graph,
+                            run_for_task,
+                            now_ms,
+                            initial_loopbacks,
+                        )
+                        .await;
+                });
+                Ok(run)
+            }
+        }
     }
 
     pub fn cancel_run(&self, request: AutomationRunCancelRequest) -> VibexResult<AutomationRun> {
         let _claim = self
             .mutation_guard
             .claim(format!("automation:cancel-run:{}", request.run_id))?;
-        AutomationGraphRunner::new(&self.manager).cancel_run(request)
+        let (canceled, active_sessions) =
+            AutomationGraphRunner::new(&self.manager).cancel_run_collecting_sessions(request)?;
+        if !active_sessions.is_empty()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let manager = Arc::clone(&self.manager);
+            handle.spawn(async move {
+                for sid in active_sessions {
+                    let _ = manager.interrupt(&sid).await;
+                }
+            });
+        }
+        Ok(canceled)
+    }
+
+    /// Auto-resumes any `WaitingForApproval` workflow run blocked on
+    /// `permission_request_id` after the user approves or denies it from a
+    /// session, mobile device, TUI, or inbox.
+    pub fn auto_resume_for_permission(
+        &self,
+        permission_request_id: &vibex_core::RequestId,
+        note: Option<String>,
+    ) {
+        let Ok(Some(run_id)) = AutomationGraphRunner::new(&self.manager)
+            .find_waiting_run_for_permission(permission_request_id)
+        else {
+            return;
+        };
+        let handle = self.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = handle
+                    .resume_run(AutomationRunResumeRequest {
+                        run_id,
+                        note,
+                        now_ms: None,
+                    })
+                    .await;
+            });
+        }
     }
 
     pub fn list_runs(&self, request: AutomationRunListRequest) -> VibexResult<Vec<AutomationRun>> {

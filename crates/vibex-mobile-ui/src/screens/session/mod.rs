@@ -1155,6 +1155,8 @@ pub struct SessionHost {
     pub management: crate::screens::management::ManagementHost,
     /// Native mobile Usage Statistics host bindings.
     pub usage: crate::screens::usage::UsageHost,
+    /// Native mobile Workflows host bindings.
+    pub workflow: crate::screens::workflow::WorkflowHost,
 }
 
 /// Contextual session banner & sidebar settings badge for missing OS
@@ -1705,6 +1707,11 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
                 (host.usage.on_close)();
                 pager.return_from_aux_page();
                 true
+            } else if host.workflow.open.get_untracked() {
+                dismiss_keyboard();
+                (host.workflow.on_close)();
+                pager.return_from_aux_page();
+                true
             } else if creating.get_untracked() {
                 // Backing out of a session being written puts its Agent settings
                 // sheet away first, then returns to the open session.
@@ -1732,29 +1739,33 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     let forge_open = host.forge.open;
     let management_open = host.management.open;
     let usage_open = host.usage.open;
+    let workflow_open = host.workflow.open;
     let bot_room_active = host.bot.room.active_room;
     effect(move || {
         if creating.get()
             || forge_open.get()
             || management_open.get()
             || usage_open.get()
+            || workflow_open.get()
             || bot_room_active.with(Option::is_some)
         {
             pager.focus_conversation();
         }
     });
-    // Bot chats and full-screen auxiliary pages (Repo Hub, Config Center, Usage) have no
+    // Bot chats and full-screen auxiliary pages (Repo Hub, Config Center, Usage, Workflows) have no
     // right-side Workbench pane; disabling it in the pager blocks both left-swipe and
     // programmatic opens while active.
     let bot_banner = host.bot.chat.banner;
     let forge_open_for_pager = host.forge.open;
     let management_open_for_pager = host.management.open;
     let usage_open_for_pager = host.usage.open;
+    let workflow_open_for_pager = host.workflow.open;
     effect(move || {
         let bot_active = !creating.get() && bot_banner.with(Option::is_some);
         let overlay_active = forge_open_for_pager.get()
             || management_open_for_pager.get()
-            || usage_open_for_pager.get();
+            || usage_open_for_pager.get()
+            || workflow_open_for_pager.get();
         pager.set_workbench_enabled(!bot_active && !overlay_active);
     });
     let active = host.active;
@@ -1771,6 +1782,7 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
             && !forge_open.get()
             && !management_open.get()
             && !usage_open.get()
+            && !workflow_open.get()
             && is_terminal;
         session_terminal_visible.set(open);
         if !open {
@@ -1804,6 +1816,7 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         let on_close_forge = host.forge.on_close.clone();
         let on_close_management = host.management.on_close.clone();
         let on_close_usage = host.usage.on_close.clone();
+        let on_close_workflow = host.workflow.on_close.clone();
         on_key_with("mod+n", KeyOptions::default(), move |_| {
             dismiss_keyboard();
             if forge_open.get_untracked() {
@@ -1814,6 +1827,9 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
             }
             if usage_open.get_untracked() {
                 on_close_usage();
+            }
+            if workflow_open.get_untracked() {
+                on_close_workflow();
             }
             on_new_session();
             pager.focus_conversation();
@@ -2294,12 +2310,25 @@ fn shell(
             pager.return_from_aux_page();
         });
     }
+    let mut workflow_host = host.workflow.clone();
+    let workflow_open = workflow_host.open;
+    {
+        let raw_close = workflow_host.on_close.clone();
+        workflow_host.on_close = Rc::new(move || {
+            raw_close();
+            pager.return_from_aux_page();
+        });
+    }
     let bot_room_host = host.bot.room.clone();
     let bot_room_active_sig = bot_room_host.active_room;
     let bot_room_open =
         computed(move || !creating.get() && bot_room_active_sig.with(Option::is_some));
     let aux_page_open = computed(move || {
-        repo_hub_open.get() || management_open.get() || usage_open.get() || bot_room_open.get()
+        repo_hub_open.get()
+            || management_open.get()
+            || usage_open.get()
+            || workflow_open.get()
+            || bot_room_open.get()
     });
     let on_open_sessions_from_room: Action = Rc::new(move || {
         pager.toggle_sessions();
@@ -2380,6 +2409,20 @@ fn shell(
                 !repo_hub_open.get()
                     && !management_open.get()
                     && !usage_open.get()
+                    && workflow_open.get()
+            },
+            move || {
+                crate::motion::bind_subpage_enter(view().flex_1().min_h(px(0.0))).child(
+                    crate::screens::workflow::workflow_page(workflow_host.clone()),
+                )
+            },
+        ))
+        .child(when(
+            move || {
+                !repo_hub_open.get()
+                    && !management_open.get()
+                    && !usage_open.get()
+                    && !workflow_open.get()
                     && bot_room_open.get()
             },
             move || {
@@ -9272,6 +9315,7 @@ fn composer(
         let forge_sig = host.forge.open;
         let management_sig = host.management.open;
         let usage_sig = host.usage.open;
+        let workflow_sig = host.workflow.open;
         let bot_room_sig = host.bot.room.active_room;
         let session_term_sig = host.session_terminal.visible;
         on_key_with(
@@ -9287,6 +9331,7 @@ fn composer(
                     && !forge_sig.get_untracked()
                     && !management_sig.get_untracked()
                     && !usage_sig.get_untracked()
+                    && !workflow_sig.get_untracked()
                     && bot_room_sig.with_untracked(Option::is_none)
                     && !session_term_sig.get_untracked()
                 {
@@ -13829,6 +13874,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let close_management = host.management.on_close.clone();
             let usage_open = host.usage.open;
             let close_usage = host.usage.on_close.clone();
+            let workflow_open = host.workflow.open;
+            let close_workflow = host.workflow.on_close.clone();
             let close_room = host.bot.room.on_close.clone();
             Rc::new(move |row| {
                 // Opening a session puts away any active auxiliary surface.
@@ -13843,6 +13890,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 }
                 if usage_open.get_untracked() {
                     close_usage();
+                }
+                if workflow_open.get_untracked() {
+                    close_workflow();
                 }
                 close_room();
                 select(&row.id)
@@ -13986,19 +14036,31 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let usage_open = host.usage.open;
                         let on_open_usage = host.usage.on_open.clone();
                         let on_close_usage = host.usage.on_close.clone();
+                        let workflow_open = host.workflow.open;
+                        let workflow_attention = host.workflow.attention_count;
+                        let on_open_workflow = host.workflow.on_open.clone();
+                        let on_close_workflow = host.workflow.on_close.clone();
                         move || {
                             let stop_creating_mgmt = stop_creating.clone();
                             let stop_creating_usage = stop_creating.clone();
                             let stop_creating_forge = stop_creating.clone();
+                            let stop_creating_workflow = stop_creating.clone();
                             let on_open_management = on_open_management.clone();
                             let on_close_repo_hub_for_mgmt = on_close_repo_hub.clone();
                             let on_close_usage_for_mgmt = on_close_usage.clone();
+                            let on_close_workflow_for_mgmt = on_close_workflow.clone();
                             let on_open_usage = on_open_usage.clone();
                             let on_close_repo_hub_for_usage = on_close_repo_hub.clone();
                             let on_close_management_for_usage = on_close_management.clone();
+                            let on_close_workflow_for_usage = on_close_workflow.clone();
                             let on_open_repo_hub = on_open_repo_hub.clone();
                             let on_close_management_for_forge = on_close_management.clone();
                             let on_close_usage_for_forge = on_close_usage.clone();
+                            let on_close_workflow_for_forge = on_close_workflow.clone();
+                            let on_open_workflow = on_open_workflow.clone();
+                            let on_close_repo_hub_for_wf = on_close_repo_hub.clone();
+                            let on_close_management_for_wf = on_close_management.clone();
+                            let on_close_usage_for_wf = on_close_usage.clone();
                             view()
                                 .flex_row()
                                 .items_center()
@@ -14020,6 +14082,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                                     }
                                                     if usage_open.get_untracked() {
                                                         on_close_usage_for_mgmt();
+                                                    }
+                                                    if workflow_open.get_untracked() {
+                                                        on_close_workflow_for_mgmt();
                                                     }
                                                     on_open_management();
                                                     pager.focus_conversation();
@@ -14043,6 +14108,49 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                             },
                                         )),
                                 )
+                                .child(
+                                    view()
+                                        .relative()
+                                        .child(
+                                            surface::round_button(
+                                                icon!("workflow"),
+                                                copy::text("Workflows", "工作流", "工作流"),
+                                                move || {
+                                                    dismiss_keyboard();
+                                                    if creating.get_untracked() {
+                                                        stop_creating_workflow();
+                                                    }
+                                                    if forge_open.get_untracked() {
+                                                        on_close_repo_hub_for_wf();
+                                                    }
+                                                    if management_open.get_untracked() {
+                                                        on_close_management_for_wf();
+                                                    }
+                                                    if usage_open.get_untracked() {
+                                                        on_close_usage_for_wf();
+                                                    }
+                                                    on_open_workflow();
+                                                    pager.focus_conversation();
+                                                },
+                                            )
+                                            .test_id("sessions-header-workflows"),
+                                        )
+                                        .child(when(
+                                            move || workflow_attention.get() > 0,
+                                            move || {
+                                                view()
+                                                    .absolute()
+                                                    .top(px(2.0))
+                                                    .right(px(2.0))
+                                                    .size(px(8.0))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(theme::background)
+                                                    .bg(theme::accent_yellow)
+                                                    .test_id("sessions-header-workflows-dot")
+                                            },
+                                        )),
+                                )
                                 .child(when(
                                     move || repo_hub_enabled.get(),
                                     move || {
@@ -14052,6 +14160,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                             on_close_management_for_forge.clone();
                                         let on_close_usage_for_forge =
                                             on_close_usage_for_forge.clone();
+                                        let on_close_workflow_for_forge =
+                                            on_close_workflow_for_forge.clone();
                                         view()
                                             .relative()
                                             .child(
@@ -14068,6 +14178,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                                         }
                                                         if usage_open.get_untracked() {
                                                             on_close_usage_for_forge();
+                                                        }
+                                                        if workflow_open.get_untracked() {
+                                                            on_close_workflow_for_forge();
                                                         }
                                                         on_open_repo_hub();
                                                         pager.focus_conversation();
@@ -14111,6 +14224,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                             }
                                             if management_open.get_untracked() {
                                                 on_close_management_for_usage();
+                                            }
+                                            if workflow_open.get_untracked() {
+                                                on_close_workflow_for_usage();
                                             }
                                             on_open_usage();
                                             pager.focus_conversation();
@@ -14193,6 +14309,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     let close_management = host.management.on_close.clone();
                     let usage_open = host.usage.open;
                     let close_usage = host.usage.on_close.clone();
+                    let workflow_open = host.workflow.open;
+                    let close_workflow = host.workflow.on_close.clone();
                     let projects_collapsed_sig = host.bot.projects_collapsed;
                     let sidebar_bots_for_create = host.bot.sidebar_bots;
                     let bot_feature_enabled = host.bot.feature_enabled;
@@ -14214,6 +14332,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                             }
                             if usage_open.get_untracked() {
                                 close_usage();
+                            }
+                            if workflow_open.get_untracked() {
+                                close_workflow();
                             }
                             let in_full_bot_mode = projects_collapsed_sig.get_untracked()
                                 && (sidebar_bots_for_create
@@ -14268,6 +14389,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let close_management_bot = host.management.on_close.clone();
             let usage_open_bot = host.usage.open;
             let close_usage_bot = host.usage.on_close.clone();
+            let workflow_open_bot = host.workflow.open;
+            let close_workflow_bot = host.workflow.on_close.clone();
             let close_aux_pages = Rc::new(move || {
                 if forge_open_bot.get_untracked() {
                     close_forge_bot();
@@ -14277,6 +14400,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 }
                 if usage_open_bot.get_untracked() {
                     close_usage_bot();
+                }
+                if workflow_open_bot.get_untracked() {
+                    close_workflow_bot();
                 }
             });
             let select_and_close: Rc<dyn Fn(&str)> = {
