@@ -743,6 +743,18 @@ pub(crate) enum CodeWorkbenchEvent {
     /// Toggle the optional pinned workspace file-tree split inside the
     /// integrated right workbench panel.
     ToggleUnifiedPinnedFileTreeRequested,
+    /// The active workspace's live Git status loaded successfully, confirming
+    /// that it is a Git repository without waiting for a full workspace-context
+    /// batch refresh.
+    GitStatusLoaded {
+        workspace_id: WorkspaceId,
+        branch: Option<String>,
+        dirty: bool,
+    },
+    /// The active workspace was confirmed not to be inside a Git repository.
+    GitRepositoryUnavailable {
+        workspace_id: WorkspaceId,
+    },
 }
 
 struct AbortOnDropTask(tokio::task::JoinHandle<()>);
@@ -7086,6 +7098,13 @@ impl CodeWorkbench {
                 });
             }
         }
+        if let Some(workspace_id) = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.id.clone())
+        {
+            cx.emit(CodeWorkbenchEvent::GitRepositoryUnavailable { workspace_id });
+        }
         self.request_parent_lifecycle_refresh(cx);
         cx.notify();
     }
@@ -7337,6 +7356,11 @@ impl CodeWorkbench {
                                 this.load_history(false, cx);
                             }
                             this.load_branch_forge_status(false, cx);
+                            cx.emit(CodeWorkbenchEvent::GitStatusLoaded {
+                                workspace_id: status.workspace_id,
+                                branch: status.branch,
+                                dirty: status.dirty,
+                            });
                         }
                     }
                     Ok(Err(error)) if Self::is_missing_workspace(&error) => {

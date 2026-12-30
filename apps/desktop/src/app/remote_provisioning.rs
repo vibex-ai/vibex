@@ -2230,6 +2230,13 @@ impl VibexWorkbench {
         let _ = self.ensure_local_speech_service(cx);
         self.backend = Some(facade.clone());
         let restored_workbench = self.restore_authority_workbench_state(&sidebar_authority, cx);
+        if !restored_workbench && let Some(mirror) = self.sidebar_mirrors.get(&runtime_id) {
+            let (_, _, mirrored_contexts) = mirror.to_projection_inputs();
+            self.workspace_contexts = mirrored_contexts
+                .into_iter()
+                .filter(|(_, context)| context.git_available)
+                .collect();
+        }
         self.sync_agent_tool_state(cx);
         self.attach_remote_event_stream(backend, cx);
         self.load_agent_overview(cx);

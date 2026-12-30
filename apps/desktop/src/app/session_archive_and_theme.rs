@@ -3719,9 +3719,16 @@ impl VibexWorkbench {
     }
 
     pub(in crate::app) fn selected_session_supports_git(&self) -> bool {
-        self.active_right_rail_workspace_id()
-            .and_then(|workspace_id| self.workspace_contexts.get(workspace_id.as_str()))
-            .is_some_and(|context| context.git_available)
+        let Some(workspace_id) = self.active_right_rail_workspace_id() else {
+            return false;
+        };
+        if let Some(context) = self.workspace_contexts.get(workspace_id.as_str()) {
+            return context.git_available;
+        }
+        self.code_git_status_snapshot
+            .borrow()
+            .as_deref()
+            .is_some_and(|status| status.workspace_id == workspace_id)
     }
 
     /// The right rail's active panel.

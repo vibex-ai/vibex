@@ -1339,171 +1339,199 @@ impl VibexWorkbench {
                 })
                 .unwrap_or_default();
 
-            let (catalog, workspaces, agent_catalog, remote_sidebar_organization, catalog_commit) =
-                if !catalog_delta {
-                    // Cold switch / full overview: run all 5 independent reads
-                    // concurrently so a remote switch pays 1 RTT instead of 5
-                    // serial round-trips.
-                    let catalog_fut = async {
-                        if let Some(shared_agent) = shared_agent.as_ref() {
-                            shared_agent.sync_session_catalog(true).await
-                        } else {
-                            backend.agent().sync_session_catalog(true).await
-                        }
-                    };
-                    let workspaces_fut = async {
-                        backend.workspace().list_workspaces().await.map(|list| {
-                            list.into_iter()
-                                .map(|summary| (summary.project, summary.workspace))
-                                .collect::<Vec<(ProjectRecord, WorkspaceRecord)>>()
-                        })
-                    };
-                    let agents_fut = async {
-                        if include_agent_catalog {
-                            Some(
-                                backend
-                                    .management()
-                                    .list_agents(AgentListRequest {
-                                        include_disabled: true,
-                                    })
-                                    .await
-                                    .map(|response| new_session_agent_snapshots(response.agents))
-                                    .unwrap_or_default(),
-                            )
-                        } else {
-                            None
-                        }
-                    };
-                    let profiles_fut = async {
-                        if include_agent_catalog {
-                            Some(backend.management().list_profiles().await)
-                        } else {
-                            None
-                        }
-                    };
-                    let sidebar_fut = async {
-                        if local_authority.is_none() {
-                            Some(backend.sidebar().sidebar_organization().await.ok())
-                        } else {
-                            None
-                        }
-                    };
-                    let (cat_res, ws_res, agents_opt, profiles_opt, sidebar_opt) = tokio::join!(
-                        catalog_fut,
-                        workspaces_fut,
-                        agents_fut,
-                        profiles_fut,
-                        sidebar_fut
-                    );
-                    let catalog = cat_res?;
-                    let workspaces = ws_res?;
-                    let agent_catalog = match (agents_opt, profiles_opt) {
-                        (Some(agents), Some(profiles_res)) => Some((agents, profiles_res?)),
-                        _ => None,
-                    };
-                    let mut catalog_commit = catalog.commit_token;
-                    let remote_sidebar_organization = match sidebar_opt {
-                        Some(Some(org)) => Some(org),
-                        Some(None) => {
-                            catalog_commit = None;
-                            None
-                        }
-                        None => None,
-                    };
-                    (
-                        catalog,
-                        workspaces,
-                        agent_catalog,
-                        remote_sidebar_organization,
-                        catalog_commit,
-                    )
-                } else {
-                    let catalog = if let Some(shared_agent) = shared_agent.as_ref() {
-                        shared_agent.sync_session_catalog(false).await?
+            let (
+                catalog,
+                workspaces,
+                workspace_branches,
+                agent_catalog,
+                remote_sidebar_organization,
+                catalog_commit,
+            ) = if !catalog_delta {
+                // Cold switch / full overview: run all 5 independent reads
+                // concurrently so a remote switch pays 1 RTT instead of 5
+                // serial round-trips.
+                let catalog_fut = async {
+                    if let Some(shared_agent) = shared_agent.as_ref() {
+                        shared_agent.sync_session_catalog(true).await
                     } else {
-                        backend.agent().sync_session_catalog(false).await?
-                    };
-                    let mut catalog_commit = catalog.commit_token;
-                    let held_workspaces = held_workspaces.filter(|held| {
-                        !catalog.workspaces_changed
-                            && catalog.sessions.iter().all(|session| {
-                                remote_read_pacing::session_uses_bot_home_workspace(
-                                    session,
-                                    &bot_home_workspace_ids,
-                                ) || held
-                                    .iter()
-                                    .any(|(_, workspace)| workspace.id == session.workspace_id)
-                            })
-                    });
-                    let need_sidebar = local_authority.is_none() && catalog.sidebar_changed;
-                    let ws_fut = async {
-                        match held_workspaces {
-                            Some(held) => Ok(held),
-                            None => backend.workspace().list_workspaces().await.map(|list| {
-                                list.into_iter()
-                                    .map(|summary| (summary.project, summary.workspace))
-                                    .collect::<Vec<(ProjectRecord, WorkspaceRecord)>>()
-                            }),
-                        }
-                    };
-                    let agents_fut = async {
-                        if include_agent_catalog {
-                            Some(
-                                backend
-                                    .management()
-                                    .list_agents(AgentListRequest {
-                                        include_disabled: true,
-                                    })
-                                    .await
-                                    .map(|response| new_session_agent_snapshots(response.agents))
-                                    .unwrap_or_default(),
-                            )
-                        } else {
-                            None
-                        }
-                    };
-                    let profiles_fut = async {
-                        if include_agent_catalog {
-                            Some(backend.management().list_profiles().await)
-                        } else {
-                            None
-                        }
-                    };
-                    let sidebar_fut = async {
-                        if need_sidebar {
-                            Some(backend.sidebar().sidebar_organization().await.ok())
-                        } else {
-                            None
-                        }
-                    };
-                    let (ws_res, agents_opt, profiles_opt, sidebar_opt) =
-                        tokio::join!(ws_fut, agents_fut, profiles_fut, sidebar_fut);
-                    let workspaces = ws_res?;
-                    let agent_catalog = match (agents_opt, profiles_opt) {
-                        (Some(agents), Some(profiles_res)) => Some((agents, profiles_res?)),
-                        _ => None,
-                    };
-                    let remote_sidebar_organization = match sidebar_opt {
-                        Some(Some(org)) => Some(org),
-                        Some(None) => {
-                            catalog_commit = None;
-                            None
-                        }
-                        None => None,
-                    };
-                    (
-                        catalog,
-                        workspaces,
-                        agent_catalog,
-                        remote_sidebar_organization,
-                        catalog_commit,
-                    )
+                        backend.agent().sync_session_catalog(true).await
+                    }
                 };
+                let workspaces_fut = async {
+                    backend.workspace().list_workspaces().await.map(|list| {
+                        let mut workspaces = Vec::with_capacity(list.len());
+                        let mut branches = BTreeMap::new();
+                        for summary in list {
+                            if let Some(branch) = summary
+                                .git_branch
+                                .filter(|branch| !branch.trim().is_empty())
+                            {
+                                branches.insert(summary.workspace.id.as_str().to_string(), branch);
+                            }
+                            workspaces.push((summary.project, summary.workspace));
+                        }
+                        (workspaces, branches)
+                    })
+                };
+                let agents_fut = async {
+                    if include_agent_catalog {
+                        Some(
+                            backend
+                                .management()
+                                .list_agents(AgentListRequest {
+                                    include_disabled: true,
+                                })
+                                .await
+                                .map(|response| new_session_agent_snapshots(response.agents))
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        None
+                    }
+                };
+                let profiles_fut = async {
+                    if include_agent_catalog {
+                        Some(backend.management().list_profiles().await)
+                    } else {
+                        None
+                    }
+                };
+                let sidebar_fut = async {
+                    if local_authority.is_none() {
+                        Some(backend.sidebar().sidebar_organization().await.ok())
+                    } else {
+                        None
+                    }
+                };
+                let (cat_res, ws_res, agents_opt, profiles_opt, sidebar_opt) = tokio::join!(
+                    catalog_fut,
+                    workspaces_fut,
+                    agents_fut,
+                    profiles_fut,
+                    sidebar_fut
+                );
+                let catalog = cat_res?;
+                let (workspaces, workspace_branches) = ws_res?;
+                let agent_catalog = match (agents_opt, profiles_opt) {
+                    (Some(agents), Some(profiles_res)) => Some((agents, profiles_res?)),
+                    _ => None,
+                };
+                let mut catalog_commit = catalog.commit_token;
+                let remote_sidebar_organization = match sidebar_opt {
+                    Some(Some(org)) => Some(org),
+                    Some(None) => {
+                        catalog_commit = None;
+                        None
+                    }
+                    None => None,
+                };
+                (
+                    catalog,
+                    workspaces,
+                    workspace_branches,
+                    agent_catalog,
+                    remote_sidebar_organization,
+                    catalog_commit,
+                )
+            } else {
+                let catalog = if let Some(shared_agent) = shared_agent.as_ref() {
+                    shared_agent.sync_session_catalog(false).await?
+                } else {
+                    backend.agent().sync_session_catalog(false).await?
+                };
+                let mut catalog_commit = catalog.commit_token;
+                let held_workspaces = held_workspaces.filter(|held| {
+                    !catalog.workspaces_changed
+                        && catalog.sessions.iter().all(|session| {
+                            remote_read_pacing::session_uses_bot_home_workspace(
+                                session,
+                                &bot_home_workspace_ids,
+                            ) || held
+                                .iter()
+                                .any(|(_, workspace)| workspace.id == session.workspace_id)
+                        })
+                });
+                let need_sidebar = local_authority.is_none() && catalog.sidebar_changed;
+                let ws_fut = async {
+                    match held_workspaces {
+                        Some(held) => Ok((held, BTreeMap::new())),
+                        None => backend.workspace().list_workspaces().await.map(|list| {
+                            let mut workspaces = Vec::with_capacity(list.len());
+                            let mut branches = BTreeMap::new();
+                            for summary in list {
+                                if let Some(branch) = summary
+                                    .git_branch
+                                    .filter(|branch| !branch.trim().is_empty())
+                                {
+                                    branches
+                                        .insert(summary.workspace.id.as_str().to_string(), branch);
+                                }
+                                workspaces.push((summary.project, summary.workspace));
+                            }
+                            (workspaces, branches)
+                        }),
+                    }
+                };
+                let agents_fut = async {
+                    if include_agent_catalog {
+                        Some(
+                            backend
+                                .management()
+                                .list_agents(AgentListRequest {
+                                    include_disabled: true,
+                                })
+                                .await
+                                .map(|response| new_session_agent_snapshots(response.agents))
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        None
+                    }
+                };
+                let profiles_fut = async {
+                    if include_agent_catalog {
+                        Some(backend.management().list_profiles().await)
+                    } else {
+                        None
+                    }
+                };
+                let sidebar_fut = async {
+                    if need_sidebar {
+                        Some(backend.sidebar().sidebar_organization().await.ok())
+                    } else {
+                        None
+                    }
+                };
+                let (ws_res, agents_opt, profiles_opt, sidebar_opt) =
+                    tokio::join!(ws_fut, agents_fut, profiles_fut, sidebar_fut);
+                let (workspaces, workspace_branches) = ws_res?;
+                let agent_catalog = match (agents_opt, profiles_opt) {
+                    (Some(agents), Some(profiles_res)) => Some((agents, profiles_res?)),
+                    _ => None,
+                };
+                let remote_sidebar_organization = match sidebar_opt {
+                    Some(Some(org)) => Some(org),
+                    Some(None) => {
+                        catalog_commit = None;
+                        None
+                    }
+                    None => None,
+                };
+                (
+                    catalog,
+                    workspaces,
+                    workspace_branches,
+                    agent_catalog,
+                    remote_sidebar_organization,
+                    catalog_commit,
+                )
+            };
             let sessions = catalog.sessions;
             Ok::<_, vibex_backend::BackendError>((
                 sessions,
                 pending_submissions,
                 workspaces,
+                workspace_branches,
                 agent_catalog,
                 remote_sidebar_organization,
                 catalog_commit,
@@ -1527,6 +1555,7 @@ impl VibexWorkbench {
                             sessions,
                             pending_submissions,
                             workspaces,
+                            workspace_branches,
                             agent_catalog,
                             remote_sidebar_organization,
                             catalog_commit,
@@ -1817,6 +1846,9 @@ impl VibexWorkbench {
                                     .collect()
                             };
                             this.workspaces = workspaces;
+                            this.seed_workspace_contexts_from_overview_branches(
+                                &workspace_branches,
+                            );
                             let active_workspace_ids = this
                                 .workspaces
                                 .iter()
@@ -2008,7 +2040,6 @@ impl VibexWorkbench {
                             this.schedule_composer_queue_flush(cx);
                             this.recover_session_group_presentations(cx);
                             this.publish_sidebar_invalidation();
-                            this.refresh_workspace_contexts_after_overview(cx);
                             if this.reconcile_new_session_runtime_selection()
                                 && this.new_session_open
                             {
@@ -2081,6 +2112,7 @@ impl VibexWorkbench {
                                 this.agent_loading = false;
                                 this.finish_startup_loading(cx);
                             }
+                            this.refresh_workspace_contexts_after_overview(cx);
                             // A newer configured catalogue owns the enrichment
                             // when it started after this overview: it installs
                             // the newer Agent and Profile snapshot this read
@@ -2133,6 +2165,167 @@ impl VibexWorkbench {
         self.start_workspace_context_refresh(None, cx);
     }
 
+    /// Seeds provisional Git availability from workspace summaries already
+    /// returned by `list_workspaces` so the right rail's Git entry can light
+    /// up on the first overview without waiting for every workspace's full
+    /// worktree/status probe to settle.
+    pub(in crate::app) fn seed_workspace_contexts_from_overview_branches(
+        &mut self,
+        branches: &BTreeMap<String, String>,
+    ) {
+        for (project, workspace) in &self.workspaces {
+            let workspace_id = workspace.id.as_str();
+            let branch = branches.get(workspace_id);
+            let likely_git = branch.is_some() || workspace.mode == WorkspaceMode::VibexWorktree;
+            if !likely_git {
+                continue;
+            }
+            match self.workspace_contexts.get_mut(workspace_id) {
+                Some(existing) => {
+                    if !existing.git_available {
+                        existing.git_available = true;
+                    }
+                    if existing.branch.is_none()
+                        && let Some(branch) = branch
+                    {
+                        existing.branch = Some(branch.clone());
+                    }
+                }
+                None => {
+                    self.workspace_contexts.insert(
+                        workspace_id.to_string(),
+                        WorkspaceContextProjection {
+                            project_id: project.id.clone(),
+                            project_name: project.name.clone(),
+                            workspace_id: workspace.id.clone(),
+                            workspace_mode: workspace.mode,
+                            workspace_root: workspace.root_path.clone(),
+                            branch: branch.cloned(),
+                            managed_worktree_id: None,
+                            git_available: true,
+                            git_dirty: false,
+                            worktree_lifecycle_state: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Applies a single-workspace live `git_status` result observed by
+    /// `CodeWorkbench` straight into `workspace_contexts`, so the active
+    /// session's Git entry becomes available as soon as its own status probe
+    /// finishes rather than waiting behind every other workspace on a remote
+    /// runtime.
+    pub(in crate::app) fn record_active_workspace_git_status(
+        &mut self,
+        workspace_id: &vibex_core::WorkspaceId,
+        branch: Option<&str>,
+        dirty: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        match self.workspace_contexts.get_mut(workspace_id.as_str()) {
+            Some(context) => {
+                if !context.git_available {
+                    context.git_available = true;
+                    changed = true;
+                }
+                if context.git_dirty != dirty {
+                    context.git_dirty = dirty;
+                    changed = true;
+                }
+                if let Some(branch) = branch
+                    && context.branch.as_deref() != Some(branch)
+                {
+                    context.branch = Some(branch.to_string());
+                    changed = true;
+                }
+            }
+            None => {
+                if let Some((project, workspace)) = self
+                    .workspaces
+                    .iter()
+                    .find(|(_, workspace)| &workspace.id == workspace_id)
+                {
+                    self.workspace_contexts.insert(
+                        workspace_id.as_str().to_string(),
+                        WorkspaceContextProjection {
+                            project_id: project.id.clone(),
+                            project_name: project.name.clone(),
+                            workspace_id: workspace.id.clone(),
+                            workspace_mode: workspace.mode,
+                            workspace_root: workspace.root_path.clone(),
+                            branch: branch.map(str::to_string),
+                            managed_worktree_id: None,
+                            git_available: true,
+                            git_dirty: dirty,
+                            worktree_lifecycle_state: None,
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
+        let is_active = self.active_right_rail_workspace_id().as_ref() == Some(workspace_id);
+        if changed {
+            self.reconcile_sidebar_state();
+        }
+        if changed || is_active {
+            self.sync_unified_right_workbench_snapshot(cx);
+            cx.notify();
+        }
+    }
+
+    /// Marks the active workspace as non-Git immediately when `CodeWorkbench`
+    /// observes a missing-repository error, avoiding a stale seeded Git entry.
+    pub(in crate::app) fn record_active_workspace_git_unavailable(
+        &mut self,
+        workspace_id: &vibex_core::WorkspaceId,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        match self.workspace_contexts.get_mut(workspace_id.as_str()) {
+            Some(context) => {
+                if context.git_available || context.branch.is_some() || context.git_dirty {
+                    context.git_available = false;
+                    context.branch = None;
+                    context.git_dirty = false;
+                    changed = true;
+                }
+            }
+            None => {
+                if let Some((project, workspace)) = self
+                    .workspaces
+                    .iter()
+                    .find(|(_, workspace)| &workspace.id == workspace_id)
+                {
+                    self.workspace_contexts.insert(
+                        workspace_id.as_str().to_string(),
+                        WorkspaceContextProjection {
+                            project_id: project.id.clone(),
+                            project_name: project.name.clone(),
+                            workspace_id: workspace.id.clone(),
+                            workspace_mode: workspace.mode,
+                            workspace_root: workspace.root_path.clone(),
+                            branch: None,
+                            managed_worktree_id: None,
+                            git_available: false,
+                            git_dirty: false,
+                            worktree_lifecycle_state: None,
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.reconcile_sidebar_state();
+            self.sync_unified_right_workbench_snapshot(cx);
+            cx.notify();
+        }
+    }
+
     /// Re-reads workspace contexts because the authority's git state moved.
     ///
     /// A git invalidation does not say which workspace moved and leaves every
@@ -2153,8 +2346,10 @@ impl VibexWorkbench {
     /// context, or a session active inside since the last read — are read, and
     /// an in-flight refresh coalesces follow-ups instead of stacking overlapping
     /// git probes. Against a paired runtime, passes are additionally spaced by
-    /// [`remote_read_pacing::WORKSPACE_CONTEXT_REMOTE_MIN_INTERVAL`]. The
-    /// workspace list itself comes from the overview that just landed.
+    /// [`remote_read_pacing::WORKSPACE_CONTEXT_REMOTE_MIN_INTERVAL`], except
+    /// when the currently active workspace has no context yet so its Git entry
+    /// never waits out a 30-second cooldown. The workspace list itself comes
+    /// from the overview that just landed.
     pub(in crate::app) fn refresh_workspace_contexts_after_overview(
         &mut self,
         cx: &mut Context<Self>,
@@ -2170,6 +2365,10 @@ impl VibexWorkbench {
         if stale.is_empty() {
             return;
         }
+        let active_missing_workspace_id = self
+            .active_right_rail_workspace_id()
+            .map(|id| id.as_str().to_string())
+            .filter(|id| stale.contains(id) && !self.workspace_contexts.contains_key(id));
         let wait = if self.remote_reads.route.is_some() {
             self.remote_reads
                 .workspace_contexts
@@ -2177,7 +2376,22 @@ impl VibexWorkbench {
         } else {
             Duration::ZERO
         };
-        if self.remote_reads.workspace_contexts.in_flight() || !wait.is_zero() {
+        if self.remote_reads.workspace_contexts.in_flight() {
+            self.remote_reads.workspace_contexts.mark_pending();
+            self.schedule_trailing_workspace_context_refresh(wait, cx);
+            return;
+        }
+        if !wait.is_zero() {
+            if let Some(active_id) = active_missing_workspace_id {
+                let has_other_stale = stale.len() > 1;
+                let mut only_active = BTreeSet::new();
+                only_active.insert(active_id);
+                self.start_workspace_context_refresh(Some(only_active), cx);
+                if has_other_stale {
+                    self.remote_reads.workspace_contexts.mark_pending();
+                }
+                return;
+            }
             self.remote_reads.workspace_contexts.mark_pending();
             self.schedule_trailing_workspace_context_refresh(wait, cx);
             return;
@@ -2211,13 +2425,44 @@ impl VibexWorkbench {
     /// `only` is `None`, or just the named ones out of the list the workbench
     /// already holds.
     ///
-    /// Each workspace costs up to three git reads, so workspaces are read a
-    /// few at a time instead of one long serial chain, and never all at once.
+    /// The currently active workspace is probed first and each workspace's
+    /// projection is applied as soon as it resolves instead of blocking the
+    /// UI until every workspace on a remote host has settled.
     pub(in crate::app) fn start_workspace_context_refresh(
         &mut self,
         only: Option<BTreeSet<String>>,
         cx: &mut Context<Self>,
     ) {
+        enum WorkspaceContextRefreshMessage {
+            WorkspacesLoaded {
+                workspaces: Vec<(ProjectRecord, WorkspaceRecord)>,
+                branches: BTreeMap<String, String>,
+            },
+            ContextReady {
+                workspace_id: String,
+                context: WorkspaceContextProjection,
+            },
+            Finished {
+                targets: Vec<(ProjectRecord, WorkspaceRecord)>,
+            },
+            Failed(vibex_backend::BackendError),
+        }
+
+        fn prioritize_active_workspace(
+            targets: &mut Vec<(ProjectRecord, WorkspaceRecord)>,
+            active_workspace_id: Option<&vibex_core::WorkspaceId>,
+        ) {
+            if let Some(active_id) = active_workspace_id
+                && let Some(position) = targets
+                    .iter()
+                    .position(|(_, workspace)| workspace.id == *active_id)
+                && position > 0
+            {
+                let active = targets.remove(position);
+                targets.insert(0, active);
+            }
+        }
+
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -2231,6 +2476,7 @@ impl VibexWorkbench {
             self.sessions.iter().chain(self.delegated_sessions.values()),
         );
         let authority = self.ui_state.sidebar.active_authority().to_string();
+        let active_workspace_id = self.active_right_rail_workspace_id();
         let capabilities = backend.capabilities();
         let can_read_worktrees = capabilities.git.supports(BackendOperation::GitWorktreeRead);
         let can_read_status = capabilities.git.supports(BackendOperation::GitStatus);
@@ -2241,20 +2487,43 @@ impl VibexWorkbench {
                 .cloned()
                 .collect::<Vec<_>>()
         });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             use futures_util::StreamExt as _;
-            let (summaries, targets) = match known {
-                Some(known) => (None, known),
-                None => {
-                    let summaries = backend.workspace().list_workspaces().await?;
-                    let targets = summaries
-                        .iter()
-                        .map(|summary| (summary.project.clone(), summary.workspace.clone()))
-                        .collect::<Vec<_>>();
-                    (Some(summaries), targets)
-                }
+            let mut targets = match known {
+                Some(known) => known,
+                None => match backend.workspace().list_workspaces().await {
+                    Ok(summaries) => {
+                        let mut targets = Vec::with_capacity(summaries.len());
+                        let mut branches = BTreeMap::new();
+                        for summary in summaries {
+                            if let Some(branch) = summary
+                                .git_branch
+                                .filter(|branch| !branch.trim().is_empty())
+                            {
+                                branches.insert(summary.workspace.id.as_str().to_string(), branch);
+                            }
+                            targets.push((summary.project, summary.workspace));
+                        }
+                        if tx
+                            .send(WorkspaceContextRefreshMessage::WorkspacesLoaded {
+                                workspaces: targets.clone(),
+                                branches,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        targets
+                    }
+                    Err(error) => {
+                        let _ = tx.send(WorkspaceContextRefreshMessage::Failed(error));
+                        return;
+                    }
+                },
             };
-            let contexts = futures_util::stream::iter(targets.iter().cloned())
+            prioritize_active_workspace(&mut targets, active_workspace_id.as_ref());
+            let mut stream = futures_util::stream::iter(targets.iter().cloned())
                 .map(|(project, workspace)| {
                     let backend = backend.clone();
                     async move {
@@ -2281,7 +2550,19 @@ impl VibexWorkbench {
                         } else {
                             None
                         };
-                        let status = if can_read_status {
+                        let skip_status = eligibility.as_ref().is_some_and(|eligibility| {
+                            matches!(
+                                eligibility.disabled_reason,
+                                Some(
+                                    vibex_core::GitProjectIneligibleReason::PathMissing
+                                        | vibex_core::GitProjectIneligibleReason::PathNotDirectory
+                                        | vibex_core::GitProjectIneligibleReason::GitUnavailable
+                                        | vibex_core::GitProjectIneligibleReason::NotWorkingTree
+                                        | vibex_core::GitProjectIneligibleReason::BareRepository
+                                )
+                            )
+                        });
+                        let status = if can_read_status && !skip_status {
                             backend.git().git_status(workspace.id.clone()).await.ok()
                         } else {
                             None
@@ -2298,14 +2579,165 @@ impl VibexWorkbench {
                         (workspace.id.as_str().to_string(), context)
                     }
                 })
-                .buffer_unordered(WORKSPACE_CONTEXT_READ_CONCURRENCY)
-                .collect::<BTreeMap<_, _>>()
-                .await;
-            Ok::<_, vibex_backend::BackendError>((summaries, targets, contexts))
+                .buffer_unordered(WORKSPACE_CONTEXT_READ_CONCURRENCY);
+            while let Some((workspace_id, context)) = stream.next().await {
+                if tx
+                    .send(WorkspaceContextRefreshMessage::ContextReady {
+                        workspace_id,
+                        context,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            drop(stream);
+            let _ = tx.send(WorkspaceContextRefreshMessage::Finished { targets });
         });
         self.workspace_context_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                let outcome = runner.await;
+                let mut settled = false;
+                while let Some(message) = rx.recv().await {
+                    let mut keep_listening = true;
+                    let update_result = entity.update(cx, |this, cx| {
+                        if this.workspace_context_generation != generation {
+                            keep_listening = false;
+                            return;
+                        }
+                        if this.ui_state.sidebar.active_authority() != authority
+                            || !this.sessions_loaded
+                        {
+                            this.remote_reads.workspace_contexts.finished();
+                            this.workspace_context_task = None;
+                            settled = true;
+                            keep_listening = false;
+                            return;
+                        }
+                        match message {
+                            WorkspaceContextRefreshMessage::WorkspacesLoaded {
+                                workspaces,
+                                branches,
+                            } => {
+                                // This refresh may have been captured before an
+                                // optimistic project deletion, so its snapshot
+                                // must not resurrect the removed rows.
+                                let workspaces =
+                                    if this.optimistically_removed_project_ids.is_empty() {
+                                        workspaces
+                                    } else {
+                                        workspaces
+                                            .into_iter()
+                                            .filter(|(project, _)| {
+                                                !this
+                                                    .optimistically_removed_project_ids
+                                                    .contains(project.id.as_str())
+                                            })
+                                            .collect()
+                                    };
+                                let workspaces_changed = this.workspaces != workspaces;
+                                this.workspaces = workspaces;
+                                let before_contexts = this.workspace_contexts.clone();
+                                this.workspace_contexts.retain(|workspace_id, _| {
+                                    this.workspaces
+                                        .iter()
+                                        .any(|(_, workspace)| workspace.id.as_str() == workspace_id)
+                                });
+                                this.seed_workspace_contexts_from_overview_branches(&branches);
+                                let contexts_changed = this.workspace_contexts != before_contexts;
+                                this.reconcile_sidebar_state();
+                                if workspaces_changed {
+                                    this.publish_sidebar_invalidation();
+                                }
+                                if workspaces_changed || contexts_changed {
+                                    this.sync_unified_right_workbench_snapshot(cx);
+                                    cx.notify();
+                                }
+                            }
+                            WorkspaceContextRefreshMessage::ContextReady {
+                                workspace_id,
+                                context,
+                            } => {
+                                if this
+                                    .workspaces
+                                    .iter()
+                                    .any(|(_, workspace)| workspace.id.as_str() == workspace_id)
+                                    && this.workspace_contexts.get(&workspace_id) != Some(&context)
+                                {
+                                    this.workspace_contexts.insert(workspace_id, context);
+                                    this.reconcile_sidebar_state();
+                                    this.sync_unified_right_workbench_snapshot(cx);
+                                    cx.notify();
+                                }
+                            }
+                            WorkspaceContextRefreshMessage::Finished { targets } => {
+                                settled = true;
+                                keep_listening = false;
+                                this.remote_reads.workspace_contexts.finished();
+                                this.workspace_context_task = None;
+                                let before_len = this.workspace_contexts.len();
+                                this.workspace_contexts.retain(|workspace_id, _| {
+                                    this.workspaces
+                                        .iter()
+                                        .any(|(_, workspace)| workspace.id.as_str() == workspace_id)
+                                });
+                                let pruned = this.workspace_contexts.len() != before_len;
+                                this.remote_reads
+                                    .workspace_contexts
+                                    .record(&targets, &newest);
+                                this.reconcile_sidebar_state();
+                                let workspaces = &this.workspaces;
+                                this.remote_reads.workspace_contexts.retain(|id| {
+                                    workspaces
+                                        .iter()
+                                        .any(|(_, workspace)| workspace.id.as_str() == id)
+                                });
+                                // Workspaces that went stale while this read was in flight
+                                // are read next, once the interval allows.
+                                if this.remote_reads.workspace_contexts.take_pending() {
+                                    this.refresh_workspace_contexts_after_overview(cx);
+                                }
+                                if pruned {
+                                    this.sync_unified_right_workbench_snapshot(cx);
+                                    cx.notify();
+                                }
+                            }
+                            WorkspaceContextRefreshMessage::Failed(error) => {
+                                settled = true;
+                                keep_listening = false;
+                                this.remote_reads.workspace_contexts.finished();
+                                this.workspace_context_task = None;
+                                let next_error = Some(format!(
+                                    "Workspace context refresh failed: {}: {}",
+                                    error.code, error.message
+                                ));
+                                let mut should_notify = false;
+                                if this.runtime_note_error != next_error {
+                                    this.runtime_note_error = next_error;
+                                    should_notify = true;
+                                }
+                                let workspaces = &this.workspaces;
+                                this.remote_reads.workspace_contexts.retain(|id| {
+                                    workspaces
+                                        .iter()
+                                        .any(|(_, workspace)| workspace.id.as_str() == id)
+                                });
+                                if this.remote_reads.workspace_contexts.take_pending() {
+                                    this.refresh_workspace_contexts_after_overview(cx);
+                                }
+                                if should_notify {
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    });
+                    if update_result.is_err() || !keep_listening {
+                        return;
+                    }
+                }
+                let runner_outcome = runner.await;
+                if settled {
+                    return;
+                }
                 let _ = entity.update(cx, |this, cx| {
                     if this.workspace_context_generation != generation {
                         return;
@@ -2318,91 +2750,11 @@ impl VibexWorkbench {
                     }
                     this.workspace_context_task = None;
                     let mut should_notify = false;
-                    match outcome {
-                        Ok(Ok((Some(summaries), targets, mut contexts))) => {
-                            let workspaces: Vec<(ProjectRecord, WorkspaceRecord)> = summaries
-                                .into_iter()
-                                .map(|summary| (summary.project, summary.workspace))
-                                .collect();
-                            // This refresh may have been captured before an
-                            // optimistic project deletion, so its snapshot
-                            // must not resurrect the removed rows.
-                            let workspaces = if this.optimistically_removed_project_ids.is_empty() {
-                                workspaces
-                            } else {
-                                workspaces
-                                    .into_iter()
-                                    .filter(|(project, _)| {
-                                        !this
-                                            .optimistically_removed_project_ids
-                                            .contains(project.id.as_str())
-                                    })
-                                    .collect()
-                            };
-                            contexts.retain(|workspace_id, _| {
-                                workspaces
-                                    .iter()
-                                    .any(|(_, workspace)| workspace.id.as_str() == workspace_id)
-                            });
-                            let workspaces_changed = this.workspaces != workspaces;
-                            let contexts_changed = this.workspace_contexts != contexts;
-                            this.workspaces = workspaces;
-                            this.workspace_contexts = contexts;
-                            this.remote_reads
-                                .workspace_contexts
-                                .record(&targets, &newest);
-                            this.reconcile_sidebar_state();
-                            if workspaces_changed {
-                                this.publish_sidebar_invalidation();
-                            }
-                            should_notify = workspaces_changed || contexts_changed;
-                        }
-                        Ok(Ok((None, targets, contexts))) => {
-                            // A partial refresh patches the contexts it read
-                            // into the map; the list it read them for is the
-                            // overview's, which already landed.
-                            for (workspace_id, context) in contexts {
-                                if this
-                                    .workspaces
-                                    .iter()
-                                    .any(|(_, workspace)| workspace.id.as_str() == workspace_id)
-                                    && this.workspace_contexts.get(&workspace_id) != Some(&context)
-                                {
-                                    this.workspace_contexts.insert(workspace_id, context);
-                                    should_notify = true;
-                                }
-                            }
-                            let before_len = this.workspace_contexts.len();
-                            this.workspace_contexts.retain(|workspace_id, _| {
-                                this.workspaces
-                                    .iter()
-                                    .any(|(_, workspace)| workspace.id.as_str() == workspace_id)
-                            });
-                            if this.workspace_contexts.len() != before_len {
-                                should_notify = true;
-                            }
-                            this.remote_reads
-                                .workspace_contexts
-                                .record(&targets, &newest);
-                            this.reconcile_sidebar_state();
-                        }
-                        Ok(Err(error)) => {
-                            let next_error = Some(format!(
-                                "Workspace context refresh failed: {}: {}",
-                                error.code, error.message
-                            ));
-                            if this.runtime_note_error != next_error {
-                                this.runtime_note_error = next_error;
-                                should_notify = true;
-                            }
-                        }
-                        Err(error) => {
-                            let next_error =
-                                Some(format!("Workspace context task failed: {error}"));
-                            if this.runtime_note_error != next_error {
-                                this.runtime_note_error = next_error;
-                                should_notify = true;
-                            }
+                    if let Err(error) = runner_outcome {
+                        let next_error = Some(format!("Workspace context task failed: {error}"));
+                        if this.runtime_note_error != next_error {
+                            this.runtime_note_error = next_error;
+                            should_notify = true;
                         }
                     }
                     let workspaces = &this.workspaces;
@@ -2411,8 +2763,6 @@ impl VibexWorkbench {
                             .iter()
                             .any(|(_, workspace)| workspace.id.as_str() == id)
                     });
-                    // Workspaces that went stale while this read was in flight
-                    // are read next, once the interval allows.
                     if this.remote_reads.workspace_contexts.take_pending() {
                         this.refresh_workspace_contexts_after_overview(cx);
                     }
