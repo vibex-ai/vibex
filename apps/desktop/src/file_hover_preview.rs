@@ -37,7 +37,7 @@ use crate::assets::file_icon;
 use crate::locale::{self, ResolvedLocale};
 
 /// Pointer dwell before opening a file hover preview popover.
-pub const FILE_HOVER_OPEN_DELAY: Duration = Duration::from_millis(380);
+pub const FILE_HOVER_OPEN_DELAY: Duration = Duration::from_millis(600);
 /// Close grace delay so the pointer can travel into the scrollable preview card.
 pub const FILE_HOVER_CLOSE_DELAY: Duration = Duration::from_millis(200);
 /// Maximum file read byte limit requested for hover previews (512 KiB).
