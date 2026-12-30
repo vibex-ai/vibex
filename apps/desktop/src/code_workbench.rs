@@ -2463,7 +2463,6 @@ impl Eq for UnifiedRightRailEntrySnapshot {}
 pub(crate) struct UnifiedRightWorkbenchSnapshot {
     pub enabled: bool,
     pub pin_file_tree: bool,
-    pub side_chat_hidden: bool,
     pub entries: Vec<UnifiedRightRailEntrySnapshot>,
 }
 
@@ -19214,7 +19213,6 @@ impl CodeWorkbench {
         let is_detached = self.preview_detached;
         let unified_snap = self.unified_right_workbench_snapshot.borrow().clone();
         let unified_mode = unified_snap.enabled && !is_detached;
-        let show_side_chat_row = show_side_chat && !(unified_mode && unified_snap.side_chat_hidden);
 
         let quick_open_shortcut = if cfg!(target_os = "macos") {
             "⌘P"
@@ -19228,8 +19226,6 @@ impl CodeWorkbench {
         };
         let no_workspace_hint = locale::text("No workspace", "未连接工作区", "未連接工作區");
 
-        let side_chat_entity = cx.weak_entity();
-        let side_chat_pane_id = pane_id.to_string();
         let terminal_entity = cx.weak_entity();
         let terminal_pane_id = pane_id.to_string();
         let browser_entity = cx.weak_entity();
@@ -19237,91 +19233,66 @@ impl CodeWorkbench {
         let quick_open_entity = cx.weak_entity();
         let open_file_entity = cx.weak_entity();
         let open_file_pane_id = pane_id.to_string();
-        let files_entity = cx.weak_entity();
-        let git_entity = cx.weak_entity();
         let palette_entity = cx.weak_entity();
 
-        let mut actions = v_flex()
-            .w_full()
-            .gap_2()
-            .when(show_side_chat_row, |this| {
-                this.child(Self::render_preview_empty_action_row(
-                    format!("preview-empty-side-chat:{pane_id}"),
-                    Icon::default().path("icons/vibex/message-square.svg"),
-                    locale::text("Side Chat", "侧聊", "側聊"),
-                    if side_chat_available {
-                        PreviewEmptyTrailing::None
-                    } else {
-                        PreviewEmptyTrailing::Hint(no_workspace_hint)
-                    },
-                    side_chat_available,
-                    Rc::new(move |_, cx| {
-                        let _ = side_chat_entity.update(cx, |this, cx| {
-                            this.request_open_side_chat(Some(side_chat_pane_id.clone()), cx);
-                        });
-                    }),
-                    cx,
-                ))
-            })
-            .child(Self::render_preview_empty_action_row(
-                format!("preview-empty-new-terminal:{pane_id}"),
-                Icon::new(IconName::SquareTerminal),
-                locale::text("Terminal", "终端", "終端"),
-                if terminal_available {
-                    PreviewEmptyTrailing::None
-                } else {
-                    PreviewEmptyTrailing::Hint(no_workspace_hint)
-                },
-                terminal_available,
-                Rc::new(move |window, cx| {
-                    let _ = terminal_entity.update(cx, |this, cx| {
-                        this.request_new_preview_terminal(
-                            window.window_handle(),
-                            Some(terminal_pane_id.clone()),
-                            None,
-                            cx,
-                        );
-                    });
-                }),
-                cx,
-            ))
-            .child(Self::render_preview_empty_action_row(
-                format!("preview-empty-new-browser:{pane_id}"),
-                Icon::new(IconName::Globe),
-                locale::text("Browser", "浏览器", "瀏覽器"),
-                if browser_available {
-                    PreviewEmptyTrailing::None
-                } else {
-                    PreviewEmptyTrailing::Hint(locale::text("Unavailable", "暂不可用", "暫不可用"))
-                },
-                browser_available,
-                Rc::new(move |window, cx| {
-                    let _ = browser_entity.update(cx, |this, cx| {
-                        this.open_browser_new_tab(Some(browser_pane_id.clone()), window, cx);
-                    });
-                }),
-                cx,
-            ))
-            .child(Self::render_preview_empty_action_row(
-                format!("preview-empty-quick-open:{pane_id}"),
-                Icon::new(IconName::File),
-                locale::text("Open file", "快速打开文件", "快速開啟檔案"),
-                if workspace_available {
-                    PreviewEmptyTrailing::Shortcut(quick_open_shortcut)
-                } else {
-                    PreviewEmptyTrailing::Hint(no_workspace_hint)
-                },
-                workspace_available,
-                Rc::new(move |window, cx| {
-                    let _ = quick_open_entity.update(cx, |this, cx| {
-                        this.open_quick_open(window, cx);
-                    });
-                }),
-                cx,
-            ));
-
-        if file_browser_available {
-            actions = actions.child(Self::render_preview_empty_action_row(
+        let terminal_row = Self::render_preview_empty_action_row(
+            format!("preview-empty-new-terminal:{pane_id}"),
+            Icon::new(IconName::SquareTerminal),
+            locale::text("Terminal", "终端", "終端"),
+            if terminal_available {
+                PreviewEmptyTrailing::None
+            } else {
+                PreviewEmptyTrailing::Hint(no_workspace_hint)
+            },
+            terminal_available,
+            Rc::new(move |window, cx| {
+                let _ = terminal_entity.update(cx, |this, cx| {
+                    this.request_new_preview_terminal(
+                        window.window_handle(),
+                        Some(terminal_pane_id.clone()),
+                        None,
+                        cx,
+                    );
+                });
+            }),
+            cx,
+        );
+        let browser_row = Self::render_preview_empty_action_row(
+            format!("preview-empty-new-browser:{pane_id}"),
+            Icon::new(IconName::Globe),
+            locale::text("Browser", "浏览器", "瀏覽器"),
+            if browser_available {
+                PreviewEmptyTrailing::None
+            } else {
+                PreviewEmptyTrailing::Hint(locale::text("Unavailable", "暂不可用", "暫不可用"))
+            },
+            browser_available,
+            Rc::new(move |window, cx| {
+                let _ = browser_entity.update(cx, |this, cx| {
+                    this.open_browser_new_tab(Some(browser_pane_id.clone()), window, cx);
+                });
+            }),
+            cx,
+        );
+        let quick_open_row = Self::render_preview_empty_action_row(
+            format!("preview-empty-quick-open:{pane_id}"),
+            Icon::new(IconName::File),
+            locale::text("Open file", "快速打开文件", "快速開啟檔案"),
+            if workspace_available {
+                PreviewEmptyTrailing::Shortcut(quick_open_shortcut)
+            } else {
+                PreviewEmptyTrailing::Hint(no_workspace_hint)
+            },
+            workspace_available,
+            Rc::new(move |window, cx| {
+                let _ = quick_open_entity.update(cx, |this, cx| {
+                    this.open_quick_open(window, cx);
+                });
+            }),
+            cx,
+        );
+        let open_file_row = file_browser_available.then(|| {
+            Self::render_preview_empty_action_row(
                 format!("preview-empty-open-file:{pane_id}"),
                 Icon::new(IconName::FolderOpen),
                 locale::text("Browse local file", "打开本地文件", "開啟本地檔案"),
@@ -19333,17 +19304,43 @@ impl CodeWorkbench {
                     });
                 }),
                 cx,
-            ));
-        }
+            )
+        });
+        let global_search_row = (!is_detached).then(|| {
+            Self::render_preview_empty_action_row(
+                format!("preview-empty-command-palette:{pane_id}"),
+                Icon::new(IconName::Search),
+                locale::text("Global search", "全局搜索", "全域搜尋"),
+                PreviewEmptyTrailing::Shortcut(command_palette_shortcut),
+                true,
+                Rc::new(move |_, cx| {
+                    let _ = palette_entity.update(cx, |_, cx| {
+                        cx.emit(CodeWorkbenchEvent::OpenCommandPaletteRequested);
+                    });
+                }),
+                cx,
+            )
+        });
+
+        let mut actions = v_flex().w_full().gap_2();
 
         if unified_mode {
+            // Follow the exact right-rail order and visibility managed by
+            // Settings -> Layout so the integrated panel matches the docked
+            // right icon rail.
             for entry in unified_snap.entries {
                 let row_entity = cx.weak_entity();
                 let row_pane_id = pane_id.to_string();
                 let tool_id = entry.tool_id.clone();
                 let label = entry.label.clone();
                 let label_for_tab = entry.plugin_name.is_some().then(|| entry.label.clone());
-                let trailing = if !entry.enabled {
+                let is_side_chat = tool_id == "side-chat";
+                let row_enabled = if is_side_chat {
+                    entry.enabled && self.parent.is_some()
+                } else {
+                    entry.enabled
+                };
+                let trailing = if !row_enabled {
                     entry
                         .disabled_hint
                         .map_or(PreviewEmptyTrailing::None, PreviewEmptyTrailing::Hint)
@@ -19370,11 +19367,12 @@ impl CodeWorkbench {
                         "files" => Icon::new(IconName::Folder),
                         "git" => Icon::default().path("icons/vibex/git-branch.svg"),
                         "child-agents" => Icon::new(IconName::Bot),
+                        "side-chat" => Icon::default().path("icons/vibex/message-square.svg"),
                         "computer" => Icon::default().path("icons/vibex/monitor.svg"),
                         "phone" => Icon::default().path("icons/vibex/smartphone.svg"),
                         _ => Icon::default().path("icons/vibex/puzzle.svg"),
                     };
-                    let icon_color = if entry.enabled {
+                    let icon_color = if row_enabled {
                         cx.theme().muted_foreground
                     } else {
                         cx.theme().muted_foreground.opacity(0.45)
@@ -19389,90 +19387,107 @@ impl CodeWorkbench {
                     icon_el,
                     SharedString::from(label),
                     trailing,
-                    entry.enabled,
+                    row_enabled,
                     Rc::new(move |_, cx| {
                         let _ = row_entity.update(cx, |this, cx| {
                             this.unified_new_tab_panes.remove(&row_pane_id);
-                            cx.emit(CodeWorkbenchEvent::OpenUnifiedRightRailToolRequested {
-                                tool_id: tool_id.clone(),
-                                label: label_for_tab.clone(),
-                                pane_id: Some(row_pane_id.clone()),
-                            });
+                            if is_side_chat {
+                                this.request_open_side_chat(Some(row_pane_id.clone()), cx);
+                            } else {
+                                cx.emit(CodeWorkbenchEvent::OpenUnifiedRightRailToolRequested {
+                                    tool_id: tool_id.clone(),
+                                    label: label_for_tab.clone(),
+                                    pane_id: Some(row_pane_id.clone()),
+                                });
+                            }
                         });
                     }),
                     cx,
                 ));
             }
-            actions = actions.child(Self::render_preview_empty_action_row(
-                format!("preview-empty-command-palette:{pane_id}"),
-                Icon::new(IconName::Search),
-                locale::text("Global search", "全局搜索", "全域搜尋"),
-                PreviewEmptyTrailing::Shortcut(command_palette_shortcut),
-                true,
-                Rc::new(move |_, cx| {
-                    let _ = palette_entity.update(cx, |_, cx| {
-                        cx.emit(CodeWorkbenchEvent::OpenCommandPaletteRequested);
-                    });
-                }),
-                cx,
-            ));
-        } else if !is_detached {
+            // Editor-reused surfaces & quick actions stay grouped at the end.
             actions = actions
-                .child(Self::render_preview_empty_action_row(
-                    format!("preview-empty-open-files:{pane_id}"),
-                    Icon::new(IconName::Folder),
-                    locale::text("Files", "文件", "檔案"),
-                    if workspace_available {
-                        PreviewEmptyTrailing::None
-                    } else {
-                        PreviewEmptyTrailing::Hint(no_workspace_hint)
-                    },
-                    workspace_available,
-                    Rc::new(move |_, cx| {
-                        let _ = files_entity.update(cx, |_, cx| {
-                            cx.emit(CodeWorkbenchEvent::OpenRightRailRequested(
-                                RightRailMode::Files,
-                            ));
-                        });
-                    }),
-                    cx,
-                ))
-                .child(Self::render_preview_empty_action_row(
-                    format!("preview-empty-open-git:{pane_id}"),
-                    Icon::default().path("icons/vibex/git-branch.svg"),
-                    "Git",
-                    if git_available {
-                        PreviewEmptyTrailing::None
-                    } else {
-                        PreviewEmptyTrailing::Hint(locale::text(
-                            "Not a Git repo",
-                            "非 Git 仓库",
-                            "非 Git 倉庫",
-                        ))
-                    },
-                    git_available,
-                    Rc::new(move |_, cx| {
-                        let _ = git_entity.update(cx, |_, cx| {
-                            cx.emit(CodeWorkbenchEvent::OpenRightRailRequested(
-                                RightRailMode::Git,
-                            ));
-                        });
-                    }),
-                    cx,
-                ))
-                .child(Self::render_preview_empty_action_row(
-                    format!("preview-empty-command-palette:{pane_id}"),
-                    Icon::new(IconName::Search),
-                    locale::text("Global search", "全局搜索", "全域搜尋"),
-                    PreviewEmptyTrailing::Shortcut(command_palette_shortcut),
-                    true,
-                    Rc::new(move |_, cx| {
-                        let _ = palette_entity.update(cx, |_, cx| {
-                            cx.emit(CodeWorkbenchEvent::OpenCommandPaletteRequested);
-                        });
-                    }),
-                    cx,
-                ));
+                .child(terminal_row)
+                .child(browser_row)
+                .child(quick_open_row)
+                .when_some(open_file_row, |this, row| this.child(row))
+                .when_some(global_search_row, |this, row| this.child(row));
+        } else {
+            let side_chat_entity = cx.weak_entity();
+            let side_chat_pane_id = pane_id.to_string();
+            actions = actions
+                .when(show_side_chat, |this| {
+                    this.child(Self::render_preview_empty_action_row(
+                        format!("preview-empty-side-chat:{pane_id}"),
+                        Icon::default().path("icons/vibex/message-square.svg"),
+                        locale::text("Side Chat", "侧聊", "側聊"),
+                        if side_chat_available {
+                            PreviewEmptyTrailing::None
+                        } else {
+                            PreviewEmptyTrailing::Hint(no_workspace_hint)
+                        },
+                        side_chat_available,
+                        Rc::new(move |_, cx| {
+                            let _ = side_chat_entity.update(cx, |this, cx| {
+                                this.request_open_side_chat(Some(side_chat_pane_id.clone()), cx);
+                            });
+                        }),
+                        cx,
+                    ))
+                })
+                .child(terminal_row)
+                .child(browser_row)
+                .child(quick_open_row)
+                .when_some(open_file_row, |this, row| this.child(row));
+
+            if !is_detached {
+                let files_entity = cx.weak_entity();
+                let git_entity = cx.weak_entity();
+                actions = actions
+                    .child(Self::render_preview_empty_action_row(
+                        format!("preview-empty-open-files:{pane_id}"),
+                        Icon::new(IconName::Folder),
+                        locale::text("Files", "文件", "檔案"),
+                        if workspace_available {
+                            PreviewEmptyTrailing::None
+                        } else {
+                            PreviewEmptyTrailing::Hint(no_workspace_hint)
+                        },
+                        workspace_available,
+                        Rc::new(move |_, cx| {
+                            let _ = files_entity.update(cx, |_, cx| {
+                                cx.emit(CodeWorkbenchEvent::OpenRightRailRequested(
+                                    RightRailMode::Files,
+                                ));
+                            });
+                        }),
+                        cx,
+                    ))
+                    .child(Self::render_preview_empty_action_row(
+                        format!("preview-empty-open-git:{pane_id}"),
+                        Icon::default().path("icons/vibex/git-branch.svg"),
+                        "Git",
+                        if git_available {
+                            PreviewEmptyTrailing::None
+                        } else {
+                            PreviewEmptyTrailing::Hint(locale::text(
+                                "Not a Git repo",
+                                "非 Git 仓库",
+                                "非 Git 倉庫",
+                            ))
+                        },
+                        git_available,
+                        Rc::new(move |_, cx| {
+                            let _ = git_entity.update(cx, |_, cx| {
+                                cx.emit(CodeWorkbenchEvent::OpenRightRailRequested(
+                                    RightRailMode::Git,
+                                ));
+                            });
+                        }),
+                        cx,
+                    ))
+                    .when_some(global_search_row, |this, row| this.child(row));
+            }
         }
 
         v_flex()

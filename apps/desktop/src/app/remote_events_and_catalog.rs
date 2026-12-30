@@ -228,6 +228,7 @@ impl VibexWorkbench {
         };
         let strip_available_ids = available_ids.to_vec();
 
+        let left_pad = self.sidebar_inner_left_pad();
         let mut strip = h_flex()
             .id("sidebar-instance-tabs-strip")
             .w_full()
@@ -236,7 +237,8 @@ impl VibexWorkbench {
             .items_center()
             .gap_1p5()
             .mt_2()
-            .px_4()
+            .pl(left_pad)
+            .pr_4()
             .pt_2()
             .pb_0p5()
             .border_t_1()

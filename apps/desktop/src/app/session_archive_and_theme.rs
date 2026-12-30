@@ -3816,6 +3816,7 @@ impl VibexWorkbench {
         );
         if self.ui_state.right_rail.activity_order != next {
             self.ui_state.right_rail.activity_order = next;
+            self.sync_unified_right_workbench_snapshot(cx);
             self.queue_ui_state();
         }
         cx.notify();

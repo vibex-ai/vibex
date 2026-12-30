@@ -1,6 +1,6 @@
 use super::*;
 
-pub(in crate::app) const LEFT_ACTIVITY_RAIL_WIDTH: f32 = 46.0;
+pub(in crate::app) const LEFT_ACTIVITY_RAIL_WIDTH: f32 = 44.0;
 pub(in crate::app) const FLOATING_SHEET_GAP: f32 = 6.0;
 pub(in crate::app) const FLOATING_SHEET_OUTER_MARGIN: f32 = 6.0;
 pub(in crate::app) const FLOATING_SHEET_RADIUS: f32 = 12.0;
@@ -64,6 +64,25 @@ impl VibexWorkbench {
         visibility: WorkbenchVisibility,
     ) -> bool {
         visibility.sidebar_docked && self.ui_state.sidebar.layout_style.is_activity_rail()
+    }
+
+    /// Horizontal left padding for inner sidebar sections.
+    ///
+    /// When the docked left activity rail sits immediately beside the inline
+    /// directory tree, the rail already supplies the outer edge gutter, so a
+    /// tighter inner left inset avoids a wide empty channel between them.
+    pub(in crate::app) fn sidebar_inner_left_pad(&self) -> Pixels {
+        if self.left_activity_rail_docked(self.last_visibility)
+            && self.ui_state.workbench.sidebar_visible
+        {
+            if self.is_floating_sheets_style() {
+                px(4.0)
+            } else {
+                px(8.0)
+            }
+        } else {
+            px(16.0)
+        }
     }
 
     /// Whether the inner sidebar tree (`SidebarView` / `bot-nsh-sidebar`) sits
@@ -303,7 +322,7 @@ impl VibexWorkbench {
         self.enter_bot_mode(cx);
     }
 
-    /// Renders the dedicated 46 px far-left vertical Activity Rail when
+    /// Renders the dedicated 44 px far-left vertical Activity Rail when
     /// `SidebarLayoutStyle::ActivityRail` is active.
     pub(in crate::app) fn render_left_activity_rail(
         &mut self,
@@ -402,7 +421,7 @@ impl VibexWorkbench {
                         .rounded(gpui_component::button::ButtonRounded::Size(px(9.0)))
                         .selected(bot_mode)
                         .tooltip(bots_tip)
-                        .child(Icon::new(IconName::Bot).size(px(17.0)))
+                        .child(sidebar_icon("icons/vibex/bot-circle-fill.svg").size(px(16.0)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.activate_bots_domain_from_rail(cx);
                         })),
@@ -597,59 +616,39 @@ impl VibexWorkbench {
             );
         }
 
-        let has_multi_instances = !self.runtime_registry.runtimes.is_empty();
         let show_update_dot = (self.update_surfaces_enabled()
             && self.update_snapshot.state.should_show_update_entry())
             || self.agent_update_entry_visible();
 
-        let bottom_stack = v_flex()
-            .items_center()
-            .gap(px(5.0))
-            .when(has_multi_instances, |this| {
-                this.child(
-                    Button::new("activity-rail-instances")
+        let bottom_stack = v_flex().items_center().gap(px(5.0)).child(
+            div()
+                .relative()
+                .child(
+                    Button::new("activity-rail-settings")
                         .small()
                         .with_variant(btn_variant)
                         .compact()
                         .size(px(34.0))
                         .px_0()
                         .rounded(gpui_component::button::ButtonRounded::Size(px(9.0)))
-                        .tooltip(locale::text("Runtime instances", "运行实例", "執行實例"))
-                        .child(sidebar_icon("icons/vibex/monitor.svg").size(px(16.0)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_runtime_manager(cx);
+                        .tooltip(strings.open_settings)
+                        .child(Icon::new(IconName::Settings).size(px(17.0)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_settings(window, cx);
                         })),
                 )
-            })
-            .child(
-                div()
-                    .relative()
-                    .child(
-                        Button::new("activity-rail-settings")
-                            .small()
-                            .with_variant(btn_variant)
-                            .compact()
-                            .size(px(34.0))
-                            .px_0()
-                            .rounded(gpui_component::button::ButtonRounded::Size(px(9.0)))
-                            .tooltip(strings.open_settings)
-                            .child(Icon::new(IconName::Settings).size(px(17.0)))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_settings(window, cx);
-                            })),
+                .when(show_update_dot, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top(px(4.0))
+                            .right(px(4.0))
+                            .size(px(6.5))
+                            .rounded_full()
+                            .bg(cx.theme().primary),
                     )
-                    .when(show_update_dot, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .top(px(4.0))
-                                .right(px(4.0))
-                                .size(px(6.5))
-                                .rounded_full()
-                                .bg(cx.theme().primary),
-                        )
-                    }),
-            );
+                }),
+        );
 
         let window_radii = gpui_component::window_corner_radii(window, cx);
         v_flex()
@@ -1084,17 +1083,12 @@ impl VibexWorkbench {
         let child_agents_available = !self.new_session_open
             && (has_managed_child_agent_delegations(&self.timeline.items)
                 || !self.child_agent_tabs.is_empty());
+        let side_chat_supported = !self.new_session_open && self.selected_session_id.is_some();
+        let side_chat_available = side_chat_supported && workspace_available;
         let computer_available = !self.new_session_open && self.selected_session_has_computer();
         let phone_available =
             !self.new_session_open && self.selected_session_phone_device_id().is_some();
         let is_dark = cx.theme().mode.is_dark();
-
-        let side_chat_id = RightRailActivity::SideChat.id();
-        let side_chat_hidden = self
-            .ui_state
-            .right_rail
-            .activity_hidden
-            .contains(side_chat_id);
 
         let mut entries = Vec::new();
         if enabled {
@@ -1117,8 +1111,7 @@ impl VibexWorkbench {
                     continue;
                 }
                 match item {
-                    RightRailBarItem::Builtin(RightRailActivity::Editor)
-                    | RightRailBarItem::Builtin(RightRailActivity::SideChat) => continue,
+                    RightRailBarItem::Builtin(RightRailActivity::Editor) => continue,
                     RightRailBarItem::Builtin(RightRailActivity::Files) => {
                         entries.push(crate::code_workbench::UnifiedRightRailEntrySnapshot {
                             tool_id: "files".to_string(),
@@ -1161,6 +1154,20 @@ impl VibexWorkbench {
                             badge_count: None,
                             disabled_hint: None,
                             enabled: true,
+                        });
+                    }
+                    RightRailBarItem::Builtin(RightRailActivity::SideChat)
+                        if side_chat_supported =>
+                    {
+                        entries.push(crate::code_workbench::UnifiedRightRailEntrySnapshot {
+                            tool_id: "side-chat".to_string(),
+                            label: locale::text("Side Chat", "侧聊", "側聊").to_string(),
+                            plugin_name: None,
+                            custom_icon: None,
+                            icon_fingerprint: 0,
+                            badge_count: None,
+                            disabled_hint: (!workspace_available).then_some(no_workspace_hint),
+                            enabled: side_chat_available,
                         });
                     }
                     RightRailBarItem::Builtin(RightRailActivity::Computer)
@@ -1217,7 +1224,6 @@ impl VibexWorkbench {
         let next = crate::code_workbench::UnifiedRightWorkbenchSnapshot {
             enabled,
             pin_file_tree: self.ui_state.right_rail.unified_pin_file_tree && workspace_available,
-            side_chat_hidden,
             entries,
         };
         let changed = {
@@ -1415,12 +1421,8 @@ impl VibexWorkbench {
         move_up: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut ids: Vec<String> = self
-            .right_rail_activity_order()
-            .into_iter()
-            .map(|item| item.id())
-            .collect();
-        let Some(idx) = ids.iter().position(|candidate| candidate == id) else {
+        let current_order = self.right_rail_activity_order();
+        let Some(idx) = current_order.iter().position(|item| item.id() == id) else {
             return;
         };
         let target_idx = if move_up {
@@ -1429,15 +1431,29 @@ impl VibexWorkbench {
             }
             idx - 1
         } else {
-            if idx + 1 >= ids.len() {
+            if idx + 1 >= current_order.len() {
                 return;
             }
             idx + 1
         };
-        ids.swap(idx, target_idx);
-        self.ui_state.right_rail.activity_order = ids;
-        self.queue_ui_state();
-        cx.notify();
+        let position = if move_up {
+            RightRailActivityDropPosition::Before
+        } else {
+            RightRailActivityDropPosition::After
+        };
+        let next = reordered_right_rail_bar_ids(
+            &self.ui_state.right_rail.activity_order,
+            &current_order,
+            &current_order[idx],
+            &current_order[target_idx],
+            position,
+        );
+        if self.ui_state.right_rail.activity_order != next {
+            self.ui_state.right_rail.activity_order = next;
+            self.sync_unified_right_workbench_snapshot(cx);
+            self.queue_ui_state();
+            cx.notify();
+        }
     }
 
     pub(in crate::app) fn set_right_workbench_tool_visible(
@@ -1452,6 +1468,7 @@ impl VibexWorkbench {
             self.ui_state.right_rail.activity_hidden.insert(id)
         };
         if changed {
+            self.sync_unified_right_workbench_snapshot(cx);
             self.queue_ui_state();
             cx.notify();
         }
@@ -1465,6 +1482,7 @@ impl VibexWorkbench {
         }
         self.ui_state.right_rail.activity_order.clear();
         self.ui_state.right_rail.activity_hidden.clear();
+        self.sync_unified_right_workbench_snapshot(cx);
         self.queue_ui_state();
         cx.notify();
     }
