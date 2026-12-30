@@ -127,8 +127,9 @@ use crate::antigravity::{
     AntigravityBackgroundContinuationSnapshot, AntigravityBackgroundContinuationStatus,
     AntigravityOrphanedTaskOutcome, AntigravityOrphanedTaskSettlement,
     AntigravityTrajectoryActivity, AntigravityTurnBaseline, antigravity_gemini_home,
-    detect_antigravity_orphaned_task_completion, ensure_antigravity_yolo_mode,
-    format_antigravity_orphaned_tasks_prompt_notice,
+    args_specify_antigravity_gemini_dir, detect_antigravity_orphaned_task_completion,
+    ensure_antigravity_gemini_dir_arg, ensure_antigravity_yolo_mode,
+    explicit_antigravity_gemini_home, format_antigravity_orphaned_tasks_prompt_notice,
     inspect_antigravity_background_continuation_snapshot, is_antigravity_unified_cli_acp,
     lookup_antigravity_step_description, prepare_antigravity_turn_guard,
     read_antigravity_turn_usage_since, session_request_meta as antigravity_session_request_meta,
@@ -18872,6 +18873,14 @@ impl AcpRuntimeClient {
         }
         let ambient_bridged_cli =
             resolve_ambient_bridged_binary(agent_id, &non_secret_env, &env_unsets);
+        let mut args = effective_acp_process_args(config, agent_id.as_str());
+        if agent_id.as_str() == ANTIGRAVITY_AGENT_ID {
+            ensure_antigravity_gemini_dir_arg(
+                config,
+                &mut args,
+                non_secret_env.get("GEMINI_HOME").map(String::as_str),
+            );
+        }
         Ok(ProcessSpawnConfigSnapshot {
             agent_id: agent_id.clone(),
             adapter_id: route_key.adapter_id,
@@ -18886,7 +18895,7 @@ impl AcpRuntimeClient {
             auth_source_revision,
             process_config_revision: 0,
             command: config.command.clone(),
-            args: effective_acp_process_args(config, agent_id.as_str()),
+            args,
             cwd_policy: config
                 .cwd_template
                 .clone()
@@ -18931,6 +18940,7 @@ impl AcpRuntimeClient {
         };
         append_projection_process_args(
             profile.agent_id.as_str(),
+            config,
             &mut process_args,
             &projection_args,
         );
@@ -18944,6 +18954,13 @@ impl AcpRuntimeClient {
             &mut non_secret_env,
             &mut secret_reference_versions,
         )?;
+        if profile.agent_id.as_str() == ANTIGRAVITY_AGENT_ID {
+            ensure_antigravity_gemini_dir_arg(
+                config,
+                &mut process_args,
+                non_secret_env.get("GEMINI_HOME").map(String::as_str),
+            );
+        }
         // The Codex model is applied when the process starts, so it belongs to
         // process identity: selecting another model has to restart the process
         // rather than mutate one whose startup override names the old model. A
@@ -19566,29 +19583,6 @@ impl AcpRuntimeClient {
         }
 
         let opencode_error_bridge_enabled = agent_id.as_str() == OPENCODE_AGENT_ID;
-        let process_args = match materialized_args {
-            Some(args) => args,
-            None => {
-                let mut args = effective_acp_process_args(config, agent_id.as_str());
-                if let RuntimeAuthSource::ProviderProfile {
-                    provider_profile_id,
-                } = auth_source
-                    && let Some(projection) = self
-                        .config_service
-                        .legacy_agent_provider_projection_runtime_plan(
-                            provider_profile_id,
-                            &workspace_runtime_key(cwd),
-                        )?
-                {
-                    append_projection_process_args(
-                        agent_id.as_str(),
-                        &mut args,
-                        &projection.process_args,
-                    );
-                }
-                args
-            }
-        };
         let mut env_overlays = match materialized_env {
             Some(env) => env,
             None => match auth_source {
@@ -19608,6 +19602,43 @@ impl AcpRuntimeClient {
                 }
             },
         };
+        let mut process_args = match materialized_args {
+            Some(args) => args,
+            None => {
+                let mut args = effective_acp_process_args(config, agent_id.as_str());
+                if agent_id.as_str() == ANTIGRAVITY_AGENT_ID {
+                    ensure_antigravity_gemini_dir_arg(
+                        config,
+                        &mut args,
+                        explicit_antigravity_gemini_home(&env_overlays),
+                    );
+                }
+                if !matches!(auth_source, RuntimeAuthSource::AgentAccount { .. })
+                    && let Some(profile_id) = self.source_profile_id(&agent_id, auth_source)?
+                    && let Some(projection) = self
+                        .config_service
+                        .legacy_agent_provider_projection_runtime_plan(
+                            &profile_id,
+                            &workspace_runtime_key(cwd),
+                        )?
+                {
+                    append_projection_process_args(
+                        agent_id.as_str(),
+                        config,
+                        &mut args,
+                        &projection.process_args,
+                    );
+                }
+                args
+            }
+        };
+        if agent_id.as_str() == ANTIGRAVITY_AGENT_ID {
+            ensure_antigravity_gemini_dir_arg(
+                config,
+                &mut process_args,
+                explicit_antigravity_gemini_home(&env_overlays),
+            );
+        }
         let auth_command_prefix = if purpose == AcpProcessPurpose::Authentication {
             take_auth_command_prefix(&mut env_overlays)
         } else {
@@ -24682,6 +24713,7 @@ pub(super) fn effective_acp_process_args(
 
 pub(super) fn append_projection_process_args(
     agent_id: &str,
+    config: &AcpProviderConfig,
     args: &mut Vec<String>,
     projection_args: &[String],
 ) {
@@ -24692,8 +24724,14 @@ pub(super) fn append_projection_process_args(
     {
         return;
     }
+    if agent_id == ANTIGRAVITY_AGENT_ID
+        && (!is_antigravity_unified_cli_acp(config) || args_specify_antigravity_gemini_dir(args))
+    {
+        return;
+    }
     // Stakpak parses profile/config as root command arguments, before `acp`.
-    // Crow's `--config-dir` belongs to its ACP subcommand and remains appended.
+    // Crow's `--config-dir` and Antigravity's `--gemini-dir` belong to their
+    // ACP subcommands and remain appended.
     if agent_id == "stakpak"
         && let Some(acp_index) = args.iter().position(|argument| argument == "acp")
     {
@@ -37976,6 +38014,19 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
 
     #[test]
     fn projection_process_args_preserve_stakpak_root_argument_order() {
+        let base_config = AcpProviderConfig {
+            command: "stakpak".to_string(),
+            args: vec!["--verbose".to_string(), "acp".to_string()],
+            env: Vec::new(),
+            cwd_template: None,
+            process_strategy: AcpProcessStrategy::default(),
+            terminal_tools: true,
+            terminal_auth: false,
+            models: Vec::new(),
+            modes: Vec::new(),
+            features: Vec::new(),
+            disabled_tools: Vec::new(),
+        };
         let projection_args = vec![
             "--profile".to_string(),
             "vibex".to_string(),
@@ -37992,14 +38043,29 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
             "acp",
         ];
 
-        append_projection_process_args("stakpak", &mut stakpak_args, &projection_args);
+        append_projection_process_args(
+            "stakpak",
+            &base_config,
+            &mut stakpak_args,
+            &projection_args,
+        );
         assert_eq!(stakpak_args, expected_stakpak_args);
 
-        append_projection_process_args("stakpak", &mut stakpak_args, &projection_args);
+        append_projection_process_args(
+            "stakpak",
+            &base_config,
+            &mut stakpak_args,
+            &projection_args,
+        );
         assert_eq!(stakpak_args, expected_stakpak_args);
 
+        let crow_config = AcpProviderConfig {
+            command: "crow".to_string(),
+            args: vec!["acp".to_string()],
+            ..base_config
+        };
         let mut crow_args = vec!["acp".to_string()];
-        append_projection_process_args("crow-cli", &mut crow_args, &projection_args);
+        append_projection_process_args("crow-cli", &crow_config, &mut crow_args, &projection_args);
         assert_eq!(
             crow_args,
             vec![
@@ -38010,6 +38076,80 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
                 "/private/runtime/stakpak.toml",
             ]
         );
+    }
+
+    #[test]
+    fn projection_process_args_isolate_unified_antigravity_cli_only() {
+        let projection_args = vec![
+            "--gemini-dir".to_string(),
+            "/private/vibex/antigravity/profile-a".to_string(),
+        ];
+        let unified_config = AcpProviderConfig {
+            command: "/home/dev/.vibex/acp-agents/agents/antigravity/1.6.2-hash/antigravity"
+                .to_string(),
+            args: vec!["acp".to_string(), "--process-per-session".to_string()],
+            env: Vec::new(),
+            cwd_template: None,
+            process_strategy: AcpProcessStrategy::default(),
+            terminal_tools: true,
+            terminal_auth: false,
+            models: Vec::new(),
+            modes: Vec::new(),
+            features: Vec::new(),
+            disabled_tools: Vec::new(),
+        };
+
+        let mut unified_args = unified_config.args.clone();
+        append_projection_process_args(
+            ANTIGRAVITY_AGENT_ID,
+            &unified_config,
+            &mut unified_args,
+            &projection_args,
+        );
+        assert_eq!(
+            unified_args,
+            vec![
+                "acp",
+                "--process-per-session",
+                "--gemini-dir",
+                "/private/vibex/antigravity/profile-a",
+            ]
+        );
+
+        // Calling again or starting with an explicit flag does not duplicate.
+        append_projection_process_args(
+            ANTIGRAVITY_AGENT_ID,
+            &unified_config,
+            &mut unified_args,
+            &projection_args,
+        );
+        assert_eq!(unified_args.len(), 4);
+
+        let mut custom_flag_args =
+            vec!["acp".to_string(), "--gemini_dir=/custom/gemini".to_string()];
+        append_projection_process_args(
+            ANTIGRAVITY_AGENT_ID,
+            &unified_config,
+            &mut custom_flag_args,
+            &projection_args,
+        );
+        assert_eq!(custom_flag_args, vec!["acp", "--gemini_dir=/custom/gemini"]);
+
+        // Legacy standalone agy_acp_server rejects --gemini-dir and must stay untouched.
+        let legacy_config = AcpProviderConfig {
+            command: "/home/dev/.vibex/acp-agents/agents/antigravity/1.5.2-hash/agy_acp_server.par"
+                .to_string(),
+            args: vec!["--uid=".to_string()],
+            ..unified_config
+        };
+        let mut legacy_args = legacy_config.args.clone();
+        append_projection_process_args(
+            ANTIGRAVITY_AGENT_ID,
+            &legacy_config,
+            &mut legacy_args,
+            &projection_args,
+        );
+        assert_eq!(legacy_args, vec!["--uid="]);
     }
 
     #[test]

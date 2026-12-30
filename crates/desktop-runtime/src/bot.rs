@@ -6756,7 +6756,10 @@ impl BotService {
             Ok(bot) => bot,
             Err(_) => return Ok(false),
         };
-        if bot.archived_at_ms.is_some() || bot.paused {
+        if bot.archived_at_ms.is_some()
+            || bot.paused
+            || bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+        {
             self.invalidate_standby_for_bot_locked(&bot.id).await;
             return Ok(false);
         }
@@ -34027,6 +34030,48 @@ mod tests {
             sessions_after.len(),
             sessions_before,
             "failed standby pre-warm must not leave orphaned Error rows in agent_sessions"
+        );
+        assert!(
+            BotSessionRepository::list_all_standby(&conn)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cloud_assistant_bot_skips_standby_topic_prewarm() {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            mut bot,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        bot.backing_kind = vibex_core::BotBackingKind::CloudAssistant;
+        bot.default_runtime = None;
+        {
+            let conn = bots.service.open().expect("open db");
+            BotRepository::update(&conn, &bot).expect("persist cloud assistant backing kind");
+        }
+
+        let sessions_before = {
+            let conn = bots.service.open().expect("open db");
+            SessionRepository::list(&conn, true).unwrap().len()
+        };
+
+        assert!(
+            !bots
+                .prepare_standby_topic(&bot.id)
+                .await
+                .expect("cloud assistant prewarm returns Ok(false)"),
+            "cloud assistant bots must not pre-warm local ACP standby direct topics"
+        );
+
+        let conn = bots.service.open().expect("open db");
+        assert_eq!(
+            SessionRepository::list(&conn, true).unwrap().len(),
+            sessions_before,
+            "cloud assistant standby skip must not allocate a fallback local runtime session"
         );
         assert!(
             BotSessionRepository::list_all_standby(&conn)

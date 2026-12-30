@@ -1447,7 +1447,7 @@ fn materialized_probe_process_args(
 ) -> Vec<String> {
     let mut args = effective_acp_process_args(config, agent_id);
     if let Some(projection) = projection {
-        append_projection_process_args(agent_id, &mut args, &projection.process_args);
+        append_projection_process_args(agent_id, config, &mut args, &projection.process_args);
     }
     args
 }
@@ -1734,6 +1734,42 @@ mod tests {
                 stakpak_config_path.to_string_lossy().as_ref(),
                 "acp",
             ]
+        );
+
+        let antigravity_projection = ResolvedAgentProviderProjection {
+            process_args: vec![
+                "--gemini-dir".to_string(),
+                probe_root.to_string_lossy().into_owned(),
+            ],
+            fingerprint: "sha256:antigravity".to_string(),
+            ..stakpak_projection
+        };
+        let unified_antigravity_config = AcpProviderConfig {
+            command: "/opt/vibex/antigravity".to_string(),
+            args: vec!["acp".to_string()],
+            ..config.clone()
+        };
+        assert_eq!(
+            materialized_probe_process_args(
+                "antigravity",
+                &unified_antigravity_config,
+                Some(&antigravity_projection),
+            ),
+            vec!["acp", "--gemini-dir", probe_root.to_string_lossy().as_ref()]
+        );
+
+        let legacy_antigravity_config = AcpProviderConfig {
+            command: "/opt/vibex/agy_acp_server.par".to_string(),
+            args: vec!["--uid=".to_string()],
+            ..config
+        };
+        assert_eq!(
+            materialized_probe_process_args(
+                "antigravity",
+                &legacy_antigravity_config,
+                Some(&antigravity_projection),
+            ),
+            vec!["--uid="]
         );
     }
 

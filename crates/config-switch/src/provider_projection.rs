@@ -2303,6 +2303,14 @@ fn process_args_for_overlay_root(args: &[String], overlay_root: &Path) -> Vec<St
 
 fn projection_process_arg_templates(agent_id: &str) -> Vec<String> {
     match agent_id {
+        // Unified Antigravity CLI (`antigravity acp` / `agy acp`, 1.5.x+)
+        // ignores `GEMINI_HOME` and falls back to `~/.gemini`, so provider-
+        // backed launches must pass `--gemini-dir <projectionRoot>` to isolate
+        // `acp-auth-state.json` and `antigravity-acp/settings.json` from the
+        // user's native Google OAuth state. Legacy `agy_acp_server` (`<= 1.5.2`)
+        // reads `GEMINI_HOME` directly and does not accept `--gemini-dir`, so
+        // `vibex-agent-acp` only forwards this flag to unified CLI binaries.
+        "antigravity" => vec!["--gemini-dir".to_string(), "{projectionRoot}".to_string()],
         "crow-cli" => vec!["--config-dir".to_string(), "{projectionRoot}".to_string()],
         "jcode" => vec!["--provider-profile".to_string(), "vibex".to_string()],
         "stakpak" => vec![
@@ -10071,6 +10079,15 @@ mod tests {
             )
             .unwrap();
             match expected.agent_id {
+                "antigravity" => {
+                    assert_eq!(
+                        process_args.first().map(String::as_str),
+                        Some("--gemini-dir")
+                    );
+                    assert!(
+                        process_args[1].starts_with(runtime_root.path().to_string_lossy().as_ref())
+                    );
+                }
                 "crow-cli" => {
                     assert_eq!(
                         process_args.first().map(String::as_str),
@@ -11171,6 +11188,34 @@ mod tests {
         assert_eq!(
             direct_value["auth"]["type"], "gemini-api-key",
             "direct Provider Profiles must authenticate with GEMINI_API_KEY"
+        );
+        assert_eq!(
+            direct_plan.process_args,
+            vec!["--gemini-dir".to_string(), "{projectionRoot}".to_string()],
+            "Antigravity projection must pass --gemini-dir so unified CLI honors the isolated state home"
+        );
+        let runtime_root = tempdir().unwrap();
+        let direct_env = AgentProviderProjectionEngine::non_secret_environment_for_plan(
+            &direct_plan,
+            runtime_root.path(),
+            "antigravity-direct",
+        )
+        .unwrap();
+        let direct_args = AgentProviderProjectionEngine::process_args_for_plan(
+            &direct_plan,
+            runtime_root.path(),
+            "antigravity-direct",
+        )
+        .unwrap();
+        assert_eq!(
+            direct_args,
+            vec![
+                "--gemini-dir".to_string(),
+                direct_env
+                    .get("GEMINI_HOME")
+                    .expect("Antigravity projection must set GEMINI_HOME")
+                    .clone(),
+            ]
         );
 
         // 2. Internal Vibex model-gateway binding: switches into gateway mode

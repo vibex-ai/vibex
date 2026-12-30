@@ -5528,7 +5528,11 @@ impl VibexWorkbench {
             .bots
             .iter()
             .find(|b| b.id == bot_id)
-            .is_some_and(|b| b.archived_at_ms.is_some() || b.paused)
+            .is_some_and(|b| {
+                b.archived_at_ms.is_some()
+                    || b.paused
+                    || b.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+            })
         {
             return;
         }

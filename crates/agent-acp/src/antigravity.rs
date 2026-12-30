@@ -51,6 +51,64 @@ pub const ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER: &str =
 pub(crate) const ANTIGRAVITY_YOLO_MODE_ID: &str = "yolo";
 pub(crate) const ANTIGRAVITY_YOLO_MODE_LABEL: &str = "YOLO";
 pub(crate) const ANTIGRAVITY_SKIP_PERMISSIONS_ARG: &str = "--dangerously-skip-permissions";
+pub(crate) const ANTIGRAVITY_GEMINI_DIR_ARG: &str = "--gemini-dir";
+
+/// Whether `args` already pass an explicit Antigravity `--gemini-dir`
+/// (or `--gemini_dir`) flag.
+pub(crate) fn args_specify_antigravity_gemini_dir(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let trimmed = arg.trim();
+        matches!(
+            trimmed,
+            "--gemini-dir" | "--gemini_dir" | "-gemini-dir" | "-gemini_dir"
+        ) || trimmed.starts_with("--gemini-dir=")
+            || trimmed.starts_with("--gemini_dir=")
+            || trimmed.starts_with("-gemini-dir=")
+            || trimmed.starts_with("-gemini_dir=")
+    })
+}
+
+/// Returns the explicit `GEMINI_HOME` value configured in `launch_env`, if any.
+pub(crate) fn explicit_antigravity_gemini_home(launch_env: &[(String, String)]) -> Option<&str> {
+    launch_env
+        .iter()
+        .rfind(|(key, _)| key == GEMINI_HOME_ENV_VAR)
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty())
+}
+
+/// Ensures unified Antigravity CLI launches (`antigravity acp` / `agy acp`)
+/// receive `--gemini-dir <GEMINI_HOME>` whenever an explicit absolute
+/// `GEMINI_HOME` is present and no `--gemini-dir` flag was already supplied.
+///
+/// Unified CLI (`1.5.x+`) ignores `GEMINI_HOME` and falls back to `~/.gemini`,
+/// which causes provider-backed API-key launches to overwrite the shared
+/// `~/.gemini/antigravity-cli/cache/acp-auth-state.json`. Legacy
+/// `agy_acp_server` (`<= 1.5.2`) reads `GEMINI_HOME` directly and rejects
+/// `--gemini-dir`, so it is left untouched.
+pub(crate) fn ensure_antigravity_gemini_dir_arg(
+    config: &AcpProviderConfig,
+    args: &mut Vec<String>,
+    explicit_gemini_home: Option<&str>,
+) {
+    if !is_antigravity_unified_cli_acp(config) || args_specify_antigravity_gemini_dir(args) {
+        return;
+    }
+    let Some(raw) = explicit_gemini_home
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return;
+    };
+    let Some(path) = expand_leading_tilde(raw) else {
+        return;
+    };
+    if !path.is_absolute() {
+        return;
+    }
+    args.push(ANTIGRAVITY_GEMINI_DIR_ARG.to_string());
+    args.push(path.to_string_lossy().into_owned());
+}
 
 /// Whether `config` launches Antigravity's unified CLI ACP server
 /// (`antigravity acp` / `agy acp`) rather than the legacy standalone
@@ -4830,6 +4888,70 @@ mod tests {
             trajectory_db_path(dir.path(), "legacy-session"),
             Some(acp_db)
         );
+    }
+
+    #[test]
+    fn ensure_antigravity_gemini_dir_arg_only_applies_to_unified_cli_with_absolute_path() {
+        let isolated_dir = tempfile::tempdir().unwrap();
+        let isolated_path = isolated_dir.path().to_string_lossy().into_owned();
+
+        let unified_config = AcpProviderConfig {
+            command: "/home/dev/.vibex/acp-agents/agents/antigravity/1.6.2-hash/antigravity"
+                .to_string(),
+            args: vec!["acp".to_string(), "--process-per-session".to_string()],
+            env: Vec::new(),
+            cwd_template: None,
+            process_strategy: vibex_core::AcpProcessStrategy::default(),
+            terminal_tools: true,
+            terminal_auth: false,
+            models: Vec::new(),
+            modes: Vec::new(),
+            features: Vec::new(),
+            disabled_tools: Vec::new(),
+        };
+
+        let mut unified_args = unified_config.args.clone();
+        ensure_antigravity_gemini_dir_arg(&unified_config, &mut unified_args, Some(&isolated_path));
+        assert_eq!(
+            unified_args,
+            vec![
+                "acp".to_string(),
+                "--process-per-session".to_string(),
+                "--gemini-dir".to_string(),
+                isolated_path.clone(),
+            ]
+        );
+
+        // Idempotent when already specified (via --gemini-dir or --gemini_dir=).
+        ensure_antigravity_gemini_dir_arg(&unified_config, &mut unified_args, Some(&isolated_path));
+        assert_eq!(unified_args.len(), 4);
+
+        let mut underscore_args = vec!["acp".to_string(), "--gemini_dir=/custom/dir".to_string()];
+        ensure_antigravity_gemini_dir_arg(
+            &unified_config,
+            &mut underscore_args,
+            Some(&isolated_path),
+        );
+        assert_eq!(
+            underscore_args,
+            vec!["acp".to_string(), "--gemini_dir=/custom/dir".to_string()]
+        );
+
+        // Relative paths are ignored because unified CLI rejects non-absolute --gemini-dir.
+        let mut relative_args = vec!["acp".to_string()];
+        ensure_antigravity_gemini_dir_arg(&unified_config, &mut relative_args, Some(".gemini"));
+        assert_eq!(relative_args, vec!["acp".to_string()]);
+
+        // Legacy standalone agy_acp_server does not accept --gemini-dir.
+        let legacy_config = AcpProviderConfig {
+            command: "/home/dev/.vibex/acp-agents/agents/antigravity/1.5.2-hash/agy_acp_server.par"
+                .to_string(),
+            args: vec!["--uid=".to_string()],
+            ..unified_config
+        };
+        let mut legacy_args = legacy_config.args.clone();
+        ensure_antigravity_gemini_dir_arg(&legacy_config, &mut legacy_args, Some(&isolated_path));
+        assert_eq!(legacy_args, vec!["--uid=".to_string()]);
     }
 
     #[test]
