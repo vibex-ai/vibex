@@ -8665,6 +8665,20 @@ impl BotService {
                 .into_iter()
                 .filter_map(|rec| rec.linked_item_id.clone().map(|item_id| (item_id, rec)))
                 .collect();
+        let is_replyable_session = |sid: &VibexSessionId| -> bool {
+            match conn.query_row(
+                "SELECT archived_at_ms, deleted_at_ms FROM agent_sessions WHERE session_id = ?1",
+                rusqlite::params![sid.as_str()],
+                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+            ) {
+                Ok((archived_at_ms, deleted_at_ms)) => {
+                    archived_at_ms.is_none() && deleted_at_ms.is_none()
+                }
+                // Preserve compatibility with synthetic-ID unit tests that do not seed
+                // an `agent_sessions` row.
+                Err(_) => true,
+            }
+        };
         // 1. Open BotItems in NeedsYou status (respecting snooze/dismiss).
         for item in open_items {
             if item.status != BotItemStatus::NeedsYou || item.dismissed_at_ms.is_some() {
@@ -8681,12 +8695,15 @@ impl BotService {
             if mark == BotInboxMarkState::Cleared {
                 continue;
             }
-            let session_id = item
-                .question
-                .as_ref()
-                .and_then(|q| q.session_id.clone())
-                .or_else(|| item.origin_session_id.clone())
+            let question_sid = item.question.as_ref().and_then(|q| q.session_id.clone());
+            let session_id = question_sid
+                .clone()
+                .filter(&is_replyable_session)
+                .or_else(|| item.origin_session_id.clone().filter(&is_replyable_session))
+                .or_else(|| bot.home_session_id.clone().filter(&is_replyable_session))
                 .or_else(|| bot.home_session_id.clone())
+                .or_else(|| item.origin_session_id.clone())
+                .or(question_sid)
                 .unwrap_or_else(VibexSessionId::new);
             let title_trimmed = item.title.trim();
             let raw_prompt = item
@@ -11593,7 +11610,7 @@ impl BotService {
                 }
                 let updated_trigger_json =
                     serde_json::to_value(&trigger).unwrap_or_else(|_| wait.trigger.clone());
-                {
+                let interactive_wait_session_id = {
                     let conn = self.open()?;
                     let transitioned = BotWaitRepository::set_status_and_trigger(
                         &conn,
@@ -11607,7 +11624,12 @@ impl BotService {
                     if let Some(updated) = BotWaitRepository::get(&conn, &wait.id)? {
                         self.emit(BotEvent::WaitUpdated { wait: updated });
                     }
-                }
+                    BotSessionRepository::get_by_session(&conn, &wait.session_id)
+                        .ok()
+                        .flatten()
+                        .filter(|link| Self::is_interactive_bot_session_kind(link.kind))
+                        .map(|_| wait.session_id.clone())
+                };
                 let pr_ref = BotPrRef {
                     repo: trigger.repo.clone(),
                     number: trigger.pr_number,
@@ -11619,7 +11641,7 @@ impl BotService {
                 let question = BotItemQuestion {
                     prompt: reason.clone(),
                     detail: (!detail.trim().is_empty()).then(|| detail.clone()),
-                    session_id: Some(wait.session_id.clone()),
+                    session_id: interactive_wait_session_id.clone(),
                     worker_session_id: trigger.worker_session_id.clone(),
                     approval_request_id: None,
                     options: Vec::new(),
@@ -11637,7 +11659,7 @@ impl BotService {
                         existing.dismissed_at_ms = None;
                         existing.snoozed_until_ms = None;
                         if existing.origin_session_id.is_none() {
-                            existing.origin_session_id = Some(wait.session_id.clone());
+                            existing.origin_session_id = interactive_wait_session_id.clone();
                         }
                         if let Some(delegation_id) = trigger.delegation_id.as_ref()
                             && !existing.linked_delegation_ids.contains(delegation_id)
@@ -11683,7 +11705,7 @@ impl BotService {
                             reason.clone(),
                             None,
                             BotItemStatus::NeedsYou,
-                            Some(wait.session_id.clone()),
+                            interactive_wait_session_id.clone(),
                             trigger.delegation_id.iter().cloned().collect(),
                             vec![pr_ref.clone()],
                             Some(question.clone()),
@@ -11697,7 +11719,7 @@ impl BotService {
                         reason.clone(),
                         None,
                         BotItemStatus::NeedsYou,
-                        Some(wait.session_id.clone()),
+                        interactive_wait_session_id,
                         trigger.delegation_id.iter().cloned().collect(),
                         vec![pr_ref.clone()],
                         Some(question.clone()),
@@ -37547,5 +37569,353 @@ mod tests {
                 Some(topic_a_sid)
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn collect_needs_you_skips_archived_and_deleted_asking_topic_and_attributes_live_fallback()
+     {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let topic_a = bots
+            .create_direct_topic(&bot.id, Some("Topic A".to_string()))
+            .await
+            .expect("create topic A");
+        let topic_b = bots
+            .create_direct_topic(&bot.id, Some("Topic B".to_string()))
+            .await
+            .expect("create topic B");
+
+        // 1. Topic A creates a waiting item, Topic B escalates it to NeedsYou.
+        let created = bots
+            .upsert_item(
+                &bot.id,
+                None,
+                "Approve cutover".to_string(),
+                Some("Waiting in Topic A".to_string()),
+                BotItemStatus::Waiting,
+                Some(topic_a.id.clone()),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("create item in Topic A");
+        bots.upsert_item(
+            &bot.id,
+            Some(created.id.clone()),
+            "Approve cutover".to_string(),
+            Some("Ready in Topic B".to_string()),
+            BotItemStatus::NeedsYou,
+            Some(topic_b.id.clone()),
+            Vec::new(),
+            Vec::new(),
+            Some(BotItemQuestion {
+                prompt: "Cut over now?".to_string(),
+                detail: None,
+                session_id: None,
+                worker_session_id: None,
+                approval_request_id: None,
+                options: vec!["Proceed".to_string()],
+            }),
+        )
+        .expect("escalate item in Topic B");
+
+        // Initially attributed to live Topic B.
+        let initial = bots.list_needs_you(Some(&bot.id)).expect("list needs_you");
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].session_id, topic_b.id);
+
+        // 2. Archive Topic B -> must fall back to live Topic A (origin_session_id).
+        {
+            let conn = bots.service.open().expect("open db");
+            conn.execute(
+                "UPDATE agent_sessions SET archived_at_ms = ?1 WHERE session_id = ?2",
+                rusqlite::params![unix_timestamp_ms(), topic_b.id.as_str()],
+            )
+            .expect("archive topic B");
+        }
+        let after_archive_b = bots
+            .list_needs_you(Some(&bot.id))
+            .expect("list needs_you after archiving B");
+        assert_eq!(after_archive_b.len(), 1);
+        assert_eq!(after_archive_b[0].session_id, topic_a.id);
+
+        let topics_after_b = bots
+            .list_home_sessions(&bot.id)
+            .expect("list home sessions after archiving B");
+        let sum_a = topics_after_b
+            .iter()
+            .find(|t| t.session_id == topic_a.id)
+            .expect("Topic A summary");
+        let sum_b = topics_after_b
+            .iter()
+            .find(|t| t.session_id == topic_b.id)
+            .expect("Topic B summary");
+        assert_eq!(sum_a.pending_attention_count, 1);
+        assert_eq!(sum_b.pending_attention_count, 0);
+
+        // 3. Soft-delete Topic A -> must fall back to live home_sid (Main).
+        {
+            let conn = bots.service.open().expect("open db");
+            conn.execute(
+                "UPDATE agent_sessions SET deleted_at_ms = ?1 WHERE session_id = ?2",
+                rusqlite::params![unix_timestamp_ms(), topic_a.id.as_str()],
+            )
+            .expect("soft-delete topic A");
+        }
+        let after_delete_a = bots
+            .list_needs_you(Some(&bot.id))
+            .expect("list needs_you after deleting A");
+        assert_eq!(after_delete_a.len(), 1);
+        assert_eq!(after_delete_a[0].session_id, home_sid);
+
+        let topics_after_a = bots
+            .list_home_sessions(&bot.id)
+            .expect("list home sessions after deleting A");
+        let sum_home = topics_after_a
+            .iter()
+            .find(|t| t.session_id == home_sid)
+            .expect("Main summary");
+        assert_eq!(sum_home.pending_attention_count, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_pr_escalation_from_background_routine_does_not_stamp_question_session_id() {
+        use async_trait::async_trait;
+
+        struct RoutinePrFailureRunner;
+
+        #[async_trait]
+        impl vibex_forge::CliRunner for RoutinePrFailureRunner {
+            async fn run(
+                &self,
+                request: vibex_forge::CliRequest,
+            ) -> vibex_forge::ForgeResult<vibex_forge::CliOutput> {
+                if request.args.iter().any(|arg| arg == "--log-failed") {
+                    return Ok(vibex_forge::CliOutput {
+                        exit_code: Some(0),
+                        stdout: "FAIL tests::routine_pr_red".to_string(),
+                        stderr: String::new(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                    });
+                }
+                let check_node = serde_json::json!({
+                    "id": "chk_ci",
+                    "name": "CI",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "checkSuite": {
+                        "workflowRun": {
+                            "databaseId": 500,
+                            "workflow": { "name": "CI" }
+                        }
+                    }
+                });
+                let commits = serde_json::json!({
+                    "totalCount": 1,
+                    "nodes": [{
+                        "commit": {
+                            "statusCheckRollup": {
+                                "state": "FAILURE",
+                                "contexts": {
+                                    "totalCount": 1,
+                                    "nodes": [check_node]
+                                }
+                            }
+                        }
+                    }]
+                });
+                let payload = serde_json::json!({
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "number": 99,
+                                "title": "Routine PR watch",
+                                "state": "OPEN",
+                                "isDraft": false,
+                                "url": "https://github.com/vibex-ai/vibex/pull/99",
+                                "updatedAt": "2026-04-15T10:00:00Z",
+                                "headRefName": "feat/routine-pr",
+                                "headRefOid": "sha_routine_red",
+                                "baseRefName": "main",
+                                "isCrossRepository": false,
+                                "mergeable": "MERGEABLE",
+                                "additions": 5,
+                                "deletions": 1,
+                                "changedFiles": 1,
+                                "author": { "login": "owner" },
+                                "body": "",
+                                "labels": { "nodes": [] },
+                                "assignees": { "nodes": [] },
+                                "reviewRequests": { "nodes": [] },
+                                "comments": { "totalCount": 0, "nodes": [] },
+                                "reviews": { "nodes": [] },
+                                "reviewThreads": { "nodes": [] },
+                                "commits": commits
+                            }
+                        }
+                    }
+                });
+                Ok(vibex_forge::CliOutput {
+                    exit_code: Some(0),
+                    stdout: payload.to_string(),
+                    stderr: String::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                })
+            }
+        }
+
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid: topic_a_sid,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let forge = crate::forge::ForgeHandle::with_runner(
+            bots.service.db_path.clone(),
+            Arc::new(RoutinePrFailureRunner),
+            Arc::new(vibex_forge::RateLimitBreaker::new()),
+        );
+        bots.attach_forge(forge);
+
+        // 1. Topic A creates the work item.
+        let item = bots
+            .upsert_item(
+                &bot.id,
+                None,
+                "Ship PR #99".to_string(),
+                None,
+                BotItemStatus::Waiting,
+                Some(topic_a_sid.clone()),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("create item in Topic A");
+
+        // 2. Seed a hidden background RoutineRun session and attach a WatchPr wait to it.
+        let now = unix_timestamp_ms();
+        let routine_sid = VibexSessionId::new();
+        let wait_id = BotWaitId::new();
+        let trigger = BotPrWatchTrigger {
+            repo: "vibex-ai/vibex".to_string(),
+            pr_number: 99,
+            pr_url: Some("https://github.com/vibex-ai/vibex/pull/99".to_string()),
+            owner_login: "owner".to_string(),
+            worker_session_id: None,
+            delegation_id: None,
+            head_sha: Some("sha_routine_red".to_string()),
+            trusted_bot_logins: Vec::new(),
+            last_failed_head_sha: Some("sha_routine_red".to_string()),
+            last_failed_run_id: Some(500),
+            last_failed_fingerprint: Some("sha:sha_routine_red|run:500".to_string()),
+            expires_at_ms: Some(now - 1_000),
+        };
+        {
+            let conn = bots.service.open().expect("open db");
+            let home_session = SessionRepository::get(&conn, &topic_a_sid)
+                .expect("query home session")
+                .expect("home session exists");
+            SessionRepository::insert(
+                &conn,
+                &AgentSession {
+                    id: routine_sid.clone(),
+                    title: "PR monitor routine".to_string(),
+                    project_id: home_session.project_id,
+                    workspace_id: home_session.workspace_id,
+                    workspace_root: home_session.workspace_root,
+                    workspace_mode: WorkspaceMode::CurrentCheckout,
+                    agent_id: home_session.agent_id,
+                    transport: vibex_core::SessionTransport::Acp,
+                    terminal: None,
+                    tools: SessionToolSettings::default(),
+                    state: AgentSessionState::Idle,
+                    safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    last_message_at_ms: now,
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                },
+            )
+            .expect("insert routine session");
+            BotSessionRepository::link(
+                &conn,
+                &BotSessionLink {
+                    bot_id: bot.id.clone(),
+                    session_id: routine_sid.clone(),
+                    kind: BotSessionKind::RoutineRun,
+                    external_ref: None,
+                    is_home: false,
+                    created_at_ms: now,
+                },
+            )
+            .expect("link routine session");
+            BotWaitRepository::insert(
+                &conn,
+                &BotWait {
+                    id: wait_id.clone(),
+                    bot_id: bot.id.clone(),
+                    session_id: routine_sid,
+                    item_id: Some(item.id.clone()),
+                    kind: BotWaitKind::WatchPr,
+                    trigger: serde_json::to_value(&trigger).unwrap(),
+                    prompt: "Watch PR #99".to_string(),
+                    attempt: 1,
+                    max_attempts: 2,
+                    due_at_ms: now - 1_000,
+                    status: BotWaitStatus::Pending,
+                    created_at_ms: now - 600_000,
+                    updated_at_ms: now - 60_000,
+                },
+            )
+            .expect("insert routine PR watch wait");
+        }
+
+        // 3. Escalate via poll_due_waits_at -> question.session_id must remain None and route to Topic A.
+        bots.service
+            .poll_due_waits_at(now)
+            .await
+            .expect("poll routine PR watch");
+
+        {
+            let conn = bots.service.open().expect("open db");
+            let persisted = BotItemRepository::get(&conn, &item.id)
+                .unwrap()
+                .expect("item persisted");
+            assert_eq!(persisted.status, BotItemStatus::NeedsYou);
+            assert_eq!(persisted.origin_session_id, Some(topic_a_sid.clone()));
+            assert_eq!(
+                persisted
+                    .question
+                    .as_ref()
+                    .expect("question populated")
+                    .session_id,
+                None,
+                "RoutineRun PR watch escalation must not stamp question.session_id"
+            );
+        }
+
+        let needs_you = bots.list_needs_you(Some(&bot.id)).expect("list needs_you");
+        assert_eq!(needs_you.len(), 1);
+        assert_eq!(needs_you[0].session_id, topic_a_sid);
+
+        let topics = bots
+            .list_home_sessions(&bot.id)
+            .expect("list home sessions");
+        let summary_a = topics
+            .iter()
+            .find(|t| t.session_id == topic_a_sid)
+            .expect("Topic A summary");
+        assert_eq!(summary_a.pending_attention_count, 1);
     }
 }

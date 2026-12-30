@@ -3012,6 +3012,107 @@ mod tests {
     }
 
     #[test]
+    fn resolve_item_reply_session_id_prefers_linked_needs_you_fallback_for_archived_topic() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let origin_sid = VibexSessionId::parse("session_live_topic_a").unwrap();
+        let archived_asking_sid = VibexSessionId::parse("session_archived_topic_b").unwrap();
+        let mut status = make_bot_status(home_sid.clone());
+        let now_ms = 20 * 86_400 * 1000_i64;
+
+        let mut item = make_item(
+            &status.bot.id,
+            "bot_item_43",
+            43,
+            "Confirm archived-topic fallback",
+            BotItemStatus::NeedsYou,
+            now_ms,
+        );
+        item.origin_session_id = Some(origin_sid.clone());
+        item.question = Some(vibex_core::BotItemQuestion {
+            prompt: "Confirm fallback reply?".to_string(),
+            detail: None,
+            session_id: Some(archived_asking_sid.clone()),
+            worker_session_id: None,
+            approval_request_id: None,
+            options: vec!["Confirm".to_string()],
+        });
+
+        let linked_entry = vibex_core::BotNeedsYouEntry {
+            id: format!("item:{}", item.id.as_str()),
+            bot_id: status.bot.id.clone(),
+            bot_name: status.bot.name.clone(),
+            item_id: Some(item.id.clone()),
+            item_number: Some(item.number),
+            session_id: origin_sid.clone(),
+            worker_session_id: None,
+            title: "#43 Confirm archived-topic fallback".to_string(),
+            detail: "Confirm fallback reply?".to_string(),
+            question_detail: None,
+            linked_pr_url: None,
+            options: vec!["Confirm".to_string()],
+            approval_request_id: None,
+            source_instance_id: None,
+            source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
+            cloud_action: None,
+            unread: true,
+            created_at_ms: now_ms,
+        };
+
+        // With linked_needs_you present, Inspector reuses the backend's live fallback session.
+        assert_eq!(
+            items::resolve_item_reply_session_id(
+                &item,
+                Some(&linked_entry),
+                Some(&home_sid),
+                Some(&home_sid),
+            ),
+            Some(origin_sid.clone())
+        );
+        // Without linked_needs_you, question.session_id is still preferred over origin_session_id.
+        assert_eq!(
+            items::resolve_item_reply_session_id(&item, None, Some(&home_sid), Some(&home_sid)),
+            Some(archived_asking_sid.clone())
+        );
+
+        status.open_items.push(item.clone());
+        status.needs_you.push(linked_entry);
+        let mut archived_topic =
+            make_topic(&status.bot.id, &archived_asking_sid, "Archived B", false);
+        archived_topic.archived_at_ms = Some(now_ms - 1_000);
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        snap.bot_topics.insert(
+            status.bot.id.clone(),
+            vec![
+                make_topic(&status.bot.id, &origin_sid, "Topic A", false),
+                archived_topic,
+            ],
+        );
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+
+        let mut mounted =
+            mount_item_detail(&snap, &status, &item.id, &bridge, now_ms, 8 * 60, |_| {});
+        let texts = mounted.all_texts();
+        assert!(texts.iter().any(|t| t == "来源话题 · Topic A"));
+
+        mounted.press_text("Confirm");
+        match rx.try_recv().ok() {
+            Some(BotSpaceCommand::ReplyNeedsYouItem { session_id, .. }) => {
+                assert_eq!(session_id, origin_sid);
+            }
+            other => panic!("expected ReplyNeedsYouItem routed to live origin_sid, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn cloud_assistant_inspector_unifies_hero_and_trims_local_only_controls() {
         use vibex_core::{
             BotBackingKind, CloudAssistantAccountId, CloudAssistantAccountView,

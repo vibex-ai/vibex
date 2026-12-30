@@ -13,7 +13,7 @@ use nsh_core::prelude::*;
 use vibex_bot::{build_item_detail, build_smart_snooze_presets};
 use vibex_core::{
     BotItem, BotItemId, BotItemStatus, BotNeedsYouEntry, BotStatusSnapshot, PermissionResponseKind,
-    unix_timestamp_ms,
+    VibexSessionId, unix_timestamp_ms,
 };
 
 use crate::{
@@ -639,14 +639,35 @@ pub(crate) fn render_bot_item_detail_view(
             .into_element(),
         );
     }
-    // Source/asking topic jump chip (prefer active NeedsYou asking topic over creation origin)
-    if let Some(topic_sid) = item
-        .question
-        .as_ref()
-        .and_then(|q| q.session_id.as_ref())
+    // Source/asking topic jump chip (prefer active live NeedsYou/asking topic over archived or origin)
+    let topics = snap.topics_for_bot(&bot.id);
+    let is_active_topic_or_home = |sid: &VibexSessionId| {
+        topics
+            .iter()
+            .find(|t| &t.session_id == sid)
+            .is_some_and(|t| t.archived_at_ms.is_none())
+            || (bot.home_session_id.as_ref() == Some(sid)
+                && !topics
+                    .iter()
+                    .any(|t| &t.session_id == sid && t.archived_at_ms.is_some()))
+    };
+    if let Some(topic_sid) = linked_needs_you
+        .map(|e| &e.session_id)
+        .filter(|sid| is_active_topic_or_home(sid))
+        .or_else(|| {
+            item.question
+                .as_ref()
+                .and_then(|q| q.session_id.as_ref())
+                .filter(|sid| is_active_topic_or_home(sid))
+        })
+        .or_else(|| {
+            item.origin_session_id
+                .as_ref()
+                .filter(|sid| is_active_topic_or_home(sid))
+        })
+        .or_else(|| item.question.as_ref().and_then(|q| q.session_id.as_ref()))
         .or(item.origin_session_id.as_ref())
     {
-        let topics = snap.topics_for_bot(&bot.id);
         let topic_label = topics
             .iter()
             .find(|t| &t.session_id == topic_sid)
