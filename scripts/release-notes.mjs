@@ -38,7 +38,7 @@ const FEATURE_FLAG_PATTERN = /^[a-z0-9][a-z0-9_-]*$/u;
 const WHATS_NEW_SCHEMA_VERSION = 1;
 const MAX_ITEMS_PER_RELEASE = 5;
 const MAX_TITLE_CHARS_EN = 70;
-const MAX_TITLE_CHARS_CJK = 32;
+const MAX_TITLE_CHARS_CJK = 40;
 const MAX_SUMMARY_CHARS_EN = 160;
 const MAX_SUMMARY_CHARS_CJK = 85;
 const MAX_ACTION_LABEL_CHARS_EN = 24;
@@ -72,9 +72,11 @@ const VALID_ACTION_KINDS = new Set([
 const VALID_SETTINGS_SECTIONS = new Set([
   "general",
   "appearance",
+  "layout",
   "workbench",
   "session",
   "speech",
+  "notifications",
   "about"
 ]);
 
@@ -354,6 +356,12 @@ function validateWhatsNewDetail(problems, detail, field, whatsNewDir) {
       if (block.darkSrc !== undefined && block.darkSrc !== null) {
         validateMediaSrc(problems, block.darkSrc, `${blockField}.darkSrc`, whatsNewDir);
       }
+      if (block.zhSrc !== undefined && block.zhSrc !== null) {
+        validateMediaSrc(problems, block.zhSrc, `${blockField}.zhSrc`, whatsNewDir);
+      }
+      if (block.zhDarkSrc !== undefined && block.zhDarkSrc !== null) {
+        validateMediaSrc(problems, block.zhDarkSrc, `${blockField}.zhDarkSrc`, whatsNewDir);
+      }
       if (block.animated !== undefined && block.animated !== null && typeof block.animated !== "boolean") {
         problems.push(`\`${blockField}.animated\` must be a boolean`);
       }
@@ -523,7 +531,7 @@ export function renderWhatsNewTemplate(version) {
           surfaces: ["desktop", "mobile"],
           title: {
             en: "TODO: Headline feature title (<= 70 chars)",
-            "zh-CN": "TODO：核心新功能标题（<= 32 字）"
+            "zh-CN": "TODO：核心新功能标题（<= 40 字）"
           },
           summary: {
             en: "TODO: Explain in 1-2 short sentences what users can now do (<= 160 chars).",

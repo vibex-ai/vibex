@@ -219,7 +219,7 @@ assert.ok(
 
 const overLengthEntry = makeValidEntry();
 overLengthEntry.items[0].title.en = "A".repeat(71);
-overLengthEntry.items[0].title["zh-CN"] = "中".repeat(33);
+overLengthEntry.items[0].title["zh-CN"] = "中".repeat(41);
 overLengthEntry.items[0].summary.en = "B".repeat(161);
 overLengthEntry.items[0].summary["zh-CN"] = "字".repeat(86);
 overLengthEntry.items[0].action.label.en = "C".repeat(25);
@@ -308,6 +308,8 @@ richDetailEntry.items[0].detail = {
       type: "image",
       src: "https://example.com/demo.gif",
       darkSrc: "media/0.2.2/demo-dark.webp",
+      zhSrc: "media/0.2.2/demo-zh.gif",
+      zhDarkSrc: "media/0.2.2/demo-zh-dark.gif",
       animated: true,
       alt: { en: "Demo preview", "zh-CN": "动图预览" },
       caption: { en: "Live animation", "zh-CN": "动态效果演示" },

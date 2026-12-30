@@ -102,9 +102,11 @@ pub const fn map_settings_target(target: WhatsNewSettingsTarget) -> SettingsSect
     match target {
         WhatsNewSettingsTarget::General => SettingsSection::General,
         WhatsNewSettingsTarget::Appearance => SettingsSection::Appearance,
+        WhatsNewSettingsTarget::Layout => SettingsSection::Layout,
         WhatsNewSettingsTarget::Workbench => SettingsSection::Workbench,
         WhatsNewSettingsTarget::Session => SettingsSection::Session,
         WhatsNewSettingsTarget::Speech => SettingsSection::Speech,
+        WhatsNewSettingsTarget::Notifications => SettingsSection::General,
         WhatsNewSettingsTarget::About => SettingsSection::About,
     }
 }
@@ -411,6 +413,10 @@ mod tests {
             SettingsSection::Appearance
         );
         assert_eq!(
+            map_settings_target(WhatsNewSettingsTarget::Layout),
+            SettingsSection::Layout
+        );
+        assert_eq!(
             map_settings_target(WhatsNewSettingsTarget::Workbench),
             SettingsSection::Workbench
         );
@@ -421,6 +427,10 @@ mod tests {
         assert_eq!(
             map_settings_target(WhatsNewSettingsTarget::Speech),
             SettingsSection::Speech
+        );
+        assert_eq!(
+            map_settings_target(WhatsNewSettingsTarget::Notifications),
+            SettingsSection::General
         );
         assert_eq!(
             map_settings_target(WhatsNewSettingsTarget::About),

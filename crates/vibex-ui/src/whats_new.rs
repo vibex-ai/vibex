@@ -31,7 +31,7 @@ pub const DEFAULT_EXPANDED_RELEASES: usize = 2;
 
 /// Character bounds enforced on authored localized copy.
 pub const MAX_TITLE_CHARS_EN: usize = 70;
-pub const MAX_TITLE_CHARS_CJK: usize = 32;
+pub const MAX_TITLE_CHARS_CJK: usize = 40;
 pub const MAX_SUMMARY_CHARS_EN: usize = 160;
 pub const MAX_SUMMARY_CHARS_CJK: usize = 85;
 pub const MAX_ACTION_LABEL_CHARS_EN: usize = 24;
@@ -81,9 +81,11 @@ pub enum WhatsNewItemKind {
 pub enum WhatsNewSettingsTarget {
     General,
     Appearance,
+    Layout,
     Workbench,
     Session,
     Speech,
+    Notifications,
     About,
 }
 
@@ -187,10 +189,21 @@ pub enum WhatsNewDetailBlock {
     Image {
         /// Image source: `https://...` URL, bundled `media/<rel-path>` under
         /// `crates/vibex-ui/whats-new/media/`, or `data:image/...` URI.
+        /// Used for English and all non-Chinese locales (and as fallback when
+        /// `zh_src` is omitted).
         src: String,
         /// Optional dark-theme variant source (falls back to `src` when unset).
         #[serde(rename = "darkSrc", default, skip_serializing_if = "Option::is_none")]
         dark_src: Option<String>,
+        /// Optional Simplified Chinese media variant used for both Simplified
+        /// and Traditional Chinese locales (`zh`, `zh-CN`, `zh-TW`, `zh-HK`,
+        /// `zh-Hans`, `zh-Hant`).
+        #[serde(rename = "zhSrc", default, skip_serializing_if = "Option::is_none")]
+        zh_src: Option<String>,
+        /// Optional dark-theme Chinese variant source (falls back to `zhSrc`,
+        /// then `darkSrc`, then `src`).
+        #[serde(rename = "zhDarkSrc", default, skip_serializing_if = "Option::is_none")]
+        zh_dark_src: Option<String>,
         /// Optional explicit flag marking animated media (GIF / animated WebP)
         /// for displaying a subtle animated badge; also auto-inferred from
         /// `.gif` / `image/gif` when omitted.
@@ -222,6 +235,8 @@ impl WhatsNewDetailBlock {
             Self::Image {
                 src,
                 dark_src,
+                zh_src,
+                zh_dark_src,
                 animated,
                 ..
             } => animated.unwrap_or_else(|| {
@@ -229,7 +244,37 @@ impl WhatsNewDetailBlock {
                     || dark_src
                         .as_deref()
                         .is_some_and(looks_like_animated_media_src)
+                    || zh_src.as_deref().is_some_and(looks_like_animated_media_src)
+                    || zh_dark_src
+                        .as_deref()
+                        .is_some_and(looks_like_animated_media_src)
             }),
+        }
+    }
+
+    /// Resolves the best matching loadable media URI for an image block given
+    /// the active interface `locale` (BCP-47 tag) and `dark_mode`.
+    ///
+    /// Chinese locales (`zh*`, including both Simplified and Traditional) use
+    /// `zhDarkSrc` / `zhSrc` when provided; English and all other locales use
+    /// `darkSrc` / `src`.
+    pub fn resolve_media_uri(&self, locale: &str, dark_mode: bool) -> Option<String> {
+        match self {
+            Self::Text { .. } => None,
+            Self::Image {
+                src,
+                dark_src,
+                zh_src,
+                zh_dark_src,
+                ..
+            } => resolve_whats_new_media_uri_for_locale(
+                src,
+                dark_src.as_deref(),
+                zh_src.as_deref(),
+                zh_dark_src.as_deref(),
+                locale,
+                dark_mode,
+            ),
         }
     }
 
@@ -631,11 +676,37 @@ pub fn resolve_whats_new_media_uri(
     dark_src: Option<&str>,
     dark_mode: bool,
 ) -> Option<String> {
-    let chosen = if dark_mode {
-        dark_src
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| src.trim())
+    resolve_whats_new_media_uri_for_locale(src, dark_src, None, None, "en", dark_mode)
+}
+
+/// Locale- and theme-aware media URI resolver for What's New image blocks.
+///
+/// Chinese locales (`zh`, `zh-CN`, `zh-TW`, `zh-HK`, `zh-Hans`, `zh-Hant`)
+/// prefer `zh_dark_src` / `zh_src` when available; English and all other
+/// locales prefer `dark_src` / `src`.
+pub fn resolve_whats_new_media_uri_for_locale(
+    src: &str,
+    dark_src: Option<&str>,
+    zh_src: Option<&str>,
+    zh_dark_src: Option<&str>,
+    locale: &str,
+    dark_mode: bool,
+) -> Option<String> {
+    fn non_empty(opt: Option<&str>) -> Option<&str> {
+        opt.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let is_zh = locale.trim().to_ascii_lowercase().starts_with("zh");
+    let chosen = if is_zh {
+        if dark_mode {
+            non_empty(zh_dark_src)
+                .or_else(|| non_empty(zh_src))
+                .or_else(|| non_empty(dark_src))
+                .unwrap_or_else(|| src.trim())
+        } else {
+            non_empty(zh_src).unwrap_or_else(|| src.trim())
+        }
+    } else if dark_mode {
+        non_empty(dark_src).unwrap_or_else(|| src.trim())
     } else {
         src.trim()
     };
@@ -1077,6 +1148,8 @@ fn validate_detail(detail: &WhatsNewDetail, field: &str) -> Result<(), WhatsNewV
             WhatsNewDetailBlock::Image {
                 src,
                 dark_src,
+                zh_src,
+                zh_dark_src,
                 alt,
                 caption,
                 aspect_ratio,
@@ -1085,6 +1158,12 @@ fn validate_detail(detail: &WhatsNewDetail, field: &str) -> Result<(), WhatsNewV
                 validate_media_src(src, &format!("{block_field}.src"))?;
                 if let Some(dark) = dark_src {
                     validate_media_src(dark, &format!("{block_field}.darkSrc"))?;
+                }
+                if let Some(zh) = zh_src {
+                    validate_media_src(zh, &format!("{block_field}.zhSrc"))?;
+                }
+                if let Some(zh_dark) = zh_dark_src {
+                    validate_media_src(zh_dark, &format!("{block_field}.zhDarkSrc"))?;
                 }
                 if let Some(alt_text) = alt {
                     validate_localized_text(
@@ -1794,30 +1873,49 @@ mod tests {
             for item in &entry.items {
                 let Some(detail) = &item.detail else { continue };
                 for block in &detail.blocks {
-                    if let WhatsNewDetailBlock::Image { src, dark_src, .. } = block {
-                        if src.starts_with("media/") {
-                            assert!(
-                                bundled_whats_new_media(src).is_some(),
-                                "missing bundled media `{src}` referenced by `{}/{}`",
-                                entry.version,
-                                item.id
-                            );
-                            let uri = resolve_whats_new_media_uri(src, dark_src.as_deref(), false)
-                                .expect("bundled light media URI");
-                            assert!(uri.starts_with("data:image/"));
-                        }
-                        if let Some(dark) = dark_src.as_deref()
-                            && dark.starts_with("media/")
+                    if let WhatsNewDetailBlock::Image {
+                        src,
+                        dark_src,
+                        zh_src,
+                        zh_dark_src,
+                        ..
+                    } = block
+                    {
+                        for candidate in [
+                            Some(src.as_str()),
+                            dark_src.as_deref(),
+                            zh_src.as_deref(),
+                            zh_dark_src.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
                         {
+                            if candidate.starts_with("media/") {
+                                assert!(
+                                    bundled_whats_new_media(candidate).is_some(),
+                                    "missing bundled media `{candidate}` referenced by `{}/{}`",
+                                    entry.version,
+                                    item.id
+                                );
+                            }
+                        }
+                        for (loc, dark) in [
+                            ("en", false),
+                            ("en", true),
+                            ("zh-CN", false),
+                            ("zh-CN", true),
+                            ("zh-TW", false),
+                            ("zh-TW", true),
+                        ] {
+                            let uri = block
+                                .resolve_media_uri(loc, dark)
+                                .expect("bundled media URI should resolve");
                             assert!(
-                                bundled_whats_new_media(dark).is_some(),
-                                "missing bundled dark media `{dark}` referenced by `{}/{}`",
+                                uri.starts_with("data:image/") || uri.starts_with("https://"),
+                                "unexpected URI for `{}/{}` ({loc}, dark={dark}): {uri}",
                                 entry.version,
                                 item.id
                             );
-                            let uri = resolve_whats_new_media_uri(src, Some(dark), true)
-                                .expect("bundled dark media URI");
-                            assert!(uri.starts_with("data:image/"));
                         }
                     }
                 }

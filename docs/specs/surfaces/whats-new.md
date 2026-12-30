@@ -81,7 +81,7 @@ For example: `crates/vibex-ui/whats-new/0.2.2.json` and `crates/vibex-ui/whats-n
 
 A `crates/vibex-ui/build.rs` script scans `whats-new/*.json` and `whats-new/media/**/*`, validates JSON syntax and filename/version parity at compile time, sorts entries in descending SemVer order, retains the newest **15** releases to keep binary size bounded, and emits a generated Rust module (`BUNDLED_WHATS_NEW_FILES` and `BUNDLED_WHATS_NEW_MEDIA`) included by `crates/vibex-ui/src/whats_new.rs`.
 
-Each `WhatsNewItem` may optionally include a `detail: { blocks: [...] }` payload mixing ordered `text` (localized Markdown) and `image` (static PNG/JPEG/WebP/SVG or animated GIF/WebP via `media/...`, `https://...`, or `data:image/...`, with optional `darkSrc`, `animated`, `alt`, `caption`, and `aspectRatio`) blocks rendered on demand when a user clicks to expand the card.
+Each `WhatsNewItem` may optionally include a `detail: { blocks: [...] }` payload mixing ordered `text` (localized Markdown) and `image` (static PNG/JPEG/WebP/SVG or animated GIF/WebP via `media/...`, `https://...`, or `data:image/...`, with optional `darkSrc`, `zhSrc`, `zhDarkSrc`, `animated`, `alt`, `caption`, and `aspectRatio`) blocks rendered on demand when a user clicks to expand the card. Chinese locales (`zh-CN` / `zh-TW`) resolve `zhDarkSrc` / `zhSrc`, while English and other locales resolve `darkSrc` / `src`.
 
 ### 3.2 JSON Format
 
@@ -180,9 +180,11 @@ pub enum WhatsNewItemKind {
 pub enum WhatsNewSettingsTarget {
     General,
     Appearance,
+    Layout,
     Workbench,
     Session,
     Speech,
+    Notifications,
     About,
 }
 
@@ -248,7 +250,7 @@ pub struct WhatsNewEntry {
   - `zh-CN` / `zh` → `zh_cn` → `en`
   - all other locales → `en`
 - **Length bounds** (checked by `scripts/release-notes.mjs --check` and unit tests):
-  - `title`: `en` ≤ 70 chars; `zh-CN` / `zh-TW` ≤ 32 chars.
+  - `title`: `en` ≤ 70 chars; `zh-CN` / `zh-TW` ≤ 40 chars.
   - `summary`: `en` ≤ 160 chars; `zh-CN` / `zh-TW` ≤ 85 chars.
   - `action.label`: `en` ≤ 24 chars; `zh-CN` / `zh-TW` ≤ 10 chars; **no trailing ellipses (`…` or `...`)**.
 - **ID uniqueness**: `item.id` is lowercase kebab-case and unique within a release.
