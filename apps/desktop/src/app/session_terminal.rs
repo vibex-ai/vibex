@@ -2466,10 +2466,11 @@ impl VibexWorkbench {
             animation_state.presentation == SidebarFloatingPresentation::HoverPreview;
         let floating_sheets = self.is_floating_sheets_style();
         let activity_rail_docked = self.left_activity_rail_docked(visibility);
+        let clip_behind_rail = is_hover_preview && activity_rail_docked;
         let peek_left = if !is_hover_preview {
             0.0
         } else if activity_rail_docked {
-            LEFT_ACTIVITY_RAIL_WIDTH + 4.0
+            4.0
         } else if floating_sheets {
             FLOATING_SHEET_OUTER_MARGIN
         } else {
@@ -2492,9 +2493,13 @@ impl VibexWorkbench {
         } else {
             cx.theme().sidebar
         };
-        let panel_top = match animation_state.presentation {
-            SidebarFloatingPresentation::Drawer => 0.0,
-            SidebarFloatingPresentation::HoverPreview => TITLE_BAR_HEIGHT,
+        let panel_top = if clip_behind_rail {
+            8.0
+        } else {
+            match animation_state.presentation {
+                SidebarFloatingPresentation::Drawer => 0.0,
+                SidebarFloatingPresentation::HoverPreview => TITLE_BAR_HEIGHT,
+            }
         };
         let panel_id = match animation_state.presentation {
             SidebarFloatingPresentation::Drawer => "sidebar-drawer",
@@ -2528,7 +2533,9 @@ impl VibexWorkbench {
             .bg(peek_bg)
             .shadow_lg()
             .occlude()
-            .on_hover(cx.listener(|this, hovered, _, cx| this.handle_sidebar_hover(*hovered, cx)))
+            .on_hover(cx.listener(|this, hovered, _, cx| {
+                this.handle_sidebar_hover(SidebarHoverSource::FloatingPanel, *hovered, cx)
+            }))
             .child(
                 self.ensure_sidebar_view(cx)
                     .cached(StyleRefinement::default().size_full()),
@@ -2550,8 +2557,8 @@ impl VibexWorkbench {
             Transition::new(SIDEBAR_FLOATING_TRANSITION_DURATION)
                 .ease(motion::EASE_OUT_EXPO.easing())
                 .slide_x(
-                    px(animation_state.animation.from_value),
-                    px(animation_state.animation.target_value),
+                    px(peek_left + animation_state.animation.from_value),
+                    px(peek_left + animation_state.animation.target_value),
                 )
                 .fade(
                     animation_state.animation.from_opacity,
@@ -2565,6 +2572,24 @@ impl VibexWorkbench {
                     ),
                 )
                 .into_any_element()
+        };
+        let panel = if clip_behind_rail {
+            // Clip the hover-preview slide at the right seam of the docked left
+            // activity rail so the card emerges cleanly from behind the rail
+            // without overlapping or occluding rail hover triggers.
+            div()
+                .id("sidebar-hover-preview-clip")
+                .absolute()
+                .top(px(TITLE_BAR_HEIGHT - 8.0))
+                .bottom_0()
+                .left(px(LEFT_ACTIVITY_RAIL_WIDTH))
+                .w(px(width + 36.0))
+                .max_w_full()
+                .overflow_hidden()
+                .child(panel)
+                .into_any_element()
+        } else {
+            panel
         };
 
         let backdrop = if animation_state.presentation == SidebarFloatingPresentation::Drawer {

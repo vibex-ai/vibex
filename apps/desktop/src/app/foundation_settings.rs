@@ -2448,7 +2448,7 @@ impl FoundationSettings {
             this.sidebar_overlay_open = false;
             this.preview_overlay_open = false;
             this.right_rail_overlay_open = false;
-            this.sidebar_hover_preview_open = false;
+            this.close_sidebar_hover_preview();
             this.code_preview_visible = false;
             this.code_files_surface_visible = false;
             this.code_git_surface_visible = false;
