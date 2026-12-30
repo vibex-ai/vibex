@@ -93,6 +93,7 @@ type DecideApprovalAction = Rc<dyn Fn(String, String, bool, String)>;
 /// Reactive state and callbacks for the mobile Workflows page.
 #[derive(Clone)]
 pub struct WorkflowHost {
+    pub feature_enabled: Signal<bool>,
     pub open: Signal<bool>,
     pub loading: Signal<bool>,
     pub mutating: Signal<bool>,
@@ -131,6 +132,7 @@ impl WorkflowHost {
         let noop: Action = Rc::new(|| {});
         let noop_id: IdAction = Rc::new(|_| {});
         Self {
+            feature_enabled: signal(false),
             open: signal(false),
             loading: signal(false),
             mutating: signal(false),

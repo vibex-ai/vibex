@@ -2056,6 +2056,31 @@ mod tests {
                 .any(|c| c.section == SettingsSection::RepoHub)
         );
 
+        // Workflows lives under Developer -> Experimental features and is
+        // discoverable via Settings Search in both English and Chinese.
+        let wf_en = search_candidates_for_query_with_visibility(
+            "workflow",
+            SettingsLocale::En,
+            SettingsSearchVisibility::default(),
+        );
+        assert!(
+            wf_en
+                .iter()
+                .any(|c| c.section == SettingsSection::Developer && c.title == "Workflows (Beta)"),
+            "Workflows (Beta) should surface under Developer settings search"
+        );
+        let wf_zh = search_candidates_for_query_with_visibility(
+            "工作流",
+            SettingsLocale::ZhCn,
+            SettingsSearchVisibility::default(),
+        );
+        assert!(
+            wf_zh
+                .iter()
+                .any(|c| c.section == SettingsSection::Developer && c.title == "工作流（Beta）"),
+            "Workflows (Beta) should surface under Developer settings search in Chinese"
+        );
+
         assert_eq!(wrap_search_selection(0, -1, 5), 4);
         assert_eq!(wrap_search_selection(4, 1, 5), 0);
         assert_eq!(wrap_search_selection(0, 1, 0), 0);

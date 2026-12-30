@@ -49,6 +49,7 @@ pub(crate) struct WorkflowController {
     agent: Arc<dyn AgentBackend>,
     alive: Rc<Cell<bool>>,
     workspace_records: Signal<Vec<WorkspaceSummary>>,
+    feature_enabled: Signal<bool>,
     open: Signal<bool>,
     loading: Signal<bool>,
     mutating: Signal<bool>,
@@ -81,6 +82,7 @@ impl WorkflowController {
             agent,
             alive,
             workspace_records,
+            feature_enabled: signal(false),
             open: signal(false),
             loading: signal(false),
             mutating: signal(false),
@@ -101,7 +103,43 @@ impl WorkflowController {
         }
     }
 
+    /// Returns whether the host currently has Workflows enabled.
+    pub(crate) fn is_feature_enabled(&self) -> bool {
+        self.feature_enabled.get_untracked()
+    }
+
+    /// Mirrors Desktop's `developer.workflows_beta` experimental toggle.
+    /// When disabled, mobile Workflows surfaces stay hidden and any open view closes.
+    pub(crate) fn set_feature_enabled(&self, enabled: bool) {
+        let was_enabled = self.feature_enabled.get_untracked();
+        if was_enabled == enabled {
+            return;
+        }
+        self.feature_enabled.set(enabled);
+        if !enabled {
+            self.open.set(false);
+            self.loading.set(false);
+            self.mutating.set(false);
+            self.error.set(None);
+            self.notice.set(None);
+            self.attention_count.set(0);
+            self.graphs.set(Vec::new());
+            self.selected_graph_id.set(None);
+            self.selected_graph_title.set(None);
+            self.selected_graph_workspace.set(None);
+            self.active_run_running.set(false);
+            self.active_run_waiting.set(false);
+            self.active_run_failed_id.set(None);
+            self.runs.set(Vec::new());
+            self.steps.set(Vec::new());
+            *self.cache.borrow_mut() = WorkflowCache::default();
+        }
+    }
+
     pub(crate) fn open_page(&self) {
+        if !self.is_feature_enabled() {
+            return;
+        }
         self.error.set(None);
         self.notice.set(None);
         self.open.set(true);
@@ -113,12 +151,13 @@ impl WorkflowController {
     }
 
     pub(crate) fn mark_stale(&self) {
-        if self.open.get_untracked() {
+        if self.is_feature_enabled() && self.open.get_untracked() {
             self.refresh(false);
         }
     }
 
     pub(crate) fn reset(&self) {
+        self.feature_enabled.set(false);
         self.open.set(false);
         self.loading.set(false);
         self.mutating.set(false);
@@ -139,6 +178,7 @@ impl WorkflowController {
 
     pub(crate) fn host(&self, on_open_session: Rc<dyn Fn(String)>) -> WorkflowHost {
         WorkflowHost {
+            feature_enabled: self.feature_enabled,
             open: self.open,
             loading: self.loading,
             mutating: self.mutating,
@@ -224,7 +264,7 @@ impl WorkflowController {
     }
 
     fn refresh(&self, show_loading: bool) {
-        if !self.alive.get() {
+        if !self.alive.get() || !self.is_feature_enabled() {
             return;
         }
         let (generation, preferred_graph, preferred_run) = {
@@ -252,7 +292,10 @@ impl WorkflowController {
                 })
                 .await;
 
-            if !this.alive.get() || this.cache.borrow().generation != generation {
+            if !this.alive.get()
+                || !this.is_feature_enabled()
+                || this.cache.borrow().generation != generation
+            {
                 return;
             }
             let graphs = match graphs_res {
@@ -299,7 +342,10 @@ impl WorkflowController {
                 None => Vec::new(),
             };
 
-            if !this.alive.get() || this.cache.borrow().generation != generation {
+            if !this.alive.get()
+                || !this.is_feature_enabled()
+                || this.cache.borrow().generation != generation
+            {
                 return;
             }
             {

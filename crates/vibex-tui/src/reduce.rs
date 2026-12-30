@@ -183,6 +183,9 @@ impl App {
                 Outcome::effects(vec![Effect::RefreshBotNeedsYou])
             }
             Intent::OpenWorkflows => {
+                if !self.workflows_enabled {
+                    return Outcome::quiet();
+                }
                 let state = crate::workflow::TuiWorkflowsOverlayState::default();
                 self.overlay = Some(Overlay::Workflows(Box::new(state)));
                 Outcome::effects(vec![Effect::RefreshWorkflows {

@@ -1921,7 +1921,7 @@ impl VibexWorkbench {
             "management" => "management".to_string(),
             "usage" => "usage".to_string(),
             "forge" => "forge".to_string(),
-            "workflows" => "workflows".to_string(),
+            "workflows" if self.ui_state.developer.workflows_beta => "workflows".to_string(),
             _ => "agent".to_string(),
         };
         self.sync_agent_streaming_surface_visibility();
@@ -2034,7 +2034,9 @@ impl VibexWorkbench {
                     hub.trigger_page_enter(cx);
                 }
             });
-        } else if self.ui_state.workbench.active_tab == "workflows" {
+        } else if self.ui_state.developer.workflows_beta
+            && self.ui_state.workbench.active_tab == "workflows"
+        {
             self.sync_workflow_flowchart_workspace_context(cx);
             self.workflow_flowchart_view
                 .update(cx, |wf, cx| wf.activate(cx));
@@ -2170,7 +2172,8 @@ impl VibexWorkbench {
         let management_open = self.ui_state.workbench.active_tab == "management";
         let usage_open = self.ui_state.workbench.active_tab == "usage";
         let forge_open = self.ui_state.workbench.active_tab == "forge";
-        let workflows_open = self.ui_state.workbench.active_tab == "workflows";
+        let workflows_open = self.ui_state.developer.workflows_beta
+            && self.ui_state.workbench.active_tab == "workflows";
         let preview_side_open = agent_workbench_active
             && visibility.preview_docked
             && self.preview_visible_flag()
@@ -4709,6 +4712,9 @@ impl VibexWorkbench {
     }
 
     pub(in crate::app) fn open_workflows(&mut self, cx: &mut Context<Self>) {
+        if !self.ui_state.developer.workflows_beta {
+            return;
+        }
         self.bot_shell.mode_manually_chosen = true;
         let exited_bot_mode = self.bot_shell.bot_mode;
         if exited_bot_mode {
@@ -11186,7 +11192,9 @@ impl VibexWorkbench {
         let usage_loading = usage_open && self.usage_refresh_in_flight;
         let forge_open = !bot_mode && self.ui_state.workbench.active_tab == "forge";
         let forge_loading = forge_open && self.forge_refresh_in_flight;
-        let workflows_open = !bot_mode && self.ui_state.workbench.active_tab == "workflows";
+        let workflows_open = !bot_mode
+            && self.ui_state.developer.workflows_beta
+            && self.ui_state.workbench.active_tab == "workflows";
         let workflows_loading = workflows_open && self.workflow_refresh_in_flight;
         let show_surface_refresh = management_open || usage_open || forge_open || workflows_open;
         let surface_refresh_loading =
@@ -12780,9 +12788,13 @@ impl VibexWorkbench {
     }
 
     pub(in crate::app) fn visible_sidebar_top_nav_items(&self) -> Vec<SidebarTopNavItem> {
+        let workflows_enabled = self.ui_state.developer.workflows_beta;
         SidebarTopNavItem::normalize_order(&self.ui_state.sidebar.top_nav_order)
             .into_iter()
-            .filter(|&item| !self.ui_state.sidebar.is_top_nav_item_hidden(item))
+            .filter(|&item| {
+                (item != SidebarTopNavItem::Workflows || workflows_enabled)
+                    && !self.ui_state.sidebar.is_top_nav_item_hidden(item)
+            })
             .collect()
     }
 

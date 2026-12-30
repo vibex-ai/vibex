@@ -349,7 +349,8 @@ impl VibexWorkbench {
         let management_selected = !bot_mode && active_tab == "management";
         let usage_selected = !bot_mode && active_tab == "usage";
         let forge_selected = !bot_mode && active_tab == "forge";
-        let workflows_selected = !bot_mode && active_tab == "workflows";
+        let workflows_selected =
+            !bot_mode && self.ui_state.developer.workflows_beta && active_tab == "workflows";
         let strings = self.strings();
         let btn_variant = sidebar_ghost_variant(cx);
 
@@ -691,7 +692,8 @@ impl VibexWorkbench {
         let management_selected = !bot_mode && active_tab == "management";
         let usage_selected = !bot_mode && active_tab == "usage";
         let forge_selected = !bot_mode && active_tab == "forge";
-        let workflows_selected = !bot_mode && active_tab == "workflows";
+        let workflows_selected =
+            !bot_mode && self.ui_state.developer.workflows_beta && active_tab == "workflows";
         let btn_variant = sidebar_ghost_variant(cx);
 
         let visible_items = self.visible_sidebar_top_nav_items();
@@ -1394,20 +1396,27 @@ impl VibexWorkbench {
         move_up: bool,
         cx: &mut Context<Self>,
     ) {
+        let workflows_enabled = self.ui_state.developer.workflows_beta;
+        if item == SidebarTopNavItem::Workflows && !workflows_enabled {
+            return;
+        }
         let mut order = SidebarTopNavItem::normalize_order(&self.ui_state.sidebar.top_nav_order);
+        let is_eligible = |candidate: SidebarTopNavItem| {
+            candidate != SidebarTopNavItem::Workflows || workflows_enabled
+        };
         let Some(idx) = order.iter().position(|&candidate| candidate == item) else {
             return;
         };
         let target_idx = if move_up {
-            if idx == 0 {
-                return;
-            }
-            idx - 1
+            order[..idx].iter().rposition(|&c| is_eligible(c))
         } else {
-            if idx + 1 >= order.len() {
-                return;
-            }
-            idx + 1
+            order[idx + 1..]
+                .iter()
+                .position(|&c| is_eligible(c))
+                .map(|offset| idx + 1 + offset)
+        };
+        let Some(target_idx) = target_idx else {
+            return;
         };
         order.swap(idx, target_idx);
         self.ui_state.sidebar.top_nav_order = if SidebarTopNavItem::is_default_order(&order) {

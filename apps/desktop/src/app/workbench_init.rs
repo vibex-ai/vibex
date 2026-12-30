@@ -102,6 +102,9 @@ impl VibexWorkbench {
         if ui_state.sidebar.repo_hub_sidebar_disabled && ui_state.workbench.active_tab == "forge" {
             ui_state.workbench.active_tab = "agent".to_string();
         }
+        if !ui_state.developer.workflows_beta && ui_state.workbench.active_tab == "workflows" {
+            ui_state.workbench.active_tab = "agent".to_string();
+        }
         let initial_locale = locale::apply_locale(ui_state.appearance.locale);
         match vibex_desktop_runtime::network_proxy::initialize(&ui_state.network_proxy) {
             Ok(normalized) => ui_state.network_proxy = normalized,
@@ -2129,6 +2132,9 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn open_workflows_from_tray(&mut self, cx: &mut Context<Self>) {
+        if !self.ui_state.developer.workflows_beta {
+            return;
+        }
         self.open_workflows(cx);
     }
 
@@ -2499,7 +2505,12 @@ impl VibexWorkbench {
             git_pending_commits: self.git_pending_commit_count,
         };
 
-        let workflows = self.workflow_flowchart_view.read(cx).live_summary();
+        let workflows_enabled = self.ui_state.developer.workflows_beta;
+        let workflows = if workflows_enabled {
+            self.workflow_flowchart_view.read(cx).live_summary()
+        } else {
+            crate::workflow_flowchart::WorkflowLiveSummary::default()
+        };
         let widgets = self.ui_state.desktop_behavior.tray_widgets.clone();
 
         crate::tray_panel::TrayPanelSnapshot {
@@ -2510,6 +2521,7 @@ impl VibexWorkbench {
             total_requests,
             usage_buckets,
             quotas,
+            workflows_enabled,
             workflows,
             bots,
             runtimes,

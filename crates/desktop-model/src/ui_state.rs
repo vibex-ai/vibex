@@ -3674,6 +3674,13 @@ pub struct DeveloperUiState {
     /// entry becomes unconditional again.
     #[serde(default)]
     pub im_channels_beta: bool,
+    /// Whether the multi-agent Workflows beta surface is exposed across desktop
+    /// and paired clients.
+    ///
+    /// Workflows are still evolving, so desktop navigation, tray actions, and
+    /// compact client entry points stay hidden until this is turned on.
+    #[serde(default)]
+    pub workflows_beta: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -6345,14 +6352,16 @@ mod tests {
         let legacy: DesktopUiStateV1 = serde_json::from_value(legacy).unwrap();
         assert!(!legacy.developer.show_fps_monitor);
 
-        // A state file written before the IM channels beta switch existed has
-        // no `imChannelsBeta`, so the entry it gates stays hidden rather than
-        // appearing for everyone on the upgrade.
+        // A state file written before the beta switches existed has no
+        // `imChannelsBeta` or `workflowsBeta`, so the entries they gate stay
+        // hidden rather than appearing for everyone on the upgrade.
         let mut before_beta = serde_json::to_value(DesktopUiStateV1::default()).unwrap();
         let dev_obj = before_beta["developer"].as_object_mut().unwrap();
         dev_obj.remove("imChannelsBeta");
+        dev_obj.remove("workflowsBeta");
         let before_beta: DesktopUiStateV1 = serde_json::from_value(before_beta).unwrap();
         assert!(!before_beta.developer.im_channels_beta);
+        assert!(!before_beta.developer.workflows_beta);
 
         // Retired developer flags (`fpsMonitorPlacement`, `sshRemoteRuntime`,
         // `vibexBotBeta`, `repoHubBeta`) are no longer stored preferences:
@@ -6371,12 +6380,15 @@ mod tests {
         assert!(loaded.developer.show_fps_monitor);
 
         let mut state = DesktopUiStateV1::default();
+        assert!(!state.developer.workflows_beta);
         state.developer.show_fps_monitor = true;
         state.developer.im_channels_beta = true;
+        state.developer.workflows_beta = true;
         state.normalize().unwrap();
         let serialized = serde_json::to_value(&state.developer).unwrap();
         assert_eq!(serialized["showFpsMonitor"], serde_json::json!(true));
         assert_eq!(serialized["imChannelsBeta"], serde_json::json!(true));
+        assert_eq!(serialized["workflowsBeta"], serde_json::json!(true));
         assert!(
             serialized.get("fpsMonitorPlacement").is_none(),
             "the HUD opens in the middle of the window, so no placement is stored"
@@ -6397,6 +6409,7 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         assert!(round_trip.developer.show_fps_monitor);
         assert!(round_trip.developer.im_channels_beta);
+        assert!(round_trip.developer.workflows_beta);
     }
 
     #[test]

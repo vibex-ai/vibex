@@ -7863,7 +7863,7 @@ fn push_operator_tools_part_9(
                 },
                 "developer": {
                     "type": ["object", "null"],
-                    "description": "Partial patch for DeveloperUiState (`showFpsMonitor`, `imChannelsBeta`, `vibexBotBeta`)."
+                    "description": "Partial patch for DeveloperUiState (`showFpsMonitor`, `imChannelsBeta`, `workflowsBeta`)."
                 },
                 "networkProxy": {
                     "type": ["object", "null"],

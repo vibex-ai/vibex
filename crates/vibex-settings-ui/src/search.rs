@@ -12,16 +12,21 @@ pub const SETTINGS_SEARCH_MAX_RESULTS: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SettingsSearchVisibility {
     pub im_channels: bool,
+    pub workflows: bool,
 }
 
 impl SettingsSearchVisibility {
     pub const fn all() -> Self {
-        Self { im_channels: true }
+        Self {
+            im_channels: true,
+            workflows: true,
+        }
     }
 
     pub const fn from_developer(dev: &DeveloperUiState) -> Self {
         Self {
             im_channels: dev.im_channels_beta,
+            workflows: dev.workflows_beta,
         }
     }
 }
@@ -44,6 +49,7 @@ pub fn settings_search_candidates(
         locale,
         SettingsSearchVisibility {
             im_channels: im_channels_visible,
+            workflows: im_channels_visible,
         },
     )
 }
@@ -530,11 +536,19 @@ pub fn settings_search_candidates_with_visibility(
                 "全局功能入口与顺序",
                 "全域功能入口與順序",
             ),
-            description: t(
-                "Show, hide, or reorder Config Center, Usage, Repo Hub, and Workflows",
-                "开启、隐藏或调整配置中心、用量统计、仓库中心与工作流的顺序",
-                "開啟、隱藏或調整設定中心、用量統計、倉庫中心與工作流的順序",
-            ),
+            description: if visibility.workflows {
+                t(
+                    "Show, hide, or reorder Config Center, Usage, Repo Hub, and Workflows",
+                    "开启、隐藏或调整配置中心、用量统计、仓库中心与工作流的顺序",
+                    "開啟、隱藏或調整設定中心、用量統計、倉庫中心與工作流的順序",
+                )
+            } else {
+                t(
+                    "Show, hide, or reorder Config Center, Usage, and Repo Hub",
+                    "开启、隐藏或调整配置中心、用量统计与仓库中心的顺序",
+                    "開啟、隱藏或調整設定中心、用量統計與倉庫中心的順序",
+                )
+            },
             keywords: &[
                 "sidebar",
                 "navigation",
@@ -1076,12 +1090,43 @@ pub fn settings_search_candidates_with_visibility(
         SettingsSearchCandidate {
             section: SettingsSection::Developer,
             title: t("Experimental features", "实验性功能", "實驗性功能"),
-            description: t("IM channels (beta)", "IM 渠道 (Beta)", "IM 頻道 (Beta)"),
+            description: t(
+                "IM channels (beta) and Workflows (beta) switches",
+                "消息渠道（Beta）与工作流（Beta）开关",
+                "訊息管道（Beta）與工作流（Beta）開關",
+            ),
             keywords: &[
                 "beta",
                 "experimental",
                 "im",
                 "channels",
+                "workflow",
+                "workflows",
+                "工作流",
+                "實驗",
+                "实验",
+                "开发者",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Developer,
+            title: t("Workflows (Beta)", "工作流（Beta）", "工作流（Beta）"),
+            description: t(
+                "Enable multi-agent visual workflows across desktop, mobile, and TUI",
+                "启用多 Agent 可视化工作流，在桌面端、移动端与终端显示入口",
+                "啟用多 Agent 視覺化工作流，在桌面端、行動端與終端顯示入口",
+            ),
+            keywords: &[
+                "workflow",
+                "workflows",
+                "automation",
+                "flowchart",
+                "pipeline",
+                "beta",
+                "experimental",
+                "developer",
+                "工作流",
+                "自动化",
                 "實驗",
                 "实验",
                 "开发者",
@@ -1393,6 +1438,7 @@ pub fn search_candidates_for_query(
         locale,
         SettingsSearchVisibility {
             im_channels: im_channels_visible,
+            workflows: im_channels_visible,
         },
     )
 }

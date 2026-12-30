@@ -2249,6 +2249,26 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    pub(in crate::app) fn set_workflows_beta(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state.developer.workflows_beta = enabled;
+            if !enabled {
+                if this.ui_state.workbench.active_tab == "workflows" {
+                    this.ui_state.workbench.active_tab = "agent".to_string();
+                    this.sync_agent_streaming_surface_visibility();
+                }
+                this.workflow_running_count = 0;
+                this.workflow_refresh_in_flight = false;
+                this.workflow_flowchart_view
+                    .update(cx, |wf, cx| wf.deactivate(cx));
+            }
+            this.queue_ui_state();
+            this.publish_sidebar_invalidation();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     pub(in crate::app) fn set_im_channels_beta(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
             this.ui_state.developer.im_channels_beta = enabled;
@@ -6561,6 +6581,9 @@ impl FoundationSettings {
             }
             SettingsCommand::SetImChannelsBeta(enabled) => {
                 self.set_im_channels_beta(enabled, cx);
+            }
+            SettingsCommand::SetWorkflowsBeta(enabled) => {
+                self.set_workflows_beta(enabled, cx);
             }
 
             // About

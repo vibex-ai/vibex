@@ -571,6 +571,7 @@ impl SidebarOrganizationView {
                 .collect(),
             vibex_bot_enabled: true,
             repo_hub_enabled: true,
+            workflows_enabled: false,
             side_chat_session_ids: self
                 .side_chat_session_ids
                 .iter()

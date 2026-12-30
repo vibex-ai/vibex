@@ -14036,6 +14036,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let usage_open = host.usage.open;
                         let on_open_usage = host.usage.on_open.clone();
                         let on_close_usage = host.usage.on_close.clone();
+                        let workflows_enabled = host.workflow.feature_enabled;
                         let workflow_open = host.workflow.open;
                         let workflow_attention = host.workflow.attention_count;
                         let on_open_workflow = host.workflow.on_open.clone();
@@ -14108,49 +14109,59 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                             },
                                         )),
                                 )
-                                .child(
-                                    view()
-                                        .relative()
-                                        .child(
-                                            surface::round_button(
-                                                icon!("workflow"),
-                                                copy::text("Workflows", "工作流", "工作流"),
-                                                move || {
-                                                    dismiss_keyboard();
-                                                    if creating.get_untracked() {
-                                                        stop_creating_workflow();
-                                                    }
-                                                    if forge_open.get_untracked() {
-                                                        on_close_repo_hub_for_wf();
-                                                    }
-                                                    if management_open.get_untracked() {
-                                                        on_close_management_for_wf();
-                                                    }
-                                                    if usage_open.get_untracked() {
-                                                        on_close_usage_for_wf();
-                                                    }
-                                                    on_open_workflow();
-                                                    pager.focus_conversation();
-                                                },
+                                .child(when(
+                                    move || workflows_enabled.get(),
+                                    move || {
+                                        let on_open_workflow = on_open_workflow.clone();
+                                        let stop_creating_workflow = stop_creating_workflow.clone();
+                                        let on_close_repo_hub_for_wf =
+                                            on_close_repo_hub_for_wf.clone();
+                                        let on_close_management_for_wf =
+                                            on_close_management_for_wf.clone();
+                                        let on_close_usage_for_wf = on_close_usage_for_wf.clone();
+                                        view()
+                                            .relative()
+                                            .child(
+                                                surface::round_button(
+                                                    icon!("workflow"),
+                                                    copy::text("Workflows", "工作流", "工作流"),
+                                                    move || {
+                                                        dismiss_keyboard();
+                                                        if creating.get_untracked() {
+                                                            stop_creating_workflow();
+                                                        }
+                                                        if forge_open.get_untracked() {
+                                                            on_close_repo_hub_for_wf();
+                                                        }
+                                                        if management_open.get_untracked() {
+                                                            on_close_management_for_wf();
+                                                        }
+                                                        if usage_open.get_untracked() {
+                                                            on_close_usage_for_wf();
+                                                        }
+                                                        on_open_workflow();
+                                                        pager.focus_conversation();
+                                                    },
+                                                )
+                                                .test_id("sessions-header-workflows"),
                                             )
-                                            .test_id("sessions-header-workflows"),
-                                        )
-                                        .child(when(
-                                            move || workflow_attention.get() > 0,
-                                            move || {
-                                                view()
-                                                    .absolute()
-                                                    .top(px(2.0))
-                                                    .right(px(2.0))
-                                                    .size(px(8.0))
-                                                    .rounded_full()
-                                                    .border_1()
-                                                    .border_color(theme::background)
-                                                    .bg(theme::accent_yellow)
-                                                    .test_id("sessions-header-workflows-dot")
-                                            },
-                                        )),
-                                )
+                                            .child(when(
+                                                move || workflow_attention.get() > 0,
+                                                move || {
+                                                    view()
+                                                        .absolute()
+                                                        .top(px(2.0))
+                                                        .right(px(2.0))
+                                                        .size(px(8.0))
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(theme::background)
+                                                        .bg(theme::accent_yellow)
+                                                        .test_id("sessions-header-workflows-dot")
+                                                },
+                                            ))
+                                    },
+                                ))
                                 .child(when(
                                     move || repo_hub_enabled.get(),
                                     move || {
