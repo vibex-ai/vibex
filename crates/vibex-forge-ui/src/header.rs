@@ -100,7 +100,7 @@ pub fn render_header(
     layout_tier: HeaderLayoutTier,
 ) -> impl IntoElement {
     let locale = snap.locale;
-    let active_workspace_opt = snap.workspace_id.as_ref().and_then(|ws_id| {
+    let active_workspace_opt = snap.selected_workspace_option_id().and_then(|ws_id| {
         snap.available_workspaces
             .iter()
             .find(|opt| &opt.workspace_id == ws_id)
@@ -848,24 +848,30 @@ pub fn render_header_popover_overlay(
 
             let workspaces_slot = dynamic(move || {
                 let search_query = scope_search.get();
-                let (available_workspaces, all_projects_scope, workspace_id, repo_label) = snapshot
-                    .with(|snap| {
-                        let repo_label = snap
-                            .repo
-                            .as_ref()
-                            .map(|r| format!("{}/{}", r.owner, r.name))
-                            .unwrap_or_else(|| {
-                                locale
-                                    .tr("Current Workspace", "当前工作区", "目前工作區")
-                                    .to_string()
-                            });
-                        (
-                            snap.available_workspaces.clone(),
-                            snap.all_projects_scope,
-                            snap.workspace_id.clone(),
-                            repo_label,
-                        )
-                    });
+                let (
+                    available_workspaces,
+                    all_projects_scope,
+                    workspace_id,
+                    selected_option_id,
+                    repo_label,
+                ) = snapshot.with(|snap| {
+                    let repo_label = snap
+                        .repo
+                        .as_ref()
+                        .map(|r| format!("{}/{}", r.owner, r.name))
+                        .unwrap_or_else(|| {
+                            locale
+                                .tr("Current Workspace", "当前工作区", "目前工作區")
+                                .to_string()
+                        });
+                    (
+                        snap.available_workspaces.clone(),
+                        snap.all_projects_scope,
+                        snap.workspace_id.clone(),
+                        snap.selected_workspace_option_id().cloned(),
+                        repo_label,
+                    )
+                });
                 let filtered_workspaces =
                     filter_workspace_options(&available_workspaces, &search_query);
 
@@ -917,8 +923,8 @@ pub fn render_header_popover_overlay(
                 } else {
                     let mut list = view().w_full().flex_col().gap(px(2.0));
                     for opt in filtered_workspaces {
-                        let is_selected =
-                            !all_projects_scope && workspace_id.as_ref() == Some(&opt.workspace_id);
+                        let is_selected = !all_projects_scope
+                            && selected_option_id.as_ref() == Some(&opt.workspace_id);
                         let title = opt
                             .repo_full_name
                             .clone()

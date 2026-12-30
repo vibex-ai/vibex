@@ -3100,48 +3100,29 @@ impl SessionService {
                 resolve_workspace: {
                     let service = self.clone();
                     Rc::new(move || {
-                        service
-                            .session_records
-                            .with_untracked(|sessions| {
+                        let active_session_workspace =
+                            service.session_records.with_untracked(|sessions| {
                                 let active = service.active.get_untracked()?;
                                 sessions
                                     .iter()
                                     .find(|s| s.id.as_str() == active)
                                     .map(|s| s.workspace_id.clone())
-                            })
-                            .or_else(|| service.files_workspace.borrow().clone())
-                            .or_else(|| {
-                                service.workspace_records.with_untracked(|workspaces| {
-                                    workspaces
-                                        .iter()
-                                        .find(|w| {
-                                            !vibex_core::is_bot_home_root_path(
-                                                &w.workspace.root_path,
-                                                None,
-                                            )
-                                        })
-                                        .map(|w| w.workspace.id.clone())
-                                })
-                            })
+                            });
+                        let files_workspace = service.files_workspace.borrow().clone();
+                        service.workspace_records.with_untracked(|workspaces| {
+                            resolve_mobile_forge_workspace(
+                                active_session_workspace,
+                                files_workspace,
+                                workspaces,
+                            )
+                        })
                     })
                 },
                 list_workspaces: {
                     let service = self.clone();
                     Rc::new(move || {
                         service.workspace_records.with_untracked(|workspaces| {
-                            workspaces
-                                .iter()
-                                .filter(|w| {
-                                    !vibex_core::is_bot_home_root_path(&w.workspace.root_path, None)
-                                })
-                                .map(|w| {
-                                    vibex_mobile_ui::screens::forge::ForgeWorkspaceOptionView {
-                                        id: w.workspace.id.as_str().to_string(),
-                                        label: w.project.name.clone(),
-                                        detail: w.git_branch.clone().unwrap_or_default(),
-                                    }
-                                })
-                                .collect()
+                            project_mobile_forge_workspaces(workspaces)
                         })
                     })
                 },
@@ -21843,6 +21824,68 @@ struct PendingTurn {
 enum TerminalCommand {
     Input(String),
     Resize(u16, u16),
+}
+
+pub(crate) fn project_mobile_forge_workspaces(
+    workspaces: &[WorkspaceSummary],
+) -> crate::forge::ForgeWorkspaceProjection {
+    let canonical = vibex_ui::select_canonical_project_workspaces(workspaces);
+    let options = canonical
+        .workspaces
+        .into_iter()
+        .map(
+            |w| vibex_mobile_ui::screens::forge::ForgeWorkspaceOptionView {
+                id: w.workspace.id.as_str().to_string(),
+                label: w.project.name,
+                detail: w.git_branch.unwrap_or_default(),
+            },
+        )
+        .collect();
+    crate::forge::ForgeWorkspaceProjection {
+        options,
+        canonical_by_workspace_id: canonical.canonical_by_workspace_id,
+    }
+}
+
+fn resolve_fallback_mobile_forge_workspace_from(
+    canonical: &vibex_ui::CanonicalProjectWorkspaces,
+) -> Option<WorkspaceId> {
+    canonical
+        .workspaces
+        .iter()
+        .find(|w| {
+            w.workspace.mode == vibex_core::WorkspaceMode::CurrentCheckout
+                && w.git_branch
+                    .as_deref()
+                    .is_some_and(|branch| !branch.trim().is_empty())
+        })
+        .or_else(|| {
+            canonical
+                .workspaces
+                .iter()
+                .find(|w| w.workspace.mode == vibex_core::WorkspaceMode::CurrentCheckout)
+        })
+        .or_else(|| canonical.workspaces.first())
+        .map(|w| w.workspace.id.clone())
+}
+
+pub(crate) fn resolve_mobile_forge_workspace(
+    active_session_workspace: Option<WorkspaceId>,
+    files_workspace: Option<WorkspaceId>,
+    workspaces: &[WorkspaceSummary],
+) -> Option<WorkspaceId> {
+    let canonical = vibex_ui::select_canonical_project_workspaces(workspaces);
+    if let Some(ws_id) = active_session_workspace
+        && canonical.contains_workspace(&ws_id)
+    {
+        return Some(ws_id);
+    }
+    if let Some(ws_id) = files_workspace
+        && canonical.contains_workspace(&ws_id)
+    {
+        return Some(ws_id);
+    }
+    resolve_fallback_mobile_forge_workspace_from(&canonical)
 }
 
 /// Runs `task` under an owner of its own, not the caller's.

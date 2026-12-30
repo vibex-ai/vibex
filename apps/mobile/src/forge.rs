@@ -8,6 +8,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     sync::Arc,
 };
@@ -56,16 +57,25 @@ const MOBILE_PAGE_LIMIT: u32 = 20;
 const MOBILE_LOG_TAIL_CAP_BYTES: usize = 32_768;
 const MOBILE_DIFF_PREVIEW_MAX_LINES: usize = 120;
 
+/// Deduplicated project workspaces plus reverse mapping from every eligible
+/// workspace id (including worktrees) to its project's canonical picker id.
+#[derive(Default)]
+pub(crate) struct ForgeWorkspaceProjection {
+    pub(crate) options: Vec<ForgeWorkspaceOptionView>,
+    pub(crate) canonical_by_workspace_id: HashMap<WorkspaceId, WorkspaceId>,
+}
+
 /// Callbacks supplied by `SessionService` when projecting a `ForgeHost`.
 pub(crate) struct ForgeNavigationCallbacks {
     pub(crate) resolve_workspace: Rc<dyn Fn() -> Option<WorkspaceId>>,
-    pub(crate) list_workspaces: Rc<dyn Fn() -> Vec<ForgeWorkspaceOptionView>>,
+    pub(crate) list_workspaces: Rc<dyn Fn() -> ForgeWorkspaceProjection>,
     pub(crate) on_open_session: Rc<dyn Fn(String)>,
 }
 
 #[derive(Default)]
 struct ForgeCache {
     workspace_id: Option<WorkspaceId>,
+    workspace_canonical_map: HashMap<WorkspaceId, WorkspaceId>,
     branch_name: Option<String>,
     repo: Option<ForgeRepoRef>,
     capabilities: Option<ForgeCapabilities>,
@@ -162,23 +172,50 @@ impl ForgeController {
         }
     }
 
-    fn set_active_workspace(&self, workspace_id: WorkspaceId) {
-        self.active_workspace_id
-            .set(Some(workspace_id.as_str().to_string()));
-        let mut cache = self.cache.borrow_mut();
-        if cache.workspace_id.as_ref() != Some(&workspace_id) {
-            cache.repo = None;
-            cache.pr_next_cursor = None;
-            cache.issue_next_cursor = None;
-            cache.ci_next_cursor = None;
-            cache.steward_binding = None;
-            cache.steward_runs.clear();
-            cache.steward_workflows.clear();
-            cache.steward_pending_offers.clear();
-            cache.steward_active_worker_count = 0;
-            cache.steward_quota_resume_at_ms = None;
+    fn sync_workspace_options(&self, projection: ForgeWorkspaceProjection) {
+        self.workspaces.set(projection.options);
+        let active_display_id = {
+            let mut cache = self.cache.borrow_mut();
+            cache.workspace_canonical_map = projection.canonical_by_workspace_id;
+            cache.workspace_id.as_ref().map(|ws_id| {
+                cache
+                    .workspace_canonical_map
+                    .get(ws_id)
+                    .unwrap_or(ws_id)
+                    .as_str()
+                    .to_string()
+            })
+        };
+        if let Some(display_id) = active_display_id {
+            self.active_workspace_id.set(Some(display_id));
         }
-        cache.workspace_id = Some(workspace_id);
+    }
+
+    fn set_active_workspace(&self, workspace_id: WorkspaceId) {
+        let display_id = {
+            let mut cache = self.cache.borrow_mut();
+            if cache.workspace_id.as_ref() != Some(&workspace_id) {
+                cache.repo = None;
+                cache.pr_next_cursor = None;
+                cache.issue_next_cursor = None;
+                cache.ci_next_cursor = None;
+                cache.steward_binding = None;
+                cache.steward_runs.clear();
+                cache.steward_workflows.clear();
+                cache.steward_pending_offers.clear();
+                cache.steward_active_worker_count = 0;
+                cache.steward_quota_resume_at_ms = None;
+            }
+            let mapped = cache
+                .workspace_canonical_map
+                .get(&workspace_id)
+                .unwrap_or(&workspace_id)
+                .as_str()
+                .to_string();
+            cache.workspace_id = Some(workspace_id);
+            mapped
+        };
+        self.active_workspace_id.set(Some(display_id));
     }
 
     fn update_corner_status(&self, branch: Option<&BranchForgeStatus>, review_requested: bool) {
@@ -1703,7 +1740,7 @@ impl ForgeController {
                 let resolve_workspace = resolve_workspace.clone();
                 let list_workspaces = list_workspaces.clone();
                 Rc::new(move || {
-                    ctrl.workspaces.set(list_workspaces());
+                    ctrl.sync_workspace_options(list_workspaces());
                     ctrl.open_repo_hub(resolve_workspace());
                 })
             },
@@ -1719,7 +1756,7 @@ impl ForgeController {
                 let ctrl = self.clone();
                 let list_workspaces = list_workspaces.clone();
                 Rc::new(move || {
-                    ctrl.workspaces.set(list_workspaces());
+                    ctrl.sync_workspace_options(list_workspaces());
                     match ctrl.detail.get_untracked() {
                         ForgeDetailKind::Pr(pr) => ctrl.open_pr_detail(pr.number),
                         ForgeDetailKind::Issue(issue) => ctrl.open_issue_detail(issue.number),
@@ -1832,13 +1869,13 @@ impl ForgeController {
                         BranchForgeCardAction::OpenSetupGuide
                         | BranchForgeCardAction::OpenRepoHub
                         | BranchForgeCardAction::CreateChangeRequest => {
-                            ctrl.workspaces.set(list_workspaces());
+                            ctrl.sync_workspace_options(list_workspaces());
                             ctrl.open_repo_hub(resolve_workspace());
                         }
                         BranchForgeCardAction::OpenChangeRequest { pr_number }
                         | BranchForgeCardAction::ConfirmMerge { pr_number, .. }
                         | BranchForgeCardAction::FixCiWithAgent { pr_number } => {
-                            ctrl.workspaces.set(list_workspaces());
+                            ctrl.sync_workspace_options(list_workspaces());
                             ctrl.open_pr_detail(pr_number);
                         }
                         action @ (BranchForgeCardAction::CleanupWorktree { .. }
@@ -2166,5 +2203,267 @@ mod tests {
         assert_eq!(tone, ForgeTone::Neutral);
 
         copy::set_preference(previous);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_mobile_workspace_summary(
+        project_id: &str,
+        project_name: &str,
+        project_root: &str,
+        workspace_id: &str,
+        workspace_root: &str,
+        mode: vibex_core::WorkspaceMode,
+        updated_at_ms: i64,
+        git_branch: Option<&str>,
+    ) -> vibex_backend::WorkspaceSummary {
+        let pid = vibex_core::ProjectId::parse(project_id).expect("project id");
+        let wid = WorkspaceId::parse(workspace_id).expect("workspace id");
+        vibex_backend::WorkspaceSummary {
+            project: vibex_core::ProjectRecord {
+                id: pid.clone(),
+                name: project_name.to_string(),
+                root_path: project_root.to_string(),
+                created_at_ms: 100,
+                updated_at_ms,
+            },
+            workspace: vibex_core::WorkspaceRecord {
+                id: wid,
+                project_id: pid,
+                root_path: workspace_root.to_string(),
+                mode,
+                created_at_ms: 100,
+                updated_at_ms,
+            },
+            git_branch: git_branch.map(str::to_string),
+        }
+    }
+
+    #[component]
+    fn ForgeWorkspaceHighlightProbe() -> impl IntoElement {
+        let summaries = vec![
+            make_mobile_workspace_summary(
+                "project_zeta",
+                "Zeta",
+                "/code/zeta",
+                "workspace_zeta_wt",
+                "/home/u/.vibex/worktrees/project_zeta/wt-1",
+                vibex_core::WorkspaceMode::VibexWorktree,
+                9_000,
+                Some("feat/zeta"),
+            ),
+            make_mobile_workspace_summary(
+                "project_zeta",
+                "Zeta",
+                "/code/zeta",
+                "workspace_zeta_main",
+                "/code/zeta",
+                vibex_core::WorkspaceMode::CurrentCheckout,
+                1_000,
+                Some("main"),
+            ),
+            make_mobile_workspace_summary(
+                "project_alpha",
+                "alpha",
+                "/code/alpha",
+                "workspace_alpha_wt",
+                "/home/u/.vibex/worktrees/project_alpha/wt-1",
+                vibex_core::WorkspaceMode::VibexWorktree,
+                4_000,
+                Some("feat/alpha"),
+            ),
+            make_mobile_workspace_summary(
+                "project_temp",
+                "sessions",
+                "/tmp/vibex/sessions",
+                "workspace_temp",
+                "/tmp/vibex/sessions",
+                vibex_core::WorkspaceMode::CurrentCheckout,
+                5_000,
+                None,
+            ),
+            make_mobile_workspace_summary(
+                "project_bot",
+                "bot-home",
+                "/home/u/.vibex/bots/steward/home",
+                "workspace_bot",
+                "/home/u/.vibex/bots/steward/home",
+                vibex_core::WorkspaceMode::CurrentCheckout,
+                5_000,
+                Some("main"),
+            ),
+        ];
+
+        let projection = crate::session::project_mobile_forge_workspaces(&summaries);
+        let ids: Vec<&str> = projection.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, vec!["workspace_alpha_wt", "workspace_zeta_main"]);
+        assert_eq!(
+            projection
+                .canonical_by_workspace_id
+                .get(&WorkspaceId::parse("workspace_zeta_wt").unwrap())
+                .map(WorkspaceId::as_str),
+            Some("workspace_zeta_main")
+        );
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(None, None, &summaries)
+                .as_ref()
+                .map(WorkspaceId::as_str),
+            Some("workspace_zeta_main")
+        );
+
+        let backend = Arc::new(vibex_backend::DisconnectedBackend);
+        let ctrl = ForgeController::new(backend.clone(), backend, Rc::new(Cell::new(true)));
+        let wt_id = WorkspaceId::parse("workspace_zeta_wt").unwrap();
+        // Even if active workspace is set before workspace options sync (e.g. branch card refresh),
+        // syncing canonical options maps the picker highlight to the canonical project entry while
+        // keeping cache.workspace_id on the active worktree.
+        ctrl.set_active_workspace(wt_id.clone());
+        ctrl.sync_workspace_options(projection);
+        assert_eq!(
+            ctrl.active_workspace_id.get_untracked().as_deref(),
+            Some("workspace_zeta_main")
+        );
+        assert_eq!(ctrl.cache.borrow().workspace_id.as_ref(), Some(&wt_id));
+
+        view().child(text("mobile-forge-workspace-highlight-ok"))
+    }
+
+    #[test]
+    fn mobile_forge_workspace_projection_deduplicates_projects_and_highlights_active_worktree() {
+        let config = nsh_engine::EngineConfig::new(nsh_core::element::Root::of::<
+            ForgeWorkspaceHighlightProbe,
+        >());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("mobile-forge-workspace-highlight-ok").unwrap();
+    }
+
+    #[test]
+    fn mobile_resolve_forge_workspace_validates_eligibility_and_falls_back() {
+        let summaries = vec![
+            make_mobile_workspace_summary(
+                "project_zeta",
+                "Zeta",
+                "/code/zeta",
+                "workspace_zeta_wt",
+                "/home/u/.vibex/worktrees/project_zeta/wt-1",
+                vibex_core::WorkspaceMode::VibexWorktree,
+                9_000,
+                Some("feat/zeta"),
+            ),
+            make_mobile_workspace_summary(
+                "project_zeta",
+                "Zeta",
+                "/code/zeta",
+                "workspace_zeta_main",
+                "/code/zeta",
+                vibex_core::WorkspaceMode::CurrentCheckout,
+                1_000,
+                Some("main"),
+            ),
+            make_mobile_workspace_summary(
+                "project_alpha",
+                "alpha",
+                "/code/alpha",
+                "workspace_alpha_wt",
+                "/home/u/.vibex/worktrees/project_alpha/wt-1",
+                vibex_core::WorkspaceMode::VibexWorktree,
+                4_000,
+                Some("feat/alpha"),
+            ),
+            make_mobile_workspace_summary(
+                "project_temp_unix",
+                "sessions",
+                "/tmp/vibex/sessions",
+                "workspace_temp_unix",
+                "/tmp/vibex/sessions",
+                vibex_core::WorkspaceMode::CurrentCheckout,
+                5_000,
+                None,
+            ),
+            make_mobile_workspace_summary(
+                "project_temp_win",
+                "sessions",
+                r"C:\Users\alice\AppData\Local\Temp\vibex\sessions",
+                "workspace_temp_win",
+                r"C:\Users\alice\AppData\Local\Temp\vibex\sessions",
+                vibex_core::WorkspaceMode::CurrentCheckout,
+                5_000,
+                None,
+            ),
+            make_mobile_workspace_summary(
+                "project_bot",
+                "bot-home",
+                "/home/u/.vibex/bots/steward/home",
+                "workspace_bot",
+                "/home/u/.vibex/bots/steward/home",
+                vibex_core::WorkspaceMode::CurrentCheckout,
+                5_000,
+                Some("main"),
+            ),
+        ];
+
+        let ws_zeta_wt = WorkspaceId::parse("workspace_zeta_wt").unwrap();
+        let ws_zeta_main = WorkspaceId::parse("workspace_zeta_main").unwrap();
+        let ws_alpha_wt = WorkspaceId::parse("workspace_alpha_wt").unwrap();
+        let ws_bot = WorkspaceId::parse("workspace_bot").unwrap();
+        let ws_temp_unix = WorkspaceId::parse("workspace_temp_unix").unwrap();
+        let ws_temp_win = WorkspaceId::parse("workspace_temp_win").unwrap();
+        let ws_unknown = WorkspaceId::parse("workspace_deleted").unwrap();
+
+        // 1. Eligible active worktree session is preserved.
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(
+                Some(ws_zeta_wt.clone()),
+                Some(ws_alpha_wt.clone()),
+                &summaries,
+            ),
+            Some(ws_zeta_wt)
+        );
+
+        // 2. Bot home active session falls back to canonical project when files_workspace is absent.
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(Some(ws_bot.clone()), None, &summaries),
+            Some(ws_zeta_main.clone())
+        );
+
+        // 3. Unix and Windows temporary sessions fall back to canonical project.
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(
+                Some(ws_temp_unix.clone()),
+                None,
+                &summaries,
+            ),
+            Some(ws_zeta_main.clone())
+        );
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(
+                Some(ws_temp_win.clone()),
+                None,
+                &summaries,
+            ),
+            Some(ws_zeta_main.clone())
+        );
+
+        // 4. Eligible files_workspace is used when active session is None or ineligible;
+        //    ineligible files_workspace falls back to canonical project.
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(
+                Some(ws_bot),
+                Some(ws_alpha_wt.clone()),
+                &summaries,
+            ),
+            Some(ws_alpha_wt)
+        );
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(None, Some(ws_temp_unix), &summaries),
+            Some(ws_zeta_main.clone())
+        );
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(
+                Some(ws_unknown),
+                Some(ws_temp_win),
+                &summaries,
+            ),
+            Some(ws_zeta_main)
+        );
     }
 }
