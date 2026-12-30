@@ -2647,3 +2647,463 @@ async fn bot_handle_room_handoff_posts_cloud_reply_into_bot_room_messages() {
 
     let _ = runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn plugin_cloud_assistant_materializes_image_attachments_and_orders_chronologically() {
+    use base64::Engine as _;
+    use vibex_config_switch::ProviderConfigService;
+    use vibex_core::{
+        InstalledPlugin, PluginAutoUpdatePolicy, PluginCapabilities, PluginCategory,
+        PluginCloudAssistantAuthConfig, PluginCloudAssistantContribution,
+        PluginCloudAssistantExecution, PluginCloudAssistantExecutionKind, PluginContributes,
+        PluginHttpRule, PluginId, PluginLifecycleState, PluginManifest, PluginNetworkCapabilities,
+        PluginSourceKind, PluginTrustTier, VibexError, VibexUseDynamicToolFuture,
+        VibexUseToolDefinition,
+    };
+    use vibex_db::PluginRepository;
+
+    use crate::catalog::RuntimeOptionCatalogService;
+    use crate::vibex_use::{PluginAgentToolRuntime, VibexUseService};
+    use crate::{SessionGroupPresentationBridge, SidebarOrganizationBridge};
+
+    // Valid RIFF/WEBP header payload (passes magic-byte sniffing as `image/webp`).
+    let webp_bytes: Vec<u8> =
+        b"RIFF\x12\x00\x00\x00WEBPVP8L\x06\x00\x00\x00\x2f\x00\x00\x00\x00\x00".to_vec();
+    let webp_b64 = base64::engine::general_purpose::STANDARD.encode(&webp_bytes);
+    // Valid PNG magic header + IHDR bytes (passes magic-byte sniffing as `image/png`).
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE,
+    ];
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+
+    struct MockMediaPluginRuntime {
+        messages: Arc<Mutex<Vec<Value>>>,
+        download_calls: Arc<AtomicUsize>,
+        webp_b64: String,
+    }
+
+    impl PluginAgentToolRuntime for MockMediaPluginRuntime {
+        fn list_exposed_tools(&self) -> Vec<VibexUseToolDefinition> {
+            Vec::new()
+        }
+
+        fn invoke_tool<'a>(
+            &'a self,
+            tool_name: &'a str,
+            arguments: Value,
+        ) -> VibexUseDynamicToolFuture<'a> {
+            let tool = tool_name.to_string();
+            let messages = Arc::clone(&self.messages);
+            let download_calls = Arc::clone(&self.download_calls);
+            let webp_b64 = self.webp_b64.clone();
+            Box::pin(async move {
+                if tool.ends_with("_verify_account") {
+                    return Ok(Some(json!({
+                        "remoteAccountId": "media_user_1",
+                        "displayName": "Media Cloud"
+                    })));
+                }
+                if tool.ends_with("_list_conversations") {
+                    return Ok(Some(json!({
+                        "conversations": [
+                            { "remoteConversationId": "main", "title": "Main" }
+                        ]
+                    })));
+                }
+                if tool.ends_with("_read_conversation") {
+                    let guard = messages.lock().unwrap().clone();
+                    return Ok(Some(json!({
+                        "working": false,
+                        "messages": guard,
+                        "approvals": []
+                    })));
+                }
+                if tool.ends_with("_download_attachment") {
+                    download_calls.fetch_add(1, Ordering::SeqCst);
+                    let src = arguments
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if src == "muse_file_42" {
+                        return Ok(Some(json!({
+                            "dataUrl": format!("data:image/webp;base64,{webp_b64}")
+                        })));
+                    }
+                    return Err(VibexError::storage(
+                        "attachment_not_found",
+                        format!("unknown attachment {src}"),
+                    ));
+                }
+                if tool.ends_with("_send_message") {
+                    return Ok(Some(json!({
+                        "remoteConversationId": "main",
+                        "remoteMessageId": "m_user_send"
+                    })));
+                }
+                Err(VibexError::validation(
+                    "unknown_tool",
+                    format!("unexpected tool {tool}"),
+                ))
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let home_dir = dir.path().join("home");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    let db_path = dir.path().join("plugin-media.sqlite");
+    {
+        let mut conn = open_database(&db_path).unwrap();
+        apply_migrations(&mut conn).unwrap();
+    }
+    let manager = Arc::new(AgentManager::new(&db_path).unwrap());
+    let catalog = Arc::new(RuntimeOptionCatalogService::new(
+        manager.clone(),
+        ProviderConfigService::new(&db_path),
+    ));
+    let vibex_use = VibexUseService::new(
+        &db_path,
+        "plugin-media-test",
+        manager.clone(),
+        catalog,
+        SessionGroupPresentationBridge::new(),
+        SidebarOrganizationBridge::new(),
+        1,
+    );
+    vibex_use.set_home_dir(home_dir.clone());
+
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let download_calls = Arc::new(AtomicUsize::new(0));
+    vibex_use.attach_plugin_tools(Arc::new(MockMediaPluginRuntime {
+        messages: Arc::clone(&messages),
+        download_calls: Arc::clone(&download_calls),
+        webp_b64: webp_b64.clone(),
+    }));
+
+    let handle = CloudAssistantHandle::new(home_dir.clone(), db_path.clone(), manager.clone());
+    handle.attach_vibex_use(&vibex_use);
+
+    let plugin_id = PluginId::parse("acme.media-connector").unwrap();
+    let now = unix_timestamp_ms();
+    let manifest = PluginManifest {
+        schema_version: vibex_core::PLUGIN_MANIFEST_SCHEMA_VERSION.to_string(),
+        api_version: Some("1".to_string()),
+        id: plugin_id.clone(),
+        slug: "media-connector".to_string(),
+        name: "Acme Media Connector".to_string(),
+        name_locales: Default::default(),
+        version: "1.0.0".to_string(),
+        min_vibex_version: "0.2.0".to_string(),
+        nsh_runtime_version: None,
+        publisher: "acme".to_string(),
+        license: "MIT".to_string(),
+        description: "Media cloud connector".to_string(),
+        description_locales: Default::default(),
+        readme_locales: Default::default(),
+        screenshots: Vec::new(),
+        category: PluginCategory::Connector,
+        tags: vec!["cloud-assistant".to_string()],
+        icon: None,
+        icon_light: None,
+        icon_dark: None,
+        homepage: None,
+        repository: None,
+        capabilities: PluginCapabilities {
+            network: PluginNetworkCapabilities {
+                http: vec![PluginHttpRule {
+                    host: "api.acme-media.example".to_string(),
+                    methods: vec!["GET".to_string(), "POST".to_string()],
+                    path_prefixes: vec!["/v1/".to_string()],
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        contributes: PluginContributes {
+            cloud_assistants: vec![PluginCloudAssistantContribution {
+                id: "media-desk".to_string(),
+                display_name: "Media Cloud".to_string(),
+                description: "Hosted media assistant".to_string(),
+                icon: None,
+                auth: PluginCloudAssistantAuthConfig {
+                    kind: CloudAssistantAuthKind::ApiKey,
+                    oauth_ref: None,
+                    key_header: None,
+                    account_help_url: None,
+                    service_home_url: None,
+                },
+                capabilities: CloudAssistantCapabilities {
+                    list_conversations: true,
+                    // Deliberately leave `attachment_download: false` in manifest to verify
+                    // `PluginCloudAssistantBridge::capabilities()` auto-enables it when
+                    // `download_attachment_tool` is declared.
+                    attachment_download: false,
+                    ..Default::default()
+                },
+                poll_profile: CloudAssistantPollProfile::default(),
+                execution: PluginCloudAssistantExecution {
+                    runtime: PluginCloudAssistantExecutionKind::PluginTool,
+                    mcp_server_id: None,
+                    verify_account_tool: "verify_account".to_string(),
+                    list_conversations_tool: Some("list_conversations".to_string()),
+                    read_conversation_tool: "read_conversation".to_string(),
+                    send_message_tool: "send_message".to_string(),
+                    cancel_turn_tool: None,
+                    resolve_approval_tool: None,
+                    check_asleep_tool: None,
+                    download_attachment_tool: Some("download_attachment".to_string()),
+                },
+            }],
+            ..Default::default()
+        },
+    };
+    let installed_plugin = InstalledPlugin {
+        plugin_id: plugin_id.clone(),
+        slug: "acme-media-connector".to_string(),
+        display_name: "Acme Media Connector".to_string(),
+        source_kind: PluginSourceKind::LocalDirectory,
+        trust_tier: PluginTrustTier::Community,
+        category: PluginCategory::Connector,
+        lifecycle_state: PluginLifecycleState::Enabled,
+        installed_version: "1.0.0".to_string(),
+        pinned_version: None,
+        auto_update_policy: PluginAutoUpdatePolicy::Default,
+        expose_tools_to_agents: false,
+        idle_keep_forever: false,
+        source_uri: None,
+        created_by_session_id: None,
+        active_content_sha256: "media123".to_string(),
+        manifest,
+        last_used_at_ms: None,
+        last_error_code: None,
+        last_error_message: None,
+        installed_at_ms: now,
+        updated_at_ms: now,
+    };
+    {
+        let conn = open_database(&db_path).unwrap();
+        PluginRepository::upsert_plugin(&conn, &installed_plugin).unwrap();
+    }
+
+    handle.sync_plugin_connectors().unwrap();
+    let connector_id =
+        CloudAssistantConnectorId::plugin("acme.media-connector", "media-desk").unwrap();
+    let connected = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id,
+            api_key: Some("media-key".to_string()),
+            display_name: Some("Media Cloud".to_string()),
+            accent_color: None,
+            custom_silhouette: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Return two messages in reverse chronological order (image at_ms=200 before text at_ms=100),
+    // using alias fields (`fileName`, `contentType`, `fileId`) and an inline `dataBase64` image.
+    {
+        let mut guard = messages.lock().unwrap();
+        guard.push(json!({
+            "remoteMessageId": "m_img_1",
+            "atMs": 200,
+            "kind": "assistant",
+            "text": "PeatBoy 头像",
+            "attachments": [
+                {
+                    "fileName": "github-peatboy-avatar-hd-final.webp",
+                    "contentType": "image/webp",
+                    "fileId": "muse_file_42"
+                }
+            ]
+        }));
+        guard.push(json!({
+            "remoteMessageId": "m_txt_1",
+            "atMs": 100,
+            "kind": "assistant",
+            "text": "给你一张你的 PeatBoy 头像高清版。"
+        }));
+        guard.push(json!({
+            "remoteMessageId": "m_inline_b64",
+            "atMs": 300,
+            "kind": "assistant",
+            "text": "",
+            "attachments": [
+                {
+                    "name": "inline-preview.png",
+                    "mimeType": "image/png",
+                    "dataBase64": png_b64
+                }
+            ]
+        }));
+    }
+
+    handle
+        .sync_conversation_once(&connected.account.account_id, "main", false)
+        .await
+        .unwrap();
+
+    let conv = {
+        let conn = open_database(&db_path).unwrap();
+        CloudAssistantRepository::get_conversation(&conn, &connected.account.account_id, "main")
+            .unwrap()
+            .unwrap()
+    };
+    let read_agent_texts = || -> Vec<String> {
+        let conn = open_database(&db_path).unwrap();
+        TimelineRepository::fetch_before(&conn, &conv.session_id, None, 50)
+            .unwrap()
+            .items
+            .into_iter()
+            .filter_map(|item| match item.payload {
+                TimelinePayload::AgentMessage(msg) => Some(msg.text),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let texts = read_agent_texts();
+    assert_eq!(texts.len(), 3);
+    // Chronological sort placed atMs=100 before atMs=200 before atMs=300.
+    assert_eq!(texts[0], "给你一张你的 PeatBoy 头像高清版。");
+    assert!(
+        texts[1].contains("PeatBoy 头像")
+            && texts[1].contains("![github-peatboy-avatar-hd-final.webp](<file://")
+            && texts[1].contains(".webp>)"),
+        "expected materialized markdown image embed, got: {}",
+        texts[1]
+    );
+    assert!(
+        !texts[1].contains("- github-peatboy-avatar-hd-final.webp (image/webp)"),
+        "materialized image must not fall back to plain bullet text: {}",
+        texts[1]
+    );
+    assert!(
+        texts[2].contains("![inline-preview.png](<file://") && texts[2].contains(".png>)"),
+        "expected inline base64 image to materialize locally, got: {}",
+        texts[2]
+    );
+    assert_eq!(download_calls.load(Ordering::SeqCst), 1);
+
+    // Verify cached files exist on disk under per-account attachments dir with exact bytes.
+    let cache_dir = home_dir
+        .join("cloud-assistants")
+        .join(connected.account.account_id.as_str())
+        .join("attachments");
+    let cached_entries: Vec<_> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(cached_entries.len(), 2);
+    assert!(
+        cached_entries
+            .iter()
+            .any(|e| std::fs::read(e.path()).unwrap() == webp_bytes)
+    );
+    assert!(
+        cached_entries
+            .iter()
+            .any(|e| std::fs::read(e.path()).unwrap() == png_bytes)
+    );
+
+    // 2. Second sync reuses disk cache without invoking download_attachment_tool again.
+    handle
+        .sync_conversation_once(&connected.account.account_id, "main", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        download_calls.load(Ordering::SeqCst),
+        1,
+        "cached attachment must not be re-downloaded on subsequent syncs"
+    );
+
+    // 3. Delayed source arrival (streaming message initially missing `fileId`, then finalized
+    // with `fileId`) must self-heal in-place from bullet fallback to embedded Markdown image.
+    {
+        let mut guard = messages.lock().unwrap();
+        guard.push(json!({
+            "remoteMessageId": "m_delayed_img",
+            "atMs": 400,
+            "kind": "assistant",
+            "streaming": true,
+            "text": "Generating avatar",
+            "attachments": [
+                {
+                    "name": "delayed.webp",
+                    "mimeType": "image/webp"
+                }
+            ]
+        }));
+    }
+    handle
+        .sync_conversation_once(&connected.account.account_id, "main", true)
+        .await
+        .unwrap();
+    let texts_streaming = read_agent_texts();
+    assert_eq!(texts_streaming.len(), 4);
+    assert!(texts_streaming[3].contains("- delayed.webp (image/webp)"));
+
+    {
+        let mut guard = messages.lock().unwrap();
+        let last = guard.last_mut().unwrap();
+        *last = json!({
+            "remoteMessageId": "m_delayed_img",
+            "atMs": 400,
+            "kind": "assistant",
+            "streaming": false,
+            "text": "Generating avatar",
+            "attachments": [
+                {
+                    "name": "delayed.webp",
+                    "mimeType": "image/webp",
+                    "fileId": "muse_file_42"
+                }
+            ]
+        });
+    }
+    handle
+        .sync_conversation_once(&connected.account.account_id, "main", true)
+        .await
+        .unwrap();
+    let texts_final = read_agent_texts();
+    assert_eq!(texts_final.len(), 4);
+    assert!(
+        texts_final[3].contains("![delayed.webp](<file://") && texts_final[3].contains(".webp>)"),
+        "finalized message must replace fallback bullet with cached Markdown image: {}",
+        texts_final[3]
+    );
+    assert!(!texts_final[3].contains("- delayed.webp (image/webp)"));
+
+    // 4. Direct formatting helper check: public HTTPS image falls back to Markdown `![alt](<url>)`,
+    // and when already present in text + cached locally, replaces the URL in-place without duplication.
+    let https_att = super::CloudAttachment {
+        name: "photo.png".to_string(),
+        mime_type: "image/png".to_string(),
+        source: Some("https://cdn.example.com/photo.png".to_string()),
+    };
+    let rendered_https = super::format_assistant_text_with_attachments(
+        "Here you go:",
+        std::slice::from_ref(&https_att),
+        &HashMap::new(),
+    );
+    assert_eq!(
+        rendered_https,
+        "Here you go:\n\n![photo.png](<https://cdn.example.com/photo.png>)"
+    );
+
+    let mut local_map = HashMap::new();
+    local_map.insert(
+        "https://cdn.example.com/photo.png".to_string(),
+        "file:///cache/photo.png".to_string(),
+    );
+    let rendered_replaced = super::format_assistant_text_with_attachments(
+        "Look: ![photo](https://cdn.example.com/photo.png)",
+        &[https_att],
+        &local_map,
+    );
+    assert_eq!(
+        rendered_replaced,
+        "Look: ![photo](<file:///cache/photo.png>)"
+    );
+}

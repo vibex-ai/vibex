@@ -886,6 +886,13 @@ impl CloudAssistantConnector for PluginCloudAssistantBridge {
         {
             caps.asleep_check = false;
         }
+        if exec
+            .download_attachment_tool
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            caps.attachment_download = true;
+        }
         caps
     }
 
@@ -1156,6 +1163,7 @@ impl CloudAssistantConnector for PluginCloudAssistantBridge {
         max_bytes: usize,
     ) -> Result<Vec<u8>, CloudConnectorError> {
         let cap = max_bytes.min(CLOUD_ASSISTANT_MAX_ATTACHMENT_BYTES);
+        let trimmed_source = source.trim();
         let Some(tool) = self
             .contribution
             .execution
@@ -1164,17 +1172,17 @@ impl CloudAssistantConnector for PluginCloudAssistantBridge {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            if self.contribution.capabilities.attachment_download
-                && source.trim().starts_with("https://")
-            {
-                return self.fetch_public_https_attachment(source.trim(), cap).await;
+            if trimmed_source.starts_with("https://") {
+                return self
+                    .fetch_public_https_attachment(trimmed_source, cap)
+                    .await;
             }
             return Err(CloudConnectorError::Unsupported(
                 "This connector does not support attachment downloads".to_string(),
             ));
         };
-        if source.starts_with("http://") || source.starts_with("https://") {
-            let _ = validate_public_https_url(source)
+        if trimmed_source.starts_with("http://") || trimmed_source.starts_with("https://") {
+            let _ = validate_public_https_url(trimmed_source)
                 .map_err(|err| CloudConnectorError::SsrfBlocked(err.message))?;
         }
         let val = self
@@ -1182,21 +1190,56 @@ impl CloudAssistantConnector for PluginCloudAssistantBridge {
                 ctx,
                 tool,
                 json!({
-                    "source": source,
+                    "source": trimmed_source,
                     "maxBytes": cap,
                 }),
                 false,
             )
             .await?;
-        let b64 = first_non_empty_str(&val, &["dataBase64", "data_base64", "base64", "data"])
-            .or_else(|| val.as_str().map(ToString::to_string))
-            .ok_or_else(|| {
-                CloudConnectorError::Refused(
-                    "Connector fetchAttachment response is missing base64 data".to_string(),
-                )
-            })?;
+        let raw_b64 = first_non_empty_str(
+            &val,
+            &[
+                "dataBase64",
+                "data_base64",
+                "base64",
+                "contentBase64",
+                "dataUrl",
+                "data_url",
+                "data",
+            ],
+        )
+        .or_else(|| {
+            val.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
+        let Some(raw_b64) = raw_b64 else {
+            if let Some(download_url) =
+                first_non_empty_str(&val, &["downloadUrl", "download_url", "url"])
+                    .filter(|u| u.starts_with("https://"))
+            {
+                return self.fetch_public_https_attachment(&download_url, cap).await;
+            }
+            return Err(CloudConnectorError::Refused(
+                "Connector fetchAttachment response is missing base64 data".to_string(),
+            ));
+        };
+        let b64_slice = if raw_b64.starts_with("data:")
+            && let Some((_, payload)) = raw_b64.split_once(";base64,")
+        {
+            payload
+        } else if raw_b64.starts_with("https://") {
+            return self.fetch_public_https_attachment(&raw_b64, cap).await;
+        } else {
+            raw_b64.as_str()
+        };
+        let compact_b64: String = b64_slice
+            .chars()
+            .filter(|ch| !ch.is_ascii_whitespace())
+            .collect();
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64.trim())
+            .decode(&compact_b64)
             .map_err(|err| {
                 CloudConnectorError::Refused(format!(
                     "Connector returned invalid base64 attachment data: {err}"
@@ -1613,17 +1656,69 @@ fn parse_attachments(val: &Value) -> Vec<CloudAttachment> {
     };
     let mut out = Vec::new();
     for item in items {
-        let name = first_non_empty_str(item, &["name", "filename"])
+        let name = first_non_empty_str(item, &["name", "filename", "fileName", "title"])
             .unwrap_or_else(|| "attachment".to_string());
-        let mime_type = first_non_empty_str(item, &["mimeType", "mime_type", "contentType"])
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-        let source = first_non_empty_str(item, &["source", "url"]).filter(|src| {
-            if src.starts_with("http://") || src.starts_with("https://") {
+        let raw_mime = first_non_empty_str(
+            item,
+            &["mimeType", "mime_type", "contentType", "content_type"],
+        );
+        let raw_source = first_non_empty_str(
+            item,
+            &[
+                "source",
+                "url",
+                "downloadUrl",
+                "download_url",
+                "imageUrl",
+                "image_url",
+                "src",
+                "dataUrl",
+                "data_url",
+                "uri",
+                "fileId",
+                "file_id",
+                "attachmentId",
+                "attachment_id",
+                "key",
+                "id",
+            ],
+        )
+        .or_else(|| {
+            first_non_empty_str(item, &["dataBase64", "data_base64", "base64"]).map(|b64| {
+                if b64.starts_with("data:") {
+                    b64
+                } else {
+                    let mime = raw_mime
+                        .as_deref()
+                        .filter(|m| m.starts_with("image/"))
+                        .or_else(|| super::infer_image_mime_from_path_or_label(&name))
+                        .unwrap_or("image/png");
+                    format!("data:{mime};base64,{b64}")
+                }
+            })
+        });
+        let source = raw_source.filter(|src| {
+            let lower = src.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
                 validate_public_https_url(src).is_ok()
+            } else if lower.starts_with("data:") {
+                lower.starts_with("data:image/") && lower.contains(";base64,")
             } else {
-                !src.starts_with("file://")
+                !lower.starts_with("file:")
             }
         });
+        let mime_type = raw_mime
+            .filter(|m| !m.eq_ignore_ascii_case("application/octet-stream"))
+            .or_else(|| {
+                source.as_deref().and_then(|s| {
+                    let rest = s.strip_prefix("data:")?;
+                    let meta = rest.split(';').next()?.trim();
+                    meta.starts_with("image/")
+                        .then(|| meta.to_ascii_lowercase())
+                })
+            })
+            .or_else(|| super::infer_image_mime_from_path_or_label(&name).map(ToString::to_string))
+            .unwrap_or_else(|| "application/octet-stream".to_string());
         out.push(CloudAttachment {
             name,
             mime_type,

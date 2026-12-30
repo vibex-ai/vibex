@@ -1916,7 +1916,7 @@ fn cached_local_image_dimensions_in(
     dims
 }
 
-fn cached_local_image_dimensions(path: &str) -> Option<(u32, u32)> {
+pub(crate) fn cached_local_image_dimensions(path: &str) -> Option<(u32, u32)> {
     static CACHE: OnceLock<Mutex<ImageDimensionCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(ImageDimensionCache::new(IMAGE_DIM_CACHE_LIMIT)));
     cached_local_image_dimensions_in(cache, path)

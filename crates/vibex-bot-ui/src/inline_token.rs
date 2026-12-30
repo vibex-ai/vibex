@@ -10,12 +10,16 @@ use std::{collections::BTreeSet, sync::Arc};
 use nsh_base::{
     button,
     text_view::{
-        Block, CustomNode, Document, Inline, ListItem, MarkdownOptions, Parser, Table, TableCell,
-        TextViewLinkPressEvent, text_view,
+        Block, CustomNode, Document, Image as MarkdownImage, ImageLength, Inline, ListItem,
+        MarkdownOptions, Parser, Table, TableCell, TextViewImageContext, TextViewLinkPressEvent,
+        text_view,
     },
     tooltip,
 };
-use nsh_core::{element::ImageSrc, prelude::*};
+use nsh_core::{
+    element::{ImageSrc, InContext},
+    prelude::*,
+};
 use vibex_core::{
     BotAvatar, BotAvatarColor, BotExpressionState, BotStatusSnapshot, MessageAttachment,
 };
@@ -977,15 +981,26 @@ fn strip_file_uri_prefix(uri: &str) -> Option<&str> {
     }
 }
 
-/// Resolves a local file path for an image [`MessageAttachment`], decoding
-/// `file://` URIs and percent-escapes so filenames containing `#`, `?`, spaces,
-/// or CJK characters open reliably. Returns `None` for `data:` or remote URIs.
-pub fn attachment_preview_local_path(attachment: &MessageAttachment) -> Option<String> {
-    if !attachment_is_image(attachment) {
+/// Maximum width (px) for inline Markdown images rendered inside Bot bubbles.
+const BOT_MARKDOWN_IMAGE_MAX_WIDTH_PX: f32 = 320.0;
+/// Maximum height (px) for inline Markdown images rendered inside Bot bubbles.
+const BOT_MARKDOWN_IMAGE_MAX_HEIGHT_PX: f32 = 280.0;
+/// Minimum display edge (px) so small or extreme-aspect images remain clickable.
+const BOT_MARKDOWN_IMAGE_MIN_EDGE_PX: f32 = 56.0;
+/// Initial non-zero fallback dimensions (px) while remote/data image metadata loads.
+const BOT_MARKDOWN_IMAGE_FALLBACK_WIDTH_PX: f32 = 240.0;
+const BOT_MARKDOWN_IMAGE_FALLBACK_HEIGHT_PX: f32 = 180.0;
+
+/// Resolves a `file://` URI or local filesystem path from a Markdown image
+/// `src` into a decoded plain local path (handling `%20`, `#`, `?`, CJK, and
+/// Windows drive paths). Returns `None` for `data:` or remote URLs.
+pub(crate) fn markdown_image_local_path(src: &str) -> Option<String> {
+    let uri = src.trim();
+    if uri.is_empty() {
         return None;
     }
-    let uri = attachment.uri.as_deref()?.trim();
-    if uri.is_empty() || uri.to_ascii_lowercase().starts_with("data:image/") {
+    let lower = uri.to_ascii_lowercase();
+    if lower.starts_with("data:") || lower.starts_with("http://") || lower.starts_with("https://") {
         return None;
     }
     let local = if let Some(rest) = strip_file_uri_prefix(uri) {
@@ -1011,6 +1026,17 @@ pub fn attachment_preview_local_path(attachment: &MessageAttachment) -> Option<S
         return None;
     };
     (!local.is_empty()).then_some(local)
+}
+
+/// Resolves a local file path for an image [`MessageAttachment`], decoding
+/// `file://` URIs and percent-escapes so filenames containing `#`, `?`, spaces,
+/// or CJK characters open reliably. Returns `None` for `data:` or remote URIs.
+pub fn attachment_preview_local_path(attachment: &MessageAttachment) -> Option<String> {
+    if !attachment_is_image(attachment) {
+        return None;
+    }
+    let uri = attachment.uri.as_deref()?.trim();
+    markdown_image_local_path(uri)
 }
 
 /// Resolves an image [`MessageAttachment`] to an NSH [`ImageSrc`] suitable for
@@ -1595,9 +1621,204 @@ fn inlines_plain_text(inlines: &[Inline]) -> String {
     out
 }
 
+/// Computes aspect-ratio-preserving display dimensions capped within the Bot
+/// bubble image box so images never flash at `0px` or overflow narrow bubbles.
+pub(crate) fn fit_bot_markdown_image_box(natural_w: f32, natural_h: f32) -> (f32, f32) {
+    if !natural_w.is_finite() || !natural_h.is_finite() || natural_w <= 0.0 || natural_h <= 0.0 {
+        return (
+            BOT_MARKDOWN_IMAGE_FALLBACK_WIDTH_PX,
+            BOT_MARKDOWN_IMAGE_FALLBACK_HEIGHT_PX,
+        );
+    }
+    let scale = (BOT_MARKDOWN_IMAGE_MAX_WIDTH_PX / natural_w)
+        .min(BOT_MARKDOWN_IMAGE_MAX_HEIGHT_PX / natural_h)
+        .min(1.0);
+    (
+        (natural_w * scale).round().clamp(
+            BOT_MARKDOWN_IMAGE_MIN_EDGE_PX,
+            BOT_MARKDOWN_IMAGE_MAX_WIDTH_PX,
+        ),
+        (natural_h * scale).round().clamp(
+            BOT_MARKDOWN_IMAGE_MIN_EDGE_PX,
+            BOT_MARKDOWN_IMAGE_MAX_HEIGHT_PX,
+        ),
+    )
+}
+
+fn markdown_image_loadable_src(src: &str) -> Option<(ImageSrc, Option<String>)> {
+    let trimmed = src.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(local_path) = markdown_image_local_path(trimmed) {
+        return Some((ImageSrc::from(local_path.clone()), Some(local_path)));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:image/")
+        || lower.starts_with("https://")
+        || lower.starts_with("http://")
+    {
+        return Some((ImageSrc::from(trimmed.to_string()), None));
+    }
+    None
+}
+
+fn markdown_image_fallback_label(img: &MarkdownImage) -> String {
+    let alt = img.alt.trim();
+    if !alt.is_empty() {
+        return alt.to_string();
+    }
+    if let Some(local_path) = markdown_image_local_path(&img.src)
+        && let Some(file_name) = std::path::Path::new(&local_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    {
+        return file_name.to_string();
+    }
+    "Image".to_string()
+}
+
+fn render_bot_markdown_image_fallback(label: String, theme: SpaceTheme) -> AnyElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .max_w(relative(1.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(theme.border_subtle)
+        .bg(theme.surface_subtle)
+        .child(
+            svg(icons::image_frame())
+                .size(px(14.0))
+                .flex_shrink_0()
+                .text_color(theme.fg_muted),
+        )
+        .child(
+            text(label)
+                .text_size(px(12.5))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        )
+        .into_element()
+}
+
+fn render_bot_markdown_image(img: &MarkdownImage, theme: SpaceTheme) -> AnyElement {
+    let fallback_label = markdown_image_fallback_label(img);
+    let Some((image_src, local_path)) = markdown_image_loadable_src(&img.src) else {
+        return render_bot_markdown_image_fallback(fallback_label, theme);
+    };
+
+    let (initial_dims, needs_async_size) = match (img.width, img.height) {
+        (Some(ImageLength::Points(w)), Some(ImageLength::Points(h))) if w.0 > 0.0 && h.0 > 0.0 => {
+            (fit_bot_markdown_image_box(w.0, h.0), false)
+        }
+        _ => {
+            if let Some(ref path) = local_path
+                && let Some((nw, nh)) = crate::composer_extras::cached_local_image_dimensions(path)
+            {
+                (fit_bot_markdown_image_box(nw as f32, nh as f32), false)
+            } else {
+                (
+                    (
+                        BOT_MARKDOWN_IMAGE_FALLBACK_WIDTH_PX,
+                        BOT_MARKDOWN_IMAGE_FALLBACK_HEIGHT_PX,
+                    ),
+                    true,
+                )
+            }
+        }
+    };
+
+    let dims = signal(initial_dims);
+    let failed = signal(false);
+
+    if needs_async_size {
+        let async_src = local_path.unwrap_or_else(|| img.src.trim().to_string());
+        spawn(async move {
+            if let Ok(size) = nsh_core::element::image_size(async_src).await {
+                dims.set(fit_bot_markdown_image_box(
+                    size.width.0 as f32,
+                    size.height.0 as f32,
+                ));
+            }
+        });
+    }
+
+    let alt_label = fallback_label.clone();
+    let title_hint = img.title.clone();
+    let hover_border = theme.border_strong;
+
+    dynamic(move || {
+        if failed.get() {
+            return render_bot_markdown_image_fallback(fallback_label.clone(), theme);
+        }
+        view()
+            .w(move || px(dims.get().0))
+            .h(move || px(dims.get().1))
+            .max_w(relative(1.0))
+            .rounded(px(12.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(theme.border_subtle)
+            .bg(theme.surface_subtle)
+            .cursor_pointer()
+            .hover(move |s| s.border_color(hover_border))
+            .child(
+                image(image_src.clone())
+                    .w_full()
+                    .h_full()
+                    .object_fit(ResizeMode::Contain)
+                    .label(SharedString::from(alt_label.clone()))
+                    .when_some(title_hint.clone(), |el, title| el.hint(title))
+                    .on_error(move |_: &str| failed.set(true)),
+            )
+            .into_element()
+    })
+    .into_element()
+}
+
+fn handle_bot_markdown_image_press(img: &MarkdownImage, bridge: &Arc<BotSpaceBridge>) {
+    let src = img.src.trim();
+    if src.is_empty() {
+        return;
+    }
+    if let Some(local_path) = markdown_image_local_path(src) {
+        let label = markdown_image_fallback_label(img);
+        let mime_type =
+            infer_mime_type_from_uri(&local_path).or_else(|| Some("image/png".to_string()));
+        bridge.send(BotSpaceCommand::PreviewAttachment(MessageAttachment {
+            label,
+            mime_type,
+            uri: Some(local_path),
+            inline_text_offset: None,
+        }));
+        return;
+    }
+    let lower = src.to_ascii_lowercase();
+    if lower.starts_with("data:image/") {
+        let label = markdown_image_fallback_label(img);
+        let mime_type = infer_mime_type_from_uri(src).or_else(|| Some("image/png".to_string()));
+        bridge.send(BotSpaceCommand::PreviewAttachment(MessageAttachment {
+            label,
+            mime_type,
+            uri: Some(src.to_string()),
+            inline_text_offset: None,
+        }));
+        return;
+    }
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        bridge.send(BotSpaceCommand::OpenExternalUrl(src.to_string()));
+    }
+}
+
 /// Renders Bot Markdown (final or streaming) with interactive colored inline
-/// reference tokens, inline ```` ```ui <kind> ```` reply cards, and clickable
-/// external links.
+/// reference tokens, inline ```` ```ui <kind> ```` reply cards, bounded inline
+/// image previews with click-to-lightbox support, and clickable external links.
 pub fn render_bot_markdown_with_tokens(
     markdown: &str,
     streaming: bool,
@@ -1618,6 +1839,7 @@ pub fn render_bot_markdown_with_tokens(
     let intelligent_ui_mode = appearance.intelligent_ui_mode;
     let locale = bridge.latest_snapshot().locale;
     let b_custom = bridge.clone();
+    let b_image = bridge.clone();
     let b_link = bridge;
 
     text_view()
@@ -1647,6 +1869,14 @@ pub fn render_bot_markdown_with_tokens(
                 theme.fg,
                 &b_custom,
             )
+        })
+        .render_image(
+            move |item: &InContext<MarkdownImage, TextViewImageContext>| {
+                render_bot_markdown_image(&item.0, theme)
+            },
+        )
+        .on_image_press(move |img: &MarkdownImage| {
+            handle_bot_markdown_image_press(img, &b_image);
         })
         .on_link_press(move |ev: &TextViewLinkPressEvent| {
             b_link.send(BotSpaceCommand::OpenExternalUrl(ev.url.to_string()));
@@ -2940,5 +3170,165 @@ mod tests {
             .commit()
             .expect("initial mount should produce a commit batch");
         assert!(!batch.items.is_empty());
+    }
+
+    #[test]
+    fn bot_markdown_image_box_preserves_aspect_ratio_and_bounds() {
+        assert_eq!(fit_bot_markdown_image_box(512.0, 512.0), (280.0, 280.0));
+        assert_eq!(fit_bot_markdown_image_box(1200.0, 800.0), (320.0, 213.0));
+        assert_eq!(fit_bot_markdown_image_box(800.0, 1200.0), (187.0, 280.0));
+        assert_eq!(fit_bot_markdown_image_box(64.0, 64.0), (64.0, 64.0));
+        assert_eq!(fit_bot_markdown_image_box(1000.0, 40.0), (320.0, 56.0));
+        assert_eq!(fit_bot_markdown_image_box(0.0, 0.0), (240.0, 180.0));
+        assert_eq!(fit_bot_markdown_image_box(f32::NAN, 100.0), (240.0, 180.0));
+    }
+
+    #[test]
+    fn bot_markdown_renders_local_file_uri_image_and_routes_press_commands() {
+        use std::cell::RefCell;
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, Points, Size, TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+        };
+
+        use crate::{
+            bridge::{BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
+            theme::SpaceTheme,
+        };
+
+        assert_eq!(
+            markdown_image_local_path(
+                "file:///home/u/my%20images/peatboy%20%231%20%E5%A4%B4%E5%83%8F.webp"
+            )
+            .as_deref(),
+            Some("/home/u/my images/peatboy #1 头像.webp")
+        );
+        assert_eq!(
+            markdown_image_local_path("https://example.com/a.webp"),
+            None
+        );
+        assert_eq!(
+            markdown_image_local_path("data:image/png;base64,AAAA"),
+            None
+        );
+
+        let base_tmp = std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let probe_path = base_tmp.join(format!(
+            "vibex-bot-md-image-test-{}.png",
+            std::process::id()
+        ));
+        // Minimal valid 2x2 PNG header (IHDR width=2, height=2).
+        let png_bytes: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0xFD, 0xD4, 0x9A, 0x73,
+        ];
+        std::fs::write(&probe_path, png_bytes).unwrap();
+        let file_uri = format!("file://{}", probe_path.to_string_lossy());
+        let markdown = format!("PeatBoy 头像\n\n![PeatBoy 头像](<{file_uri}>)");
+
+        thread_local! {
+            static TEST_MD: RefCell<String> = const { RefCell::new(String::new()) };
+        }
+        TEST_MD.with(|cell| *cell.borrow_mut() = markdown.clone());
+
+        #[derive(Default)]
+        struct NoopTextEngine;
+
+        impl TextEngine for NoopTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points(chars as f32 * 8.0),
+                    height: Points(16.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[component]
+        fn MarkdownImageRoot() -> impl IntoElement {
+            let md = TEST_MD.with(|cell| cell.borrow().clone());
+            let snap = BotSpaceSnapshot::default();
+            let theme = SpaceTheme::from_snapshot(&snap);
+            let (bridge, _rx) = BotSpaceBridge::new(snap);
+            super::render_bot_markdown_with_tokens(
+                &md,
+                false,
+                &[],
+                &[],
+                theme,
+                &BotSpaceAppearance::default(),
+                bridge,
+            )
+            .into_element()
+        }
+
+        let mut core = Core::new(
+            NoopTextEngine,
+            Size {
+                width: Points(480.0),
+                height: Points(360.0),
+            },
+        );
+        let root = Root::new::<MarkdownImageRoot>(|| ());
+        core.mount_root(&root);
+
+        let mut image_count = 0usize;
+        for _ in 0..6 {
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                if let MountItem::Create {
+                    kind: ViewKind::Image,
+                    ..
+                } = item
+                {
+                    image_count += 1;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&probe_path);
+
+        assert!(
+            image_count >= 1,
+            "Markdown local file:// image must mount a native ViewKind::Image inside Bot bubbles"
+        );
+
+        // Press handler routes local / data URIs to PreviewAttachment and HTTPS to OpenExternalUrl.
+        let (bridge, mut rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mut local_img = MarkdownImage::new(file_uri);
+        local_img.alt = "PeatBoy 头像".to_string();
+        handle_bot_markdown_image_press(&local_img, &bridge);
+        match rx.try_recv().expect("expected PreviewAttachment command") {
+            BotSpaceCommand::PreviewAttachment(att) => {
+                assert_eq!(att.label, "PeatBoy 头像");
+                assert_eq!(att.mime_type.as_deref(), Some("image/png"));
+                assert_eq!(
+                    att.uri.as_deref(),
+                    Some(probe_path.to_string_lossy().as_ref())
+                );
+            }
+            other => panic!("unexpected command for local image press: {other:?}"),
+        }
+
+        let https_img = MarkdownImage::new("https://cdn.example.com/avatar.webp");
+        handle_bot_markdown_image_press(&https_img, &bridge);
+        match rx.try_recv().expect("expected OpenExternalUrl command") {
+            BotSpaceCommand::OpenExternalUrl(url) => {
+                assert_eq!(url, "https://cdn.example.com/avatar.webp");
+            }
+            other => panic!("unexpected command for https image press: {other:?}"),
+        }
     }
 }

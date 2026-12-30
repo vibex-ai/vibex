@@ -1698,6 +1698,12 @@ impl CloudAssistantService {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .retain(|(acc, _)| acc != account_id);
+            let cache_dir = self
+                .home_dir
+                .join("cloud-assistants")
+                .join(account_id.as_str())
+                .join("attachments");
+            let _ = std::fs::remove_dir_all(cache_dir);
         }
     }
 
@@ -2548,6 +2554,19 @@ impl CloudAssistantService {
             }
         }
 
+        // Normalize reverse-chronological / out-of-order message batches when
+        // every message carries an explicit remote timestamp.
+        if read.messages.len() >= 2 && read.messages.iter().all(|m| m.at_ms.is_some()) {
+            read.messages.sort_by_key(|m| m.at_ms);
+        }
+
+        // Materialize remote image attachments (via `data:` decoding or
+        // `connector.fetch_attachment`) into per-account local cache outside the
+        // SQLite transaction so images render reliably offline and never expire.
+        let materialized_uris = self
+            .materialize_message_attachments(&account, connector.as_ref(), &ctx, &read.messages)
+            .await;
+
         let now = unix_timestamp_ms();
         let was_imported = conv.initial_imported;
         let mut published_items: Vec<TimelineItem> = Vec::new();
@@ -2558,7 +2577,7 @@ impl CloudAssistantService {
         {
             let mut conn = self.open()?;
             for msg in &read.messages {
-                let content_hash = hash_normalized_message(msg);
+                let content_hash = hash_normalized_message(msg, &materialized_uris);
                 let existing_seen = CloudAssistantRepository::get_seen_message(
                     &conn,
                     account_id,
@@ -2606,7 +2625,8 @@ impl CloudAssistantService {
                             &summary.display_name,
                             &msg.remote_message_id,
                         );
-                        let mapped_attachments = map_remote_attachments(attachments);
+                        let mapped_attachments =
+                            map_remote_attachments(attachments, &materialized_uris);
                         let item = TimelineRepository::append(
                             &mut conn,
                             &conv.session_id,
@@ -2639,8 +2659,11 @@ impl CloudAssistantService {
                         streaming,
                         proactive,
                     } => {
-                        let rendered_text =
-                            format_assistant_text_with_attachments(text, attachments);
+                        let rendered_text = format_assistant_text_with_attachments(
+                            text,
+                            attachments,
+                            &materialized_uris,
+                        );
                         if !rendered_text.trim().is_empty() {
                             latest_assistant_reply = Some(rendered_text.clone());
                         }
@@ -4835,6 +4858,119 @@ impl CloudAssistantService {
             .get(account_id)
             .is_none_or(|b| now >= b.next_allowed_at_ms)
     }
+
+    async fn materialize_message_attachments(
+        &self,
+        account: &CloudAssistantAccountRecord,
+        connector: &dyn CloudAssistantConnector,
+        ctx: &CloudConnectorContext,
+        messages: &[CloudNormalizedMessage],
+    ) -> HashMap<String, String> {
+        let mut resolved = HashMap::new();
+        let mut to_resolve: Vec<(String, String, String)> = Vec::new();
+        let mut queued_sources: HashSet<String> = HashSet::new();
+
+        for msg in messages {
+            let attachments = match &msg.kind {
+                CloudNormalizedMessageKind::Assistant { attachments, .. }
+                | CloudNormalizedMessageKind::User { attachments, .. } => attachments.as_slice(),
+                _ => &[],
+            };
+            for att in attachments {
+                if !is_image_attachment(att) {
+                    continue;
+                }
+                let Some(src) = att
+                    .source
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if queued_sources.insert(src.to_string()) {
+                    to_resolve.push((src.to_string(), att.name.clone(), att.mime_type.clone()));
+                }
+            }
+        }
+        if to_resolve.is_empty() {
+            return resolved;
+        }
+
+        let cache_dir = self
+            .home_dir
+            .join("cloud-assistants")
+            .join(account.account_id.as_str())
+            .join("attachments");
+        if std::fs::create_dir_all(&cache_dir).is_err() {
+            return resolved;
+        }
+        let supports_download = connector.capabilities().attachment_download;
+
+        for (source, name, mime_type) in to_resolve {
+            let digest =
+                sha256_hex(format!("{}\0{source}", account.account_id.as_str()).as_bytes());
+            let prefix = &digest[..24];
+            let preferred_ext =
+                image_extension_for_mime_or_name(&mime_type, &name).unwrap_or("bin");
+
+            // Check existing cached file first to avoid repeated downloads across polls.
+            let mut cached_hit = None;
+            for ext in [preferred_ext, "webp", "png", "jpg", "gif", "svg", "bmp"] {
+                let candidate = cache_dir.join(format!("{prefix}.{ext}"));
+                if candidate
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() > 0)
+                    && let Ok(file_url) = url::Url::from_file_path(&candidate)
+                {
+                    cached_hit = Some(file_url.to_string());
+                    break;
+                }
+            }
+            if let Some(uri) = cached_hit {
+                resolved.insert(source, uri);
+                continue;
+            }
+
+            let fetched_bytes: Option<Vec<u8>> =
+                if source.to_ascii_lowercase().starts_with("data:image/") {
+                    decode_image_data_uri(&source, CLOUD_ASSISTANT_MAX_ATTACHMENT_BYTES)
+                } else if supports_download || source.starts_with("https://") {
+                    connector
+                        .fetch_attachment(ctx, &source, CLOUD_ASSISTANT_MAX_ATTACHMENT_BYTES)
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+
+            let Some(bytes) = fetched_bytes.filter(|b| !b.is_empty()) else {
+                continue;
+            };
+            let Some(sniffed_mime) = sniff_downloaded_image_mime(&bytes) else {
+                tracing::warn!(
+                    target: "vibex_cloud_assistant",
+                    account_id = %account.account_id,
+                    attachment_name = %name,
+                    "Ignoring cloud image attachment whose bytes did not match a safe image format"
+                );
+                continue;
+            };
+            let ext = image_extension_for_mime_or_name(sniffed_mime, &name).unwrap_or("png");
+            let dest = cache_dir.join(format!("{prefix}.{ext}"));
+            let tmp = cache_dir.join(format!("{prefix}.{ext}.tmp"));
+            if std::fs::write(&tmp, &bytes).is_ok()
+                && std::fs::rename(&tmp, &dest).is_ok()
+                && let Ok(file_url) = url::Url::from_file_path(&dest)
+            {
+                resolved.insert(source, file_url.to_string());
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+
+        resolved
+    }
 }
 
 fn collect_handoff_turn_outputs(
@@ -4897,46 +5033,203 @@ fn map_subtask_status(status: CloudAssistantSubtaskStatus) -> ToolCallStatus {
     }
 }
 
-fn map_remote_attachments(attachments: &[CloudAttachment]) -> Vec<MessageAttachment> {
+fn is_image_attachment(att: &CloudAttachment) -> bool {
+    att.mime_type
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("image/")
+        || infer_image_mime_from_path_or_label(&att.name).is_some()
+        || att
+            .source
+            .as_deref()
+            .is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("data:image/"))
+}
+
+fn image_extension_for_mime_or_name(mime: &str, name: &str) -> Option<&'static str> {
+    let resolved_mime = if mime.trim().to_ascii_lowercase().starts_with("image/") {
+        mime.trim().to_ascii_lowercase()
+    } else {
+        infer_image_mime_from_path_or_label(name)?.to_string()
+    };
+    match resolved_mime.as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/bmp" => Some("bmp"),
+        "image/avif" => Some("avif"),
+        "image/heic" => Some("heic"),
+        "image/heif" => Some("heif"),
+        "image/tiff" => Some("tiff"),
+        "image/svg+xml" => Some("svg"),
+        _ => None,
+    }
+}
+
+fn decode_image_data_uri(uri: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let trimmed = uri.trim();
+    let (header, b64) = trimmed.split_once(";base64,")?;
+    if !header.to_ascii_lowercase().starts_with("data:image/") {
+        return None;
+    }
+    let compact: String = b64.chars().filter(|ch| !ch.is_ascii_whitespace()).collect();
+    if compact.len() > max_bytes.saturating_mul(2) {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&compact)
+        .ok()?;
+    (!bytes.is_empty() && bytes.len() <= max_bytes).then_some(bytes)
+}
+
+fn sniff_downloaded_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand == b"avif" || brand == b"avis" {
+            return Some("image/avif");
+        }
+        if brand == b"heic" || brand == b"heix" || brand == b"mif1" {
+            return Some("image/heic");
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        if (lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg")))
+            && !lower.contains("<script")
+            && !lower.contains("javascript:")
+            && !lower.contains("<foreignobject")
+            && !lower.contains("onload=")
+            && !lower.contains("onerror=")
+        {
+            return Some("image/svg+xml");
+        }
+    }
+    None
+}
+
+fn sanitize_markdown_alt(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| match ch {
+            '[' | ']' | '\n' | '\r' => ' ',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Image".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn map_remote_attachments(
+    attachments: &[CloudAttachment],
+    materialized_uris: &HashMap<String, String>,
+) -> Vec<MessageAttachment> {
     attachments
         .iter()
-        .map(|att| MessageAttachment {
-            label: att.name.clone(),
-            mime_type: Some(att.mime_type.clone()),
-            uri: att
-                .source
-                .as_deref()
-                .and_then(|u| validate_public_https_url(u).ok()),
-            inline_text_offset: None,
+        .map(|att| {
+            let uri = att.source.as_deref().and_then(|src| {
+                materialized_uris
+                    .get(src.trim())
+                    .cloned()
+                    .or_else(|| validate_public_https_url(src).ok())
+            });
+            MessageAttachment {
+                label: att.name.clone(),
+                mime_type: Some(att.mime_type.clone()),
+                uri,
+                inline_text_offset: None,
+            }
         })
         .collect()
 }
 
-fn format_assistant_text_with_attachments(text: &str, attachments: &[CloudAttachment]) -> String {
+fn format_assistant_text_with_attachments(
+    text: &str,
+    attachments: &[CloudAttachment],
+    materialized_uris: &HashMap<String, String>,
+) -> String {
     let mut out = text.trim().to_string();
     if attachments.is_empty() {
         return out;
     }
-    let mut lines = Vec::new();
+    let mut image_blocks = Vec::new();
+    let mut file_lines = Vec::new();
     for att in attachments {
-        if let Some(url) = att
+        let local_uri = att
             .source
             .as_deref()
-            .and_then(|u| validate_public_https_url(u).ok())
-        {
-            lines.push(format!("- [{}]({})", att.name, url));
+            .and_then(|src| materialized_uris.get(src.trim()))
+            .map(String::as_str);
+        let public_url = att
+            .source
+            .as_deref()
+            .and_then(|u| validate_public_https_url(u).ok());
+
+        if is_image_attachment(att) {
+            let alt = sanitize_markdown_alt(&att.name);
+            if let Some(uri) = local_uri {
+                if let Some(url) = public_url.as_deref()
+                    && out.contains(url)
+                {
+                    let wrapped = format!("({url})");
+                    if out.contains(&wrapped) {
+                        out = out.replace(&wrapped, &format!("(<{uri}>)"));
+                    } else {
+                        out = out.replace(url, uri);
+                    }
+                } else if !out.contains(uri) {
+                    image_blocks.push(format!("![{alt}](<{uri}>)"));
+                }
+            } else if let Some(url) = public_url {
+                if !out.contains(&url) {
+                    image_blocks.push(format!("![{alt}](<{url}>)"));
+                }
+            } else {
+                file_lines.push(format!("- {} ({})", att.name, att.mime_type));
+            }
+        } else if let Some(url) = public_url {
+            file_lines.push(format!("- [{}]({})", att.name, url));
+        } else if let Some(uri) = local_uri {
+            file_lines.push(format!("- [{}](<{}>)", att.name, uri));
         } else {
-            lines.push(format!("- {} ({})", att.name, att.mime_type));
+            file_lines.push(format!("- {} ({})", att.name, att.mime_type));
         }
     }
-    if !out.is_empty() {
-        out.push_str("\n\n");
+    if !image_blocks.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&image_blocks.join("\n\n"));
     }
-    out.push_str(&lines.join("\n"));
+    if !file_lines.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&file_lines.join("\n"));
+    }
     out
 }
 
-fn infer_image_mime_from_path_or_label(path_or_label: &str) -> Option<&'static str> {
+pub(super) fn infer_image_mime_from_path_or_label(path_or_label: &str) -> Option<&'static str> {
     let ext = std::path::Path::new(path_or_label)
         .extension()
         .and_then(|e| e.to_str())
@@ -5113,7 +5406,10 @@ fn decode_outbound_images(
     Ok(out)
 }
 
-fn hash_normalized_message(msg: &CloudNormalizedMessage) -> String {
+fn hash_normalized_message(
+    msg: &CloudNormalizedMessage,
+    materialized_uris: &HashMap<String, String>,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(msg.remote_message_id.as_bytes());
     match &msg.kind {
@@ -5122,8 +5418,21 @@ fn hash_normalized_message(msg: &CloudNormalizedMessage) -> String {
         } => {
             hasher.update(b"user:");
             hasher.update(text.as_bytes());
+            if !attachments.is_empty() {
+                hasher.update(b":att_v2:");
+            }
             for a in attachments {
                 hasher.update(a.name.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(a.mime_type.as_bytes());
+                hasher.update(b"\0");
+                if let Some(src) = a.source.as_deref() {
+                    hasher.update(src.as_bytes());
+                    if let Some(local) = materialized_uris.get(src.trim()) {
+                        hasher.update(b"=>");
+                        hasher.update(local.as_bytes());
+                    }
+                }
             }
         }
         CloudNormalizedMessageKind::Assistant {
@@ -5135,8 +5444,21 @@ fn hash_normalized_message(msg: &CloudNormalizedMessage) -> String {
             hasher.update(b"assistant:");
             hasher.update(text.as_bytes());
             hasher.update([u8::from(*streaming), u8::from(*proactive)]);
+            if !attachments.is_empty() {
+                hasher.update(b":att_v2:");
+            }
             for a in attachments {
                 hasher.update(a.name.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(a.mime_type.as_bytes());
+                hasher.update(b"\0");
+                if let Some(src) = a.source.as_deref() {
+                    hasher.update(src.as_bytes());
+                    if let Some(local) = materialized_uris.get(src.trim()) {
+                        hasher.update(b"=>");
+                        hasher.update(local.as_bytes());
+                    }
+                }
             }
         }
         CloudNormalizedMessageKind::Thought { text } => {
