@@ -890,3 +890,193 @@ async fn bot_item_needs_you_routes_to_asking_topic_and_preserves_origin_session(
 
     fx.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_item_upsert_from_background_routine_does_not_stamp_question_session_id() {
+    let fx = ItemFixture::new().await;
+    let (bot, topic_a_sid, topic_a_actor) = fx.create_bot("RoutineBot").await;
+
+    // 1. Topic A creates a waiting work item -> origin_session_id = Topic A.
+    let created = fx
+        .service
+        .call(
+            topic_a_actor,
+            VibexUseTool::BotItemUpsert,
+            json!({
+                "title": "Nightly cleanup approval",
+                "summary": "Waiting for scheduled check",
+                "status": "waiting"
+            }),
+        )
+        .await
+        .expect("create item in Topic A");
+    let item_id_str = created["id"].as_str().expect("item id").to_string();
+    assert_eq!(created["originSessionId"], topic_a_sid.as_str());
+
+    // 2. Create a hidden background RoutineRun session linked to the Bot.
+    let routine_sid = VibexSessionId::new();
+    {
+        let conn = fx.open_db();
+        let home_session = vibex_db::SessionRepository::get(&conn, &topic_a_sid)
+            .expect("query home session")
+            .expect("home session exists");
+        let now = unix_timestamp_ms();
+        let routine_session = vibex_core::AgentSession {
+            id: routine_sid.clone(),
+            title: "Nightly routine run".to_string(),
+            project_id: home_session.project_id,
+            workspace_id: home_session.workspace_id,
+            workspace_root: home_session.workspace_root,
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            agent_id: home_session.agent_id,
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+            tools: vibex_core::SessionToolSettings::default(),
+            state: vibex_core::AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+        };
+        vibex_db::SessionRepository::insert(&conn, &routine_session).expect("insert routine");
+        vibex_db::BotSessionRepository::link(
+            &conn,
+            &vibex_core::BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: routine_sid.clone(),
+                kind: vibex_core::BotSessionKind::RoutineRun,
+                external_ref: None,
+                is_home: false,
+                created_at_ms: now,
+            },
+        )
+        .expect("link routine session");
+    }
+    let routine_actor = fx.actor_for(routine_sid);
+
+    // 3. Routine escalates the item to needs_you with a question.
+    let escalated = fx
+        .service
+        .call(
+            routine_actor,
+            VibexUseTool::BotItemUpsert,
+            json!({
+                "itemId": item_id_str,
+                "title": "Nightly cleanup approval",
+                "summary": "Routine found stale artifacts",
+                "status": "needs_you",
+                "questionPrompt": "Approve nightly cleanup?",
+                "questionOptions": ["Approve", "Skip"]
+            }),
+        )
+        .await
+        .expect("routine escalate item");
+
+    assert_eq!(escalated["originSessionId"], topic_a_sid.as_str());
+    assert!(
+        escalated["question"].get("sessionId").is_none(),
+        "background RoutineRun must not stamp question.sessionId: {escalated}"
+    );
+
+    // 4. NeedsYou and pending_attention_count fall back cleanly to Topic A.
+    let needs_you = fx
+        .bots
+        .list_needs_you(Some(&bot.id))
+        .expect("list needs_you");
+    assert_eq!(needs_you.len(), 1);
+    assert_eq!(needs_you[0].session_id, topic_a_sid);
+
+    let topics = fx
+        .bots
+        .list_home_sessions(&bot.id)
+        .expect("list direct topics");
+    let summary_a = topics
+        .iter()
+        .find(|t| t.session_id == topic_a_sid)
+        .expect("Topic A summary");
+    assert_eq!(summary_a.pending_attention_count, 1);
+
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_item_needs_you_without_question_prompt_still_routes_to_asking_topic() {
+    let fx = ItemFixture::new().await;
+    let (bot, topic_a_sid, topic_a_actor) = fx.create_bot("PromptlessBot").await;
+    let topic_b = fx
+        .bots
+        .create_direct_topic(&bot.id, Some("Topic B".to_string()))
+        .await
+        .expect("create topic B");
+    let topic_b_sid = topic_b.id.clone();
+    let topic_b_actor = fx.actor_for(topic_b_sid.clone());
+
+    // 1. Topic A creates a waiting work item.
+    let created = fx
+        .service
+        .call(
+            topic_a_actor,
+            VibexUseTool::BotItemUpsert,
+            json!({
+                "title": "Database migration sign-off",
+                "summary": "Waiting for dry run",
+                "status": "waiting"
+            }),
+        )
+        .await
+        .expect("create item in Topic A");
+    let item_id_str = created["id"].as_str().expect("item id").to_string();
+
+    // 2. Topic B escalates to needs_you with summary only (no questionPrompt).
+    let escalated = fx
+        .service
+        .call(
+            topic_b_actor,
+            VibexUseTool::BotItemUpsert,
+            json!({
+                "itemId": item_id_str,
+                "title": "Database migration sign-off",
+                "summary": "Dry run complete; ready for sign-off in Topic B",
+                "status": "needs_you"
+            }),
+        )
+        .await
+        .expect("escalate promptless needs_you from Topic B");
+
+    assert_eq!(escalated["originSessionId"], topic_a_sid.as_str());
+    assert_eq!(escalated["question"]["sessionId"], topic_b_sid.as_str());
+    assert_eq!(escalated["question"]["prompt"], "");
+
+    // 3. NeedsYou routes to Topic B with clean summary detail and no duplicate question_detail.
+    let needs_you = fx
+        .bots
+        .list_needs_you(Some(&bot.id))
+        .expect("list needs_you");
+    assert_eq!(needs_you.len(), 1);
+    assert_eq!(needs_you[0].session_id, topic_b_sid);
+    assert_eq!(
+        needs_you[0].detail,
+        "Dry run complete; ready for sign-off in Topic B"
+    );
+    assert_eq!(needs_you[0].question_detail, None);
+
+    // 4. pending_attention_count attributes strictly to Topic B (1) and not Topic A (0).
+    let topics = fx
+        .bots
+        .list_home_sessions(&bot.id)
+        .expect("list direct topics");
+    let summary_a = topics
+        .iter()
+        .find(|t| t.session_id == topic_a_sid)
+        .expect("Topic A summary");
+    let summary_b = topics
+        .iter()
+        .find(|t| t.session_id == topic_b_sid)
+        .expect("Topic B summary");
+    assert_eq!(summary_a.pending_attention_count, 0);
+    assert_eq!(summary_b.pending_attention_count, 1);
+
+    fx.shutdown().await;
+}

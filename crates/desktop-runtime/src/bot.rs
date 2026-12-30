@@ -9430,13 +9430,20 @@ impl BotService {
                 "expectedStatus requires itemId because optimistic locking applies only to updates",
             ));
         }
+        let mut conn = self.open()?;
+        let interactive_caller_session_id = origin_session_id.as_ref().and_then(|sid| {
+            BotSessionRepository::get_by_session(&conn, sid)
+                .ok()
+                .flatten()
+                .filter(|link| Self::is_interactive_bot_session_kind(link.kind))
+                .map(|_| sid.clone())
+        });
         let mut question = question;
         if let Some(q) = question.as_mut()
             && q.session_id.is_none()
         {
-            q.session_id = origin_session_id.clone();
+            q.session_id = interactive_caller_session_id.clone();
         }
-        let mut conn = self.open()?;
         let item = if let Some(id) = item_id {
             let mut existing = BotItemRepository::get(&conn, &id)?.ok_or_else(|| {
                 VibexError::validation(
@@ -9453,6 +9460,23 @@ impl BotService {
                         bot_id.as_str()
                     ),
                 ));
+            }
+            if status == BotItemStatus::NeedsYou
+                && question.is_none()
+                && let Some(caller_sid) = interactive_caller_session_id.as_ref()
+                && existing
+                    .origin_session_id
+                    .as_ref()
+                    .is_some_and(|orig| orig != caller_sid)
+            {
+                question = Some(BotItemQuestion {
+                    prompt: String::new(),
+                    detail: None,
+                    session_id: Some(caller_sid.clone()),
+                    worker_session_id: None,
+                    approval_request_id: None,
+                    options: Vec::new(),
+                });
             }
             let prev_status = existing.status;
             let question_changed = existing.question != question;
@@ -10574,8 +10598,12 @@ impl BotService {
                         .question
                         .as_ref()
                         .and_then(|q| q.session_id.as_ref())
-                        .or(item.origin_session_id.as_ref())
-                    && is_live_bot_session(target_sid)
+                        .filter(|sid| is_live_bot_session(sid))
+                        .or_else(|| {
+                            item.origin_session_id
+                                .as_ref()
+                                .filter(|sid| is_live_bot_session(sid))
+                        })
                 {
                     return Some(target_sid.clone());
                 }
@@ -19228,6 +19256,13 @@ impl BotService {
         tripped
     }
 
+    const fn is_interactive_bot_session_kind(kind: BotSessionKind) -> bool {
+        matches!(
+            kind,
+            BotSessionKind::Home | BotSessionKind::Thread | BotSessionKind::ImThread
+        )
+    }
+
     fn mark_session_stalled(
         &self,
         session_id: &VibexSessionId,
@@ -19241,20 +19276,46 @@ impl BotService {
             return;
         };
         let summary = format_stalled_summary(reason, detail);
+        let session_delegation_ids: HashSet<AgentDelegationId> =
+            AgentDelegationRepository::list_for_parent(&conn, session_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| d.id)
+                .collect();
         let active = BotItemRepository::list_by_bot(&conn, &link.bot_id, false)
             .ok()
             .and_then(|items| {
-                items
+                let working: Vec<BotItem> = items
                     .into_iter()
-                    .find(|item| item.status == BotItemStatus::Working)
+                    .filter(|item| item.status == BotItemStatus::Working)
+                    .collect();
+                working
+                    .iter()
+                    .find(|item| {
+                        item.question.as_ref().and_then(|q| q.session_id.as_ref())
+                            == Some(session_id)
+                            || item.origin_session_id.as_ref() == Some(session_id)
+                            || item
+                                .linked_delegation_ids
+                                .iter()
+                                .any(|id| session_delegation_ids.contains(id))
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        working.into_iter().find(|item| {
+                            item.origin_session_id.is_none()
+                                && item
+                                    .question
+                                    .as_ref()
+                                    .and_then(|q| q.session_id.as_ref())
+                                    .is_none()
+                        })
+                    })
             });
         drop(conn);
         if let Some(active) = active {
-            let question_session_id = matches!(
-                link.kind,
-                BotSessionKind::Home | BotSessionKind::Thread | BotSessionKind::ImThread
-            )
-            .then(|| session_id.clone());
+            let question_session_id =
+                Self::is_interactive_bot_session_kind(link.kind).then(|| session_id.clone());
             let _ = self.upsert_item(
                 &link.bot_id,
                 Some(active.id),
@@ -23456,7 +23517,9 @@ mod tests {
         let handoff_item_id = handoff.item_id.expect("handoff item id");
 
         // 3. Dual stall breaker marks active Working item as NeedsYou with `failed(stalled)`
-        let reviewer_session_id = {
+        let reviewer_session_id = if let Some(sid) = reviewer.home_session_id.clone() {
+            sid
+        } else {
             let conn = bots.service.open().expect("open db");
             let (_project, workspace) =
                 WorkspaceRepository::get(&conn, &reviewer.home_workspace_id)
@@ -37336,5 +37399,153 @@ mod tests {
         assert_eq!(reloaded.soul, "Updated calm engineering soul");
 
         let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mark_session_stalled_only_escalates_items_owned_by_stalled_topic() {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid: topic_a_sid,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let topic_b = bots
+            .create_direct_topic(&bot.id, Some("Topic B".to_string()))
+            .await
+            .expect("create topic B");
+
+        // 1. Topic A owns a Working item.
+        let item_a = bots
+            .upsert_item(
+                &bot.id,
+                None,
+                "Topic A active work".to_string(),
+                Some("Running in Topic A".to_string()),
+                BotItemStatus::Working,
+                Some(topic_a_sid.clone()),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("create Topic A working item");
+
+        // 2. Topic B stalls -> MUST NOT hijack Topic A's Working item.
+        assert_eq!(bots.record_stall_continuation(&topic_b.id, 0), None);
+        assert_eq!(
+            bots.record_stall_continuation(&topic_b.id, 0),
+            Some(BotStallReason::ZeroToolContinuations)
+        );
+        let items_after_b_stall = bots.list_items(&bot.id, true).expect("list items");
+        let item_a_after = items_after_b_stall
+            .iter()
+            .find(|i| i.id == item_a.id)
+            .expect("Topic A item exists");
+        assert_eq!(item_a_after.status, BotItemStatus::Working);
+        assert_eq!(item_a_after.origin_session_id, Some(topic_a_sid.clone()));
+        assert_eq!(item_a_after.question, None);
+
+        // 3. Topic B owns its own Working item -> stalling Topic B escalates only Topic B's item.
+        let item_b = bots
+            .upsert_item(
+                &bot.id,
+                None,
+                "Topic B active work".to_string(),
+                Some("Running in Topic B".to_string()),
+                BotItemStatus::Working,
+                Some(topic_b.id.clone()),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("create Topic B working item");
+
+        assert_eq!(bots.record_stall_error(&topic_b.id, "tool boom"), None);
+        assert_eq!(bots.record_stall_error(&topic_b.id, "tool boom"), None);
+        assert_eq!(
+            bots.record_stall_error(&topic_b.id, "tool boom"),
+            Some(BotStallReason::RepeatedIdenticalError)
+        );
+
+        let items_final = bots.list_items(&bot.id, true).expect("list items final");
+        let item_a_final = items_final
+            .iter()
+            .find(|i| i.id == item_a.id)
+            .expect("Topic A item final");
+        let item_b_final = items_final
+            .iter()
+            .find(|i| i.id == item_b.id)
+            .expect("Topic B item final");
+        assert_eq!(item_a_final.status, BotItemStatus::Working);
+        assert_eq!(item_a_final.origin_session_id, Some(topic_a_sid));
+        assert_eq!(item_b_final.status, BotItemStatus::NeedsYou);
+        assert_eq!(item_b_final.origin_session_id, Some(topic_b.id.clone()));
+        assert_eq!(
+            item_b_final
+                .question
+                .as_ref()
+                .and_then(|q| q.session_id.clone()),
+            Some(topic_b.id)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_managed_session_parent_topic_falls_back_to_live_origin_when_question_session_deleted()
+     {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid: topic_a_sid,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let topic_b = bots
+            .create_direct_topic(&bot.id, Some("Deleted Asking Topic".to_string()))
+            .await
+            .expect("create topic B");
+        let worker_sid = VibexSessionId::new();
+
+        {
+            let mut conn = bots.service.open().expect("open db");
+            BotItemRepository::create(
+                &mut conn,
+                &bot.id,
+                "Worker escalation",
+                None,
+                BotItemStatus::NeedsYou,
+                Some(topic_a_sid.clone()),
+                Vec::new(),
+                Vec::new(),
+                Some(BotItemQuestion {
+                    prompt: "Worker needs help".to_string(),
+                    detail: None,
+                    session_id: Some(topic_b.id.clone()),
+                    worker_session_id: Some(worker_sid.clone()),
+                    approval_request_id: None,
+                    options: Vec::new(),
+                }),
+            )
+            .expect("create item with worker_session_id");
+
+            // While Topic B is live, worker parent resolves to Topic B (question.session_id).
+            assert_eq!(
+                BotService::resolve_managed_session_parent_topic(&conn, &bot, &worker_sid),
+                Some(topic_b.id.clone())
+            );
+
+            // Soft-delete Topic B -> must fall back cleanly to live origin_session_id (Topic A).
+            conn.execute(
+                "UPDATE agent_sessions SET deleted_at_ms = ?1 WHERE session_id = ?2",
+                rusqlite::params![unix_timestamp_ms(), topic_b.id.as_str()],
+            )
+            .expect("soft-delete topic B");
+
+            assert_eq!(
+                BotService::resolve_managed_session_parent_topic(&conn, &bot, &worker_sid),
+                Some(topic_a_sid)
+            );
+        }
     }
 }

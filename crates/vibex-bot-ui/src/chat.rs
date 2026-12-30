@@ -4257,10 +4257,10 @@ fn direct_needs_you_memo(
                 .is_some_and(|cur| cur != &entry.session_id)
                 && topics_for_bot
                     .iter()
-                    .any(|t| t.session_id == entry.session_id);
-            // Isolate work-item confirmation cards to their owning topic while
-            // keeping permission approvals, peer inbound collaborations, and
-            // orphaned/unknown-topic items visible across topics.
+                    .any(|t| t.session_id == entry.session_id && t.archived_at_ms.is_none());
+            // Isolate work-item confirmation cards to their owning active topic while
+            // keeping permission approvals, peer inbound collaborations, archived-topic
+            // items, and orphaned/unknown-topic items visible across topics.
             let is_work_item_card =
                 entry.approval_request_id.is_none() && entry.peer_collaboration_id.is_none();
             if is_work_item_card && is_other_topic {
@@ -35765,6 +35765,7 @@ mod tests {
         let bot_id = BotId::parse("bot_tray_iso").unwrap();
         let topic_a = VibexSessionId::parse("session_iso_topic_a").unwrap();
         let topic_b = VibexSessionId::parse("session_iso_topic_b").unwrap();
+        let archived_topic = VibexSessionId::parse("session_iso_archived_listed").unwrap();
         let orphan_topic = VibexSessionId::parse("session_iso_archived_orphan").unwrap();
 
         let mut snap = BotSpaceSnapshot::default();
@@ -35881,7 +35882,33 @@ mod tests {
                     unread: true,
                     created_at_ms: 2_200,
                 },
-                // 4. Orphaned work-item card whose session is not in `bot_topics`.
+                // 4. Unresolved work-item card bound to an archived topic present in `bot_topics`.
+                BotNeedsYouEntry {
+                    id: "item:archived-topic".into(),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Alpha".into(),
+                    item_id: Some(BotItemId::new()),
+                    item_number: Some(15),
+                    session_id: archived_topic.clone(),
+                    worker_session_id: None,
+                    title: "#15 Archived topic follow-up".into(),
+                    detail: "Still unresolved after archiving".into(),
+                    question_detail: None,
+                    linked_pr_url: None,
+                    options: vec!["Confirm".into()],
+                    approval_request_id: None,
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    peer_collaboration_id: None,
+                    peer_action_kind: None,
+                    peer_recipient_label: None,
+                    peer_reply_draft: None,
+                    peer_redaction_warning: None,
+                    cloud_action: None,
+                    unread: true,
+                    created_at_ms: 2_250,
+                },
+                // 5. Orphaned work-item card whose session is not in `bot_topics`.
                 BotNeedsYouEntry {
                     id: "item:orphan".into(),
                     bot_id: bot_id.clone(),
@@ -35890,7 +35917,7 @@ mod tests {
                     item_number: Some(14),
                     session_id: orphan_topic,
                     worker_session_id: None,
-                    title: "#14 Archived topic question".into(),
+                    title: "#14 Unknown topic question".into(),
                     detail: "Still needs a decision".into(),
                     question_detail: None,
                     linked_pr_url: None,
@@ -35951,13 +35978,28 @@ mod tests {
                     archived_at_ms: None,
                     pending_context_reset_at_ms: None,
                 },
+                BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: archived_topic,
+                    is_home: false,
+                    title: "Archived Topic".into(),
+                    message_count: 2,
+                    preview: None,
+                    created_at_ms: 1_200,
+                    updated_at_ms: 1_200,
+                    state: AgentSessionState::Idle,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    archived_at_ms: Some(1_500),
+                    pending_context_reset_at_ms: None,
+                },
             ],
         );
 
         let theme = SpaceTheme::from_snapshot(&snap);
 
         // Viewing Topic A: Topic B's work-item card is hidden, while Topic A's approval,
-        // peer collaboration, and the orphaned work-item card remain visible.
+        // peer collaboration, archived-topic work item, and orphaned work item remain visible.
         snap.selected_session_by_bot
             .insert(bot_id.clone(), topic_a.clone());
         let memo_a = super::direct_needs_you_memo(&snap, &bot_id, theme).expect("memo on Topic A");
@@ -35966,11 +36008,27 @@ mod tests {
             .iter()
             .map(|c| c.entry.id.as_str())
             .collect();
-        assert_eq!(ids_a, vec!["perm:topic-a", "item:peer-a", "item:orphan"]);
+        assert_eq!(
+            ids_a,
+            vec![
+                "perm:topic-a",
+                "item:peer-a",
+                "item:archived-topic",
+                "item:orphan"
+            ]
+        );
+        assert!(
+            !memo_a
+                .needs_you
+                .iter()
+                .find(|c| c.entry.id == "item:archived-topic")
+                .unwrap()
+                .is_other_topic
+        );
         assert!(memo_a.has_active_topic_cards);
 
         // Viewing Topic B: Topic B's work-item card is visible (not marked other-topic),
-        // and Topic A's approval + peer card + orphan remain visible.
+        // and Topic A's approval + peer card + archived-topic card + orphan remain visible.
         snap.selected_session_by_bot.insert(bot_id.clone(), topic_b);
         let memo_b = super::direct_needs_you_memo(&snap, &bot_id, theme).expect("memo on Topic B");
         let ids_b: Vec<&str> = memo_b
@@ -35980,7 +36038,13 @@ mod tests {
             .collect();
         assert_eq!(
             ids_b,
-            vec!["item:topic-b", "perm:topic-a", "item:peer-a", "item:orphan"]
+            vec![
+                "item:topic-b",
+                "perm:topic-a",
+                "item:peer-a",
+                "item:archived-topic",
+                "item:orphan"
+            ]
         );
         assert!(
             !memo_b
@@ -36003,6 +36067,14 @@ mod tests {
                 .needs_you
                 .iter()
                 .find(|c| c.entry.id == "item:peer-a")
+                .unwrap()
+                .is_other_topic
+        );
+        assert!(
+            !memo_b
+                .needs_you
+                .iter()
+                .find(|c| c.entry.id == "item:archived-topic")
                 .unwrap()
                 .is_other_topic
         );
