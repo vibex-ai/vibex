@@ -9,7 +9,7 @@
 //! `<untrusted-github-data>` tags, and wakes the repository's primary steward
 //! Bot with the appropriate `BotInputAuthority`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -20,11 +20,17 @@ use vibex_core::{
     ForgeAutomationPolicyDecision, ForgeAutomationRun, ForgeAutomationRunStatus, ForgeEventCursor,
     ForgeKind, IssueListQuery, RepoActorTrust, RepoEventStreamKind, RepoStewardBinding,
     RepoStewardEvent, ReviewCommentAuthorKind, RunAiPrReviewInput, StewardWatchScope,
-    TriageCiRunInput, VibexResult, classify_review_comment_author, is_default_or_release_branch,
+    TriageCiRunInput, VibexError, VibexResult, classify_review_comment_author,
+    is_default_or_release_branch,
 };
 use vibex_db::{BotRepository, ForgeStewardRepository, WorkspaceRepository, open_database};
 
 use crate::{BotHandle, ForgeHandle, forge_ci, forge_policy_file, forge_workflow};
+
+/// Maximum number of disappeared PR detail lookups executed per poll tick to
+/// avoid API bursts. Any remaining disappeared PRs retain their previous cursor
+/// tokens and are checked on subsequent ticks.
+const MAX_DISAPPEARED_PR_CHECKS_PER_POLL: usize = 8;
 
 /// Summary returned by one `RepoEventWatcher` poll tick.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -146,7 +152,7 @@ fn make_runtime_steward_dispatcher(
             if let Ok(Some(raw_binding)) = forge.get_repo_steward(&payload.repo_key) {
                 let binding = resolve_effective_steward_binding(&forge, &raw_binding);
                 effective_source_tag = forge_event_source_tag(binding.repo.kind);
-                match run_runtime_steward_hooks(&forge, &bots, &binding, &payload).await {
+                match run_runtime_steward_hooks(&forge, Some(&bots), &binding, &payload).await {
                     StewardHookDisposition::SkipWakeBot => return Ok(()),
                     StewardHookDisposition::WakeBotWithPrompt(override_prompt) => {
                         prompt_to_send = override_prompt;
@@ -232,7 +238,7 @@ pub fn author_matches_steward_scope(binding: &RepoStewardBinding, author_login: 
 
 async fn run_runtime_steward_hooks(
     forge: &ForgeHandle,
-    bots: &BotHandle,
+    bots: Option<&BotHandle>,
     binding: &RepoStewardBinding,
     payload: &StewardDispatchPayload,
 ) -> StewardHookDisposition {
@@ -290,7 +296,9 @@ async fn run_runtime_steward_hooks(
                     created_at_ms: 0,
                     session_id: None,
                 };
-                let _ = bots.record_offer(&binding.bot_id, card);
+                if let Some(bots) = bots {
+                    let _ = bots.record_offer(&binding.bot_id, card);
+                }
             }
             StewardHookDisposition::WakeBot
         }
@@ -366,12 +374,16 @@ async fn run_runtime_steward_hooks(
                 }
                 CiTriageAction::OfferedFlakeRerun => {
                     let card = forge_ci::build_flake_rerun_offer_card(repo, &outcome);
-                    let _ = bots.record_offer(&binding.bot_id, card);
+                    if let Some(bots) = bots {
+                        let _ = bots.record_offer(&binding.bot_id, card);
+                    }
                     StewardHookDisposition::SkipWakeBot
                 }
                 CiTriageAction::OfferedDefaultBranchFix => {
                     let card = forge_ci::build_default_branch_fix_offer_card(repo, &outcome);
-                    let _ = bots.record_offer(&binding.bot_id, card);
+                    if let Some(bots) = bots {
+                        let _ = bots.record_offer(&binding.bot_id, card);
+                    }
                     StewardHookDisposition::SkipWakeBot
                 }
                 CiTriageAction::DispatchedDefaultBranchFix => {
@@ -386,13 +398,17 @@ async fn run_runtime_steward_hooks(
                         // Billing/quota/token-scope error: alert owner without burning coding LLM turns.
                         let card =
                             forge_ci::build_ci_permission_escalation_offer_card(repo, &outcome);
-                        let _ = bots.record_offer(&binding.bot_id, card);
+                        if let Some(bots) = bots {
+                            let _ = bots.record_offer(&binding.bot_id, card);
+                        }
                         StewardHookDisposition::SkipWakeBot
                     }
                     CiFailureClassification::TransientFlake => {
                         // Flake retry cap reached: stage a manual 1-click rerun card and ask Bot to summarize.
                         let card = forge_ci::build_flake_rerun_offer_card(repo, &outcome);
-                        let _ = bots.record_offer(&binding.bot_id, card);
+                        if let Some(bots) = bots {
+                            let _ = bots.record_offer(&binding.bot_id, card);
+                        }
                         StewardHookDisposition::WakeBotWithPrompt(
                             forge_ci::build_flake_exhausted_escalation_prompt(
                                 binding, &outcome, html_url,
@@ -427,6 +443,7 @@ async fn run_runtime_steward_hooks(
                 &format!("PR #{number}"),
             ) && let forge_workflow::WorkflowTransitionDecision::EmitMergeApprovalOffer { offer } =
                 outcome.decision
+                && let Some(bots) = bots
                 && let Ok(bot) = bots.get_bot(&binding.bot_id)
             {
                 let card = offer.to_card(&bot.accepted_offers);
@@ -697,9 +714,13 @@ where
 
         // 2. Poll PRs / MRs stream
         let mut tracked_prs: Vec<TrackedPrRef> = Vec::new();
+        let mut hit_rate_limit = false;
         match poll_prs_stream(forge, &binding, scoped_author, now_ms).await {
             Ok(pr_res) => {
                 tracked_prs = pr_res.tracked_prs;
+                if pr_res.rate_limited {
+                    hit_rate_limit = true;
+                }
                 match pr_res.outcome {
                     StreamPollOutcome::ColdSeeded => {
                         report.cold_starts_seeded += 1;
@@ -708,8 +729,7 @@ where
                         detected.append(&mut evs);
                     }
                     StreamPollOutcome::RateLimited => {
-                        report.rate_limited = true;
-                        break;
+                        hit_rate_limit = true;
                     }
                 }
             }
@@ -723,8 +743,8 @@ where
             }
         }
 
-        // 3. Poll CI runs stream (GitHub Actions / GitLab Pipelines; skip on Forgejo)
-        if binding.repo.kind != ForgeKind::Forgejo {
+        // 3. Poll CI runs stream (GitHub Actions / GitLab Pipelines; skip on Forgejo or when rate-limited)
+        if !hit_rate_limit && binding.repo.kind != ForgeKind::Forgejo {
             match poll_ci_stream(forge, &binding, &tracked_prs, now_ms).await {
                 Ok(ci_res) => {
                     if !ci_res.stuck_offers.is_empty() {
@@ -744,8 +764,7 @@ where
                             detected.append(&mut evs);
                         }
                         StreamPollOutcome::RateLimited => {
-                            report.rate_limited = true;
-                            break;
+                            hit_rate_limit = true;
                         }
                     }
                 }
@@ -760,13 +779,25 @@ where
             }
         }
 
-        let ingested =
-            ingest_steward_events_with_dispatcher(forge, &binding, detected, now_ms, &mut dispatch)
-                .await?;
-        report.events_detected += ingested.events_detected;
-        report.events_dispatched += ingested.events_dispatched;
-        report.events_deduped += ingested.events_deduped;
-        report.events_budget_blocked += ingested.events_budget_blocked;
+        if !detected.is_empty() {
+            let ingested = ingest_steward_events_with_dispatcher(
+                forge,
+                &binding,
+                detected,
+                now_ms,
+                &mut dispatch,
+            )
+            .await?;
+            report.events_detected += ingested.events_detected;
+            report.events_dispatched += ingested.events_dispatched;
+            report.events_deduped += ingested.events_deduped;
+            report.events_budget_blocked += ingested.events_budget_blocked;
+        }
+
+        if hit_rate_limit {
+            report.rate_limited = true;
+            break;
+        }
     }
 
     Ok(report)
@@ -826,6 +857,7 @@ struct TrackedPrRef {
 struct PrStreamPollResult {
     outcome: StreamPollOutcome,
     tracked_prs: Vec<TrackedPrRef>,
+    rate_limited: bool,
 }
 
 async fn poll_issues_stream(
@@ -1035,6 +1067,7 @@ async fn poll_prs_stream(
         return Ok(PrStreamPollResult {
             outcome: StreamPollOutcome::RateLimited,
             tracked_prs: Vec::new(),
+            rate_limited: true,
         });
     }
     if binding.policy.watch_scope == StewardWatchScope::AuthoredByMe {
@@ -1060,7 +1093,7 @@ async fn poll_prs_stream(
         )?
     };
 
-    let current_tokens: Vec<String> = page
+    let mut current_tokens: Vec<String> = page
         .items
         .iter()
         .map(|pr| {
@@ -1091,6 +1124,7 @@ async fn poll_prs_stream(
         return Ok(PrStreamPollResult {
             outcome: StreamPollOutcome::ColdSeeded,
             tracked_prs,
+            rate_limited: false,
         });
     };
 
@@ -1262,6 +1296,115 @@ async fn poll_prs_stream(
         }
     }
 
+    // Detect previously tracked PRs that disappeared from the open list, verify
+    // their terminal state via live PR detail lookup, and emit `PrMerged` only
+    // when the PR actually merged.
+    let current_open_numbers: HashSet<u64> = page.items.iter().map(|pr| pr.number).collect();
+    let disappeared_prs: Vec<(u64, &str)> = decode_pr_raw_token_map(&cursor.last_seen_ids)
+        .into_iter()
+        .filter(|(num, _)| !current_open_numbers.contains(num))
+        .collect();
+
+    let mut rate_limited = false;
+    if !disappeared_prs.is_empty() {
+        if page.stale {
+            // The open PR list came from a stale cache fallback; preserve all
+            // missing tokens rather than dropping or misclassifying them.
+            for (_, raw_token) in disappeared_prs {
+                current_tokens.push(raw_token.to_string());
+            }
+        } else {
+            for (idx, (pr_number, raw_token)) in disappeared_prs.iter().enumerate() {
+                if idx >= MAX_DISAPPEARED_PR_CHECKS_PER_POLL {
+                    for (_, deferred_token) in &disappeared_prs[idx..] {
+                        current_tokens.push((*deferred_token).to_string());
+                    }
+                    break;
+                }
+                if forge.is_rate_limited(&binding.repo.host, binding.effective_bot_actor_login()) {
+                    rate_limited = true;
+                    for (_, deferred_token) in &disappeared_prs[idx..] {
+                        current_tokens.push((*deferred_token).to_string());
+                    }
+                    break;
+                }
+
+                match forge
+                    .get_change_request_detail_live(
+                        binding.primary_workspace_id.as_ref(),
+                        Some(binding.repo.clone()),
+                        *pr_number,
+                    )
+                    .await
+                {
+                    Ok(detail) => match detail.summary.state {
+                        ChangeRequestState::Merged => {
+                            if author_matches_steward_scope(binding, &detail.summary.author_login) {
+                                let actor_login = (!detail.summary.author_login.trim().is_empty())
+                                    .then(|| detail.summary.author_login.clone());
+                                events.push((
+                                    RepoStewardEvent::PrMerged {
+                                        repo: binding.repo.clone(),
+                                        number: detail.summary.number,
+                                        head_ref: detail.summary.head_ref.clone(),
+                                        html_url: detail.summary.html_url.clone(),
+                                    },
+                                    actor_login,
+                                ));
+                            }
+                        }
+                        ChangeRequestState::Closed => {
+                            // Closed without merging: do not emit `PrMerged` and drop from cursor.
+                        }
+                        ChangeRequestState::Open | ChangeRequestState::Draft => {
+                            // Still open (e.g. scrolled past the `limit: 25` page-1 boundary):
+                            // do not emit `PrMerged`, and intentionally drop from cursor so
+                            // page-2+ open PRs do not trigger repeated detail lookups every poll.
+                        }
+                    },
+                    Err(err) => {
+                        if is_pr_detail_rate_limit_error(&err)
+                            || forge.is_rate_limited(
+                                &binding.repo.host,
+                                binding.effective_bot_actor_login(),
+                            )
+                        {
+                            rate_limited = true;
+                            tracing::debug!(
+                                target: "vibex_forge_watcher",
+                                repo = %binding.repo_key,
+                                pr_number = *pr_number,
+                                error_code = %err.code,
+                                "rate limited while checking disappeared PR; preserving remaining cursor tokens"
+                            );
+                            for (_, deferred_token) in &disappeared_prs[idx..] {
+                                current_tokens.push((*deferred_token).to_string());
+                            }
+                            break;
+                        } else if is_pr_detail_permanent_not_found(&err) {
+                            tracing::debug!(
+                                target: "vibex_forge_watcher",
+                                repo = %binding.repo_key,
+                                pr_number = *pr_number,
+                                error_code = %err.code,
+                                "disappeared PR permanently not found; dropping from cursor"
+                            );
+                        } else {
+                            tracing::debug!(
+                                target: "vibex_forge_watcher",
+                                repo = %binding.repo_key,
+                                pr_number = *pr_number,
+                                error_code = %err.code,
+                                "transient error checking disappeared PR; retaining cursor token for retry"
+                            );
+                            current_tokens.push((*raw_token).to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let conn = open_database(forge.db_path())?;
     ForgeStewardRepository::upsert_event_cursor(
         &conn,
@@ -1278,6 +1421,7 @@ async fn poll_prs_stream(
     Ok(PrStreamPollResult {
         outcome: StreamPollOutcome::Events(events),
         tracked_prs,
+        rate_limited,
     })
 }
 
@@ -1872,6 +2016,39 @@ fn encode_pr_cursor_token(
         if is_draft { "1" } else { "0" },
         if checks_passing { "1" } else { "0" }
     )
+}
+
+fn decode_pr_raw_token_map(tokens: &[String]) -> BTreeMap<u64, &str> {
+    let mut map = BTreeMap::new();
+    for tok in tokens {
+        if let Some(num) = tok.split('|').next().and_then(|s| s.parse::<u64>().ok()) {
+            map.insert(num, tok.as_str());
+        }
+    }
+    map
+}
+
+fn is_pr_detail_rate_limit_error(err: &VibexError) -> bool {
+    err.code == "forge_rate_limited"
+}
+
+fn is_pr_detail_permanent_not_found(err: &VibexError) -> bool {
+    if err.code == "forge_not_found" || err.code == "not_found" {
+        return true;
+    }
+    if err.code != "forge_command_failed" {
+        return false;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("http 404")
+        || lower.contains("404 not found")
+        || lower.contains("could not resolve to a pullrequest")
+        || lower.contains("could not resolve to a pull request")
+        || (lower.contains("not found")
+            && (lower.contains("pr #")
+                || lower.contains("pull request")
+                || lower.contains("merge request")
+                || lower.contains("404")))
 }
 
 fn decode_pr_cursor_map(tokens: &[String]) -> HashMap<u64, (String, String, bool, u32, bool)> {
@@ -2515,5 +2692,1007 @@ mod tests {
         binding.policy.watch_scope = StewardWatchScope::Repository;
         assert_eq!(resolve_steward_watch_author(&binding), Ok(None));
         assert!(author_matches_steward_scope(&binding, "other-contributor"));
+    }
+
+    fn ok_cli_output(stdout: impl Into<String>) -> vibex_forge::CliOutput {
+        vibex_forge::CliOutput {
+            exit_code: Some(0),
+            stdout: stdout.into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+
+    fn open_pr_search_node(
+        number: u64,
+        head_ref: &str,
+        head_sha: &str,
+        author: &str,
+        is_draft: bool,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "number": number,
+            "title": format!("PR #{number}"),
+            "state": "OPEN",
+            "isDraft": is_draft,
+            "url": format!("https://github.com/vibex-ai/vibex/pull/{number}"),
+            "updatedAt": "2026-12-17T00:00:00Z",
+            "headRefName": head_ref,
+            "headRefOid": head_sha,
+            "baseRefName": "main",
+            "isCrossRepository": false,
+            "mergeable": "MERGEABLE",
+            "reviewDecision": "REVIEW_REQUIRED",
+            "additions": 10,
+            "deletions": 2,
+            "changedFiles": 1,
+            "author": { "login": author },
+            "comments": { "totalCount": 0 },
+            "reviewThreads": { "nodes": [] },
+            "commits": { "nodes": [] }
+        })
+    }
+
+    fn push_poll_tick_lists(mock: &MockCliRunner, open_prs: &[serde_json::Value]) {
+        mock.push_match(
+            |req| req.args.iter().any(|a| a.contains("is:issue")),
+            Ok(ok_cli_output(
+                r#"{"data":{"search":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}"#,
+            )),
+        );
+        let pr_json = serde_json::json!({
+            "data": {
+                "search": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": open_prs
+                }
+            }
+        })
+        .to_string();
+        mock.push_match(
+            |req| req.args.iter().any(|a| a.contains("is:pr")),
+            Ok(ok_cli_output(pr_json)),
+        );
+        mock.push_match(
+            |req| req.args.iter().any(|a| a == "run"),
+            Ok(ok_cli_output("[]")),
+        );
+    }
+
+    fn push_pr_detail_state(
+        mock: &MockCliRunner,
+        number: u64,
+        state: &str,
+        is_draft: bool,
+        author: &str,
+        head_ref: &str,
+        head_sha: &str,
+    ) {
+        let json = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "number": number,
+                        "title": format!("PR #{number}"),
+                        "body": "",
+                        "state": state,
+                        "isDraft": is_draft,
+                        "url": format!("https://github.com/vibex-ai/vibex/pull/{number}"),
+                        "updatedAt": "2026-12-17T01:00:00Z",
+                        "headRefName": head_ref,
+                        "headRefOid": head_sha,
+                        "baseRefName": "main",
+                        "isCrossRepository": false,
+                        "mergeable": "MERGEABLE",
+                        "reviewDecision": "APPROVED",
+                        "additions": 10,
+                        "deletions": 2,
+                        "changedFiles": 1,
+                        "author": { "login": author },
+                        "labels": { "nodes": [] },
+                        "assignees": { "nodes": [] },
+                        "reviewRequests": { "nodes": [] },
+                        "commits": { "totalCount": 1, "nodes": [] },
+                        "comments": { "totalCount": 0, "nodes": [] },
+                        "reviews": { "nodes": [] },
+                        "reviewThreads": { "nodes": [] }
+                    }
+                }
+            }
+        })
+        .to_string();
+        let expected_arg = format!("number={number}");
+        mock.push_match(
+            move |req| {
+                req.args
+                    .iter()
+                    .any(|a| a.contains("pullRequest(number: $number)"))
+                    && req.args.iter().any(|a| a == &expected_arg)
+            },
+            Ok(ok_cli_output(json)),
+        );
+    }
+
+    fn read_pr_cursor_tokens(forge: &ForgeHandle, repo_key: &str) -> Vec<String> {
+        let conn = open_database(forge.db_path()).expect("open db");
+        ForgeStewardRepository::get_event_cursor(&conn, repo_key, RepoEventStreamKind::Prs)
+            .expect("get cursor")
+            .map(|c| c.last_seen_ids)
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn poll_prs_stream_detects_merged_pr_closes_workflow_and_wakes_bot() {
+        let (dir, mock, forge, bot_id, repo) = setup_steward_fixture(None);
+        let t1 = 1_776_100_000_000_i64;
+
+        // Seed a stuck non-terminal workflow (Escalated) linked to PR #42 and Issue #7.
+        {
+            let conn = open_database(forge.db_path()).expect("open db");
+            ForgeStewardRepository::upsert_workflow(
+                &conn,
+                &vibex_core::ForgeStewardWorkflow {
+                    id: forge_workflow::workflow_id_for_issue(&repo.repo_key(), 7),
+                    repo_key: repo.repo_key(),
+                    bot_id: bot_id.clone(),
+                    issue_number: Some(7),
+                    pr_number: Some(42),
+                    branch_name: Some("feat/poll-merge".to_string()),
+                    head_sha: Some("sha_42".to_string()),
+                    worker_session_id: None,
+                    worktree_path: None,
+                    bot_item_id: None,
+                    stage: vibex_core::StewardWorkflowStage::Escalated,
+                    ci_retry_count: 2,
+                    review_retry_count: 0,
+                    conflict_retry_count: 0,
+                    last_feedback_digest: None,
+                    approval_offer_id: None,
+                    last_summary: Some("Waiting on owner".to_string()),
+                    created_at_ms: t1,
+                    updated_at_ms: t1,
+                },
+            )
+            .expect("upsert workflow");
+        }
+
+        // Tick 1: Cold seed sees PR #42 open -> must NOT emit any event.
+        push_poll_tick_lists(
+            &mock,
+            &[open_pr_search_node(
+                42,
+                "feat/poll-merge",
+                "sha_42",
+                "steward-bot-acct",
+                false,
+            )],
+        );
+        let r1 = poll_steward_repos_with_dispatcher(&forge, t1, |_| Box::pin(async { Ok(()) }))
+            .await
+            .expect("tick 1");
+        assert_eq!(r1.cold_starts_seeded, 3);
+        assert_eq!(r1.events_detected, 0);
+        assert_eq!(read_pr_cursor_tokens(&forge, &repo.repo_key()).len(), 1);
+
+        // Tick 2: PR #42 disappears from open list -> detail confirms MERGED ->
+        // emits PrMerged, runs runtime hook (complete_post_merge_closure -> Done),
+        // returns WakeBot, and removes PR #42 from cursor.
+        push_poll_tick_lists(&mock, &[]);
+        push_pr_detail_state(
+            &mock,
+            42,
+            "MERGED",
+            false,
+            "steward-bot-acct",
+            "feat/poll-merge",
+            "sha_42",
+        );
+        // Post-merge closure side effects: 👍 PR, thank comment on issue #7, close issue #7, 👍 issue #7.
+        mock.push_ok_json("reactions", r#"{"id":1}"#);
+        mock.push_ok_json(
+            "comment",
+            "https://github.com/vibex-ai/vibex/issues/7#issuecomment-1",
+        );
+        mock.push_ok_json("close", "Closed issue #7");
+        mock.push_ok_json("reactions", r#"{"id":2}"#);
+
+        let dispatched = Arc::new(Mutex::new(Vec::<StewardDispatchPayload>::new()));
+        let woke_bot = Arc::new(Mutex::new(false));
+        let dispatched_ref = dispatched.clone();
+        let woke_ref = woke_bot.clone();
+        let forge_for_hook = forge.clone();
+
+        let r2 = poll_steward_repos_with_dispatcher(&forge, t1 + 60_000, move |payload| {
+            let dispatched_ref = dispatched_ref.clone();
+            let woke_ref = woke_ref.clone();
+            let forge_for_hook = forge_for_hook.clone();
+            Box::pin(async move {
+                let binding = forge_for_hook
+                    .get_repo_steward(&payload.repo_key)
+                    .expect("get steward")
+                    .expect("binding exists");
+                let disp =
+                    run_runtime_steward_hooks(&forge_for_hook, None, &binding, &payload).await;
+                if matches!(disp, StewardHookDisposition::WakeBot) {
+                    *woke_ref.lock().expect("lock") = true;
+                }
+                dispatched_ref.lock().expect("lock").push(payload);
+                Ok(())
+            })
+        })
+        .await
+        .expect("tick 2");
+
+        assert_eq!(r2.events_detected, 1);
+        assert_eq!(r2.events_dispatched, 1);
+        assert_eq!(r2.events_deduped, 0);
+        assert!(
+            *woke_bot.lock().expect("lock"),
+            "PrMerged hook must WakeBot"
+        );
+
+        let payloads = dispatched.lock().expect("lock");
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].actor_trust, RepoActorTrust::Owner);
+        assert_eq!(payloads[0].authority, BotInputAuthority::OwnerRoutine);
+        assert!(matches!(
+            &payloads[0].event,
+            RepoStewardEvent::PrMerged {
+                number: 42,
+                head_ref,
+                html_url,
+                ..
+            } if head_ref == "feat/poll-merge"
+                && html_url == "https://github.com/vibex-ai/vibex/pull/42"
+        ));
+
+        // Workflow must now be terminal (`Done`) instead of stuck in `Escalated`.
+        let conn = open_database(forge.db_path()).expect("open db");
+        let wf = ForgeStewardRepository::find_workflow_by_pr(&conn, &repo.repo_key(), 42)
+            .expect("find wf")
+            .expect("workflow exists");
+        assert_eq!(wf.stage, vibex_core::StewardWorkflowStage::Done);
+        drop(conn);
+
+        // PR #42 must be removed from the PR cursor.
+        assert!(read_pr_cursor_tokens(&forge, &repo.repo_key()).is_empty());
+
+        let runs = forge
+            .list_automation_runs(Some(&repo.repo_key()), 10)
+            .expect("list runs");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].event_kind, "pr_merged");
+        assert_eq!(runs[0].status, ForgeAutomationRunStatus::Done);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn poll_prs_stream_ignores_closed_unmerged_pr_and_removes_cursor() {
+        let (dir, mock, forge, _bot_id, repo) = setup_steward_fixture(None);
+        let t1 = 1_776_100_000_000_i64;
+
+        push_poll_tick_lists(
+            &mock,
+            &[open_pr_search_node(
+                43,
+                "feat/abandoned",
+                "sha_43",
+                "alice",
+                false,
+            )],
+        );
+        poll_steward_repos_with_dispatcher(&forge, t1, |_| Box::pin(async { Ok(()) }))
+            .await
+            .expect("cold seed");
+
+        push_poll_tick_lists(&mock, &[]);
+        push_pr_detail_state(
+            &mock,
+            43,
+            "CLOSED",
+            false,
+            "alice",
+            "feat/abandoned",
+            "sha_43",
+        );
+
+        let dispatched = Arc::new(Mutex::new(Vec::<RepoStewardEvent>::new()));
+        let cap = dispatched.clone();
+        let r2 = poll_steward_repos_with_dispatcher(&forge, t1 + 60_000, move |p| {
+            let cap = cap.clone();
+            Box::pin(async move {
+                cap.lock().expect("lock").push(p.event);
+                Ok(())
+            })
+        })
+        .await
+        .expect("tick 2");
+
+        assert_eq!(r2.events_detected, 0);
+        assert_eq!(r2.events_dispatched, 0);
+        assert!(dispatched.lock().expect("lock").is_empty());
+        assert!(
+            read_pr_cursor_tokens(&forge, &repo.repo_key()).is_empty(),
+            "closed-unmerged PR must be removed from cursor"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn poll_prs_stream_ignores_paginated_still_open_and_draft_prs() {
+        let (dir, mock, forge, _bot_id, repo) = setup_steward_fixture(None);
+        let t1 = 1_776_100_000_000_i64;
+
+        push_poll_tick_lists(
+            &mock,
+            &[
+                open_pr_search_node(44, "feat/open-page2", "sha_44", "alice", false),
+                open_pr_search_node(45, "feat/draft-page2", "sha_45", "bob", true),
+            ],
+        );
+        poll_steward_repos_with_dispatcher(&forge, t1, |_| Box::pin(async { Ok(()) }))
+            .await
+            .expect("cold seed");
+
+        // Both PRs scroll past page 1 (`limit: 25`) but remain OPEN / DRAFT.
+        push_poll_tick_lists(&mock, &[]);
+        push_pr_detail_state(
+            &mock,
+            44,
+            "OPEN",
+            false,
+            "alice",
+            "feat/open-page2",
+            "sha_44",
+        );
+        push_pr_detail_state(&mock, 45, "OPEN", true, "bob", "feat/draft-page2", "sha_45");
+
+        let dispatched = Arc::new(Mutex::new(Vec::<RepoStewardEvent>::new()));
+        let cap = dispatched.clone();
+        let r2 = poll_steward_repos_with_dispatcher(&forge, t1 + 60_000, move |p| {
+            let cap = cap.clone();
+            Box::pin(async move {
+                cap.lock().expect("lock").push(p.event);
+                Ok(())
+            })
+        })
+        .await
+        .expect("tick 2");
+
+        assert_eq!(r2.events_detected, 0);
+        assert_eq!(r2.events_dispatched, 0);
+        assert!(dispatched.lock().expect("lock").is_empty());
+        assert!(
+            read_pr_cursor_tokens(&forge, &repo.repo_key()).is_empty(),
+            "paginated-out still-open PRs drop from cursor to avoid infinite per-poll detail loops"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn poll_prs_stream_retains_cursor_on_transient_error_and_retries_next_poll() {
+        let (dir, mock, forge, _bot_id, repo) = setup_steward_fixture(None);
+        let t1 = 1_776_100_000_000_i64;
+
+        push_poll_tick_lists(
+            &mock,
+            &[open_pr_search_node(
+                46,
+                "feat/transient-retry",
+                "sha_46",
+                "steward-bot-acct",
+                false,
+            )],
+        );
+        poll_steward_repos_with_dispatcher(&forge, t1, |_| Box::pin(async { Ok(()) }))
+            .await
+            .expect("cold seed");
+        let original_tokens = read_pr_cursor_tokens(&forge, &repo.repo_key());
+        assert_eq!(original_tokens.len(), 1);
+
+        // Pre-seed a stale cached `pr_detail` showing PR #46 as OPEN (as if previously viewed).
+        // Live merge verification must NOT fall back to this stale cache on transient error!
+        {
+            let stale_detail = vibex_core::ChangeRequestDetail {
+                summary: vibex_core::ChangeRequestSummary {
+                    repo: repo.clone(),
+                    number: 46,
+                    title: "PR #46".to_string(),
+                    state: ChangeRequestState::Open,
+                    author_login: "steward-bot-acct".to_string(),
+                    head_ref: "feat/transient-retry".to_string(),
+                    head_sha: "sha_46".to_string(),
+                    base_ref: "main".to_string(),
+                    is_cross_repository: false,
+                    review_decision: None,
+                    check_rollup: CheckRollupState::None,
+                    checks_passed: 0,
+                    checks_total: 0,
+                    mergeable: Some("MERGEABLE".to_string()),
+                    comment_count: 0,
+                    unresolved_thread_count: 0,
+                    additions: 1,
+                    deletions: 0,
+                    changed_files: 1,
+                    html_url: "https://github.com/vibex-ai/vibex/pull/46".to_string(),
+                    updated_at_ms: t1,
+                    linked_session_ids: Vec::new(),
+                    linked_bot_item_ids: Vec::new(),
+                    linked_issue_numbers: Vec::new(),
+                },
+                body: String::new(),
+                labels: Vec::new(),
+                assignees: Vec::new(),
+                requested_reviewers: Vec::new(),
+                commits_count: 1,
+                checks: Vec::new(),
+                reviews: Vec::new(),
+                timeline_comments: Vec::new(),
+                review_threads: Vec::new(),
+                usage_attribution: None,
+            };
+            let conn = open_database(forge.db_path()).expect("open db");
+            vibex_db::ForgeRepository::put_snapshot(
+                &conn,
+                &repo.repo_key(),
+                "pr_detail",
+                "pr:46",
+                &serde_json::to_string(&stale_detail).expect("serialize"),
+                20_000,
+            )
+            .expect("put snapshot");
+        }
+
+        // Tick 2: PR #46 disappears, but live detail lookup hits a transient 502 error.
+        push_poll_tick_lists(&mock, &[]);
+        mock.push_match(
+            |req| {
+                req.args
+                    .iter()
+                    .any(|a| a.contains("pullRequest(number: $number)"))
+                    && req.args.iter().any(|a| a == "number=46")
+            },
+            Err(vibex_forge::ForgeError::Timeout {
+                program: "gh".to_string(),
+                timeout_ms: 15_000,
+            }),
+        );
+
+        let r2 =
+            poll_steward_repos_with_dispatcher(&forge, t1 + 60_000, |_| Box::pin(async { Ok(()) }))
+                .await
+                .expect("tick 2");
+        assert_eq!(r2.events_detected, 0);
+        assert_eq!(
+            read_pr_cursor_tokens(&forge, &repo.repo_key()),
+            original_tokens,
+            "transient error must preserve exact original raw cursor token for next poll retry"
+        );
+
+        // Tick 3: Retry succeeds with MERGED -> emits PrMerged and removes token from cursor.
+        push_poll_tick_lists(&mock, &[]);
+        push_pr_detail_state(
+            &mock,
+            46,
+            "MERGED",
+            false,
+            "steward-bot-acct",
+            "feat/transient-retry",
+            "sha_46",
+        );
+
+        let dispatched = Arc::new(Mutex::new(Vec::<RepoStewardEvent>::new()));
+        let cap = dispatched.clone();
+        let r3 = poll_steward_repos_with_dispatcher(&forge, t1 + 120_000, move |p| {
+            let cap = cap.clone();
+            Box::pin(async move {
+                cap.lock().expect("lock").push(p.event);
+                Ok(())
+            })
+        })
+        .await
+        .expect("tick 3");
+
+        assert_eq!(r3.events_detected, 1);
+        assert_eq!(r3.events_dispatched, 1);
+        let events = dispatched.lock().expect("lock");
+        assert!(matches!(
+            &events[0],
+            RepoStewardEvent::PrMerged { number: 46, .. }
+        ));
+        assert!(read_pr_cursor_tokens(&forge, &repo.repo_key()).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn poll_prs_stream_drops_permanent_not_found_and_breaks_on_rate_limit() {
+        let (dir, mock, forge, _bot_id, repo) = setup_steward_fixture(None);
+        let t1 = 1_776_100_000_000_i64;
+
+        // Tick 1: Seed PR #47 (will become permanently not found).
+        push_poll_tick_lists(
+            &mock,
+            &[open_pr_search_node(
+                47,
+                "feat/deleted",
+                "sha_47",
+                "alice",
+                false,
+            )],
+        );
+        poll_steward_repos_with_dispatcher(&forge, t1, |_| Box::pin(async { Ok(()) }))
+            .await
+            .expect("seed 47");
+
+        // Tick 2: PR #47 disappears and GraphQL returns pullRequest: null -> permanent not found.
+        push_poll_tick_lists(&mock, &[]);
+        mock.push_match(
+            |req| {
+                req.args
+                    .iter()
+                    .any(|a| a.contains("pullRequest(number: $number)"))
+                    && req.args.iter().any(|a| a == "number=47")
+            },
+            Ok(ok_cli_output(
+                r#"{"data":{"repository":{"pullRequest":null}}}"#,
+            )),
+        );
+        let r2 =
+            poll_steward_repos_with_dispatcher(&forge, t1 + 60_000, |_| Box::pin(async { Ok(()) }))
+                .await
+                .expect("tick 2");
+        assert_eq!(r2.events_detected, 0);
+        assert!(
+            read_pr_cursor_tokens(&forge, &repo.repo_key()).is_empty(),
+            "permanent not-found PR must be dropped cleanly from cursor"
+        );
+
+        // Tick 3: Seed PRs #51, #52, #53 as open (using direct cursor upsert so we test rate-limit break).
+        let seeded_tokens = vec![
+            encode_pr_cursor_token(51, "sha_51", "MERGEABLE", false, 0, true),
+            encode_pr_cursor_token(52, "sha_52", "MERGEABLE", false, 0, true),
+            encode_pr_cursor_token(53, "sha_53", "MERGEABLE", false, 0, true),
+        ];
+        {
+            let conn = open_database(forge.db_path()).expect("open db");
+            ForgeStewardRepository::upsert_event_cursor(
+                &conn,
+                &ForgeEventCursor {
+                    repo_key: repo.repo_key(),
+                    stream_kind: RepoEventStreamKind::Prs,
+                    last_updated_at_ms: t1 + 60_000,
+                    last_etag: None,
+                    last_seen_ids: seeded_tokens.clone(),
+                    updated_at_ms: t1 + 60_000,
+                },
+            )
+            .expect("seed cursor");
+        }
+
+        // Tick 4: All 3 disappear; PR #51 hits GitHub rate limit -> must stop immediately without
+        // querying #52 or #53, mark report.rate_limited, and retain all 3 tokens.
+        push_poll_tick_lists(&mock, &[]);
+        mock.push_match(
+            |req| {
+                req.args
+                    .iter()
+                    .any(|a| a.contains("pullRequest(number: $number)"))
+                    && req.args.iter().any(|a| a == "number=51")
+            },
+            Err(vibex_forge::ForgeError::RateLimited {
+                host: "github.com".to_string(),
+                reset_at_ms: Some(t1 + 600_000),
+                detail: "API rate limit exceeded".to_string(),
+            }),
+        );
+
+        let r4 = poll_steward_repos_with_dispatcher(&forge, t1 + 120_000, |_| {
+            Box::pin(async { Ok(()) })
+        })
+        .await
+        .expect("tick 4");
+        assert!(r4.rate_limited);
+        assert_eq!(r4.events_detected, 0);
+        assert_eq!(
+            read_pr_cursor_tokens(&forge, &repo.repo_key()),
+            seeded_tokens,
+            "rate-limited tick must retain the failed PR and all unchecked disappeared PR tokens"
+        );
+        let detail_calls_for_52_or_53 = mock
+            .recorded_requests()
+            .into_iter()
+            .filter(|req| {
+                req.args
+                    .iter()
+                    .any(|a| a.contains("pullRequest(number: $number)"))
+                    && req
+                        .args
+                        .iter()
+                        .any(|a| a == "number=52" || a == "number=53")
+            })
+            .count();
+        assert_eq!(
+            detail_calls_for_52_or_53, 0,
+            "must break immediately on rate limit without calling detail for remaining PRs"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn poll_prs_stream_caps_disappeared_pr_checks_per_poll_and_drains_next_poll() {
+        let (dir, mock, forge, _bot_id, repo) = setup_steward_fixture(None);
+        let t1 = 1_776_100_000_000_i64;
+
+        // Tick 1: Cold seed 10 open PRs (#101..=#110), exceeding MAX_DISAPPEARED_PR_CHECKS_PER_POLL (8).
+        let open_nodes: Vec<serde_json::Value> = (101..=110)
+            .map(|n| {
+                open_pr_search_node(
+                    n,
+                    &format!("feat/pr-{n}"),
+                    &format!("sha_{n}"),
+                    "alice",
+                    false,
+                )
+            })
+            .collect();
+        push_poll_tick_lists(&mock, &open_nodes);
+        poll_steward_repos_with_dispatcher(&forge, t1, |_| Box::pin(async { Ok(()) }))
+            .await
+            .expect("cold seed");
+        assert_eq!(read_pr_cursor_tokens(&forge, &repo.repo_key()).len(), 10);
+
+        // Tick 2: All 10 disappear. Only mock #101..=#108 (deterministic sorted order);
+        // #109 and #110 must NOT be queried in Tick 2 and must stay in the cursor.
+        push_poll_tick_lists(&mock, &[]);
+        for n in 101..=108 {
+            push_pr_detail_state(
+                &mock,
+                n,
+                "MERGED",
+                false,
+                "alice",
+                &format!("feat/pr-{n}"),
+                &format!("sha_{n}"),
+            );
+        }
+
+        let merged_tick2 = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let cap2 = merged_tick2.clone();
+        let r2 = poll_steward_repos_with_dispatcher(&forge, t1 + 60_000, move |p| {
+            let cap2 = cap2.clone();
+            Box::pin(async move {
+                if let RepoStewardEvent::PrMerged { number, .. } = p.event {
+                    cap2.lock().expect("lock").push(number);
+                }
+                Ok(())
+            })
+        })
+        .await
+        .expect("tick 2");
+
+        assert_eq!(r2.events_detected, MAX_DISAPPEARED_PR_CHECKS_PER_POLL);
+        assert_eq!(r2.events_dispatched, MAX_DISAPPEARED_PR_CHECKS_PER_POLL);
+        assert_eq!(
+            *merged_tick2.lock().expect("lock"),
+            (101..=108).collect::<Vec<u64>>()
+        );
+
+        let retained = read_pr_cursor_tokens(&forge, &repo.repo_key());
+        assert_eq!(retained.len(), 2);
+        let retained_nums: Vec<u64> = decode_pr_raw_token_map(&retained).into_keys().collect();
+        assert_eq!(retained_nums, vec![109, 110]);
+
+        // Tick 3: Remaining 2 are checked (#109 MERGED, #110 CLOSED).
+        push_poll_tick_lists(&mock, &[]);
+        push_pr_detail_state(
+            &mock,
+            109,
+            "MERGED",
+            false,
+            "alice",
+            "feat/pr-109",
+            "sha_109",
+        );
+        push_pr_detail_state(
+            &mock,
+            110,
+            "CLOSED",
+            false,
+            "alice",
+            "feat/pr-110",
+            "sha_110",
+        );
+
+        let merged_tick3 = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let cap3 = merged_tick3.clone();
+        let r3 = poll_steward_repos_with_dispatcher(&forge, t1 + 120_000, move |p| {
+            let cap3 = cap3.clone();
+            Box::pin(async move {
+                if let RepoStewardEvent::PrMerged { number, .. } = p.event {
+                    cap3.lock().expect("lock").push(number);
+                }
+                Ok(())
+            })
+        })
+        .await
+        .expect("tick 3");
+
+        assert_eq!(r3.events_detected, 1);
+        assert_eq!(r3.events_dispatched, 1);
+        assert_eq!(*merged_tick3.lock().expect("lock"), vec![109]);
+        assert!(read_pr_cursor_tokens(&forge, &repo.repo_key()).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn poll_prs_stream_respects_authored_by_me_scope_for_disappeared_merged_prs() {
+        let (dir, mock, forge, bot_id, repo) = setup_steward_fixture(None);
+        let t1 = 1_776_100_000_000_i64;
+
+        let policy = vibex_core::RepoAutomationPolicy {
+            watch_scope: StewardWatchScope::AuthoredByMe,
+            ..Default::default()
+        };
+        forge
+            .bind_repo_steward(BindRepoStewardInput {
+                repo: repo.clone(),
+                bot_id,
+                primary_project_id: None,
+                primary_workspace_id: None,
+                account_login: Some("stillmoon".to_string()),
+                auth_identity: None,
+                also_grant_project: false,
+                policy: Some(policy),
+                poll_interval_secs: Some(15),
+                daily_budget_micro_usd: None,
+                max_concurrent_workers: Some(2),
+            })
+            .expect("rebind with AuthoredByMe");
+
+        // Pre-seed cursors as if PR #61 (other contributor) and PR #62 (StillMoon) were tracked
+        // prior to switching watch_scope to AuthoredByMe.
+        {
+            let conn = open_database(forge.db_path()).expect("open db");
+            for (kind, ids) in [
+                (RepoEventStreamKind::Issues, Vec::new()),
+                (
+                    RepoEventStreamKind::Prs,
+                    vec![
+                        encode_pr_cursor_token(61, "sha_61", "MERGEABLE", false, 0, true),
+                        encode_pr_cursor_token(62, "sha_62", "MERGEABLE", false, 0, true),
+                    ],
+                ),
+                (RepoEventStreamKind::CiRuns, Vec::new()),
+            ] {
+                ForgeStewardRepository::upsert_event_cursor(
+                    &conn,
+                    &ForgeEventCursor {
+                        repo_key: repo.repo_key(),
+                        stream_kind: kind,
+                        last_updated_at_ms: t1,
+                        last_etag: None,
+                        last_seen_ids: ids,
+                        updated_at_ms: t1,
+                    },
+                )
+                .expect("seed cursor");
+            }
+        }
+
+        push_poll_tick_lists(&mock, &[]);
+        push_pr_detail_state(
+            &mock,
+            61,
+            "MERGED",
+            false,
+            "other-contributor",
+            "feat/other",
+            "sha_61",
+        );
+        push_pr_detail_state(
+            &mock,
+            62,
+            "MERGED",
+            false,
+            "StillMoon",
+            "feat/mine",
+            "sha_62",
+        );
+
+        let merged = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let cap = merged.clone();
+        let report = poll_steward_repos_with_dispatcher(&forge, t1 + 60_000, move |p| {
+            let cap = cap.clone();
+            Box::pin(async move {
+                if let RepoStewardEvent::PrMerged { number, .. } = p.event {
+                    cap.lock().expect("lock").push(number);
+                }
+                Ok(())
+            })
+        })
+        .await
+        .expect("poll");
+
+        assert_eq!(report.events_detected, 1);
+        assert_eq!(report.events_dispatched, 1);
+        assert_eq!(*merged.lock().expect("lock"), vec![62]);
+        assert!(read_pr_cursor_tokens(&forge, &repo.repo_key()).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn poll_prs_stream_and_webhook_deduplicate_pr_merged_via_shared_digest() {
+        let (dir, mock, forge, _bot_id, repo) = setup_steward_fixture(None);
+        let t1 = 1_776_100_000_000_i64;
+        let secret = "test-webhook-secret";
+        let secrets = crate::forge_webhook::ForgeWebhookSecrets {
+            github_secret: Some(secret.to_string()),
+            gitlab_token: None,
+            forgejo_secret: None,
+        };
+
+        // Verify dedup digest consistency directly between webhook and polling PrMerged shapes.
+        let webhook_event = RepoStewardEvent::PrMerged {
+            repo: repo.clone(),
+            number: 70,
+            head_ref: "feat/dedup-70".to_string(),
+            html_url: "https://github.com/vibex-ai/vibex/pull/70".to_string(),
+        };
+        let poll_event = RepoStewardEvent::PrMerged {
+            repo: repo.clone(),
+            number: 70,
+            head_ref: "feat/dedup-70".to_string(),
+            html_url: "https://github.com/vibex-ai/vibex/pull/70".to_string(),
+        };
+        assert_eq!(
+            compute_event_dedup_digest(&repo.repo_key(), &webhook_event),
+            compute_event_dedup_digest(&repo.repo_key(), &poll_event)
+        );
+
+        // Cold-seed PR #70 and PR #71 in polling cursor.
+        push_poll_tick_lists(
+            &mock,
+            &[
+                open_pr_search_node(70, "feat/dedup-70", "sha_70", "steward-bot-acct", false),
+                open_pr_search_node(71, "feat/dedup-71", "sha_71", "steward-bot-acct", false),
+            ],
+        );
+        poll_steward_repos_with_dispatcher(&forge, t1, |_| Box::pin(async { Ok(()) }))
+            .await
+            .expect("cold seed");
+
+        let make_merged_webhook = |pr_num: u64, head_ref: &str, delivery: &str| {
+            let body = serde_json::json!({
+                "action": "closed",
+                "sender": { "login": "maintainer" },
+                "repository": {
+                    "full_name": "vibex-ai/vibex",
+                    "html_url": "https://github.com/vibex-ai/vibex"
+                },
+                "pull_request": {
+                    "number": pr_num,
+                    "merged": true,
+                    "draft": false,
+                    "title": format!("PR #{pr_num}"),
+                    "html_url": format!("https://github.com/vibex-ai/vibex/pull/{pr_num}"),
+                    "user": { "login": "steward-bot-acct" },
+                    "head": { "ref": head_ref, "sha": format!("sha_{pr_num}") },
+                    "base": { "ref": "main" }
+                }
+            })
+            .to_string()
+            .into_bytes();
+            let sig = format!(
+                "sha256={}",
+                crate::forge_webhook::hmac_sha256_hex(secret.as_bytes(), &body)
+            );
+            crate::forge_webhook::ForgeWebhookRequest {
+                provider: crate::forge_webhook::ForgeWebhookProvider::GitHub,
+                event_type: Some("pull_request".to_string()),
+                delivery_id: Some(delivery.to_string()),
+                signature_header: Some(sig),
+                body,
+            }
+        };
+
+        let dispatched_prs = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        // Direction 1 (PR #70): Webhook arrives first -> dispatches once.
+        let cap_wh70 = dispatched_prs.clone();
+        let wh70 = crate::forge_webhook::handle_forge_webhook_with_dispatcher(
+            &forge,
+            &secrets,
+            make_merged_webhook(70, "feat/dedup-70", "deliv-pr-70"),
+            t1 + 30_000,
+            false,
+            move |p| {
+                let cap_wh70 = cap_wh70.clone();
+                Box::pin(async move {
+                    if let RepoStewardEvent::PrMerged { number, .. } = p.event {
+                        cap_wh70.lock().expect("lock").push(number);
+                    }
+                    Ok(())
+                })
+            },
+        )
+        .await
+        .expect("webhook pr 70");
+        assert_eq!(wh70.events_dispatched, 1);
+        assert_eq!(wh70.events_deduped, 0);
+
+        // Next poll sees both PR #70 and PR #71 merged:
+        // - PR #70 must be deduped against the earlier webhook run.
+        // - PR #71 must be dispatched once via polling.
+        push_poll_tick_lists(&mock, &[]);
+        push_pr_detail_state(
+            &mock,
+            70,
+            "MERGED",
+            false,
+            "steward-bot-acct",
+            "feat/dedup-70",
+            "sha_70",
+        );
+        push_pr_detail_state(
+            &mock,
+            71,
+            "MERGED",
+            false,
+            "steward-bot-acct",
+            "feat/dedup-71",
+            "sha_71",
+        );
+        let cap_poll = dispatched_prs.clone();
+        let poll_res = poll_steward_repos_with_dispatcher(&forge, t1 + 60_000, move |p| {
+            let cap_poll = cap_poll.clone();
+            Box::pin(async move {
+                if let RepoStewardEvent::PrMerged { number, .. } = p.event {
+                    cap_poll.lock().expect("lock").push(number);
+                }
+                Ok(())
+            })
+        })
+        .await
+        .expect("poll tick");
+        assert_eq!(poll_res.events_detected, 2);
+        assert_eq!(poll_res.events_dispatched, 1);
+        assert_eq!(poll_res.events_deduped, 1);
+
+        // Direction 2 (PR #71): Late webhook arrives after poll already dispatched PR #71 -> deduped!
+        let cap_wh71 = dispatched_prs.clone();
+        let wh71 = crate::forge_webhook::handle_forge_webhook_with_dispatcher(
+            &forge,
+            &secrets,
+            make_merged_webhook(71, "feat/dedup-71", "deliv-pr-71"),
+            t1 + 90_000,
+            false,
+            move |p| {
+                let cap_wh71 = cap_wh71.clone();
+                Box::pin(async move {
+                    if let RepoStewardEvent::PrMerged { number, .. } = p.event {
+                        cap_wh71.lock().expect("lock").push(number);
+                    }
+                    Ok(())
+                })
+            },
+        )
+        .await
+        .expect("webhook pr 71");
+        assert_eq!(wh71.events_detected, 1);
+        assert_eq!(wh71.events_dispatched, 0);
+        assert_eq!(wh71.events_deduped, 1);
+
+        // Both PR #70 and PR #71 were dispatched exactly once across webhook + polling.
+        assert_eq!(*dispatched_prs.lock().expect("lock"), vec![70, 71]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
