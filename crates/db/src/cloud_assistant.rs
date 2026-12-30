@@ -139,9 +139,6 @@ CREATE INDEX IF NOT EXISTS idx_cloud_assistant_handoffs_active
 CREATE INDEX IF NOT EXISTS idx_cloud_assistant_handoffs_source
     ON cloud_assistant_handoffs(source_bot_id, updated_at_ms DESC);
 
-CREATE INDEX IF NOT EXISTS idx_cloud_assistant_handoffs_room
-    ON cloud_assistant_handoffs(source_room_id, updated_at_ms DESC);
-
 CREATE TABLE IF NOT EXISTS cloud_assistant_handoff_grants (
     source_bot_id           TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
     target_account_id       TEXT NOT NULL REFERENCES cloud_assistant_accounts(account_id) ON DELETE CASCADE,
@@ -2875,5 +2872,37 @@ mod tests {
             signed_out[0].connection_state,
             CloudAssistantConnectionState::SignedOut
         );
+    }
+
+    #[test]
+    fn migration_v116_upgrades_handoffs_missing_source_room_id() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        // Simulate a database migrated to v116 before `source_room_id` and
+        // `idx_cloud_assistant_handoffs_room` were added.
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_cloud_assistant_handoffs_room;
+             ALTER TABLE cloud_assistant_handoffs DROP COLUMN source_room_id;",
+        )
+        .unwrap();
+        assert!(!table_has_column(&conn, "cloud_assistant_handoffs", "source_room_id").unwrap());
+
+        let reapplied = apply_migrations(&mut conn).unwrap();
+        assert!(
+            reapplied.iter().any(|m| m == "116:cloud_assistants_phase2"),
+            "expected phase2 migration to re-run and add source_room_id: {reapplied:?}"
+        );
+        assert!(table_has_column(&conn, "cloud_assistant_handoffs", "source_room_id").unwrap());
+
+        let index_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_cloud_assistant_handoffs_room'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_exists, 1);
     }
 }
