@@ -331,9 +331,12 @@ pub(crate) fn resolve_live_turn_token_display(
             .context_size_tokens
             .or_else(|| usage.and_then(|u| u.context_window_size_tokens));
         let context_delta = active.context_delta_tokens().or_else(|| {
+            if active.context_start_used_tokens.is_some() && active.context_used_tokens.is_some() {
+                return None;
+            }
             let start = stats.and_then(|s| s.context_used_baseline)?;
             let used = context_used?;
-            (used > start).then_some(used - start)
+            used.checked_sub(start).filter(|&delta| delta > 0)
         });
         (
             active.input_tokens,
@@ -1251,6 +1254,59 @@ mod tests {
         assert_eq!(display.total_only_tokens, None);
         assert_eq!(display.output_tokens, Some(120));
         assert!(display.output_is_estimated);
+    }
+
+    #[test]
+    fn live_display_handles_shrunk_context_without_underflow() {
+        let stats = LiveTurnGenerationInputs {
+            context_used_baseline: Some(50_000),
+            ..LiveTurnGenerationInputs::default()
+        };
+
+        // Active turn reports a smaller context occupancy than at turn start
+        // (e.g. after compaction), both directly and via the baseline fallback.
+        let usage = AgentTokenUsage {
+            active_turn: Some(Box::new(AgentActiveTurnTokenUsage {
+                context_start_used_tokens: Some(60_000),
+                context_used_tokens: Some(15_000),
+                context_size_tokens: Some(200_000),
+                ..AgentActiveTurnTokenUsage::default()
+            })),
+            ..AgentTokenUsage::default()
+        };
+        let display = resolve_live_turn_token_display(Some(&usage), Some(stats));
+        assert_eq!(display.total_only_tokens, None);
+        assert!(!display.total_is_context_delta);
+        assert_eq!(display.context_window, Some((15_000, Some(200_000))));
+
+        // Even when `context_start_used_tokens` is absent and we fall back to
+        // `stats.context_used_baseline`, `used < baseline` must not underflow.
+        let fallback_usage = AgentTokenUsage {
+            active_turn: Some(Box::new(AgentActiveTurnTokenUsage {
+                context_start_used_tokens: None,
+                context_used_tokens: Some(15_000),
+                context_size_tokens: Some(200_000),
+                ..AgentActiveTurnTokenUsage::default()
+            })),
+            ..AgentTokenUsage::default()
+        };
+        let fallback_display = resolve_live_turn_token_display(Some(&fallback_usage), Some(stats));
+        assert_eq!(fallback_display.total_only_tokens, None);
+        assert!(!fallback_display.total_is_context_delta);
+        assert_eq!(
+            fallback_display.context_window,
+            Some((15_000, Some(200_000)))
+        );
+
+        // Authoritative shrunk active_turn must not fabricate a delta from an
+        // older/smaller client baseline.
+        let stale_stats = LiveTurnGenerationInputs {
+            context_used_baseline: Some(5_000),
+            ..LiveTurnGenerationInputs::default()
+        };
+        let stale_display = resolve_live_turn_token_display(Some(&usage), Some(stale_stats));
+        assert_eq!(stale_display.total_only_tokens, None);
+        assert!(!stale_display.total_is_context_delta);
     }
 
     #[test]

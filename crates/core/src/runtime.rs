@@ -1616,7 +1616,7 @@ impl AgentActiveTurnTokenUsage {
     pub fn context_delta_tokens(&self) -> Option<u64> {
         let start = self.context_start_used_tokens?;
         let used = self.context_used_tokens?;
-        (used > start).then_some(used - start)
+        used.checked_sub(start).filter(|&delta| delta > 0)
     }
 
     pub fn any_reported(&self) -> bool {
@@ -2848,5 +2848,38 @@ mod tests {
         assert!(!M::AwaitingRuntime.can_transition_to(M::Dispatched));
         assert!(!M::Completed.can_transition_to(M::AwaitingRuntime));
         assert!(M::AmbiguousPromptDispatch.is_terminal());
+    }
+
+    #[test]
+    fn active_turn_context_delta_handles_growth_equality_and_shrink() {
+        let grew = AgentActiveTurnTokenUsage {
+            context_start_used_tokens: Some(10_000),
+            context_used_tokens: Some(16_400),
+            ..AgentActiveTurnTokenUsage::default()
+        };
+        assert_eq!(grew.context_delta_tokens(), Some(6_400));
+
+        let unchanged = AgentActiveTurnTokenUsage {
+            context_start_used_tokens: Some(10_000),
+            context_used_tokens: Some(10_000),
+            ..AgentActiveTurnTokenUsage::default()
+        };
+        assert_eq!(unchanged.context_delta_tokens(), None);
+
+        // Context occupancy can shrink mid-turn (e.g. after compaction);
+        // subtracting eagerly must never underflow.
+        let shrunk = AgentActiveTurnTokenUsage {
+            context_start_used_tokens: Some(40_000),
+            context_used_tokens: Some(12_000),
+            ..AgentActiveTurnTokenUsage::default()
+        };
+        assert_eq!(shrunk.context_delta_tokens(), None);
+
+        let missing = AgentActiveTurnTokenUsage {
+            context_start_used_tokens: None,
+            context_used_tokens: Some(12_000),
+            ..AgentActiveTurnTokenUsage::default()
+        };
+        assert_eq!(missing.context_delta_tokens(), None);
     }
 }
