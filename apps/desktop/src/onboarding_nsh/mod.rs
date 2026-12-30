@@ -58,12 +58,13 @@ const STAGE_MIN_HEIGHT: f32 = 340.0;
 
 /// Which UI engine renders the desktop onboarding takeover.
 ///
-/// Both renderers remain available side by side from
-/// `Settings -> General -> Setup guide` for direct comparison.
+/// Defaults to the classic GPUI onboarding flow; both renderers remain
+/// available side by side from `Settings -> General -> Setup guide` for
+/// direct comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OnboardingRenderer {
-    #[default]
     Nsh,
+    #[default]
     Gpui,
 }
 

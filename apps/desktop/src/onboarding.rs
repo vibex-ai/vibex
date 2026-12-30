@@ -303,7 +303,7 @@ impl OnboardingState {
             open,
             reentry: false,
             suspended_for_config: false,
-            renderer: crate::onboarding_nsh::OnboardingRenderer::Nsh,
+            renderer: crate::onboarding_nsh::OnboardingRenderer::default(),
             step,
             nsh_step: crate::onboarding_nsh::OnboardingNshStep::from_legacy_step(step),
             welcome_showcase_surface: WelcomeShowcaseSurface::Desktop,

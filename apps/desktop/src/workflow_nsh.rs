@@ -2731,9 +2731,9 @@ fn render_bottom_bar(
 
     let placeholder = if run_active {
         locale.tr(
-            "Add to the task for the running step and every step after it",
-            "给正在运行的步骤及后续所有步骤追加要求",
-            "為正在執行的步驟與後續所有步驟追加要求",
+            "Append instructions for the active step and remaining downstream steps",
+            "为当前执行步骤及后续下游步骤补充指令",
+            "為目前執行步驟及後續下游步驟補充指令",
         )
     } else {
         locale.tr(

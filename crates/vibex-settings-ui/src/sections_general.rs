@@ -344,21 +344,21 @@ pub fn render_general_page(
                 .items_center()
                 .gap(px(8.0))
                 .child(primary_btn(
-                    locale.tr("NSH guide", "新版引导 (NSH)", "新版引導 (NSH)"),
-                    Some(icons::sparkles()),
+                    locale.tr("GPUI guide", "经典引导 (GPUI)", "經典引導 (GPUI)"),
+                    Some(icons::external_link()),
                     false,
                     30.0,
                     theme,
-                    move || b_onboard_nsh.send(SettingsCommand::OpenOnboardingNsh),
+                    move || b_onboard_gpui.send(SettingsCommand::OpenOnboarding),
                 ))
                 .child(secondary_btn(
-                    locale.tr("GPUI guide", "经典引导 (GPUI)", "經典引導 (GPUI)"),
-                    Some(icons::external_link()),
+                    locale.tr("NSH guide", "新版引导 (NSH)", "新版引導 (NSH)"),
+                    Some(icons::sparkles()),
                     false,
                     true,
                     30.0,
                     theme,
-                    move || b_onboard_gpui.send(SettingsCommand::OpenOnboarding),
+                    move || b_onboard_nsh.send(SettingsCommand::OpenOnboardingNsh),
                 ))
                 .into_element(),
             stacked,
