@@ -7089,6 +7089,23 @@ fn build_available_workspace_options(
                 } else {
                     None
                 }
+            })
+            .or_else(|| {
+                workspace_meta_cache
+                    .iter()
+                    .filter(|(cached_ws_id, meta)| {
+                        meta.repo.is_some()
+                            && canonical_by_workspace_id.get(*cached_ws_id)
+                                == Some(&summary.workspace.id)
+                    })
+                    .max_by(|(a_id, a_meta), (b_id, b_meta)| {
+                        a_meta
+                            .fetched_at_ms
+                            .cmp(&b_meta.fetched_at_ms)
+                            .then_with(|| b_id.as_str().cmp(a_id.as_str()))
+                    })
+                    .and_then(|(_, meta)| meta.repo.as_ref())
+                    .map(ForgeRepoRef::full_name)
             });
             ForgeHubWorkspaceOption {
                 workspace_id: summary.workspace.id,
@@ -7601,6 +7618,113 @@ mod tests {
             options_from_cache[0].repo_full_name.as_deref(),
             Some("vibex-ai/vibex")
         );
+    }
+
+    #[test]
+    fn non_active_project_preserves_cached_repo_full_name_probed_under_worktree() {
+        let ws_a_main = WorkspaceId::parse("workspace_alpha_main").unwrap();
+        let ws_a_wt_old = WorkspaceId::parse("workspace_alpha_wt_old").unwrap();
+        let ws_a_wt_new = WorkspaceId::parse("workspace_alpha_wt_new").unwrap();
+        let ws_b_main = WorkspaceId::parse("workspace_beta_main").unwrap();
+
+        let summaries = vec![
+            make_test_workspace_summary(
+                "project_alpha",
+                "alpha",
+                "/code/alpha",
+                "workspace_alpha_main",
+                "/code/alpha",
+                WorkspaceMode::CurrentCheckout,
+                1_000,
+                Some("main"),
+            ),
+            make_test_workspace_summary(
+                "project_alpha",
+                "alpha",
+                "/code/alpha",
+                "workspace_alpha_wt_old",
+                "/home/u/.vibex/worktrees/project_alpha/wt-old",
+                WorkspaceMode::VibexWorktree,
+                2_000,
+                Some("feat/old"),
+            ),
+            make_test_workspace_summary(
+                "project_alpha",
+                "alpha",
+                "/code/alpha",
+                "workspace_alpha_wt_new",
+                "/home/u/.vibex/worktrees/project_alpha/wt-new",
+                WorkspaceMode::VibexWorktree,
+                3_000,
+                Some("feat/new"),
+            ),
+            make_test_workspace_summary(
+                "project_beta",
+                "beta",
+                "/code/beta",
+                "workspace_beta_main",
+                "/code/beta",
+                WorkspaceMode::CurrentCheckout,
+                4_000,
+                Some("main"),
+            ),
+        ];
+
+        let mut meta_cache = HashMap::new();
+        meta_cache.insert(
+            ws_a_wt_old,
+            CachedWorkspaceMeta {
+                readiness: None,
+                capabilities: ForgeCapabilities::github(),
+                repo: Some(ForgeRepoRef {
+                    kind: vibex_core::ForgeKind::GitHub,
+                    host: "github.com".to_string(),
+                    owner: "old-org".to_string(),
+                    name: "alpha".to_string(),
+                    remote_name: "origin".to_string(),
+                }),
+                conventions: None,
+                fetched_at_ms: 1_000,
+            },
+        );
+        meta_cache.insert(
+            ws_a_wt_new,
+            CachedWorkspaceMeta {
+                readiness: None,
+                capabilities: ForgeCapabilities::github(),
+                repo: Some(ForgeRepoRef {
+                    kind: vibex_core::ForgeKind::GitHub,
+                    host: "github.com".to_string(),
+                    owner: "new-org".to_string(),
+                    name: "alpha".to_string(),
+                    remote_name: "origin".to_string(),
+                }),
+                conventions: None,
+                fetched_at_ms: 5_000,
+            },
+        );
+
+        let beta_repo = ForgeRepoRef {
+            kind: vibex_core::ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "vibex-ai".to_string(),
+            name: "beta".to_string(),
+            remote_name: "origin".to_string(),
+        };
+
+        // Switched active workspace to project B; project A is now non-active but must
+        // retain its most recently cached worktree repo_full_name on the canonical entry.
+        let (options, _) = build_available_workspace_options(
+            &summaries,
+            Some(&ws_b_main),
+            Some(&beta_repo),
+            &meta_cache,
+        );
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0].workspace_id, ws_a_main);
+        assert_eq!(options[0].repo_full_name.as_deref(), Some("new-org/alpha"));
+        assert_eq!(options[1].workspace_id, ws_b_main);
+        assert_eq!(options[1].repo_full_name.as_deref(), Some("vibex-ai/beta"));
     }
 
     #[test]

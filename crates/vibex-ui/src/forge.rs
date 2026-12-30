@@ -46,11 +46,44 @@ impl CanonicalProjectWorkspaces {
     }
 }
 
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'/' | b'\\'))
+}
+
+fn is_temporary_session_root_path(raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let segments: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    let len = segments.len();
+    if len < 2 {
+        return false;
+    }
+    let is_windows_style =
+        is_windows_drive_path(trimmed) || trimmed.starts_with(r"\\") || trimmed.contains('\\');
+    if is_windows_style {
+        segments[len - 1].eq_ignore_ascii_case("sessions")
+            && segments[len - 2].eq_ignore_ascii_case("vibex")
+    } else {
+        segments[len - 1] == "sessions" && segments[len - 2] == "vibex"
+    }
+}
+
 /// Returns whether a workspace summary is eligible to appear in Repo Hub
 /// project lists and all-projects probes (excluding temporary session roots
 /// and internal Bot home directories).
 pub fn is_eligible_repo_hub_workspace(summary: &WorkspaceSummary) -> bool {
     !summary.project.is_temporary()
+        && !is_temporary_session_root_path(&summary.project.root_path)
+        && !is_temporary_session_root_path(&summary.workspace.root_path)
         && !vibex_core::is_bot_home_root_path(&summary.workspace.root_path, None)
         && !vibex_core::is_bot_home_root_path(&summary.project.root_path, None)
 }
@@ -64,7 +97,7 @@ fn normalize_path_for_comparison(raw: &str) -> String {
         return trimmed;
     }
     let without_trailing = trimmed.trim_end_matches('/');
-    if without_trailing.is_empty() {
+    let mut normalized = if without_trailing.is_empty() {
         "/".to_string()
     } else if without_trailing.len() == 2
         && without_trailing.as_bytes()[0].is_ascii_alphabetic()
@@ -73,13 +106,24 @@ fn normalize_path_for_comparison(raw: &str) -> String {
         format!("{without_trailing}/")
     } else {
         without_trailing.to_string()
+    };
+    if is_windows_drive_path(&normalized) {
+        normalized.replace_range(0..1, &normalized[0..1].to_ascii_uppercase());
     }
+    normalized
 }
 
 fn paths_match_normalized(a: &str, b: &str) -> bool {
     let norm_a = normalize_path_for_comparison(a);
     let norm_b = normalize_path_for_comparison(b);
-    !norm_a.is_empty() && norm_a == norm_b
+    if norm_a.is_empty() || norm_b.is_empty() {
+        return false;
+    }
+    if is_windows_drive_path(&norm_a) && is_windows_drive_path(&norm_b) {
+        norm_a.eq_ignore_ascii_case(&norm_b)
+    } else {
+        norm_a == norm_b
+    }
 }
 
 fn has_non_empty_git_branch(summary: &WorkspaceSummary) -> bool {
@@ -3058,6 +3102,36 @@ mod tests {
             5_000,
             None,
         );
+        let temp_win = make_workspace_summary(
+            "project_temp_win",
+            "sessions",
+            r"C:\Users\alice\AppData\Local\Temp\vibex\sessions",
+            "workspace_temp_win",
+            r"C:\Users\alice\AppData\Local\Temp\vibex\sessions",
+            WorkspaceMode::CurrentCheckout,
+            5_000,
+            None,
+        );
+        let temp_win_trailing = make_workspace_summary(
+            "project_temp_win_trailing",
+            "sessions",
+            r"C:\Users\alice\AppData\Local\Temp\Vibex\Sessions\",
+            "workspace_temp_win_trailing",
+            r"C:\Users\alice\AppData\Local\Temp\Vibex\Sessions\",
+            WorkspaceMode::CurrentCheckout,
+            5_000,
+            None,
+        );
+        let non_temp_sessions = make_workspace_summary(
+            "project_real_sessions",
+            "sessions",
+            r"C:\Users\alice\projects\sessions",
+            "workspace_real_sessions",
+            r"C:\Users\alice\projects\sessions",
+            WorkspaceMode::CurrentCheckout,
+            1_000,
+            Some("main"),
+        );
         let bot_home_ws = make_workspace_summary(
             "project_bot_1",
             "steward",
@@ -3082,13 +3156,24 @@ mod tests {
         let result = select_canonical_project_workspaces(&[
             temp_unix,
             temp_remote,
+            temp_win,
+            temp_win_trailing,
             bot_home_ws,
             bot_home_proj,
+            non_temp_sessions,
             valid,
         ]);
-        assert_eq!(result.workspaces.len(), 1);
-        assert_eq!(result.workspaces[0].workspace.id.as_str(), "workspace_ok");
+        let ids: Vec<&str> = result
+            .workspaces
+            .iter()
+            .map(|w| w.workspace.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["workspace_ok", "workspace_real_sessions"]);
         assert!(!result.contains_workspace(&WorkspaceId::parse("workspace_temp_1").unwrap()));
+        assert!(!result.contains_workspace(&WorkspaceId::parse("workspace_temp_win").unwrap()));
+        assert!(
+            !result.contains_workspace(&WorkspaceId::parse("workspace_temp_win_trailing").unwrap())
+        );
         assert!(!result.contains_workspace(&WorkspaceId::parse("workspace_bot_1").unwrap()));
         assert!(!result.contains_workspace(&WorkspaceId::parse("workspace_bot_2").unwrap()));
     }
@@ -3138,7 +3223,7 @@ mod tests {
         );
 
         // Two CurrentCheckout rows: normalized root_path matching project.root_path wins
-        // even when updated_at_ms is older.
+        // even when updated_at_ms is older, including mixed-case Windows drive letters.
         let primary_mismatch = make_workspace_summary(
             "project_root_tie",
             "root-tie",
@@ -3154,11 +3239,15 @@ mod tests {
             "root-tie",
             r"C:\code\repo",
             "workspace_root_exact",
-            "C:/code/repo/",
+            "c:/Code/Repo/",
             WorkspaceMode::CurrentCheckout,
             1_000,
             None,
         );
+
+        assert!(paths_match_normalized(r"C:\code\repo", "c:/code/repo"));
+        assert!(paths_match_normalized(r"c:\Code\Repo\", "C:/code/repo"));
+        assert!(!paths_match_normalized("/Code/Repo", "/code/repo"));
 
         let result_a = select_canonical_project_workspaces(&[
             wt_no_branch.clone(),

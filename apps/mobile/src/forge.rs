@@ -2304,7 +2304,7 @@ mod tests {
             Some("workspace_zeta_main")
         );
         assert_eq!(
-            crate::session::resolve_fallback_mobile_forge_workspace(&summaries)
+            crate::session::resolve_mobile_forge_workspace(None, None, &summaries)
                 .as_ref()
                 .map(WorkspaceId::as_str),
             Some("workspace_zeta_main")
@@ -2334,5 +2334,136 @@ mod tests {
         >());
         let mut app = nsh_testing::Headless::start(config).unwrap();
         app.wait_for("mobile-forge-workspace-highlight-ok").unwrap();
+    }
+
+    #[test]
+    fn mobile_resolve_forge_workspace_validates_eligibility_and_falls_back() {
+        let summaries = vec![
+            make_mobile_workspace_summary(
+                "project_zeta",
+                "Zeta",
+                "/code/zeta",
+                "workspace_zeta_wt",
+                "/home/u/.vibex/worktrees/project_zeta/wt-1",
+                vibex_core::WorkspaceMode::VibexWorktree,
+                9_000,
+                Some("feat/zeta"),
+            ),
+            make_mobile_workspace_summary(
+                "project_zeta",
+                "Zeta",
+                "/code/zeta",
+                "workspace_zeta_main",
+                "/code/zeta",
+                vibex_core::WorkspaceMode::CurrentCheckout,
+                1_000,
+                Some("main"),
+            ),
+            make_mobile_workspace_summary(
+                "project_alpha",
+                "alpha",
+                "/code/alpha",
+                "workspace_alpha_wt",
+                "/home/u/.vibex/worktrees/project_alpha/wt-1",
+                vibex_core::WorkspaceMode::VibexWorktree,
+                4_000,
+                Some("feat/alpha"),
+            ),
+            make_mobile_workspace_summary(
+                "project_temp_unix",
+                "sessions",
+                "/tmp/vibex/sessions",
+                "workspace_temp_unix",
+                "/tmp/vibex/sessions",
+                vibex_core::WorkspaceMode::CurrentCheckout,
+                5_000,
+                None,
+            ),
+            make_mobile_workspace_summary(
+                "project_temp_win",
+                "sessions",
+                r"C:\Users\alice\AppData\Local\Temp\vibex\sessions",
+                "workspace_temp_win",
+                r"C:\Users\alice\AppData\Local\Temp\vibex\sessions",
+                vibex_core::WorkspaceMode::CurrentCheckout,
+                5_000,
+                None,
+            ),
+            make_mobile_workspace_summary(
+                "project_bot",
+                "bot-home",
+                "/home/u/.vibex/bots/steward/home",
+                "workspace_bot",
+                "/home/u/.vibex/bots/steward/home",
+                vibex_core::WorkspaceMode::CurrentCheckout,
+                5_000,
+                Some("main"),
+            ),
+        ];
+
+        let ws_zeta_wt = WorkspaceId::parse("workspace_zeta_wt").unwrap();
+        let ws_zeta_main = WorkspaceId::parse("workspace_zeta_main").unwrap();
+        let ws_alpha_wt = WorkspaceId::parse("workspace_alpha_wt").unwrap();
+        let ws_bot = WorkspaceId::parse("workspace_bot").unwrap();
+        let ws_temp_unix = WorkspaceId::parse("workspace_temp_unix").unwrap();
+        let ws_temp_win = WorkspaceId::parse("workspace_temp_win").unwrap();
+        let ws_unknown = WorkspaceId::parse("workspace_deleted").unwrap();
+
+        // 1. Eligible active worktree session is preserved.
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(
+                Some(ws_zeta_wt.clone()),
+                Some(ws_alpha_wt.clone()),
+                &summaries,
+            ),
+            Some(ws_zeta_wt)
+        );
+
+        // 2. Bot home active session falls back to canonical project when files_workspace is absent.
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(Some(ws_bot.clone()), None, &summaries),
+            Some(ws_zeta_main.clone())
+        );
+
+        // 3. Unix and Windows temporary sessions fall back to canonical project.
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(
+                Some(ws_temp_unix.clone()),
+                None,
+                &summaries,
+            ),
+            Some(ws_zeta_main.clone())
+        );
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(
+                Some(ws_temp_win.clone()),
+                None,
+                &summaries,
+            ),
+            Some(ws_zeta_main.clone())
+        );
+
+        // 4. Eligible files_workspace is used when active session is None or ineligible;
+        //    ineligible files_workspace falls back to canonical project.
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(
+                Some(ws_bot),
+                Some(ws_alpha_wt.clone()),
+                &summaries,
+            ),
+            Some(ws_alpha_wt)
+        );
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(None, Some(ws_temp_unix), &summaries),
+            Some(ws_zeta_main.clone())
+        );
+        assert_eq!(
+            crate::session::resolve_mobile_forge_workspace(
+                Some(ws_unknown),
+                Some(ws_temp_win),
+                &summaries,
+            ),
+            Some(ws_zeta_main)
+        );
     }
 }

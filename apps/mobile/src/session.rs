@@ -3100,21 +3100,22 @@ impl SessionService {
                 resolve_workspace: {
                     let service = self.clone();
                     Rc::new(move || {
-                        service
-                            .session_records
-                            .with_untracked(|sessions| {
+                        let active_session_workspace =
+                            service.session_records.with_untracked(|sessions| {
                                 let active = service.active.get_untracked()?;
                                 sessions
                                     .iter()
                                     .find(|s| s.id.as_str() == active)
                                     .map(|s| s.workspace_id.clone())
-                            })
-                            .or_else(|| service.files_workspace.borrow().clone())
-                            .or_else(|| {
-                                service.workspace_records.with_untracked(|workspaces| {
-                                    resolve_fallback_mobile_forge_workspace(workspaces)
-                                })
-                            })
+                            });
+                        let files_workspace = service.files_workspace.borrow().clone();
+                        service.workspace_records.with_untracked(|workspaces| {
+                            resolve_mobile_forge_workspace(
+                                active_session_workspace,
+                                files_workspace,
+                                workspaces,
+                            )
+                        })
                     })
                 },
                 list_workspaces: {
@@ -21846,10 +21847,9 @@ pub(crate) fn project_mobile_forge_workspaces(
     }
 }
 
-pub(crate) fn resolve_fallback_mobile_forge_workspace(
-    workspaces: &[WorkspaceSummary],
+fn resolve_fallback_mobile_forge_workspace_from(
+    canonical: &vibex_ui::CanonicalProjectWorkspaces,
 ) -> Option<WorkspaceId> {
-    let canonical = vibex_ui::select_canonical_project_workspaces(workspaces);
     canonical
         .workspaces
         .iter()
@@ -21867,6 +21867,25 @@ pub(crate) fn resolve_fallback_mobile_forge_workspace(
         })
         .or_else(|| canonical.workspaces.first())
         .map(|w| w.workspace.id.clone())
+}
+
+pub(crate) fn resolve_mobile_forge_workspace(
+    active_session_workspace: Option<WorkspaceId>,
+    files_workspace: Option<WorkspaceId>,
+    workspaces: &[WorkspaceSummary],
+) -> Option<WorkspaceId> {
+    let canonical = vibex_ui::select_canonical_project_workspaces(workspaces);
+    if let Some(ws_id) = active_session_workspace
+        && canonical.contains_workspace(&ws_id)
+    {
+        return Some(ws_id);
+    }
+    if let Some(ws_id) = files_workspace
+        && canonical.contains_workspace(&ws_id)
+    {
+        return Some(ws_id);
+    }
+    resolve_fallback_mobile_forge_workspace_from(&canonical)
 }
 
 /// Runs `task` under an owner of its own, not the caller's.
