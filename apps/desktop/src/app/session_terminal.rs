@@ -3636,10 +3636,18 @@ impl VibexWorkbench {
         } else if !bot_mode && self.bot_shell.nsh_host.is_some() {
             self.pause_bot_nsh_host();
         }
+        if !self.ui_state.developer.workflows_beta
+            && self.ui_state.workbench.active_tab == "workflows"
+        {
+            self.ui_state.workbench.active_tab = "agent".to_string();
+            self.sync_agent_streaming_surface_visibility();
+        }
         let management_open = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_open = !bot_mode && self.ui_state.workbench.active_tab == "usage";
         let forge_open = !bot_mode && self.ui_state.workbench.active_tab == "forge";
-        let workflows_open = !bot_mode && self.ui_state.workbench.active_tab == "workflows";
+        let workflows_open = !bot_mode
+            && self.ui_state.developer.workflows_beta
+            && self.ui_state.workbench.active_tab == "workflows";
         let next_stage_vis = (management_open, usage_open, forge_open);
         if next_stage_vis != self.last_nsh_stage_visibility {
             let (prev_mgmt, prev_usage, prev_forge) = self.last_nsh_stage_visibility;

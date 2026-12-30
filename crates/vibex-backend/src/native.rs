@@ -1617,6 +1617,7 @@ impl SidebarBackend for NativeBackend {
                 SidebarOrganizationView::from_desktop_ui_state(&state.state).to_remote();
             snapshot.vibex_bot_enabled = state.state.bot_sidebar.enabled;
             snapshot.repo_hub_enabled = true;
+            snapshot.workflows_enabled = state.state.developer.workflows_beta;
             Ok(snapshot)
         })
     }
@@ -1901,6 +1902,7 @@ impl SidebarBackend for NativeBackend {
                 SidebarOrganizationView::from_desktop_ui_state(&saved.state).to_remote();
             snapshot.vibex_bot_enabled = saved.state.bot_sidebar.enabled;
             snapshot.repo_hub_enabled = true;
+            snapshot.workflows_enabled = saved.state.developer.workflows_beta;
             Ok(snapshot)
         })
     }

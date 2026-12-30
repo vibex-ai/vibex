@@ -14187,6 +14187,8 @@ impl SessionService {
                 .sync_bot_tags_from_host(&snapshot.bot_tags, snapshot.bot_sidebar_synced);
             self.bots.sync_sessions_and_unread();
             self.forge.set_feature_enabled(snapshot.repo_hub_enabled);
+            self.workflow
+                .set_feature_enabled(snapshot.workflows_enabled);
         }
         let mut auto = snapshot
             .auto_continue_session_ids

@@ -1165,6 +1165,9 @@ pub struct App {
     pub navigation: CompactNavigation,
 
     pub agent: AgentWorkflowController,
+    /// Mirrors the host's `developer.workflows_beta` experimental toggle via
+    /// [`vibex_core::RemoteSidebarOrganizationSnapshot::workflows_enabled`].
+    pub workflows_enabled: bool,
     pub bots: Vec<vibex_core::BotRecord>,
     pub bot_needs_you: Vec<vibex_core::BotNeedsYouEntry>,
     pub dismissed_bot_offer_ids: std::collections::HashSet<String>,
@@ -2159,6 +2162,7 @@ impl App {
             shell: ShellKind::Wide,
             navigation,
             agent,
+            workflows_enabled: false,
             bots: Vec::new(),
             bot_needs_you: Vec::new(),
             dismissed_bot_offer_ids: std::collections::HashSet::new(),
@@ -3664,6 +3668,10 @@ impl App {
         &mut self,
         snapshot: &vibex_core::RemoteSidebarOrganizationSnapshot,
     ) -> bool {
+        self.workflows_enabled = snapshot.workflows_enabled;
+        if !self.workflows_enabled && matches!(self.overlay, Some(Overlay::Workflows(_))) {
+            self.overlay = None;
+        }
         // The auto-continue preferences travel with the tree but do not depend
         // on it: a reader who has switched a session on has said so whether or
         // not they have also arranged folders.
@@ -7435,10 +7443,13 @@ impl App {
     /// under its own cursor with the keys the row names.
     pub fn palette_entries(&self, query: &str) -> Vec<crate::view::PaletteListing> {
         let showing_a_session = self.page_shows_session();
+        let workflows_enabled = self.workflows_enabled;
         crate::view::palette_listings(query, self.strings)
             .into_iter()
             .filter(|listing| {
-                showing_a_session || listing.group != crate::view::PaletteGroup::Session
+                (showing_a_session || listing.group != crate::view::PaletteGroup::Session)
+                    && (workflows_enabled
+                        || listing.entry.intent != crate::action::Intent::OpenWorkflows)
             })
             .collect()
     }

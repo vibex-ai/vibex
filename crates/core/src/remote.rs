@@ -7458,6 +7458,11 @@ pub struct RemoteSidebarOrganizationSnapshot {
     /// Repo Hub entry points when false.
     #[serde(default)]
     pub repo_hub_enabled: bool,
+    /// Whether the Desktop host currently has the Workflows experimental
+    /// feature enabled (`developer.workflows_beta`). Compact clients mirror
+    /// this gate and hide Workflows entry points when false.
+    #[serde(default)]
+    pub workflows_enabled: bool,
     /// Session ids attached to a parent conversation as side chats.
     ///
     /// Side chats belong to their parent session rather than the top-level

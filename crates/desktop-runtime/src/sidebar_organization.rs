@@ -1466,6 +1466,7 @@ impl SidebarOrganizationBridge {
         {
             snapshot.vibex_bot_enabled = loaded.state.bot_sidebar.enabled;
             snapshot.repo_hub_enabled = true;
+            snapshot.workflows_enabled = loaded.state.developer.workflows_beta;
         }
         if let Some(db_path) = self.db_path.clone()
             && let Ok(Some(db_links)) = tokio::task::spawn_blocking(move || {

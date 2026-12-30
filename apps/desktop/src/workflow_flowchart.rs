@@ -294,6 +294,25 @@ impl WorkflowFlowchartView {
         self.refresh(cx);
     }
 
+    /// Stops background polling and tears down the embedded NSH host when the
+    /// experimental Workflows feature is disabled.
+    pub fn deactivate(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.refresh_task = None;
+        self.poll_task = None;
+        self.loading = false;
+        self.mutating = false;
+        if let Some(host) = self.nsh_host.take() {
+            host.stop(cx);
+        }
+        self.snapshot_dirty = true;
+        cx.emit(WorkflowFlowchartEvent::RunningSummaryChanged {
+            running_count: 0,
+            total_count: 0,
+        });
+        cx.notify();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_inner(true, cx);
     }

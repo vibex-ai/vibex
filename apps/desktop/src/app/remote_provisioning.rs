@@ -9782,6 +9782,7 @@ impl VibexWorkbench {
                 .to_remote();
             snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
             snapshot.repo_hub_enabled = true;
+            snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
             self.sidebar_mirrors
                 .update_organization(LOCAL_RUNTIME_ID, snapshot);
             self.sidebar_store.invalidate_projection(LOCAL_RUNTIME_ID);
@@ -9820,6 +9821,7 @@ impl VibexWorkbench {
                 .to_remote();
             snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
             snapshot.repo_hub_enabled = true;
+            snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
             self.sidebar_mirrors
                 .update_organization(LOCAL_RUNTIME_ID, snapshot);
             self.sidebar_store.invalidate_projection(LOCAL_RUNTIME_ID);

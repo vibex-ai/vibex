@@ -524,6 +524,28 @@ pub fn render_developer_section(
                 b.send(SettingsCommand::SetImChannelsBeta(!cur));
             }),
             false,
+            is_highlighted(title, signals),
+            theme,
+        ));
+    }
+    {
+        let title = loc.tr("Workflows (Beta)", "工作流（Beta）", "工作流（Beta）");
+        let cur = dev.workflows_beta;
+        let b = bridge.clone();
+        exp_rows.push(setting_row(
+            title,
+            Some(
+                loc.tr(
+                    "Enable multi-agent visual workflows across desktop, mobile, and TUI.",
+                    "启用多 Agent 可视化工作流，在桌面端、移动端与终端显示入口。",
+                    "啟用多 Agent 視覺化工作流，在桌面端、行動端與終端顯示入口。",
+                )
+                .to_string(),
+            ),
+            toggle_switch(cur, false, theme, move || {
+                b.send(SettingsCommand::SetWorkflowsBeta(!cur));
+            }),
+            false,
             is_highlighted(title, signals)
                 || is_highlighted(
                     loc.tr("Experimental features", "实验性功能", "實驗性功能"),

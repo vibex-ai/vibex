@@ -158,6 +158,7 @@ pub struct TrayPanelSnapshot {
     pub total_requests: u64,
     pub usage_buckets: Vec<TrayUsageBucket>,
     pub quotas: Vec<TrayQuotaSummary>,
+    pub workflows_enabled: bool,
     pub workflows: WorkflowLiveSummary,
     pub bots: Vec<TrayBotSummary>,
     pub runtimes: Vec<TrayRuntimeEntry>,
@@ -743,12 +744,28 @@ impl TrayPanelView {
         self.emit(TrayPanelAction::SaveWidgets(self.widgets.clone()), cx);
     }
 
+    fn is_widget_enabled(&self, kind: TrayWidgetKind) -> bool {
+        kind != TrayWidgetKind::WorkflowsStatus || self.snapshot.workflows_enabled
+    }
+
     fn move_widget(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) {
-        let next = index as isize + delta;
-        if next < 0 || next as usize >= self.widgets.len() {
+        if index >= self.widgets.len() || delta == 0 {
             return;
         }
-        self.widgets.swap(index, next as usize);
+        let target = if delta < 0 {
+            self.widgets[..index]
+                .iter()
+                .rposition(|w| self.is_widget_enabled(w.kind))
+        } else {
+            self.widgets[index + 1..]
+                .iter()
+                .position(|w| self.is_widget_enabled(w.kind))
+                .map(|offset| index + 1 + offset)
+        };
+        let Some(next) = target else {
+            return;
+        };
+        self.widgets.swap(index, next);
         self.persist_widgets(cx);
         cx.notify();
     }
@@ -801,7 +818,7 @@ impl TrayPanelView {
     }
 
     fn add_widget(&mut self, kind: TrayWidgetKind, cx: &mut Context<Self>) {
-        if self.widgets.iter().any(|w| w.kind == kind) {
+        if !self.is_widget_enabled(kind) || self.widgets.iter().any(|w| w.kind == kind) {
             return;
         }
         self.widgets.push(TrayWidgetItem {
@@ -995,7 +1012,9 @@ impl TrayPanelView {
 
         let missing: Vec<TrayWidgetKind> = TrayWidgetKind::ALL
             .into_iter()
-            .filter(|kind| !self.widgets.iter().any(|w| w.kind == *kind))
+            .filter(|kind| {
+                self.is_widget_enabled(*kind) && !self.widgets.iter().any(|w| w.kind == *kind)
+            })
             .collect();
 
         v_flex()
@@ -1128,10 +1147,11 @@ impl TrayPanelView {
     fn render_widget_card(
         &self,
         index: usize,
+        visible_pos: usize,
+        visible_total: usize,
         widget: &TrayWidgetItem,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let total = self.widgets.len();
         let is_wide = widget.size.col_span() >= 4;
         let is_tall = widget.size.is_tall();
         let min_height = if is_tall { px(134.0) } else { px(76.0) };
@@ -1205,7 +1225,7 @@ impl TrayPanelView {
                                     Button::new(format!("tray-w-up-{index}"))
                                         .xsmall()
                                         .ghost()
-                                        .disabled(index == 0)
+                                        .disabled(visible_pos == 0)
                                         .icon(IconName::ArrowUp)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.move_widget(index, -1, cx);
@@ -1215,7 +1235,7 @@ impl TrayPanelView {
                                     Button::new(format!("tray-w-down-{index}"))
                                         .xsmall()
                                         .ghost()
-                                        .disabled(index + 1 >= total)
+                                        .disabled(visible_pos + 1 >= visible_total)
                                         .icon(IconName::ArrowDown)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.move_widget(index, 1, cx);
@@ -2177,32 +2197,32 @@ impl TrayPanelView {
     }
 
     fn render_quick_actions_body(&self, cx: &mut Context<Self>) -> AnyElement {
-        let actions: [(&str, &str, &str, TrayPanelAction); 4] = [
-            (
-                "tray-qa-new",
-                "icons/vibex/message-square.svg",
-                locale::text("New Chat", "新会话", "新會話"),
-                TrayPanelAction::NewSession,
-            ),
-            (
+        let mut actions: Vec<(&str, &str, &str, TrayPanelAction)> = vec![(
+            "tray-qa-new",
+            "icons/vibex/message-square.svg",
+            locale::text("New Chat", "新会话", "新會話"),
+            TrayPanelAction::NewSession,
+        )];
+        if self.snapshot.workflows_enabled {
+            actions.push((
                 "tray-qa-workflows",
                 "icons/vibex/workflow.svg",
                 locale::text("Workflows", "工作流", "工作流"),
                 TrayPanelAction::OpenWorkflows,
-            ),
-            (
-                "tray-qa-config",
-                "icons/vibex/extensions.svg",
-                locale::text("Config", "配置中心", "設定中心"),
-                TrayPanelAction::OpenConfigCenter,
-            ),
-            (
-                "tray-qa-repo-hub",
-                "icons/vibex/git-branch.svg",
-                locale::text("Repo Hub", "仓库中心", "倉庫中心"),
-                TrayPanelAction::OpenRepoHub,
-            ),
-        ];
+            ));
+        }
+        actions.push((
+            "tray-qa-config",
+            "icons/vibex/extensions.svg",
+            locale::text("Config", "配置中心", "設定中心"),
+            TrayPanelAction::OpenConfigCenter,
+        ));
+        actions.push((
+            "tray-qa-repo-hub",
+            "icons/vibex/git-branch.svg",
+            locale::text("Repo Hub", "仓库中心", "倉庫中心"),
+            TrayPanelAction::OpenRepoHub,
+        ));
 
         let mut grid = h_flex().w_full().gap_1p5();
         for (id, icon_path, label, action) in actions {
@@ -2308,7 +2328,19 @@ impl TrayPanelView {
 
 impl Render for TrayPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = pack_bento_rows(&self.widgets);
+        let visible_entries: Vec<(usize, TrayWidgetItem)> = self
+            .widgets
+            .iter()
+            .enumerate()
+            .filter(|(_, widget)| self.is_widget_enabled(widget.kind))
+            .map(|(orig_idx, widget)| (orig_idx, widget.clone()))
+            .collect();
+        let visible_total = visible_entries.len();
+        let visible_items: Vec<TrayWidgetItem> = visible_entries
+            .iter()
+            .map(|(_, widget)| widget.clone())
+            .collect();
+        let rows = pack_bento_rows(&visible_items);
         let mut grid = v_flex().w_full().gap_2().p_3();
 
         for (row_idx, row) in rows.into_iter().enumerate() {
@@ -2317,8 +2349,15 @@ impl Render for TrayPanelView {
                 .w_full()
                 .items_stretch()
                 .gap_2();
-            for (idx, widget) in row {
-                row_el = row_el.child(self.render_widget_card(idx, &widget, cx));
+            for (vis_pos, widget) in row {
+                let orig_idx = visible_entries[vis_pos].0;
+                row_el = row_el.child(self.render_widget_card(
+                    orig_idx,
+                    vis_pos,
+                    visible_total,
+                    &widget,
+                    cx,
+                ));
             }
             grid = grid.child(row_el);
         }

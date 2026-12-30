@@ -586,6 +586,91 @@ fn repo_hub_is_graduated_from_developer_beta_and_enabled_by_default() {
     assert!(code_workbench.contains("if !self.repo_hub_enabled"));
 }
 
+#[gpui::test]
+fn workflows_beta_defaults_off_and_gates_sidebar_and_routing(cx: &mut TestAppContext) {
+    struct WorkflowsProbe {
+        workbench: Entity<VibexWorkbench>,
+        settings: Entity<FoundationSettings>,
+    }
+
+    impl Render for WorkflowsProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    assert!(!DesktopUiStateV1::default().developer.workflows_beta);
+
+    cx.update(gpui_component::init);
+    let (probe, cx) = cx.add_window_view(|window, cx| {
+        let mut ui_state = DesktopUiStateV1::default();
+        ui_state.appearance.locale = LocaleMode::En;
+        // Even if a stored state file had active_tab == "workflows", startup
+        // falls back to "agent" while Developer -> Experimental features ->
+        // Workflows is off.
+        ui_state.workbench.active_tab = "workflows".to_string();
+        let workbench =
+            cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+        let settings = workbench.read(cx).settings_view.clone();
+        WorkflowsProbe {
+            workbench,
+            settings,
+        }
+    });
+    cx.run_until_parked();
+    let (workbench, settings) =
+        probe.read_with(cx, |p, _| (p.workbench.clone(), p.settings.clone()));
+
+    workbench.update(cx, |wb, cx| {
+        assert!(!wb.ui_state.developer.workflows_beta);
+        assert_eq!(wb.ui_state.workbench.active_tab, "agent");
+        assert!(
+            !wb.visible_sidebar_top_nav_items()
+                .contains(&SidebarTopNavItem::Workflows),
+            "Workflows nav item must stay hidden while experimental toggle is off"
+        );
+        wb.open_workflows(cx);
+        assert_eq!(
+            wb.ui_state.workbench.active_tab, "agent",
+            "open_workflows must be a no-op while experimental toggle is off"
+        );
+    });
+
+    // Turning the experimental toggle on exposes the sidebar entry and allows
+    // opening the Workflows surface.
+    settings.update(cx, |settings, cx| {
+        settings.set_workflows_beta(true, cx);
+    });
+    cx.run_until_parked();
+
+    workbench.update(cx, |wb, cx| {
+        assert!(wb.ui_state.developer.workflows_beta);
+        assert!(
+            wb.visible_sidebar_top_nav_items()
+                .contains(&SidebarTopNavItem::Workflows),
+            "Workflows nav item must appear once experimental toggle is on"
+        );
+        wb.open_workflows(cx);
+        assert_eq!(wb.ui_state.workbench.active_tab, "workflows");
+    });
+
+    // Turning the experimental toggle back off exits the Workflows view and
+    // hides the sidebar entry again.
+    settings.update(cx, |settings, cx| {
+        settings.set_workflows_beta(false, cx);
+    });
+    cx.run_until_parked();
+
+    workbench.update(cx, |wb, _| {
+        assert!(!wb.ui_state.developer.workflows_beta);
+        assert_eq!(wb.ui_state.workbench.active_tab, "agent");
+        assert!(
+            !wb.visible_sidebar_top_nav_items()
+                .contains(&SidebarTopNavItem::Workflows)
+        );
+    });
+}
+
 #[test]
 fn dragging_the_fps_hud_moves_it_from_the_middle_and_stops_at_the_window_edge() {
     let viewport = size(px(1200.0), px(800.0));

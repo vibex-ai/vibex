@@ -547,7 +547,9 @@ impl VibexWorkbench {
         let usage_selected = !bot_mode && self.ui_state.workbench.active_tab == "usage";
         let forge_selected =
             !bot_mode && show_repo_hub && self.ui_state.workbench.active_tab == "forge";
-        let workflows_selected = !bot_mode && self.ui_state.workbench.active_tab == "workflows";
+        let workflows_selected = !bot_mode
+            && self.ui_state.developer.workflows_beta
+            && self.ui_state.workbench.active_tab == "workflows";
         let top_action_label = if bot_mode {
             locale::text("New Bot", "新建 Bot", "新建 Bot")
         } else {

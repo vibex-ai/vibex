@@ -1755,6 +1755,7 @@ pub enum SettingsCommand {
     // Developer
     SetShowFpsMonitor(bool),
     SetImChannelsBeta(bool),
+    SetWorkflowsBeta(bool),
 
     // About
     AboutTriggerUpdateAction,

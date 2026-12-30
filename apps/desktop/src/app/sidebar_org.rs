@@ -1215,6 +1215,7 @@ impl VibexWorkbench {
         };
         snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
         snapshot.repo_hub_enabled = true;
+        snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
         if matches!(outcome, SidebarMutationOutcome::Applied(_))
             && self
                 .sidebar_mirrors
@@ -2293,6 +2294,7 @@ impl VibexWorkbench {
                 let mut snapshot = self.sidebar_organization_view_for(authority).to_remote();
                 snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
                 snapshot.repo_hub_enabled = true;
+                snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
                 request.respond(Ok(snapshot));
             }
             SidebarOrganizationRequest::Mutate {
@@ -2480,6 +2482,7 @@ impl VibexWorkbench {
                             self.sidebar_organization_view_for(authority).to_remote();
                         snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
                         snapshot.repo_hub_enabled = true;
+                        snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
                         if self
                             .sidebar_mirrors
                             .update_organization(LOCAL_RUNTIME_ID, snapshot.clone())
@@ -2496,6 +2499,7 @@ impl VibexWorkbench {
                             self.sidebar_organization_view_for(authority).to_remote();
                         snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
                         snapshot.repo_hub_enabled = true;
+                        snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
                         request.respond(Ok(snapshot));
                     }
                     Err(rejection) => request.respond(Err(sidebar_mutation_error(rejection))),
@@ -2960,6 +2964,7 @@ impl VibexWorkbench {
                             self.sidebar_organization_view_for(authority).to_remote();
                         snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
                         snapshot.repo_hub_enabled = true;
+                        snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
                         request.respond(Ok(snapshot));
                         self.run_deferred_queue_work(deferred_queue_work, cx);
                     }
@@ -2973,6 +2978,7 @@ impl VibexWorkbench {
                             self.sidebar_organization_view_for(authority).to_remote();
                         snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
                         snapshot.repo_hub_enabled = true;
+                        snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
                         request.respond(Ok(snapshot));
                     }
                     Err(rejection) => request.respond(Err(sidebar_mutation_error(rejection))),
@@ -3192,6 +3198,9 @@ impl VibexWorkbench {
             state.route_group_recommendations_dismissed = true;
         }
         if state.sidebar.repo_hub_sidebar_disabled && state.workbench.active_tab == "forge" {
+            state.workbench.active_tab = "agent".to_string();
+        }
+        if !state.developer.workflows_beta && state.workbench.active_tab == "workflows" {
             state.workbench.active_tab = "agent".to_string();
         }
         self.ui_state = state;

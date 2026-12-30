@@ -950,13 +950,20 @@ pub fn render_layout_page(
                 "瀏覽全螢幕功能頁時自動摺疊目錄樹",
             ),
             Some(
-                locale
-                    .tr(
+                if snap.developer.workflows_beta {
+                    locale.tr(
                         "Temporarily collapse the inner directory tree while viewing Config Center, Usage, Repo Hub, or Workflows, and restore it upon returning.",
                         "进入配置中心、用量统计、仓库中心或工作流时临时收起内侧目录栏，返回对话时自动展开。",
                         "進入設定中心、用量統計、倉庫中心或工作流時臨時收起內側目錄欄，返回對話時自動展開。",
                     )
-                    .to_string(),
+                } else {
+                    locale.tr(
+                        "Temporarily collapse the inner directory tree while viewing Config Center, Usage, or Repo Hub, and restore it upon returning.",
+                        "进入配置中心、用量统计或仓库中心时临时收起内侧目录栏，返回对话时自动展开。",
+                        "進入設定中心、用量統計或倉庫中心時臨時收起內側目錄欄，返回對話時自動展開。",
+                    )
+                }
+                .to_string(),
             ),
             toggle_switch(auto_fold, false, theme, move || {
                 b_af.send(SettingsCommand::SetSidebarAutoCollapseOnStage(!auto_fold));
@@ -1238,7 +1245,11 @@ pub fn render_layout_page(
         "開啟或隱藏左側全域功能入口並調整排列順序；已隱藏的功能仍可透過指令面板（Ctrl+K / ⌘K）隨時呼叫。",
     );
 
-    let ordered_nav = SidebarTopNavItem::normalize_order(&lay.top_nav_order);
+    let ordered_nav: Vec<SidebarTopNavItem> =
+        SidebarTopNavItem::normalize_order(&lay.top_nav_order)
+            .into_iter()
+            .filter(|item| *item != SidebarTopNavItem::Workflows || snap.developer.workflows_beta)
+            .collect();
     let nav_len = ordered_nav.len();
     let mut nav_rows = Vec::with_capacity(nav_len);
     for (idx, item) in ordered_nav.into_iter().enumerate() {
