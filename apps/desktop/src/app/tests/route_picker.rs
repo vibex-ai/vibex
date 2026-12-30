@@ -905,6 +905,10 @@ fn onboarding_full_window_flow_renders_and_transitions_cleanly(cx: &mut gpui::Te
     workbench.read_with(cx, |this, _| {
         assert!(!this.onboarding.open);
         assert!(!this.is_first_run_onboarding_open());
+        assert_eq!(
+            this.onboarding.renderer,
+            crate::onboarding_nsh::OnboardingRenderer::Gpui
+        );
     });
 
     // Activate first-run onboarding and render all four steps in both
@@ -1072,6 +1076,11 @@ fn nsh_onboarding_flow_handles_all_five_steps_capabilities_and_dual_renderer_ree
         VibexWorkbench::with_initial_state(None, ui_state, None, window, cx)
     });
     cx.run_until_parked();
+
+    assert_eq!(
+        workbench.read_with(cx, |this, _| this.onboarding.renderer),
+        OnboardingRenderer::Gpui
+    );
 
     workbench.update_in(cx, |this, window, cx| {
         this.startup_loading = false;
