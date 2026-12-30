@@ -43546,18 +43546,18 @@
     },
     {
       "type": "file",
-      "bom-ref": "asset:vibex-desktop-reviewed-icons:d70942c39850f6e2",
+      "bom-ref": "asset:vibex-desktop-reviewed-icons:aa2ba86efccd049f",
       "name": "Vibex Desktop GPUI reviewed icon bundle",
       "version": "0.1.1",
       "licenses": [
         {
-          "expression": "AGPL-3.0-or-later AND ISC AND MIT AND CC0-1.0 AND LicenseRef-Third-Party-Brand-Marks"
+          "expression": "AGPL-3.0-or-later AND Apache-2.0 AND CC-BY-4.0 AND ISC AND MIT AND CC0-1.0 AND LicenseRef-Third-Party-Brand-Marks"
         }
       ],
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "d70942c39850f6e21002aadd6e924fce9498e20e50501a0e1ec046d206ffcdb1"
+          "content": "aa2ba86efccd049f4dd5127d6b9f05d7d4bf896d2c4c228dddb0718c05cff951"
         }
       ],
       "externalReferences": [
@@ -43577,11 +43577,11 @@
         },
         {
           "name": "vibex:file-count",
-          "value": "270"
+          "value": "272"
         },
         {
           "name": "vibex:selected-license",
-          "value": "(AGPL-3.0-or-later AND (ISC AND (MIT AND (CC0-1.0 AND LicenseRef-Third-Party-Brand-Marks))))"
+          "value": "(AGPL-3.0-or-later AND (Apache-2.0 AND (CC-BY-4.0 AND (ISC AND (MIT AND (CC0-1.0 AND LicenseRef-Third-Party-Brand-Marks))))))"
         }
       ]
     },
@@ -44059,7 +44059,7 @@
       "dependsOn": []
     },
     {
-      "ref": "asset:vibex-desktop-reviewed-icons:d70942c39850f6e2",
+      "ref": "asset:vibex-desktop-reviewed-icons:aa2ba86efccd049f",
       "dependsOn": []
     },
     {
@@ -52479,7 +52479,7 @@
       "ref": "cargo:vibex-desktop@0.2.1:8be20e5fa4f9b6f0",
       "dependsOn": [
         "asset:vibex-desktop-application-icons:6d723c8f201e9676",
-        "asset:vibex-desktop-reviewed-icons:d70942c39850f6e2",
+        "asset:vibex-desktop-reviewed-icons:aa2ba86efccd049f",
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
         "cargo:axum@0.8.9:c19b7c6f923b580a",
         "cargo:base64@0.22.1:c19b7c6f923b580a",

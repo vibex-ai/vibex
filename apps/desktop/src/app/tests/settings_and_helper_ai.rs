@@ -563,6 +563,11 @@ fn repo_hub_is_graduated_from_developer_beta_and_enabled_by_default() {
 
     let defaults = DesktopUiStateV1::default();
     assert!(!defaults.sidebar.repo_hub_sidebar_disabled);
+    assert!(
+        !defaults
+            .sidebar
+            .is_top_nav_item_hidden(SidebarTopNavItem::RepoHub)
+    );
     assert!(defaults.workbench.repo_hub_composer_references);
     assert!(defaults.workbench.repo_hub_git_branch_card);
 
@@ -573,9 +578,7 @@ fn repo_hub_is_graduated_from_developer_beta_and_enabled_by_default() {
         })
         .map(|(body, _)| body)
         .expect("agent sidebar should remain inspectable");
-    assert!(
-        sidebar.contains("let show_repo_hub = !self.ui_state.sidebar.repo_hub_sidebar_disabled;")
-    );
+    assert!(sidebar.contains(".is_top_nav_item_hidden(SidebarTopNavItem::RepoHub)"));
     assert!(sidebar.contains("visible_sidebar_top_nav_items"));
 
     let code_workbench = include_str!("../../code_workbench.rs");
@@ -4386,12 +4389,11 @@ fn title_bar_presents_session_context_and_actions() {
     assert!(!title_bar.contains("cx.theme().border"));
 
     let sidebar = &title_bar[sidebar_start..main_start];
-    // The control cluster owns no surface of its own while the rail is open:
-    // the rail behind it shows through, and the controls keep the shared
-    // chrome metrics. A collapsed rail is the one state that needs one, and
-    // it takes the page the rest of the strip paints rather than a surface
-    // of its own choosing.
-    assert!(sidebar.contains(".when(!sidebar_inline_open, |this| {"));
+    // The control cluster owns no surface of its own while the rail is open,
+    // an activity rail is docked, or FloatingSheets exposes the continuous Desk
+    // backdrop. In Tiled Classic mode with a collapsed rail, it takes the page
+    // surface the rest of the strip paints.
+    assert!(sidebar.contains("!sidebar_inline_open && !activity_rail_docked && !floating_sheets"));
     assert!(sidebar.contains(".bg(cx.theme().background)"));
     assert!(!sidebar.contains(".border_r_1()"));
     assert!(sidebar.contains(".px(px(TITLE_BAR_CLUSTER_PAD))"));
@@ -4402,8 +4404,10 @@ fn title_bar_presents_session_context_and_actions() {
     assert!(!sidebar.contains("title-workspace-context"));
 
     let main = &title_bar[main_start..];
-    // The workbench end of the strip paints the page surface so scrolled
-    // content dissolves smoothly beneath it via the top fade veil.
+    // The workbench end of the strip paints the page surface in Tiled mode so
+    // scrolled content dissolves smoothly beneath it via the top fade veil,
+    // while FloatingSheets lets the Desk backdrop show through.
+    assert!(main.contains(".when(!floating_sheets, |this| {"));
     assert!(main.contains(".bg(cx.theme().background)"));
     assert!(main.contains(".text_color(cx.theme().foreground)"));
     assert!(main.contains("title-session-title"));

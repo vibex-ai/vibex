@@ -94,11 +94,10 @@ use vibex_core::{
     AgentAuthContextVerifyRequest, AgentAuthenticateRequest, AgentAuthenticateResult,
     AgentAuthenticationCancelRequest, AgentId, AgentLogoutRequest, AgentRuntimeKind, AgentSession,
     AgentSessionTurnTokenUsage, AgentTimelineDisplaySettings, AgentTokenUsage,
-    FetchTimelineRequest, McpAppBridgeRequest,
-    McpAppBridgeResponse, OpenWorkspaceRequest, ProjectId, ProjectRecord, ProviderProfileId,
-    TerminalCreateRequest, TerminalId, TerminalSession, TerminalSwitchShellRequest, TimelinePage,
-    TimelinePayload, VibexError, VibexResult, VibexSessionId, WorkspaceId, WorkspaceMode,
-    WorkspaceRecord, unix_timestamp_ms,
+    FetchTimelineRequest, McpAppBridgeRequest, McpAppBridgeResponse, OpenWorkspaceRequest,
+    ProjectId, ProjectRecord, ProviderProfileId, TerminalCreateRequest, TerminalId,
+    TerminalSession, TerminalSwitchShellRequest, TimelinePage, TimelinePayload, VibexError,
+    VibexResult, VibexSessionId, WorkspaceId, WorkspaceMode, WorkspaceRecord, unix_timestamp_ms,
 };
 use vibex_db::{
     TerminalSessionRepository, WorkspaceRepository, apply_migrations, default_database_path,

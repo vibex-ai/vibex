@@ -3411,9 +3411,9 @@ impl AgentBackend for WebRemoteBackend {
                 )
                 .await
             {
-                Ok(value) => {
-                    Ok(decode::<vibex_core::RemoteAgentSessionTurnTokenUsageResponse>(value)?.turns)
-                }
+                Ok(value) => Ok(
+                    decode::<vibex_core::RemoteAgentSessionTurnTokenUsageResponse>(value)?.turns,
+                ),
                 Err(_) => Ok(Vec::new()),
             }
         })

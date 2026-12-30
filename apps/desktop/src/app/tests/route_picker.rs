@@ -6736,8 +6736,23 @@ fn sidebar_top_nav_drag_resolution_and_repo_hub_only_disable_contract() {
         })
     );
 
-    // Context menu exposes Disable exclusively for Repo Hub, while instance
-    // switcher stays outside the reorderable loop.
+    // Global nav visibility & ordering are unified under Layout settings:
+    // any global top-nav item can be hidden via `set_sidebar_top_nav_item_hidden`
+    // (with `RepoHub` kept bidirectionally synchronized with `repo_hub_sidebar_disabled`),
+    // and resetting restores default order and visibility.
+    let mut sidebar_ui = SidebarUiState::default();
+    assert!(sidebar_ui.set_top_nav_item_hidden(SidebarTopNavItem::RepoHub, true));
+    assert!(sidebar_ui.repo_hub_sidebar_disabled);
+    assert!(sidebar_ui.is_top_nav_item_hidden(SidebarTopNavItem::RepoHub));
+    assert!(sidebar_ui.set_top_nav_item_hidden(SidebarTopNavItem::UsageStatistics, true));
+    assert!(sidebar_ui.is_top_nav_item_hidden(SidebarTopNavItem::UsageStatistics));
+    assert!(sidebar_ui.reset_top_nav_customization());
+    assert!(!sidebar_ui.repo_hub_sidebar_disabled);
+    assert!(sidebar_ui.is_top_nav_default());
+
+    // Context menu exposes reorder actions, full top-nav reset, per-item
+    // hide, and a shortcut to Layout settings, while instance switcher stays
+    // outside the reorderable loop.
     let source = crate::app::app_source();
     let menu = source
         .split_once("    fn build_sidebar_top_nav_menu(")
@@ -6748,9 +6763,9 @@ fn sidebar_top_nav_drag_resolution_and_repo_hub_only_disable_contract() {
     assert!(menu.contains("SidebarTopNavMoveAction::MoveDown"));
     assert!(menu.contains("SidebarTopNavMoveAction::MoveToTop"));
     assert!(menu.contains("SidebarTopNavMoveAction::MoveToBottom"));
-    assert!(menu.contains("SidebarTopNavMoveAction::ResetDefault"));
-    assert!(menu.contains("if item == SidebarTopNavItem::RepoHub"));
-    assert!(menu.contains("set_repo_hub_sidebar_disabled(true, cx)"));
+    assert!(menu.contains("this.reset_sidebar_top_nav_order(cx)"));
+    assert!(menu.contains("this.set_sidebar_top_nav_item_hidden(item, true, cx)"));
+    assert!(menu.contains("SettingsSection::Layout"));
 }
 
 #[test]

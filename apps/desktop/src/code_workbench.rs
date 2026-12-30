@@ -19515,16 +19515,21 @@ impl CodeWorkbench {
                 ));
         }
 
-        div()
-            .id(format!("preview-empty-scroll:{pane_id}"))
+        v_flex()
             .size_full()
+            // Key the `Scrollable` state after `overflow_y_scrollbar()` so
+            // split preview panes keep independent scroll handles, and reserve
+            // symmetric horizontal padding (`px_5`, wider than the 12px
+            // scrollbar gutter) directly on the scroll region.
             .overflow_y_scrollbar()
+            .id(format!("preview-empty-scroll:{pane_id}"))
+            .px_5()
+            .py_6()
             .child(
                 EmptyState::new()
                     .w_full()
                     .min_h_full()
-                    .px_5()
-                    .py_6()
+                    .p_0()
                     .header(
                         EmptyHeader::new()
                             .max_w(px(280.0))
@@ -47599,7 +47604,10 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn render_preview_empty_action_row("))
             .map(|(body, _)| body)
             .expect("preview empty state should remain inspectable");
-        assert!(empty_state.contains(".when(show_side_chat, |this| {"));
+        assert!(empty_state.contains(
+            "let show_side_chat_row = show_side_chat && !(unified_mode && unified_snap.side_chat_hidden);"
+        ));
+        assert!(empty_state.contains(".when(show_side_chat_row, |this| {"));
     }
 
     #[gpui::test]

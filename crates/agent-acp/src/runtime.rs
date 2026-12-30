@@ -73,33 +73,33 @@ use vibex_config_switch::{
 use vibex_config_switch::{CodexProviderRuntimeConfig, codex_runtime_config_from_profile};
 use vibex_core::{
     AcpAdapterId, AcpProcessStrategy, AcpProviderConfig, AcpProviderEnvSource, ActiveWorkKind,
-    AgentAuthCatalog, AgentAuthContext, AgentAuthMethodKind, AgentAuthModelCatalogSnapshot,
-    AgentAuthModelCatalogStatus, AgentAuthModelDescriptor, AgentAuthStatus,
-    AgentAuthenticateRequest, AgentAuthenticateResult, AgentAuthenticationCancelRequest,
-    AgentAuthenticationCompleteRequest, AgentAuthenticationOperationId, AgentCommandConfig,
-    AgentEventRawOutput, AgentEventRawOutputMode, AgentId, AgentLogoutRequest, AgentMessagePhase,
+    AgentActiveTurnTokenUsage, AgentAuthCatalog, AgentAuthContext, AgentAuthMethodKind,
+    AgentAuthModelCatalogSnapshot, AgentAuthModelCatalogStatus, AgentAuthModelDescriptor,
+    AgentAuthStatus, AgentAuthenticateRequest, AgentAuthenticateResult,
+    AgentAuthenticationCancelRequest, AgentAuthenticationCompleteRequest,
+    AgentAuthenticationOperationId, AgentCommandConfig, AgentEventRawOutput,
+    AgentEventRawOutputMode, AgentId, AgentLogoutRequest, AgentMessagePhase,
     AgentModelCapabilities, AgentModelDiscoverySource, AgentModelListRequest, AgentModelListSource,
     AgentProviderProjectionRegistry, AgentReasoningEffort, AgentRuntimeProbeStatus,
     AgentRuntimeRouteKey, AgentSessionConfigProbe, AgentSessionRestoreCompatibility,
     AgentSessionRestoreCompatibilityKey, AgentSessionRestoreMethod, AgentSessionRestoreOutcome,
-    AgentSessionState, AgentSubscriptionQuota, AgentActiveTurnTokenUsage, AgentTokenUsage,
-    AgentUsageCounterOrigin, AgentUsageCounterScope, AgentUsageExecution,
-    AgentUsageExecutionContext, AgentUsageExecutionStatus, AgentUsageExecutionStatusUpdate,
-    AgentUsageObservation, AgentUsageObservationSource, AgentUsageReportingContract,
-    AgentUsageTokenValues, BindingState, ElicitationAnswerValue,
-    ElicitationField, ElicitationFieldKind, ElicitationOption, ElicitationRequest,
-    ElicitationRequestStatus, ElicitationResolutionAction, ElicitationStringFormat,
-    MAX_AGENT_USAGE_TOKEN_VALUE, NativeStateHomeId, PermissionActionDetail, PermissionRequest,
-    PermissionRequestStatus, PermissionResponseKind, PermissionResponseOption,
-    PermissionRiskCategory, PlanStepPayload, PlanStepStatus, ProjectionDescriptorMatch,
-    ProviderBinding, ProviderBindingMetadata, ProviderKind, ProviderModelWireApi,
-    ProviderNativeBinding, ProviderProfile, ProviderProfileId, ProviderProfileStatus,
-    ProviderSecretBackend, ProviderSessionConfigOption, ProviderSessionConfigOptionKind,
-    ProviderSessionConfigState, ProviderSessionConfigValue, RequestId, RetryKind, RetryPhase,
-    RuntimeAttachmentSnapshot, RuntimeAttachmentStatus, RuntimeAuthSource, RuntimeBinding,
-    RuntimeBindingId, RuntimeLeaseRole, RuntimeLeaseRoleCounts, RuntimeLiveMessageSnapshot,
-    RuntimeLiveToolCallSnapshot, RuntimeMaterializationStatus, RuntimeModelSelection,
-    RuntimeProcessConfigStatus, RuntimeProcessId, RuntimeProcessSnapshot,
+    AgentSessionState, AgentSubscriptionQuota, AgentTokenUsage, AgentUsageCounterOrigin,
+    AgentUsageCounterScope, AgentUsageExecution, AgentUsageExecutionContext,
+    AgentUsageExecutionStatus, AgentUsageExecutionStatusUpdate, AgentUsageObservation,
+    AgentUsageObservationSource, AgentUsageReportingContract, AgentUsageTokenValues, BindingState,
+    ElicitationAnswerValue, ElicitationField, ElicitationFieldKind, ElicitationOption,
+    ElicitationRequest, ElicitationRequestStatus, ElicitationResolutionAction,
+    ElicitationStringFormat, MAX_AGENT_USAGE_TOKEN_VALUE, NativeStateHomeId,
+    PermissionActionDetail, PermissionRequest, PermissionRequestStatus, PermissionResponseKind,
+    PermissionResponseOption, PermissionRiskCategory, PlanStepPayload, PlanStepStatus,
+    ProjectionDescriptorMatch, ProviderBinding, ProviderBindingMetadata, ProviderKind,
+    ProviderModelWireApi, ProviderNativeBinding, ProviderProfile, ProviderProfileId,
+    ProviderProfileStatus, ProviderSecretBackend, ProviderSessionConfigOption,
+    ProviderSessionConfigOptionKind, ProviderSessionConfigState, ProviderSessionConfigValue,
+    RequestId, RetryKind, RetryPhase, RuntimeAttachmentSnapshot, RuntimeAttachmentStatus,
+    RuntimeAuthSource, RuntimeBinding, RuntimeBindingId, RuntimeLeaseRole, RuntimeLeaseRoleCounts,
+    RuntimeLiveMessageSnapshot, RuntimeLiveToolCallSnapshot, RuntimeMaterializationStatus,
+    RuntimeModelSelection, RuntimeProcessConfigStatus, RuntimeProcessId, RuntimeProcessSnapshot,
     RuntimeSwitchActiveWorkPolicy, RuntimeSwitchId, RuntimeSwitchPolicy, SessionConfigValue,
     SessionRuntimeConfigApplyStatus, SessionRuntimeConfigFieldOutcome,
     SessionRuntimeConfigMutationRequest, SessionRuntimeConfigMutationResult,
@@ -7521,7 +7521,8 @@ impl AcpSessionAttachment {
                 retry_scope,
                 live_state.last_observed.clone(),
             ))
-        }) else {
+        })
+        else {
             return;
         };
         let process = self.process();
@@ -63121,8 +63122,16 @@ for line in sys.stdin:
             declared_scope: Some(AgentUsageCounterScope::Request),
             source: AgentUsageObservationSource::RequestSample,
         };
-        assert!(update_active_turn_live_usage(&mut turn, &step_1, claude_contract));
-        assert!(update_active_turn_live_usage(&mut turn, &step_2, claude_contract));
+        assert!(update_active_turn_live_usage(
+            &mut turn,
+            &step_1,
+            claude_contract
+        ));
+        assert!(update_active_turn_live_usage(
+            &mut turn,
+            &step_2,
+            claude_contract
+        ));
         assert_eq!(turn.live_usage.input_tokens, Some(1_000));
         assert_eq!(turn.live_usage.output_tokens, Some(600));
         assert_eq!(turn.live_usage.cached_read_tokens, Some(20_000));

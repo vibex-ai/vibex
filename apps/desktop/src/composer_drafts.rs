@@ -50,6 +50,13 @@ pub(super) enum PromptDraftTarget {
     Session(VibexSessionId),
 }
 
+struct ComposerDraftWriteState {
+    content: InputContent,
+    attachments: Vec<InlineComposerAttachment>,
+    attachment_serial: u64,
+    command_entry: Option<AgentCommandEntry>,
+}
+
 impl PromptDraftTarget {
     fn popover_id(&self) -> String {
         match self {
@@ -137,16 +144,21 @@ struct PromptDraftPopoverSnapshot {
     max_width_px: Option<f32>,
 }
 
+type PromptDraftActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+type PromptDraftIdCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type PromptDraftFilterCallback = Rc<dyn Fn(PromptDraftFilter, &mut Window, &mut App)>;
+type PromptDraftPreviewCallback = Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
+
 #[derive(Clone)]
 struct PromptDraftPopoverCallbacks {
-    on_save_current: Rc<dyn Fn(&mut Window, &mut App)>,
-    on_restore: Rc<dyn Fn(String, &mut Window, &mut App)>,
-    on_remove: Rc<dyn Fn(String, &mut Window, &mut App)>,
-    on_clear_visible: Rc<dyn Fn(PromptDraftFilter, &mut Window, &mut App)>,
-    on_undo: Rc<dyn Fn(&mut Window, &mut App)>,
-    on_filter_change: Rc<dyn Fn(PromptDraftFilter, &mut Window, &mut App)>,
-    on_preview: Rc<dyn Fn(Option<String>, &mut Window, &mut App)>,
-    on_dismiss: Rc<dyn Fn(&mut Window, &mut App)>,
+    on_save_current: PromptDraftActionCallback,
+    on_restore: PromptDraftIdCallback,
+    on_remove: PromptDraftIdCallback,
+    on_clear_visible: PromptDraftFilterCallback,
+    on_undo: PromptDraftActionCallback,
+    on_filter_change: PromptDraftFilterCallback,
+    on_preview: PromptDraftPreviewCallback,
+    on_dismiss: PromptDraftActionCallback,
 }
 
 struct PromptDraftPopoverView {
@@ -1402,14 +1414,17 @@ impl VibexWorkbench {
     fn write_composer_draft_state(
         &mut self,
         target: &PromptDraftTarget,
-        content: InputContent,
-        attachments: Vec<InlineComposerAttachment>,
-        attachment_serial: u64,
-        command_entry: Option<AgentCommandEntry>,
+        draft: ComposerDraftWriteState,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let ComposerDraftWriteState {
+            content,
+            attachments,
+            attachment_serial,
+            command_entry,
+        } = draft;
         match target {
             PromptDraftTarget::NewSession => {
                 self.composer_attachment_serial =
@@ -1506,10 +1521,12 @@ impl VibexWorkbench {
         self.queue_ui_state();
         self.write_composer_draft_state(
             target,
-            InputContent::new(""),
-            Vec::new(),
-            0,
-            None,
+            ComposerDraftWriteState {
+                content: InputContent::new(""),
+                attachments: Vec::new(),
+                attachment_serial: 0,
+                command_entry: None,
+            },
             true,
             window,
             cx,
@@ -1569,10 +1586,12 @@ impl VibexWorkbench {
 
         self.write_composer_draft_state(
             target,
-            content,
-            inline_attachments,
-            next_serial,
-            command_entry,
+            ComposerDraftWriteState {
+                content,
+                attachments: inline_attachments,
+                attachment_serial: next_serial,
+                command_entry,
+            },
             true,
             window,
             cx,

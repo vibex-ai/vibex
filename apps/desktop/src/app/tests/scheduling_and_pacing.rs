@@ -1108,7 +1108,7 @@ fn preview_fullscreen_sweeps_the_docked_slot_right_to_left() {
         .map(|(body, _)| body)
         .expect("shell should remain inspectable");
     let sweep = shell
-        .split_once("        let column_width = workbench_column_width(")
+        .split_once("        let column_width = (workbench_column_width(")
         .and_then(|(_, tail)| {
             tail.split_once("\n        let inline_sidebar = self.render_inline_sidebar(")
         })
