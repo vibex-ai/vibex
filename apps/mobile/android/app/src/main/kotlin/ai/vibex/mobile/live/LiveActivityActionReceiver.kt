@@ -43,6 +43,10 @@ class LiveActivityActionReceiver : BroadcastReceiver() {
             }
             ACTION_DISMISS -> {
                 val leadKey = intent.getStringExtra(EXTRA_LEAD_KEY).orEmpty()
+                val sessionId = intent.getStringExtra(EXTRA_SESSION_ID).orEmpty()
+                if (sessionId.isNotBlank()) {
+                    AgentNotificationController.cancelForSession(sessionId)
+                }
                 if (leadKey.isNotBlank()) {
                     runCatching {
                         NativeHost.nativeLiveActivityDismissed(leadKey)

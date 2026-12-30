@@ -861,6 +861,7 @@ public final class MainActivity extends Activity {
         super.onConfigurationChanged(config);
         syncOrientationForScreenSize(config);
         DevActivity.systemBars(this);
+        ai.vibex.mobile.live.LiveActivityController.onConfigurationChanged();
         // A change the running activity does take (the window resized, the
         // appearance switched): the bars are this activity's to redraw, and
         // the view has to apply them again.

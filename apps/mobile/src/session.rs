@@ -441,6 +441,20 @@ struct CachedSessionState {
     token_usage: Option<TokenUsageView>,
 }
 
+/// Compact timeline-derived metadata cached for non-active background sessions
+/// so Live Updates / Fluid Cloud cards show rich approval commands, quick
+/// actions, plan progress, and error summaries even when another session is open.
+#[derive(Clone, Debug, Default)]
+struct BackgroundLiveMeta {
+    fetched_at_ms: i64,
+    pending: Option<PendingPermission>,
+    question: Option<PendingQuestion>,
+    plan: Option<PlanView>,
+    running_detail: Option<String>,
+    failed_detail: Option<String>,
+    completed_detail: Option<String>,
+}
+
 /// Workspace-scoped file tree and Git state kept warm across session switches.
 #[derive(Clone)]
 struct CachedWorkspaceState {
@@ -1356,6 +1370,10 @@ pub struct SessionService {
     notification_sessions: Rc<RefCell<BTreeMap<String, String>>>,
     /// Pending approval/question notice by session id `(request_id, is_question)` for Live Updates.
     pending_notice_by_session: Rc<RefCell<BTreeMap<String, (String, bool)>>>,
+    /// Lightweight timeline-derived metadata prefetched for non-active background sessions.
+    bg_live_meta: Rc<RefCell<BTreeMap<String, BackgroundLiveMeta>>>,
+    /// Per-session last prefetch timestamp (ms) throttling background live metadata fetches.
+    bg_live_fetch_at: Rc<RefCell<BTreeMap<String, i64>>>,
     /// Bumped when the service stops, so its notification reader ends.
     notification_generation: Rc<Cell<u64>>,
     on_disconnect: Rc<dyn Fn()>,
@@ -1831,6 +1849,8 @@ impl SessionService {
             edit_state: Rc::new(RefCell::new(None)),
             notification_sessions: Rc::new(RefCell::new(BTreeMap::new())),
             pending_notice_by_session: Rc::new(RefCell::new(BTreeMap::new())),
+            bg_live_meta: Rc::new(RefCell::new(BTreeMap::new())),
+            bg_live_fetch_at: Rc::new(RefCell::new(BTreeMap::new())),
             notification_generation: Rc::new(Cell::new(0)),
             on_disconnect,
             on_switch_runtime,
@@ -4556,74 +4576,145 @@ impl SessionService {
             .filter(|parent| parent != session_id && !self.is_side_chat_session(parent))
     }
 
-    /// Extracts a concise single-line summary from the currently loaded timeline
-    /// for completed or failed notifications and Live Update terminal cards.
+    /// Extracts a concise single-line summary from the currently loaded timeline,
+    /// cached background session, or prefetched live metadata for completed or
+    /// failed notifications and Live Update terminal cards.
     fn loaded_session_summary_detail(&self, session_id: &str, is_failed: bool) -> Option<String> {
-        let model = self.model.borrow();
-        if model.session_id.as_ref().map(|id| id.as_str()) != Some(session_id)
-            || model.items.is_empty()
         {
-            return None;
-        }
-        if is_failed {
-            for item in model.items.iter().rev() {
-                if let TimelinePayload::Error(err) = &item.payload {
-                    let cleaned = clean_notification_excerpt(&err.message, 120);
-                    if !cleaned.is_empty() {
-                        return Some(cleaned);
-                    }
-                }
-            }
-            return None;
-        }
-
-        // Count unique files touched during the latest turn (after the last user message).
-        let last_user_idx = model
-            .items
-            .iter()
-            .rposition(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
-            .unwrap_or(0);
-        let turn_slice = &model.items[last_user_idx..];
-
-        let mut touched_files: BTreeSet<&str> = BTreeSet::new();
-        let mut last_agent_text: Option<&str> = None;
-        for item in turn_slice {
-            match &item.payload {
-                TimelinePayload::FileOperation(op) => {
-                    let path = op.path.trim();
-                    if !path.is_empty() {
-                        touched_files.insert(path);
-                    }
-                }
-                TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
-                    last_agent_text = Some(msg.text.as_str());
-                }
-                _ => {}
+            let model = self.model.borrow();
+            if model.session_id.as_ref().map(|id| id.as_str()) == Some(session_id)
+                && !model.items.is_empty()
+            {
+                return extract_summary_detail_from_items(&model.items, is_failed);
             }
         }
+        if let Some(detail) = self
+            .session_cache
+            .borrow()
+            .get(session_id)
+            .filter(|entry| !entry.items.is_empty())
+            .and_then(|entry| extract_summary_detail_from_items(&entry.items, is_failed))
+        {
+            return Some(detail);
+        }
+        self.bg_live_meta.borrow().get(session_id).and_then(|meta| {
+            if is_failed {
+                meta.failed_detail.clone()
+            } else {
+                meta.completed_detail.clone()
+            }
+        })
+    }
 
-        let excerpt = last_agent_text
-            .map(|raw| clean_notification_excerpt(raw, 110))
-            .filter(|s| !s.is_empty());
-        let file_count = touched_files.len();
-        let locale = copy::language().locale();
-        let count_str = file_count.to_string();
-        let file_label = if file_count == 1 {
-            locale.text_filled("Updated 1 file", "修改 1 个文件", "修改 1 個檔案", &[])
-        } else {
-            locale.text_filled(
-                "Updated {count} files",
-                "修改 {count} 个文件",
-                "修改 {count} 個檔案",
-                &[("count", count_str)],
-            )
+    /// Resolves pending approval or question metadata for any session (active,
+    /// in-memory `session_cache`, or prefetched `bg_live_meta`).
+    fn live_pending_for_session(
+        &self,
+        session_id: &str,
+    ) -> (Option<PendingPermission>, Option<PendingQuestion>) {
+        if self.active.get_untracked().as_deref() == Some(session_id) {
+            return (self.pending.get_untracked(), self.question.get_untracked());
+        }
+        let optimistic = self.optimistically_resolved_requests.borrow();
+        if let Some(entry) = self.session_cache.borrow().get(session_id)
+            && !entry.items.is_empty()
+        {
+            let extracted = extract_pending_from_items(session_id, &entry.items, &optimistic);
+            if extracted.0.is_some() || extracted.1.is_some() {
+                return extracted;
+            }
+        }
+        if let Some(meta) = self.bg_live_meta.borrow().get(session_id) {
+            let pending = meta
+                .pending
+                .as_ref()
+                .filter(|p| !optimistic.contains(p.request_id.as_str()))
+                .cloned();
+            let question = meta
+                .question
+                .as_ref()
+                .filter(|q| !optimistic.contains(q.request_id.as_str()))
+                .cloned();
+            return (pending, question);
+        }
+        (None, None)
+    }
+
+    /// Fetches a lightweight 1-turn timeline tail for a non-active background
+    /// session so Live Updates can surface full approval commands, quick
+    /// actions, plan progress, and error details without opening the session.
+    fn prefetch_background_live_meta(&self, session_id: &str, force: bool) {
+        const BG_LIVE_FETCH_COOLDOWN_MS: i64 = 5_000;
+        const BG_LIVE_FORCE_MIN_GAP_MS: i64 = 1_000;
+        const MAX_BG_LIVE_META_ENTRIES: usize = 24;
+
+        if self.active.get_untracked().as_deref() == Some(session_id)
+            || self.connection.get_untracked() != ConnectionState::Online
+        {
+            return;
+        }
+        let Ok(parsed_id) = VibexSessionId::parse(session_id.to_owned()) else {
+            return;
         };
-        match (file_count, excerpt) {
-            (n, Some(text)) if n > 0 => Some(format!("{file_label} · {text}")),
-            (n, None) if n > 0 => Some(file_label),
-            (_, Some(text)) => Some(text),
-            _ => None,
+        let now_ms = unix_timestamp_ms();
+        {
+            let mut fetch_at = self.bg_live_fetch_at.borrow_mut();
+            let min_gap = if force {
+                BG_LIVE_FORCE_MIN_GAP_MS
+            } else {
+                BG_LIVE_FETCH_COOLDOWN_MS
+            };
+            if fetch_at
+                .get(session_id)
+                .is_some_and(|last| now_ms.saturating_sub(*last) < min_gap)
+            {
+                return;
+            }
+            fetch_at.insert(session_id.to_owned(), now_ms);
+            evict_oldest_entries(&mut fetch_at, MAX_BG_LIVE_META_ENTRIES, |ts| *ts);
         }
+
+        let service = self.clone();
+        let backend = self.backend.clone();
+        let sid = session_id.to_owned();
+        detach(async move {
+            let req = FetchTimelineRequest {
+                session_id: parsed_id,
+                after_sequence: None,
+                before_sequence: None,
+                limit: 24,
+                max_turns: Some(1),
+                max_bytes: Some(64 * 1024),
+            };
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    tokio::time::timeout(OPEN_TIMEOUT, backend.fetch_timeline(req)).await
+                })
+                .await;
+            if !service.alive.get() {
+                return;
+            }
+            let Ok(Ok(Ok(page))) = result else {
+                return;
+            };
+            let optimistic = service.optimistically_resolved_requests.borrow();
+            let (pending, question) = extract_pending_from_items(&sid, &page.items, &optimistic);
+            drop(optimistic);
+            let meta = BackgroundLiveMeta {
+                fetched_at_ms: unix_timestamp_ms(),
+                pending,
+                question,
+                plan: plan_view(&page.items),
+                running_detail: extract_running_action_detail(&page.items),
+                failed_detail: extract_summary_detail_from_items(&page.items, true),
+                completed_detail: extract_summary_detail_from_items(&page.items, false),
+            };
+            let mut store = service.bg_live_meta.borrow_mut();
+            store.insert(sid, meta);
+            evict_oldest_entries(&mut store, MAX_BG_LIVE_META_ENTRIES, |entry| {
+                entry.fetched_at_ms
+            });
+        });
     }
 
     /// Returns `true` when any tracked workspace or Bot session is currently
@@ -4724,6 +4815,36 @@ impl SessionService {
         // so Live Updates / Fluid Cloud immediately reflects desktop completion.
         self.apply_notification_session_state(&session_id, &intent.kind);
         self.request_refresh(RefreshUrgency::Prompt, false);
+        let is_active_for_live =
+            self.active.get_untracked().as_deref() == Some(session_id.as_str());
+        if !is_active_for_live {
+            match &intent.kind {
+                AgentNotificationKind::ApprovalRequired { request_id }
+                | AgentNotificationKind::InputRequired { request_id } => {
+                    let (cached_p, cached_q) = self.live_pending_for_session(&session_id);
+                    let has_matching = cached_p
+                        .as_ref()
+                        .is_some_and(|p| p.request_id == request_id.as_str())
+                        || cached_q
+                            .as_ref()
+                            .is_some_and(|q| q.request_id == request_id.as_str());
+                    if !has_matching {
+                        self.prefetch_background_live_meta(&session_id, true);
+                    }
+                }
+                AgentNotificationKind::TurnFailed => {
+                    if self
+                        .loaded_session_summary_detail(&session_id, true)
+                        .is_none()
+                    {
+                        self.prefetch_background_live_meta(&session_id, false);
+                    }
+                }
+                AgentNotificationKind::TurnCompleted => {
+                    self.bg_live_meta.borrow_mut().remove(session_id.as_str());
+                }
+            }
+        }
         let kind = match intent.kind {
             AgentNotificationKind::TurnCompleted => crate::settings::NotificationKind::Completed,
             AgentNotificationKind::ApprovalRequired { .. }
@@ -4836,8 +4957,7 @@ impl SessionService {
             .map(|name| name.as_str().trim().to_owned())
             .filter(|name| !name.is_empty());
 
-        let active_pending = self.pending.get_untracked();
-        let active_question = self.question.get_untracked();
+        let (resolved_pending, resolved_question) = self.live_pending_for_session(&session_id);
         let approval = match &intent.kind {
             AgentNotificationKind::ApprovalRequired { .. }
             | AgentNotificationKind::InputRequired { .. } => {
@@ -4845,9 +4965,9 @@ impl SessionService {
                     &session_id,
                     pending_request_id.as_deref(),
                     pending_is_question,
-                    active,
-                    active_pending.as_ref(),
-                    active_question.as_ref(),
+                    resolved_pending.is_some() || resolved_question.is_some(),
+                    resolved_pending.as_ref(),
+                    resolved_question.as_ref(),
                 )
             }
             _ => None,
@@ -5160,6 +5280,11 @@ impl SessionService {
                     self.pending_notice_by_session
                         .borrow_mut()
                         .remove(session.id.as_str());
+                    if let Some(meta) = self.bg_live_meta.borrow_mut().get_mut(session.id.as_str())
+                    {
+                        meta.pending = None;
+                        meta.question = None;
+                    }
                 }
                 let has_pending_turn = self
                     .pending_turn
@@ -5259,6 +5384,15 @@ impl SessionService {
                     }
                 } else {
                     self.note_background_session_updated(&session);
+                    if matches!(
+                        session.state,
+                        AgentSessionState::NeedsInput | AgentSessionState::Error
+                    ) {
+                        self.prefetch_background_live_meta(
+                            session.id.as_str(),
+                            session.state == AgentSessionState::NeedsInput,
+                        );
+                    }
                 }
             }
             BackendEvent::SessionsRemoved(removed) => {
@@ -5276,6 +5410,12 @@ impl SessionService {
                     .borrow_mut()
                     .retain(|id, _| !ids.contains(id));
                 self.pending_notice_by_session
+                    .borrow_mut()
+                    .retain(|id, _| !ids.contains(id));
+                self.bg_live_meta
+                    .borrow_mut()
+                    .retain(|id, _| !ids.contains(id));
+                self.bg_live_fetch_at
                     .borrow_mut()
                     .retain(|id, _| !ids.contains(id));
                 self.auto_continue_paused_turn_sessions
@@ -7361,10 +7501,14 @@ impl SessionService {
         self.pending_notice_by_session
             .borrow_mut()
             .remove(session_id.as_str());
+        if let Some(meta) = self.bg_live_meta.borrow_mut().get_mut(session_id.as_str()) {
+            meta.pending = None;
+            meta.question = None;
+        }
+        self.optimistically_resolved_requests
+            .borrow_mut()
+            .insert(request_id_str.clone());
         if is_active {
-            self.optimistically_resolved_requests
-                .borrow_mut()
-                .insert(request_id_str.clone());
             self.pending.set(None);
         }
 
@@ -7425,6 +7569,14 @@ impl SessionService {
         };
         let records = self.session_records.get_untracked();
         let pending_notices = self.pending_notice_by_session.borrow();
+        let active_id = self.active.get_untracked();
+        let active_pending_snap = self.pending.get_untracked();
+        let active_question_snap = self.question.get_untracked();
+        let active_plan_snap = self.plan.get_untracked();
+        let model_guard = self.model.borrow();
+        let cache_guard = self.session_cache.borrow();
+        let bg_meta_guard = self.bg_live_meta.borrow();
+        let optimistic_guard = self.optimistically_resolved_requests.borrow();
         let record_by_id: BTreeMap<&str, &AgentSession> = records
             .iter()
             .map(|record| (record.id.as_str(), record))
@@ -7484,17 +7636,82 @@ impl SessionService {
                     )
                 };
 
+                let is_active_session = active_id.as_deref() == Some(summary.id.as_str());
+                let active_items = (is_active_session
+                    && model_guard.session_id.as_ref().map(|id| id.as_str())
+                        == Some(summary.id.as_str())
+                    && !model_guard.items.is_empty())
+                .then_some(model_guard.items.as_slice());
+                let cached_items = cache_guard
+                    .get(summary.id.as_str())
+                    .filter(|entry| !entry.items.is_empty())
+                    .map(|entry| entry.items.as_slice());
+                let bg_meta = bg_meta_guard.get(summary.id.as_str());
+
+                let (pending, question) = if is_active_session {
+                    (active_pending_snap.clone(), active_question_snap.clone())
+                } else if let Some(items) = cached_items {
+                    let extracted =
+                        extract_pending_from_items(&summary.id, items, &optimistic_guard);
+                    if extracted.0.is_some() || extracted.1.is_some() {
+                        extracted
+                    } else if let Some(meta) = bg_meta {
+                        (
+                            meta.pending
+                                .as_ref()
+                                .filter(|p| !optimistic_guard.contains(p.request_id.as_str()))
+                                .cloned(),
+                            meta.question
+                                .as_ref()
+                                .filter(|q| !optimistic_guard.contains(q.request_id.as_str()))
+                                .cloned(),
+                        )
+                    } else {
+                        (None, None)
+                    }
+                } else if let Some(meta) = bg_meta {
+                    (
+                        meta.pending
+                            .as_ref()
+                            .filter(|p| !optimistic_guard.contains(p.request_id.as_str()))
+                            .cloned(),
+                        meta.question
+                            .as_ref()
+                            .filter(|q| !optimistic_guard.contains(q.request_id.as_str()))
+                            .cloned(),
+                    )
+                } else {
+                    (None, None)
+                };
+
+                let plan = if is_active_session {
+                    active_plan_snap.clone()
+                } else {
+                    cached_items
+                        .and_then(plan_view)
+                        .or_else(|| bg_meta.and_then(|meta| meta.plan.clone()))
+                };
+
                 let summary_detail = match summary.state {
-                    SessionState::Failed => self.loaded_session_summary_detail(&summary.id, true),
-                    SessionState::Idle => self
-                        .loaded_session_summary_detail(&summary.id, false)
+                    SessionState::Failed => active_items
+                        .or(cached_items)
+                        .and_then(|items| extract_summary_detail_from_items(items, true))
+                        .or_else(|| bg_meta.and_then(|meta| meta.failed_detail.clone())),
+                    SessionState::Idle => active_items
+                        .or(cached_items)
+                        .and_then(|items| extract_summary_detail_from_items(items, false))
+                        .or_else(|| bg_meta.and_then(|meta| meta.completed_detail.clone()))
                         .or_else(|| {
                             topic_preview
                                 .as_deref()
                                 .map(|raw| clean_notification_excerpt(raw, 110))
                                 .filter(|s| !s.is_empty())
                         }),
-                    SessionState::Running | SessionState::Waiting => None,
+                    SessionState::Running => active_items
+                        .or(cached_items)
+                        .and_then(extract_running_action_detail)
+                        .or_else(|| bg_meta.and_then(|meta| meta.running_detail.clone())),
+                    SessionState::Waiting => None,
                 };
 
                 crate::live_activity::LiveActivitySessionInput {
@@ -7512,9 +7729,17 @@ impl SessionService {
                     updated_at_ms,
                     pending_request_id,
                     pending_is_question,
+                    pending,
+                    question,
+                    plan,
                 }
             })
             .collect();
+
+        drop(optimistic_guard);
+        drop(bg_meta_guard);
+        drop(cache_guard);
+        drop(model_guard);
 
         let enabled = crate::settings::notifications_master_enabled()
             && crate::settings::live_updates_enabled();
@@ -7537,11 +7762,11 @@ impl SessionService {
             in_foreground: self.foreground.get(),
             locale: copy::language().locale().tag().to_owned(),
             host_name,
-            active_session_id: self.active.get_untracked(),
+            active_session_id: active_id,
             sessions,
-            active_pending: self.pending.get_untracked(),
-            active_question: self.question.get_untracked(),
-            active_plan: self.plan.get_untracked(),
+            active_pending: active_pending_snap,
+            active_question: active_question_snap,
+            active_plan: active_plan_snap,
         }
     }
 
@@ -20857,6 +21082,282 @@ fn timeline_item_is_in_progress(item: &vibex_core::TimelineItem) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Extracts live pending permission and elicitation requests for `session_id`
+/// from any timeline slice (active model, cached background session, or tail fetch).
+fn extract_pending_from_items(
+    session_id: &str,
+    items: &[vibex_core::TimelineItem],
+    optimistic_resolved: &BTreeSet<String>,
+) -> (Option<PendingPermission>, Option<PendingQuestion>) {
+    if items.is_empty() {
+        return (None, None);
+    }
+    let answered = answered_requests(items);
+    let live = vibex_desktop_model::live_turn_pending_permission_ids(items);
+    let mut pending = None;
+    let mut question = None;
+    for item in items.iter().rev() {
+        match &item.payload {
+            TimelinePayload::PermissionRequest(request)
+                if pending.is_none()
+                    && request.status == PermissionRequestStatus::Pending
+                    && request.session_id.as_str() == session_id
+                    && live.contains(request.id.as_str())
+                    && !answered.contains(request.id.as_str())
+                    && !optimistic_resolved.contains(request.id.as_str()) =>
+            {
+                pending = Some(permission_pending(request));
+            }
+            TimelinePayload::ElicitationRequest(request)
+                if question.is_none()
+                    && request.status == ElicitationRequestStatus::Pending
+                    && request.session_id.as_str() == session_id
+                    && live.contains(request.id.as_str())
+                    && !answered.contains(request.id.as_str())
+                    && !optimistic_resolved.contains(request.id.as_str()) =>
+            {
+                question = Some(pending_question(request));
+            }
+            _ => {}
+        }
+        if pending.is_some() && question.is_some() {
+            break;
+        }
+    }
+    (pending, question)
+}
+
+/// Extracts a concise single-line summary from `items` for completed or failed
+/// notifications and Live Update terminal cards.
+fn extract_summary_detail_from_items(
+    items: &[vibex_core::TimelineItem],
+    is_failed: bool,
+) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    if is_failed {
+        for item in items.iter().rev() {
+            if let TimelinePayload::Error(err) = &item.payload {
+                let cleaned = clean_notification_excerpt(&err.message, 120);
+                if !cleaned.is_empty() {
+                    return Some(cleaned);
+                }
+            }
+        }
+        return None;
+    }
+
+    // Count unique files touched during the latest turn (after the last user message).
+    let last_user_idx = items
+        .iter()
+        .rposition(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+        .unwrap_or(0);
+    let turn_slice = &items[last_user_idx..];
+
+    let mut touched_files: BTreeSet<&str> = BTreeSet::new();
+    let mut last_agent_text: Option<&str> = None;
+    for item in turn_slice {
+        match &item.payload {
+            TimelinePayload::FileOperation(op) => {
+                let path = op.path.trim();
+                if !path.is_empty() {
+                    touched_files.insert(path);
+                }
+            }
+            TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                last_agent_text = Some(msg.text.as_str());
+            }
+            _ => {}
+        }
+    }
+
+    let excerpt = last_agent_text
+        .map(|raw| clean_notification_excerpt(raw, 110))
+        .filter(|s| !s.is_empty());
+    let file_count = touched_files.len();
+    let locale = copy::language().locale();
+    let count_str = file_count.to_string();
+    let file_label = if file_count == 1 {
+        locale.text_filled("Updated 1 file", "修改 1 个文件", "修改 1 個檔案", &[])
+    } else {
+        locale.text_filled(
+            "Updated {count} files",
+            "修改 {count} 个文件",
+            "修改 {count} 個檔案",
+            &[("count", count_str)],
+        )
+    };
+    match (file_count, excerpt) {
+        (n, Some(text)) if n > 0 => Some(format!("{file_label} · {text}")),
+        (n, None) if n > 0 => Some(file_label),
+        (_, Some(text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// Collapses whitespace for inline technical labels (commands, file basenames,
+/// tool names) without stripping underscores or glob stars that prose markdown
+/// cleanup removes.
+fn clean_inline_code_excerpt(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if matches!(ch, '`' | '\r' | '\n') {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+        if out.chars().count() >= max_chars {
+            let truncated: String = out
+                .chars()
+                .take(max_chars.saturating_sub(1).max(1))
+                .collect();
+            return format!("{}…", truncated.trim_end());
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn short_file_basename(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    let cleaned = clean_inline_code_excerpt(name, 32);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn format_running_file_operation(
+    op: &vibex_core::FileOperationPayload,
+    locale: vibex_ui::locale::Locale,
+) -> Option<String> {
+    use vibex_core::FileOperationKind;
+    let name = short_file_basename(&op.path)?;
+    let prefix = match op.operation {
+        FileOperationKind::Read => locale.text_filled("Reading", "读取", "讀取", &[]),
+        FileOperationKind::Write | FileOperationKind::Edit => {
+            locale.text_filled("Editing", "编辑", "編輯", &[])
+        }
+        FileOperationKind::Delete => locale.text_filled("Deleting", "删除", "刪除", &[]),
+        _ => locale.text_filled("Updating", "处理", "處理", &[]),
+    };
+    Some(format!("{prefix} {name}"))
+}
+
+/// Extracts a stable, concise live action line for an actively running turn so
+/// Fluid Cloud / Live Updates shows what the Agent is currently doing instead
+/// of a static "Working…" placeholder, without churning on every streamed token.
+fn extract_running_action_detail(items: &[vibex_core::TimelineItem]) -> Option<String> {
+    extract_running_action_detail_for_locale(items, copy::language().locale())
+}
+
+fn extract_running_action_detail_for_locale(
+    items: &[vibex_core::TimelineItem],
+    locale: vibex_ui::locale::Locale,
+) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    let last_user_idx = items
+        .iter()
+        .rposition(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+        .unwrap_or(0);
+    let turn_slice = &items[last_user_idx..];
+
+    for item in turn_slice.iter().rev() {
+        if !timeline_item_is_in_progress(item) {
+            continue;
+        }
+        match &item.payload {
+            TimelinePayload::Command(cmd) => {
+                let text = clean_inline_code_excerpt(&cmd.command, 44);
+                return if text.is_empty() {
+                    Some(locale.text_filled("Running command", "运行终端命令", "執行終端命令", &[]))
+                } else {
+                    Some(format!(
+                        "{} · {text}",
+                        locale.text_filled("Running", "运行", "執行", &[])
+                    ))
+                };
+            }
+            TimelinePayload::ToolCall(tool) => {
+                if let Some(file_op) = tool_detail::file_operation(tool)
+                    && let Some(formatted) = format_running_file_operation(&file_op, locale)
+                {
+                    return Some(formatted);
+                }
+                let label = clean_inline_code_excerpt(&tool.summary, 40);
+                let label = if label.is_empty() {
+                    clean_inline_code_excerpt(&tool.tool_name, 36)
+                } else {
+                    label
+                };
+                return if label.is_empty() {
+                    Some(locale.text_filled("Calling tool…", "调用工具…", "呼叫工具…", &[]))
+                } else {
+                    Some(format!(
+                        "{} {label}",
+                        locale.text_filled("Using", "调用", "呼叫", &[])
+                    ))
+                };
+            }
+            TimelinePayload::WebSearch(search) => {
+                let query = clean_inline_code_excerpt(&search.query, 36);
+                return if query.is_empty() {
+                    Some(locale.text_filled("Searching web…", "搜索网页…", "搜尋網頁…", &[]))
+                } else {
+                    Some(format!(
+                        "{} · {query}",
+                        locale.text_filled("Searching", "搜索", "搜尋", &[])
+                    ))
+                };
+            }
+            TimelinePayload::Collaboration(_) => {
+                return Some(locale.text_filled(
+                    "Collaborating…",
+                    "协作处理中…",
+                    "協作處理中…",
+                    &[],
+                ));
+            }
+            TimelinePayload::ImageGeneration(_) => {
+                return Some(locale.text_filled(
+                    "Generating image…",
+                    "生成图片中…",
+                    "產生圖片中…",
+                    &[],
+                ));
+            }
+            TimelinePayload::Reasoning(_) => {
+                return Some(locale.text_filled("Thinking…", "思考中…", "思考中…", &[]));
+            }
+            TimelinePayload::AgentMessage(_) => {
+                return Some(locale.text_filled(
+                    "Writing reply…",
+                    "生成回复中…",
+                    "產生回覆中…",
+                    &[],
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Preserves already-loaded older items strictly below `page_items`'s oldest
@@ -35840,6 +36341,104 @@ mod background_send_reconciliation_tests {
             super::side_chat_badge_state(&ids, &running_map, &unread),
             super::SidebarSideChatBadgeState::Running
         );
+    }
+
+    #[test]
+    fn extract_running_action_detail_summarizes_live_tools_commands_and_phases() {
+        let session_id = VibexSessionId::new();
+        let make_item =
+            |seq: i64, kind: vibex_core::TimelineItemKind, payload: TimelinePayload| TimelineItem {
+                id: TimelineItemId::new(),
+                session_id: session_id.clone(),
+                sequence: seq,
+                timestamp_ms: seq * 1_000,
+                source: TimelineSource::Agent,
+                kind,
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: vibex_core::TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: vibex_core::TimelinePayloadDepth::Summary,
+                payload,
+            };
+
+        // Active command takes priority with command excerpt.
+        let cmd_items = vec![make_item(
+            1,
+            vibex_core::TimelineItemKind::Command,
+            TimelinePayload::Command(vibex_core::CommandPayload {
+                command: "cargo clippy -p vibex-mobile".into(),
+                cwd: None,
+                status: vibex_core::CommandStatus::Started,
+                exit_code: None,
+                output_summary: None,
+                raw_extension: None,
+            }),
+        )];
+        let cmd_detail = super::extract_running_action_detail_for_locale(
+            &cmd_items,
+            vibex_ui::locale::Locale::ZhCn,
+        )
+        .expect("command detail");
+        assert_eq!(cmd_detail, "运行 · cargo clippy -p vibex-mobile");
+
+        // Completed command returns None so Live Updates falls back to live chronometer.
+        let done_cmd = vec![make_item(
+            1,
+            vibex_core::TimelineItemKind::Command,
+            TimelinePayload::Command(vibex_core::CommandPayload {
+                command: "cargo clippy".into(),
+                cwd: None,
+                status: vibex_core::CommandStatus::Completed,
+                exit_code: Some(0),
+                output_summary: None,
+                raw_extension: None,
+            }),
+        )];
+        assert!(
+            super::extract_running_action_detail_for_locale(
+                &done_cmd,
+                vibex_ui::locale::Locale::En,
+            )
+            .is_none()
+        );
+
+        // Active file-read tool formats cleanly with basename.
+        let tool_items = vec![make_item(
+            2,
+            vibex_core::TimelineItemKind::ToolCall,
+            TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                tool_call_id: "tc-1".into(),
+                tool_name: "read_file".into(),
+                status: vibex_core::ToolCallStatus::Started,
+                summary: "Read src/live_activity.rs".into(),
+                input_summary: Some(r#"{"file_path":"apps/mobile/src/live_activity.rs"}"#.into()),
+                output_summary: None,
+                raw_extension: None,
+            }),
+        )];
+        let tool_detail = super::extract_running_action_detail_for_locale(
+            &tool_items,
+            vibex_ui::locale::Locale::ZhCn,
+        )
+        .expect("tool detail");
+        assert!(tool_detail.contains("live_activity.rs"));
+
+        // Streaming agent reply produces a constant phase label rather than token churn.
+        let msg_items = vec![make_item(
+            3,
+            vibex_core::TimelineItemKind::AgentMessage,
+            TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: "partial token stream...".into(),
+                is_final: false,
+            }),
+        )];
+        let msg_detail = super::extract_running_action_detail_for_locale(
+            &msg_items,
+            vibex_ui::locale::Locale::En,
+        )
+        .expect("reply detail");
+        assert_eq!(msg_detail, "Writing reply…");
     }
 }
 

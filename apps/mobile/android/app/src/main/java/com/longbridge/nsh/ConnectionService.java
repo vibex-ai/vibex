@@ -256,16 +256,22 @@ public final class ConnectionService extends Service {
     }
 
     private void attachLiveInternal(int notificationId, Notification notification) {
+        boolean alreadyAttached;
         synchronized (fgLock) {
             if (activeInstance != this) {
                 return;
             }
-            if (!startForegroundForId(notificationId, notification)) {
-                return;
+            alreadyAttached = (activeForegroundNotificationId == notificationId);
+            if (!alreadyAttached) {
+                if (!startForegroundForId(notificationId, notification)) {
+                    return;
+                }
+                activeForegroundNotificationId = notificationId;
             }
-            activeForegroundNotificationId = notificationId;
         }
-        cancelNotificationQuietly(NOTIFICATION_ID);
+        if (!alreadyAttached) {
+            cancelNotificationQuietly(NOTIFICATION_ID);
+        }
         syncPowerLocks();
     }
 

@@ -360,12 +360,14 @@ data class LiveRenderedContent(
     val chipText: String?,
     val redactedTitle: String,
     val redactedBody: String,
+    val redactedChipText: String? = null,
 )
 
 /** Semantic color role for one step segment inside Android 16 `Notification.ProgressStyle`. */
 enum class LiveProgressSegmentKind {
     COMPLETED,
     ACTIVE,
+    FAILED,
     PENDING,
 }
 
@@ -396,6 +398,7 @@ sealed interface LiveActionsSpec {
         val denyLabel: String,
         val denyEnabled: Boolean,
         val openEnabled: Boolean,
+        val openLabel: String,
     ) : LiveActionsSpec
 
     data class OpenSession(
@@ -662,11 +665,19 @@ object LiveActivityPresentation {
                 val ratio = activePlanRatio(state.plan)
                 when {
                     state.totalActiveCount >= 2 -> when (lang) {
-                        LiveCopyLang.ZH_CN -> "${state.totalActiveCount} 运行中"
-                        LiveCopyLang.ZH_TW -> "${state.totalActiveCount} 執行中"
+                        LiveCopyLang.ZH_CN -> "${state.totalActiveCount} 运行"
+                        LiveCopyLang.ZH_TW -> "${state.totalActiveCount} 執行"
                         LiveCopyLang.EN -> "${state.totalActiveCount} run"
                     }
                     ratio != null -> ratio
+                    // Guarantee the status-bar capsule right wing is never empty when
+                    // the live chronometer is disabled (e.g. live action detail, 1-step
+                    // plan, or 10s test preview).
+                    !showsLiveClock(state) -> when (lang) {
+                        LiveCopyLang.ZH_CN -> "运行中"
+                        LiveCopyLang.ZH_TW -> "執行中"
+                        LiveCopyLang.EN -> "Running"
+                    }
                     else -> null
                 }
             }
@@ -686,8 +697,38 @@ object LiveActivityPresentation {
 
     fun resolveProgressBarSpec(state: LiveActivityState): LiveProgressBarSpec? {
         if (state.phase == LiveActivityPhase.COMPLETED) {
-            val plan = state.plan
-            return if (plan != null && plan.total >= 2) LiveProgressBarSpec.FullSuccess else null
+            val plan = state.plan ?: return null
+            if (plan.total < 2) return null
+            if (plan.done >= plan.total) return LiveProgressBarSpec.FullSuccess
+            val done = plan.done.coerceIn(0, plan.total)
+            if (plan.steps.size in 2..MAX_PLAN_SEGMENTS) {
+                var completedCount = 0
+                val segments = plan.steps.map { step ->
+                    when (step.status) {
+                        LivePlanStepStatus.COMPLETED -> {
+                            completedCount++
+                            LiveProgressSegmentKind.COMPLETED
+                        }
+                        LivePlanStepStatus.FAILED -> LiveProgressSegmentKind.FAILED
+                        LivePlanStepStatus.RUNNING, LivePlanStepStatus.PENDING ->
+                            LiveProgressSegmentKind.PENDING
+                    }
+                }
+                val totalSpan = plan.steps.size * SEGMENT_UNIT
+                val progress = (completedCount * SEGMENT_UNIT).coerceIn(0, totalSpan)
+                return LiveProgressBarSpec.Segmented(segments = segments, progress = progress)
+            }
+            return if (plan.total <= MAX_PLAN_SEGMENTS) {
+                val segments = List(plan.total) { idx ->
+                    if (idx < done) LiveProgressSegmentKind.COMPLETED else LiveProgressSegmentKind.PENDING
+                }
+                LiveProgressBarSpec.Segmented(
+                    segments = segments,
+                    progress = (done * SEGMENT_UNIT).coerceIn(0, plan.total * SEGMENT_UNIT),
+                )
+            } else {
+                LiveProgressBarSpec.Continuous(total = plan.total, done = done)
+            }
         }
         if (!state.isActive || state.isMultiSession) return null
         if (resolveActions(state) is LiveActionsSpec.Approval) return null
@@ -697,24 +738,29 @@ object LiveActivityPresentation {
 
         if (plan.steps.size in 2..MAX_PLAN_SEGMENTS) {
             var completedCount = 0
-            var hasRunning = false
-            val segments = plan.steps.map { step ->
+            var runningIndex = -1
+            val segments = plan.steps.mapIndexed { idx, step ->
                 when (step.status) {
                     LivePlanStepStatus.COMPLETED -> {
                         completedCount++
                         LiveProgressSegmentKind.COMPLETED
                     }
                     LivePlanStepStatus.RUNNING -> {
-                        hasRunning = true
+                        if (runningIndex < 0) runningIndex = idx
                         LiveProgressSegmentKind.ACTIVE
                     }
-                    LivePlanStepStatus.PENDING, LivePlanStepStatus.FAILED ->
-                        LiveProgressSegmentKind.PENDING
+                    LivePlanStepStatus.FAILED -> LiveProgressSegmentKind.FAILED
+                    LivePlanStepStatus.PENDING -> LiveProgressSegmentKind.PENDING
                 }
             }
             val totalSpan = plan.steps.size * SEGMENT_UNIT
-            val progress = (completedCount * SEGMENT_UNIT + if (hasRunning) SEGMENT_UNIT / 2 else 0)
-                .coerceIn(0, totalSpan)
+            val progress = when {
+                runningIndex >= 0 -> runningIndex * SEGMENT_UNIT + SEGMENT_UNIT / 2
+                plan.currentIndex in plan.steps.indices &&
+                    segments[plan.currentIndex] != LiveProgressSegmentKind.COMPLETED ->
+                    plan.currentIndex * SEGMENT_UNIT + SEGMENT_UNIT / 2
+                else -> completedCount * SEGMENT_UNIT
+            }.coerceIn(0, totalSpan)
             return LiveProgressBarSpec.Segmented(segments = segments, progress = progress)
         }
 
@@ -753,6 +799,7 @@ object LiveActivityPresentation {
                             ?: tr(lang, "Deny", "拒绝", "拒絕"),
                         denyEnabled = approval.denyAvailable,
                         openEnabled = true,
+                        openLabel = tr(lang, "Open", "查看", "查看"),
                     )
                 } else {
                     LiveActionsSpec.OpenSession(
@@ -817,8 +864,9 @@ object LiveActivityPresentation {
 
         val subText = buildSubText(state, participants, sessionTitle, lang)
         val chipText = buildShortCriticalChip(state)
-        val redactedTitle = buildRedactedTitle(state, lang, hostName)
+        val redactedTitle = buildRedactedTitle(state, lang)
         val redactedBody = buildRedactedBody(state, lang)
+        val redactedChipText = buildRedactedChip(state, lang)
 
         return when (state.phase) {
             LiveActivityPhase.WAITING -> {
@@ -841,7 +889,7 @@ object LiveActivityPresentation {
                         buildMultiSessionCollapsedBody(state, singleDetail, lang)
                     }
                     val expanded = buildMultiSessionExpandedBody(state, singleDetail, lang)
-                    LiveRenderedContent(title, collapsed, expanded, subText, chipText, redactedTitle, redactedBody)
+                    LiveRenderedContent(title, collapsed, expanded, subText, chipText, redactedTitle, redactedBody, redactedChipText)
                 } else {
                     val prefix = if (state.approval?.isQuestion == true) {
                         tr(lang, "Reply needed", "等待回复", "等待回覆")
@@ -849,23 +897,23 @@ object LiveActivityPresentation {
                         tr(lang, "Approval needed", "需你批准", "需你核准")
                     }
                     val title = "$prefix · $sessionTitle"
-                    LiveRenderedContent(title, singleDetail, singleDetail, subText, chipText, redactedTitle, redactedBody)
+                    LiveRenderedContent(title, singleDetail, singleDetail, subText, chipText, redactedTitle, redactedBody, redactedChipText)
                 }
             }
 
             LiveActivityPhase.RUNNING -> {
                 val stepBody = formatActivePlanStep(state.plan, lang)
                 val singleBody = stepBody
-                    ?: cleanSingleLine(state.leadDetail, 140).takeIf { it.isNotEmpty() }
+                    ?: truncateVisual(state.leadDetail, 34).takeIf { it.isNotEmpty() }
                     ?: tr(lang, "Working…", "处理中…", "處理中…")
 
                 if (state.isMultiSession) {
                     val title = buildMultiSessionTitle(state, lang)
                     val collapsed = buildMultiSessionCollapsedBody(state, singleBody, lang)
                     val expanded = buildMultiSessionExpandedBody(state, singleBody, lang)
-                    LiveRenderedContent(title, collapsed, expanded, subText, chipText, redactedTitle, redactedBody)
+                    LiveRenderedContent(title, collapsed, expanded, subText, chipText, redactedTitle, redactedBody, redactedChipText)
                 } else {
-                    LiveRenderedContent(sessionTitle, singleBody, singleBody, subText, chipText, redactedTitle, redactedBody)
+                    LiveRenderedContent(sessionTitle, singleBody, singleBody, subText, chipText, redactedTitle, redactedBody, redactedChipText)
                 }
             }
 
@@ -884,7 +932,7 @@ object LiveActivityPresentation {
                 }
                 val duration = formatElapsedDuration(state.startedAtMs, state.endedAtMs, lang)
                 val body = if (duration != null) "$core · $duration" else core
-                LiveRenderedContent(title, body, body, subText, chipText, redactedTitle, redactedBody)
+                LiveRenderedContent(title, body, body, subText, chipText, redactedTitle, redactedBody, redactedChipText)
             }
 
             LiveActivityPhase.FAILED -> {
@@ -893,7 +941,7 @@ object LiveActivityPresentation {
                 val core = cleanSingleLine(state.leadDetail, 140).ifBlank {
                     tr(lang, "Turn stopped with an error", "回合因错误停止", "回合因錯誤停止")
                 }
-                LiveRenderedContent(title, core, core, subText, chipText, redactedTitle, redactedBody)
+                LiveRenderedContent(title, core, core, subText, chipText, redactedTitle, redactedBody, redactedChipText)
             }
 
             LiveActivityPhase.IDLE -> LiveRenderedContent(
@@ -902,8 +950,9 @@ object LiveActivityPresentation {
                 expandedBody = "",
                 subText = null,
                 chipText = null,
-                redactedTitle = hostName,
+                redactedTitle = "Vibex",
                 redactedBody = "",
+                redactedChipText = null,
             )
         }
     }
@@ -917,7 +966,8 @@ object LiveActivityPresentation {
         // Keep subText strictly to at most 2 concise segments so ColorOS 16
         // Fluid Cloud stays a crisp 3-line card and never wraps onto 4–5 lines.
         val parts = ArrayList<String>(2)
-        val rawHost = cleanSingleLine(state.hostName, 20).takeIf { it.isNotEmpty() }
+        val rawHost = cleanSingleLine(state.hostName, 20)
+            .takeIf { it.isNotEmpty() && !it.equals("Vibex", ignoreCase = true) }
         val project = cleanSingleLine(state.leadProjectName, 20).takeIf { it.isNotEmpty() }
         val elapsedLabel = if (state.isActive && !showsLiveClock(state) && state.elapsedMinutes >= 1) {
             when (lang) {
@@ -977,7 +1027,8 @@ object LiveActivityPresentation {
             } else {
                 parts += "Bot"
             }
-        } else if (actorName != null) {
+        } else if (actorName != null && !actorName.equals("Vibex", ignoreCase = true)) {
+            // Avoid rendering "Vibex · Vibex" next to Android's built-in app header.
             parts += actorName
         }
 
@@ -1135,7 +1186,7 @@ object LiveActivityPresentation {
         return lines.joinToString("\n")
     }
 
-    private fun buildRedactedTitle(state: LiveActivityState, lang: LiveCopyLang, hostName: String): String =
+    private fun buildRedactedTitle(state: LiveActivityState, lang: LiveCopyLang): String =
         when (state.phase) {
             LiveActivityPhase.WAITING -> {
                 val w = state.waitingCount.coerceAtLeast(1)
@@ -1148,9 +1199,51 @@ object LiveActivityPresentation {
             LiveActivityPhase.RUNNING -> if (state.isMultiSession) {
                 buildMultiSessionTitle(state, lang)
             } else {
-                hostName
+                "Vibex"
             }
-            LiveActivityPhase.COMPLETED, LiveActivityPhase.FAILED, LiveActivityPhase.IDLE -> hostName
+            LiveActivityPhase.COMPLETED, LiveActivityPhase.FAILED, LiveActivityPhase.IDLE -> "Vibex"
+        }
+
+    private fun buildRedactedChip(state: LiveActivityState, lang: LiveCopyLang): String? =
+        when (state.phase) {
+            LiveActivityPhase.WAITING -> {
+                val count = state.waitingCount.coerceAtLeast(1)
+                if (count > 1) {
+                    when (lang) {
+                        LiveCopyLang.ZH_CN, LiveCopyLang.ZH_TW -> "$count 待批"
+                        LiveCopyLang.EN -> "$count wait"
+                    }
+                } else {
+                    when (lang) {
+                        LiveCopyLang.ZH_CN -> "待处理"
+                        LiveCopyLang.ZH_TW -> "待處理"
+                        LiveCopyLang.EN -> "Action"
+                    }
+                }
+            }
+            LiveActivityPhase.RUNNING -> when {
+                state.isMultiSession -> when (lang) {
+                    LiveCopyLang.ZH_CN -> "${state.totalActiveCount} 运行"
+                    LiveCopyLang.ZH_TW -> "${state.totalActiveCount} 執行"
+                    LiveCopyLang.EN -> "${state.totalActiveCount} run"
+                }
+                !showsLiveClock(state) -> when (lang) {
+                    LiveCopyLang.ZH_CN -> "运行中"
+                    LiveCopyLang.ZH_TW -> "執行中"
+                    LiveCopyLang.EN -> "Running"
+                }
+                else -> null
+            }
+            LiveActivityPhase.COMPLETED -> when (lang) {
+                LiveCopyLang.ZH_CN, LiveCopyLang.ZH_TW -> "已完成"
+                LiveCopyLang.EN -> "Done"
+            }
+            LiveActivityPhase.FAILED -> when (lang) {
+                LiveCopyLang.ZH_CN -> "已失败"
+                LiveCopyLang.ZH_TW -> "已失敗"
+                LiveCopyLang.EN -> "Failed"
+            }
+            LiveActivityPhase.IDLE -> null
         }
 
     private fun buildRedactedBody(state: LiveActivityState, lang: LiveCopyLang): String = when (state.phase) {

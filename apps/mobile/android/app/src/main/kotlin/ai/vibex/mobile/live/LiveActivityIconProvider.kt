@@ -46,8 +46,9 @@ internal class LiveActivityIconProvider(private val context: Context) {
         const val SMALL_SINGLE_GLYPH_PX = 58f
         const val SMALL_PAIR_BACK_PX = 40f
         const val SMALL_PAIR_LEAD_PX = 42f
-        const val SMALL_TRIPLE_SIDE_PX = 34f
-        const val SMALL_TRIPLE_LEAD_PX = 36f
+        // Cap status-bar capsule smallIcon composites to at most 2 logos so
+        // 16–20dp pill icons remain crisp (largeIcon still shows up to 3).
+        const val MAX_SMALL_ICON_PARTICIPANTS = 2
 
         const val LARGE_ICON_PX = 192
         const val MAX_CACHE_ENTRIES = 160
@@ -59,6 +60,8 @@ internal class LiveActivityIconProvider(private val context: Context) {
 
         const val FALLBACK_INK_DARK = 0xFFF4F4F5.toInt()
         const val FALLBACK_INK_LIGHT = 0xFF18181B.toInt()
+        const val FALLBACK_HALO_DARK = 0x88000000.toInt()
+        const val FALLBACK_HALO_LIGHT = 0xCCFFFFFF.toInt()
 
         // Slight optical lift for Bots whose translucent orbiting ribbons widen
         // their trimmed bounding box relative to solid Agent marks.
@@ -76,11 +79,12 @@ internal class LiveActivityIconProvider(private val context: Context) {
     /**
      * Monochrome status-bar / capsule icon (`smallIcon`):
      * - 1 Agent / Bot -> that participant's crisp monochrome silhouette
-     * - 2..3 Agents / Bots -> multi-logo composite (up to 3) with contour gaps
+     * - 2+ Agents / Bots -> lead + second logo pair with contour gap (capped at
+     *   2 so tiny 16–20dp status-bar pills stay legible; `largeIcon` shows up to 3)
      * - 0 resolvable -> Vibex monochrome vector mark
      */
     fun smallIcon(participants: List<LiveParticipant>, botFrameIndex: Int = 0): Icon {
-        val capped = participants.take(LiveActivityPresentation.MAX_PARTICIPANTS)
+        val capped = participants.take(MAX_SMALL_ICON_PARTICIPANTS)
         if (capped.isEmpty()) {
             return Icon.createWithResource(context, R.drawable.ic_vibex_notification)
         }
@@ -102,8 +106,7 @@ internal class LiveActivityIconProvider(private val context: Context) {
         // margins always downsamples cleanly without soft upscaling.
         val sourceGlyphPx = when (capped.size) {
             1 -> 68
-            2 -> 58
-            else -> 50
+            else -> 58
         }
         val glyphs = capped.mapNotNull { p ->
             decodeParticipantGlyph(
@@ -120,8 +123,7 @@ internal class LiveActivityIconProvider(private val context: Context) {
 
         val bitmap = when (glyphs.size) {
             1 -> renderSingleSmallBitmap(glyphs[0])
-            2 -> renderPairSmallBitmap(glyphs[0], glyphs[1])
-            else -> renderTripleSmallBitmap(glyphs[0], glyphs[1], glyphs[2])
+            else -> renderPairSmallBitmap(glyphs[0], glyphs[1])
         }
         putBounded(smallClusterCache, cacheKey, bitmap)
         return Icon.createWithBitmap(bitmap)
@@ -204,21 +206,6 @@ internal class LiveActivityIconProvider(private val context: Context) {
         drawSilhouetteKnockout(canvas, frontLead, 48f, 48f, SMALL_PAIR_LEAD_PX, knockoutPx = 3.2f)
         // Front-right lead logo
         drawFittedBitmap(canvas, frontLead, 48f, 48f, SMALL_PAIR_LEAD_PX)
-        return out
-    }
-
-    private fun renderTripleSmallBitmap(lead: Bitmap, second: Bitmap, third: Bitmap): Bitmap {
-        val out = Bitmap.createBitmap(SMALL_ICON_PX, SMALL_ICON_PX, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-
-        // Bottom-left (third)
-        drawFittedBitmap(canvas, third, 20f, 50f, SMALL_TRIPLE_SIDE_PX)
-        // Bottom-right (second) with contour knockout
-        drawSilhouetteKnockout(canvas, second, 52f, 50f, SMALL_TRIPLE_SIDE_PX, knockoutPx = 2.8f)
-        drawFittedBitmap(canvas, second, 52f, 50f, SMALL_TRIPLE_SIDE_PX)
-        // Top-center (lead) with contour knockout
-        drawSilhouetteKnockout(canvas, lead, 36f, 21f, SMALL_TRIPLE_LEAD_PX, knockoutPx = 3.0f)
-        drawFittedBitmap(canvas, lead, 36f, 21f, SMALL_TRIPLE_LEAD_PX)
         return out
     }
 
@@ -395,9 +382,24 @@ internal class LiveActivityIconProvider(private val context: Context) {
         val canvas = Canvas(out)
         val drawable = ContextCompat.getDrawable(context, R.drawable.ic_vibex_notification)?.mutate()
         if (drawable != null) {
+            val pad = 26
+            val haloColor = if (isDark) FALLBACK_HALO_DARK else FALLBACK_HALO_LIGHT
+            drawable.colorFilter = PorterDuffColorFilter(haloColor, PorterDuff.Mode.SRC_IN)
+            val haloRadius = 4f
+            for (i in 0 until 8) {
+                val angle = (2.0 * Math.PI * i) / 8.0
+                val dx = (cos(angle) * haloRadius).toInt()
+                val dy = (sin(angle) * haloRadius).toInt()
+                drawable.setBounds(
+                    pad + dx,
+                    pad + dy,
+                    LARGE_ICON_PX - pad + dx,
+                    LARGE_ICON_PX - pad + dy,
+                )
+                drawable.draw(canvas)
+            }
             val ink = if (isDark) FALLBACK_INK_DARK else FALLBACK_INK_LIGHT
             drawable.colorFilter = PorterDuffColorFilter(ink, PorterDuff.Mode.SRC_IN)
-            val pad = 26
             drawable.setBounds(pad, pad, LARGE_ICON_PX - pad, LARGE_ICON_PX - pad)
             drawable.draw(canvas)
         }

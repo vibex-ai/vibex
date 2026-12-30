@@ -122,7 +122,7 @@ class LiveActivityTests {
 
         val content = LiveActivityPresentation.buildRenderedContent(state)
         assertEquals("3 个会话运行中", content.title)
-        assertEquals("3 运行中", content.chipText)
+        assertEquals("3 运行", content.chipText)
         assertEquals("移动端通知优化 · 重构路由 +1", content.body)
         assertEquals("公司 · 4 分钟", content.subText)
         assertFalse(LiveActivityPresentation.showsLiveClock(state))
@@ -270,6 +270,8 @@ class LiveActivityTests {
         assertTrue(approval.denyEnabled)
         assertEquals("opt_allow", approval.allowProviderId)
         assertEquals("opt_deny", approval.denyProviderId)
+        assertEquals("查看", approval.openLabel)
+        assertEquals("待处理", content.redactedChipText)
     }
 
     @Test
@@ -613,5 +615,125 @@ class LiveActivityTests {
                 shouldShowRationale = false,
             ),
         )
+    }
+
+    @Test
+    fun singleRunningWithDetailOrTestPreviewAlwaysProvidesCapsuleChipAndAvoidsVibexDupSubText() {
+        val testPreview = LiveActivityState(
+            phase = LiveActivityPhase.RUNNING,
+            enabled = true,
+            locale = "zh-CN",
+            hostName = "",
+            leadKey = "test:live-preview",
+            leadTitle = "流体云与实时状态测试",
+            leadAgentId = "vibex",
+            leadAgentName = "Vibex",
+            leadDetail = "正在演示顶部胶囊与锁屏卡片（10 秒后自动消失）",
+            runningCount = 1,
+            totalActiveCount = 1,
+            startedAtMs = 1_000L,
+        )
+
+        val previewContent = LiveActivityPresentation.buildRenderedContent(testPreview)
+        assertFalse(LiveActivityPresentation.showsLiveClock(testPreview))
+        assertEquals("运行中", previewContent.chipText)
+        assertEquals("运行中", previewContent.redactedChipText)
+        assertEquals("Vibex", previewContent.redactedTitle)
+        assertNull(previewContent.subText)
+
+        val singleWithLiveAction = LiveActivityState(
+            phase = LiveActivityPhase.RUNNING,
+            enabled = true,
+            locale = "en",
+            hostName = "Studio Mac",
+            leadKey = "running:s_action",
+            leadSessionId = "s_action",
+            leadTitle = "Fix build",
+            leadAgentId = "codex",
+            leadAgentName = "Codex",
+            leadProjectName = "vibex",
+            leadDetail = "Running · cargo clippy -p vibex-mobile",
+            runningCount = 1,
+            totalActiveCount = 1,
+            startedAtMs = 1_000L,
+        )
+        val actionContent = LiveActivityPresentation.buildRenderedContent(singleWithLiveAction)
+        assertFalse(LiveActivityPresentation.showsLiveClock(singleWithLiveAction))
+        assertEquals("Running", actionContent.chipText)
+        assertEquals("Running", actionContent.redactedChipText)
+        assertEquals("Vibex", actionContent.redactedTitle)
+        assertTrue(LiveActivityPresentation.visualWidth(actionContent.body) <= 34)
+        assertEquals("Codex · vibex", actionContent.subText)
+    }
+
+    @Test
+    fun progressBarHandlesPartialCompletionFailedSegmentsAndNonContiguousRunningIndex() {
+        // Active plan with a FAILED step before the RUNNING step: segment colors
+        // must preserve FAILED (red) and progress head must align to RUNNING index 2.
+        val activeWithFailure = LiveActivityState(
+            phase = LiveActivityPhase.RUNNING,
+            enabled = true,
+            locale = "zh-CN",
+            leadKey = "running:s_plan",
+            leadSessionId = "s_plan",
+            leadTitle = "发布校验",
+            leadAgentId = "claude",
+            leadAgentName = "Claude Code",
+            runningCount = 1,
+            totalActiveCount = 1,
+            plan = LivePlanState(
+                done = 1,
+                total = 4,
+                currentIndex = 2,
+                currentText = "重试打包",
+                steps = listOf(
+                    LivePlanStep("拉取依赖", LivePlanStepStatus.COMPLETED),
+                    LivePlanStep("首次构建", LivePlanStepStatus.FAILED),
+                    LivePlanStep("重试打包", LivePlanStepStatus.RUNNING),
+                    LivePlanStep("上传产物", LivePlanStepStatus.PENDING),
+                ),
+            ),
+        )
+        val activeSpec = LiveActivityPresentation.resolveProgressBarSpec(activeWithFailure)
+        assertTrue(activeSpec is LiveProgressBarSpec.Segmented)
+        val segmentedActive = activeSpec as LiveProgressBarSpec.Segmented
+        assertEquals(
+            listOf(
+                LiveProgressSegmentKind.COMPLETED,
+                LiveProgressSegmentKind.FAILED,
+                LiveProgressSegmentKind.ACTIVE,
+                LiveProgressSegmentKind.PENDING,
+            ),
+            segmentedActive.segments,
+        )
+        assertEquals(250, segmentedActive.progress)
+
+        // Completed turn with only 2/4 plan steps done must render a 50% segmented bar,
+        // NOT FullSuccess (100% green).
+        val partialCompleted = activeWithFailure.copy(
+            phase = LiveActivityPhase.COMPLETED,
+            runningCount = 0,
+            totalActiveCount = 0,
+            plan = LivePlanState(
+                done = 2,
+                total = 4,
+                currentIndex = 3,
+                currentText = null,
+                steps = emptyList(),
+            ),
+        )
+        val partialSpec = LiveActivityPresentation.resolveProgressBarSpec(partialCompleted)
+        assertTrue(partialSpec is LiveProgressBarSpec.Segmented)
+        val segmentedPartial = partialSpec as LiveProgressBarSpec.Segmented
+        assertEquals(
+            listOf(
+                LiveProgressSegmentKind.COMPLETED,
+                LiveProgressSegmentKind.COMPLETED,
+                LiveProgressSegmentKind.PENDING,
+                LiveProgressSegmentKind.PENDING,
+            ),
+            segmentedPartial.segments,
+        )
+        assertEquals(200, segmentedPartial.progress)
     }
 }

@@ -6,6 +6,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -52,6 +53,7 @@ object LiveActivityController {
     private const val COLOR_SEG_COMPLETED = 0xFF16A34A.toInt()
     private const val COLOR_SEG_RUNNING = 0xFF2563EB.toInt()
     private const val COLOR_SEG_WAITING = 0xFFD97706.toInt()
+    private const val COLOR_SEG_FAILED = 0xFFDC2626.toInt()
     private const val COLOR_SEG_PENDING_DARK = 0x33FFFFFF
     private const val COLOR_SEG_PENDING_LIGHT = 0x22000000
 
@@ -72,6 +74,15 @@ object LiveActivityController {
     private var activeNotification: Notification? = null
     private var activeIsOngoing: Boolean = false
     private var lastPostedAtMs: Long = 0L
+    private var configCallbacksRegistered: Boolean = false
+
+    private val configCallbacks = object : ComponentCallbacks {
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            onConfigurationChanged()
+        }
+
+        override fun onLowMemory() = Unit
+    }
 
     private val leaseRenewRunnable: Runnable = Runnable {
         val snapshot = synchronized(lock) { lastState } ?: return@Runnable
@@ -83,14 +94,38 @@ object LiveActivityController {
     @JvmStatic
     fun init(context: Context) {
         val app = context.applicationContext
+        var registerCallbacks = false
         synchronized(lock) {
             if (appContext == null) {
                 appContext = app
                 iconProvider = LiveActivityIconProvider(app)
             }
+            if (!configCallbacksRegistered) {
+                configCallbacksRegistered = true
+                registerCallbacks = true
+            }
+        }
+        if (registerCallbacks) {
+            runCatching { app.registerComponentCallbacks(configCallbacks) }
         }
         ensureChannel(app)
         LiveActivityPlatform.reportSystemStatus(app)
+    }
+
+    /**
+     * Re-evaluates the posted Live Update card when system night mode or
+     * locale changes (even while backgrounded) so themed icons and progress
+     * segments never stick on stale light/dark polarity.
+     */
+    @JvmStatic
+    fun onConfigurationChanged() {
+        val (ctx, snapshot) = synchronized(lock) { appContext to lastState }
+        if (ctx != null) {
+            ensureChannel(ctx)
+        }
+        if (snapshot != null && snapshot.enabled && snapshot.phase != LiveActivityPhase.IDLE) {
+            mainHandler.post { render(snapshot, forceRepost = false) }
+        }
     }
 
     /** Shares the singleton icon/3D-avatar cache with [AgentNotificationController]. */
@@ -296,31 +331,57 @@ object LiveActivityController {
         }
 
         if (!state.isActive) {
-            builder.setDeleteIntent(dismissPendingIntent(context, state.leadKey))
+            builder.setDeleteIntent(dismissPendingIntent(context, state.leadKey, state.leadSessionId))
         }
 
-        applyActions(context, builder, actionsSpec, state.lockScreenDetails)
+        applyActions(context, builder, actionsSpec)
 
         if (!state.lockScreenDetails) {
-            val publicVersion = Notification.Builder(context, CHANNEL_LIVE_UPDATES)
+            val publicBuilder = Notification.Builder(context, CHANNEL_LIVE_UPDATES)
                 .setSmallIcon(R.drawable.ic_vibex_notification)
                 .setContentTitle(content.redactedTitle.ifBlank { "Vibex" })
                 .setContentText(content.redactedBody)
                 .setOngoing(state.isActive)
+                .setAutoCancel(!state.isActive)
                 .setColorized(false)
+                .setOnlyAlertOnce(true)
+                .setColor(accentColor)
+                .setCategory(Notification.CATEGORY_STATUS)
                 .setContentIntent(contentIntent)
                 .setWhen(timestamp)
                 .setShowWhen(liveClock || !state.isActive)
                 .setUsesChronometer(liveClock)
-                .build()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+                applyApi36PublicPromotedFields(publicBuilder, state, content)
+            }
             builder
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
-                .setPublicVersion(publicVersion)
+                .setPublicVersion(publicBuilder.build())
         } else {
             builder.setVisibility(Notification.VISIBILITY_PUBLIC)
         }
 
-        return builder.build()
+        val built = builder.build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && state.isActive) {
+            if (!built.hasPromotableCharacteristics()) {
+                Log.w(TAG, "Active Live Update notification lacks API 36 promotable characteristics")
+            }
+        }
+        return built
+    }
+
+    @RequiresApi(Build.VERSION_CODES.BAKLAVA)
+    private fun applyApi36PublicPromotedFields(
+        builder: Notification.Builder,
+        state: LiveActivityState,
+        content: LiveRenderedContent,
+    ) {
+        if (state.isActive) {
+            builder.addExtras(Bundle().apply { putBoolean(EXTRA_REQUEST_PROMOTED_ONGOING, true) })
+        }
+        if (!content.redactedChipText.isNullOrBlank()) {
+            builder.setShortCriticalText(content.redactedChipText)
+        }
     }
 
     @RequiresApi(Build.VERSION_CODES.BAKLAVA)
@@ -346,6 +407,7 @@ object LiveActivityController {
                     val segColor = when (kind) {
                         LiveProgressSegmentKind.COMPLETED -> COLOR_SEG_COMPLETED
                         LiveProgressSegmentKind.ACTIVE -> activeColor
+                        LiveProgressSegmentKind.FAILED -> COLOR_SEG_FAILED
                         LiveProgressSegmentKind.PENDING -> pendingColor
                     }
                     style.addProgressSegment(
@@ -355,7 +417,11 @@ object LiveActivityController {
                     if (progressSpec.segments.size <= LiveActivityPresentation.MAX_MILESTONE_POINTS &&
                         idx < progressSpec.segments.lastIndex
                     ) {
-                        val ptColor = if (kind == LiveProgressSegmentKind.COMPLETED) COLOR_SEG_COMPLETED else pendingColor
+                        val ptColor = when (kind) {
+                            LiveProgressSegmentKind.COMPLETED -> COLOR_SEG_COMPLETED
+                            LiveProgressSegmentKind.FAILED -> COLOR_SEG_FAILED
+                            else -> pendingColor
+                        }
                         style.addProgressPoint(
                             Notification.ProgressStyle.Point((idx + 1) * LiveActivityPresentation.SEGMENT_UNIT)
                                 .setColor(ptColor),
@@ -403,7 +469,6 @@ object LiveActivityController {
         context: Context,
         builder: Notification.Builder,
         spec: LiveActionsSpec,
-        lockScreenDetails: Boolean,
     ) {
         when (spec) {
             LiveActionsSpec.None -> Unit
@@ -423,7 +488,7 @@ object LiveActivityController {
                     }
                     builder.addAction(denyBuilder.build())
                 }
-                if (lockScreenDetails && spec.allowOnceEnabled && spec.requestId.isNotBlank()) {
+                if (spec.allowOnceEnabled && spec.requestId.isNotBlank()) {
                     val allowPi = permissionActionPendingIntent(
                         context = context,
                         action = LiveActivityActionReceiver.ACTION_ALLOW_ONCE,
@@ -433,19 +498,16 @@ object LiveActivityController {
                         requestCode = REQ_CODE_ALLOW,
                     )
                     val allowBuilder = Notification.Action.Builder(null, spec.allowLabel, allowPi)
+                    // Require device unlock before approving; lock-screen redaction
+                    // (`publicVersion`) independently strips all actions while locked.
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         allowBuilder.setAuthenticationRequired(true)
                     }
                     builder.addAction(allowBuilder.build())
                 }
                 if (spec.openEnabled) {
-                    val lang = LiveCopyLang.fromLocale(synchronized(lock) { lastState?.locale ?: "en" })
-                    val openLabel = when (lang) {
-                        LiveCopyLang.ZH_CN, LiveCopyLang.ZH_TW -> "查看"
-                        LiveCopyLang.EN -> "Open"
-                    }
                     val openPi = openSessionPendingIntent(context, spec.sessionId, REQ_CODE_OPEN_ACTION)
-                    builder.addAction(Notification.Action.Builder(null, openLabel, openPi).build())
+                    builder.addAction(Notification.Action.Builder(null, spec.openLabel, openPi).build())
                 }
             }
             is LiveActionsSpec.OpenSession -> {
@@ -455,7 +517,7 @@ object LiveActivityController {
             is LiveActionsSpec.Terminal -> {
                 val openPi = openSessionPendingIntent(context, spec.sessionId, REQ_CODE_OPEN_ACTION)
                 builder.addAction(Notification.Action.Builder(null, spec.openLabel, openPi).build())
-                val dismissPi = dismissPendingIntent(context, spec.leadKey)
+                val dismissPi = dismissPendingIntent(context, spec.leadKey, spec.sessionId)
                 builder.addAction(Notification.Action.Builder(null, spec.dismissLabel, dismissPi).build())
             }
         }
@@ -504,10 +566,17 @@ object LiveActivityController {
         )
     }
 
-    private fun dismissPendingIntent(context: Context, leadKey: String): PendingIntent {
+    private fun dismissPendingIntent(
+        context: Context,
+        leadKey: String,
+        sessionId: String?,
+    ): PendingIntent {
         val intent = Intent(context, LiveActivityActionReceiver::class.java).apply {
             action = LiveActivityActionReceiver.ACTION_DISMISS
             putExtra(LiveActivityActionReceiver.EXTRA_LEAD_KEY, leadKey)
+            if (!sessionId.isNullOrBlank()) {
+                putExtra(LiveActivityActionReceiver.EXTRA_SESSION_ID, sessionId)
+            }
         }
         return PendingIntent.getBroadcast(
             context,

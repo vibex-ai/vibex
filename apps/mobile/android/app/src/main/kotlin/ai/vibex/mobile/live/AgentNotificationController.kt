@@ -131,6 +131,7 @@ object AgentNotificationController {
                 .setSmallIcon(R.drawable.ic_vibex_notification)
                 .setContentTitle(redactedTitle)
                 .setContentText(redactedBody)
+                .setColor(accentColor)
                 .setAutoCancel(true)
                 .setContentIntent(openPi)
                 .build()
@@ -180,7 +181,7 @@ object AgentNotificationController {
                 }
                 builder.addAction(denyBuilder.build())
             }
-            if (state.lockScreenDetails && approval.allowOnceAvailable) {
+            if (approval.allowOnceAvailable) {
                 val allowLabel = approval.allowLabel?.takeIf { it.isNotBlank() }
                     ?: tr(lang, "Allow once", "允许一次", "允許一次")
                 val allowPi = permissionActionPendingIntent(

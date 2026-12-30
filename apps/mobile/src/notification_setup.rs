@@ -187,7 +187,7 @@ pub fn build_test_notification_payload(
         title,
         body: body.clone(),
         expanded_body: body,
-        sub_text: Some("Vibex".to_owned()),
+        sub_text: None,
         agent_id: "vibex".to_owned(),
         agent_name: "Vibex".to_owned(),
         is_bot: false,
@@ -646,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn test_live_snapshot_uses_single_running_live_clock_card() {
+    fn test_live_snapshot_and_notification_avoid_duplicate_app_subtext() {
         let snap = build_test_live_snapshot(1_000, 11_000, true, "zh-CN".to_owned(), "Mac".into());
         assert_eq!(snap.phase, "running");
         assert_eq!(snap.lead_key, TEST_LIVE_LEAD_KEY);
@@ -655,5 +655,8 @@ mod tests {
         assert!(snap.plan.is_none());
         assert!(snap.lock_screen_details);
         assert_eq!(snap.participants.len(), 1);
+
+        let notif = build_test_notification_payload(1_000, true, "zh-CN".to_owned());
+        assert!(notif.sub_text.is_none());
     }
 }

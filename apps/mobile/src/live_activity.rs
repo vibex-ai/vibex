@@ -237,6 +237,15 @@ pub struct LiveActivitySessionInput {
     pub updated_at_ms: i64,
     pub pending_request_id: Option<String>,
     pub pending_is_question: bool,
+    /// Per-session pending approval metadata (available for both active and
+    /// cached/prefetched background sessions).
+    pub pending: Option<PendingPermission>,
+    /// Per-session pending question metadata (available for active and
+    /// cached/prefetched background sessions).
+    pub question: Option<PendingQuestion>,
+    /// Per-session plan progress (available for active and cached/prefetched
+    /// background sessions).
+    pub plan: Option<PlanView>,
 }
 
 impl LiveActivitySessionInput {
@@ -431,6 +440,8 @@ impl LiveActivityTracker {
             let is_active_session = active_id == Some(session.id.as_str());
             let is_waiting = session.state == SessionState::Waiting
                 || session.pending_request_id.is_some()
+                || session.pending.is_some()
+                || session.question.is_some()
                 || (is_active_session && (active_has_pending || active_has_question));
             let is_running = !is_waiting && session.state == SessionState::Running;
 
@@ -480,6 +491,16 @@ impl LiveActivityTracker {
                 .filter(|p| !p.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| prev_meta.project_name.clone());
+            let plan_completed_total = current_session
+                .and_then(|s| s.plan.as_ref())
+                .or_else(|| {
+                    (active_id == Some(prev_id.as_str()))
+                        .then_some(input.active_plan.as_ref())
+                        .flatten()
+                })
+                .filter(|p| !p.steps.is_empty())
+                .map(|p| (p.completed, p.steps.len()))
+                .or(prev_meta.plan_completed_total);
             let viewing_this_in_foreground =
                 input.in_foreground && active_id == Some(prev_id.as_str());
 
@@ -502,7 +523,7 @@ impl LiveActivityTracker {
                             started_at_ms: prev_meta.started_at_ms,
                             ended_at_ms: ended_at,
                             expires_at_ms: ended_at.saturating_add(FAILED_WINDOW_MS),
-                            plan_completed_total: prev_meta.plan_completed_total,
+                            plan_completed_total,
                         });
                     }
                 }
@@ -526,7 +547,7 @@ impl LiveActivityTracker {
                             started_at_ms: prev_meta.started_at_ms,
                             ended_at_ms: ended_at,
                             expires_at_ms: ended_at.saturating_add(COMPLETED_WINDOW_MS),
-                            plan_completed_total: prev_meta.plan_completed_total,
+                            plan_completed_total,
                         });
                     }
                 }
@@ -596,15 +617,16 @@ impl LiveActivityTracker {
                         input.now_ms
                     }
                 });
-            let plan_completed_total = if active_id == Some(session.id.as_str()) {
-                input
-                    .active_plan
-                    .as_ref()
-                    .filter(|p| !p.steps.is_empty())
-                    .map(|p| (p.completed, p.steps.len()))
-            } else {
-                None
-            };
+            let plan_completed_total = session
+                .plan
+                .as_ref()
+                .or_else(|| {
+                    (active_id == Some(session.id.as_str()))
+                        .then_some(input.active_plan.as_ref())
+                        .flatten()
+                })
+                .filter(|p| !p.steps.is_empty())
+                .map(|p| (p.completed, p.steps.len()));
             next_previous_active.insert(
                 session.id.clone(),
                 TrackedActive {
@@ -784,21 +806,33 @@ impl LiveActivityTracker {
             .copied()
             .unwrap_or(input.now_ms);
 
-        // Attach active plan if the lead session is the currently open session.
-        let plan = if active_id == Some(lead.id.as_str()) {
-            input.active_plan.as_ref().and_then(convert_plan_view)
-        } else {
-            None
-        };
+        // Attach plan from the lead session itself (active or cached/prefetched background),
+        // falling back to `input.active_plan` when the lead session is focused.
+        let plan = lead
+            .plan
+            .as_ref()
+            .or_else(|| {
+                (active_id == Some(lead.id.as_str()))
+                    .then_some(input.active_plan.as_ref())
+                    .flatten()
+            })
+            .and_then(convert_plan_view);
 
-        // Build approval / question payload when the lead session is waiting.
+        // Build approval / question payload when the lead session is waiting,
+        // supporting both the active session and cached/prefetched background sessions.
         let approval = if phase == "waiting" {
-            build_approval_payload(
-                lead,
-                active_id == Some(lead.id.as_str()),
-                input.active_pending.as_ref(),
-                input.active_question.as_ref(),
-            )
+            let lead_is_active = active_id == Some(lead.id.as_str());
+            let resolved_pending = lead.pending.as_ref().or_else(|| {
+                lead_is_active
+                    .then_some(input.active_pending.as_ref())
+                    .flatten()
+            });
+            let resolved_question = lead.question.as_ref().or_else(|| {
+                lead_is_active
+                    .then_some(input.active_question.as_ref())
+                    .flatten()
+            });
+            build_approval_payload(lead, resolved_pending, resolved_question)
         } else {
             None
         };
@@ -1142,17 +1176,16 @@ pub fn build_approval_payload_from_state(
 
 fn build_approval_payload(
     lead: &LiveActivitySessionInput,
-    is_active_session: bool,
-    active_pending: Option<&PendingPermission>,
-    active_question: Option<&PendingQuestion>,
+    pending: Option<&PendingPermission>,
+    question: Option<&PendingQuestion>,
 ) -> Option<LiveActivityApproval> {
     build_approval_payload_from_state(
         &lead.id,
         lead.pending_request_id.as_deref(),
         lead.pending_is_question,
-        is_active_session,
-        active_pending,
-        active_question,
+        pending.is_some() || question.is_some(),
+        pending,
+        question,
     )
 }
 
@@ -1218,7 +1251,14 @@ pub fn render_agent_icon_png(
         svg_source.to_owned()
     };
 
-    rasterize_svg_to_png(&resolved_svg, clamped_size, mono_white, false)
+    let contrast_halo = (!mono_white && uses_current_color).then_some(dark_mode);
+    rasterize_svg_to_png(
+        &resolved_svg,
+        clamped_size,
+        mono_white,
+        false,
+        contrast_halo,
+    )
 }
 
 /// Rasterizes a Bot's volumetric 3D avatar into PNG bytes for the given state.
@@ -1254,7 +1294,7 @@ pub fn render_bot_avatar_png(
 
     if !mono_white && matches!(avatar.kind, BotAvatarKind::Emoji { .. }) {
         let svg = render_bot_avatar_svg(&avatar, expr, dark_mode, clamped_size);
-        return rasterize_svg_to_png(&svg, clamped_size, false, false);
+        return rasterize_svg_to_png(&svg, clamped_size, false, false, None);
     }
 
     let (pose_expr, mood, time_secs, reduced_motion) = if frame_index == 0 {
@@ -1310,10 +1350,10 @@ pub fn render_bot_avatar_png(
 
     if mono_white {
         let svg = render_bot_mono_cutout_svg(&frame, clamped_size);
-        rasterize_svg_to_png(&svg, clamped_size, true, true)
+        rasterize_svg_to_png(&svg, clamped_size, true, true, None)
     } else {
         let svg = render_frame_svg(&frame, clamped_size, false);
-        rasterize_svg_to_png(&svg, clamped_size, false, false)
+        rasterize_svg_to_png(&svg, clamped_size, false, false, None)
     }
 }
 
@@ -1779,6 +1819,7 @@ fn rasterize_svg_to_png(
     size_px: u32,
     mono_white: bool,
     punch_dark_luma: bool,
+    contrast_halo_dark_mode: Option<bool>,
 ) -> Option<Vec<u8>> {
     let raster = nsh_core::svg::rasterize(svg_source.as_bytes(), size_px).ok()?;
     if raster.width == 0 || raster.height == 0 {
@@ -1840,6 +1881,14 @@ fn rasterize_svg_to_png(
                 *dst = [unpremul(src[0]), unpremul(src[1]), unpremul(src[2]), a];
             }
         }
+        if let Some(dark_mode) = contrast_halo_dark_mode {
+            apply_monochrome_contrast_halo(
+                &mut rgba,
+                raster.width as usize,
+                raster.height as usize,
+                dark_mode,
+            );
+        }
     }
 
     let mut png = Vec::new();
@@ -1852,6 +1901,78 @@ fn rasterize_svg_to_png(
         )
         .ok()?;
     Some(png)
+}
+
+/// Composites a subtle contrasting alpha-dilated halo behind monochrome themed
+/// (`currentColor`) marks so they remain borderless on matching card surfaces
+/// while staying legible on mismatched-polarity lock-screen wallpapers or glass.
+fn apply_monochrome_contrast_halo(rgba: &mut [u8], width: usize, height: usize, dark_mode: bool) {
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        return;
+    }
+    let radius = ((width.min(height) as f32) / 48.0).round().clamp(1.0, 4.0) as i32;
+    let max_dist = radius as f32 + 0.5;
+    let (halo_rgb, halo_strength): ([f32; 3], f32) = if dark_mode {
+        ([0.0, 0.0, 0.0], 0.55)
+    } else {
+        ([255.0, 255.0, 255.0], 0.80)
+    };
+
+    let mut offsets: Vec<(i32, i32, f32)> = Vec::new();
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let dist = ((dx * dx + dy * dy) as f32).sqrt();
+            if dist <= max_dist {
+                let falloff = (1.0 - (dist / (max_dist + 0.5))).clamp(0.15, 1.0);
+                offsets.push((dx, dy, falloff));
+            }
+        }
+    }
+
+    let src = rgba.to_vec();
+    let w_i32 = width as i32;
+    let h_i32 = height as i32;
+    for y in 0..height {
+        let yi = y as i32;
+        for x in 0..width {
+            let idx = (y * width + x) * 4;
+            let fg_a = src[idx + 3] as f32 / 255.0;
+            if fg_a >= 0.995 {
+                continue;
+            }
+            let xi = x as i32;
+            let mut max_neighbor = 0.0f32;
+            for &(dx, dy, weight) in &offsets {
+                let nx = xi + dx;
+                let ny = yi + dy;
+                if nx < 0 || nx >= w_i32 || ny < 0 || ny >= h_i32 {
+                    continue;
+                }
+                let na = src[(ny as usize * width + nx as usize) * 4 + 3] as f32 / 255.0;
+                let weighted = na * weight;
+                if weighted > max_neighbor {
+                    max_neighbor = weighted;
+                }
+            }
+            let bg_a = (max_neighbor * halo_strength).clamp(0.0, 1.0);
+            if bg_a <= 0.002 {
+                continue;
+            }
+            let out_a = fg_a + bg_a * (1.0 - fg_a);
+            if out_a <= 0.001 {
+                continue;
+            }
+            for c in 0..3 {
+                let fg_c = src[idx + c] as f32;
+                let out_c = (fg_c * fg_a + halo_rgb[c] * bg_a * (1.0 - fg_a)) / out_a;
+                rgba[idx + c] = out_c.round().clamp(0.0, 255.0) as u8;
+            }
+            rgba[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -2194,6 +2315,9 @@ mod tests {
             updated_at_ms: 100_000,
             pending_request_id: None,
             pending_is_question: false,
+            pending: None,
+            question: None,
+            plan: None,
         }
     }
 
@@ -2682,5 +2806,90 @@ mod tests {
         // Switching to a non-Bot session or disconnecting clears the binding.
         assert!(registry.set_active_session("s_cap_agent").is_none());
         assert!(registry.set_active_session("").is_none());
+    }
+
+    #[test]
+    fn background_session_exposes_per_session_approval_and_plan_progress() {
+        let mut tracker = LiveActivityTracker::default();
+        let mut bg = sample_session("s_bg", "Deploy server", "codex", SessionState::Waiting);
+        bg.pending = Some(PendingPermission {
+            request_id: "req_bg_1".to_owned(),
+            title: "Run terminal command".to_owned(),
+            details: vec!["cargo build --release".to_owned()],
+            options: vec![
+                PermissionOption {
+                    id: "allow".to_owned(),
+                    label: "Allow once".to_owned(),
+                    choice: PermissionChoice::Allow,
+                    provider_id: Some("opt_bg_allow".to_owned()),
+                },
+                PermissionOption {
+                    id: "deny".to_owned(),
+                    label: "Deny".to_owned(),
+                    choice: PermissionChoice::Deny,
+                    provider_id: Some("opt_bg_deny".to_owned()),
+                },
+            ],
+        });
+        bg.plan = Some(PlanView {
+            title: "Deploy".to_owned(),
+            steps: vec![
+                PlanStepView {
+                    title: "Build".to_owned(),
+                    state: PlanStepState::Completed,
+                },
+                PlanStepView {
+                    title: "Push".to_owned(),
+                    state: PlanStepState::Running,
+                },
+            ],
+            completed: 1,
+            current: 1,
+        });
+
+        // User is viewing a different session (`s_other`), yet the background
+        // session's approval metadata, quick actions, and plan still surface.
+        let mut input = base_input(500_000);
+        input.active_session_id = Some("s_other".to_owned());
+        input.sessions = vec![
+            sample_session("s_other", "Idle chat", "claude", SessionState::Idle),
+            bg,
+        ];
+        let snap = tracker.evaluate(&input);
+        assert_eq!(snap.phase, "waiting");
+        assert_eq!(snap.lead_session_id.as_deref(), Some("s_bg"));
+        assert_eq!(snap.lead_detail, "cargo build --release");
+        let approval = snap.approval.expect("background approval payload");
+        assert_eq!(approval.request_id, "req_bg_1");
+        assert_eq!(approval.title, "Run terminal command");
+        assert!(approval.allow_once_available);
+        assert_eq!(approval.allow_provider_id.as_deref(), Some("opt_bg_allow"));
+        assert!(approval.deny_available);
+        assert_eq!(snap.plan.as_ref().map(|p| (p.done, p.total)), Some((1, 2)));
+    }
+
+    #[test]
+    fn monochrome_themed_mark_adds_soft_contrast_halo_for_light_mode() {
+        let mut rgba = vec![0u8; 16 * 16 * 4];
+        // Paint a dark monochrome 4x4 square in the center (as in light mode).
+        for y in 6..10 {
+            for x in 6..10 {
+                let idx = (y * 16 + x) * 4;
+                rgba[idx] = 0x18;
+                rgba[idx + 1] = 0x18;
+                rgba[idx + 2] = 0x1B;
+                rgba[idx + 3] = 0xFF;
+            }
+        }
+        apply_monochrome_contrast_halo(&mut rgba, 16, 16, false);
+        // Center pixel stays untouched dark ink.
+        let center = (7 * 16 + 7) * 4;
+        assert_eq!(&rgba[center..center + 4], &[0x18, 0x18, 0x1B, 0xFF]);
+        // Adjacent neighbor gets a light contrast halo.
+        let neighbor = (5 * 16 + 7) * 4;
+        assert_eq!(rgba[neighbor], 255);
+        assert_eq!(rgba[neighbor + 1], 255);
+        assert_eq!(rgba[neighbor + 2], 255);
+        assert!(rgba[neighbor + 3] > 0);
     }
 }
