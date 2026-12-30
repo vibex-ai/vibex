@@ -70,21 +70,23 @@ pub fn build_onboarding_nsh_palette<T>(cx: &Context<T>) -> NshThemePalette {
 }
 
 fn build_theme_swatch(def: &ThemeDefinition) -> OnboardingThemeSwatch {
-    let token = |name: &str| hsla_to_theme_rgba(theme::semantic_color_for(def, name).alpha(1.0));
+    let solid = |name: &str| hsla_to_theme_rgba(theme::semantic_color_for(def, name).alpha(1.0));
+    let raw = |name: &str| hsla_to_theme_rgba(theme::semantic_color_for(def, name));
     OnboardingThemeSwatch {
         id: def.id.to_string(),
         name: def.name.to_string(),
-        background: token("background"),
-        sidebar: token("sidebar"),
-        sidebar_accent: token("sidebar-accent"),
-        sidebar_primary: token("sidebar-primary"),
-        card: token("card"),
-        muted: token("muted"),
-        border: token("border"),
-        primary: token("primary"),
-        primary_fg: token("primary-foreground"),
-        fg: token("foreground"),
-        muted_fg: token("muted-foreground"),
+        background: solid("background"),
+        sidebar: solid("sidebar"),
+        sidebar_accent: solid("sidebar-accent"),
+        sidebar_primary: solid("sidebar-primary"),
+        card: solid("card"),
+        composer_surface: solid("composer-surface"),
+        muted: solid("muted"),
+        border: raw("border"),
+        primary: solid("primary"),
+        primary_fg: solid("primary-foreground"),
+        fg: solid("foreground"),
+        muted_fg: solid("muted-foreground"),
     }
 }
 
@@ -357,6 +359,9 @@ impl VibexWorkbench {
             opposite_palettes,
             close_behavior: ui_state.desktop_behavior.close_behavior,
             sidebar_frosted_glass: appearance.sidebar_frosted_glass,
+            surface_style: appearance.surface_style,
+            sidebar_layout_style: ui_state.sidebar.layout_style,
+            right_workbench_style: ui_state.right_rail.style,
             is_local_authority: can_local_install,
             refreshing_agents: self.onboarding.refreshing_agents,
             agents: agent_rows,
@@ -484,6 +489,15 @@ impl VibexWorkbench {
             }
             OnboardingNshCommand::SetSidebarFrostedGlass(enabled) => {
                 self.onboarding_set_sidebar_frosted_glass(enabled, window, cx);
+            }
+            OnboardingNshCommand::SetWorkspaceSurfaceStyle(style) => {
+                self.onboarding_set_workspace_surface_style(style, cx);
+            }
+            OnboardingNshCommand::SetSidebarLayoutStyle(style) => {
+                self.onboarding_set_sidebar_layout_style(style, cx);
+            }
+            OnboardingNshCommand::SetRightWorkbenchStyle(style) => {
+                self.onboarding_set_right_workbench_style(style, cx);
             }
             OnboardingNshCommand::RefreshAgents => {
                 self.onboarding_refresh_agents(cx);
@@ -658,6 +672,37 @@ mod tests {
         assert!(!validate_proxy_url("   "));
         assert!(!validate_proxy_url("ftp://example.com:21"));
         assert!(!validate_proxy_url("http://127.0.0.1:7890 bad"));
+    }
+
+    #[test]
+    fn theme_swatch_preserves_translucent_border_hairline_alpha() {
+        let dark_def = resolve_selection(&Default::default(), GpuiThemeMode::Dark);
+        let dark_sw = build_theme_swatch(&dark_def);
+        assert!(
+            dark_sw.border.a() < 76,
+            "dark theme swatch border should preserve subtle translucent alpha, got {}",
+            dark_sw.border.a()
+        );
+
+        let light_def = resolve_selection(&Default::default(), GpuiThemeMode::Light);
+        let light_sw = build_theme_swatch(&light_def);
+        assert!(
+            light_sw.border.a() < 76,
+            "light theme swatch border should preserve subtle translucent alpha, got {}",
+            light_sw.border.a()
+        );
+    }
+
+    #[test]
+    fn default_snapshot_carries_modern_layout_defaults() {
+        use vibex_desktop_model::{RightWorkbenchStyle, SidebarLayoutStyle, WorkspaceSurfaceStyle};
+        let snap = OnboardingNshSnapshot::default();
+        assert_eq!(snap.surface_style, WorkspaceSurfaceStyle::FloatingSheets);
+        assert_eq!(snap.sidebar_layout_style, SidebarLayoutStyle::Classic);
+        assert_eq!(
+            snap.right_workbench_style,
+            RightWorkbenchStyle::ActivityRail
+        );
     }
 
     #[test]

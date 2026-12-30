@@ -18,7 +18,12 @@ use nsh_core::{
     overlay::{Align, Placement},
     prelude::*,
 };
-use vibex_desktop_model::{CloseBehavior, NetworkProxyMode, ThemeMode as ModelThemeMode};
+use vibex_bot_ui::avatar::{AvatarLiveClock, bot_avatar_live_passive};
+use vibex_core::{BotAvatarColor, BotExpressionState};
+use vibex_desktop_model::{
+    CloseBehavior, NetworkProxyMode, RightWorkbenchStyle, SidebarLayoutStyle,
+    ThemeMode as ModelThemeMode, WorkspaceSurfaceStyle,
+};
 use vibex_nsh_ui::{
     NshLocale, NshTheme, SegmentItem, ghost_btn, icon_btn, icons, mix_hsla, muted_pill,
     outline_action_btn, popover_enter_motion_spec, search_bar, segmented_control, status_pill,
@@ -28,8 +33,8 @@ use vibex_nsh_ui::{
 use super::{
     NshStageMetrics, OnboardingAgentRowSnapshot, OnboardingCapabilityId, OnboardingHistorySnapshot,
     OnboardingLaunchTarget, OnboardingNshBridge, OnboardingNshCommand, OnboardingNshSnapshot,
-    OnboardingNshStep, OnboardingThemeSwatch, OnboardingUiSignals, WelcomeShowcaseTab, showcases,
-    sw_color,
+    OnboardingNshStep, OnboardingThemeSwatch, OnboardingUiSignals, WelcomeShowcaseTab,
+    demo_bot_avatar, scale_alpha, showcases, sw_color,
 };
 use crate::onboarding::OnboardingAgentStatus;
 
@@ -78,6 +83,7 @@ fn render_step_heading(
 pub(crate) fn render_welcome_step(
     snap: &OnboardingNshSnapshot,
     metrics: NshStageMetrics,
+    avatar_clock: AvatarLiveClock,
     theme: NshTheme,
     bridge: Arc<OnboardingNshBridge>,
 ) -> AnyElement {
@@ -156,14 +162,14 @@ pub(crate) fn render_welcome_step(
             WelcomeShowcaseTab::BotSpace,
             icons::bot(),
             locale.tr(
-                "Bot Space & Workflows",
-                "Bot 空间与工作流",
-                "Bot 空間與工作流",
+                "Vibex Bot Space",
+                "Vibex Bot 伙伴空间",
+                "Vibex Bot 夥伴空間",
             ),
             locale.tr(
-                "Autonomous Bots, DAG pipelines, Live Stage & Peer Link",
-                "Bot 团队、可视化流程图、实时舞台与 Bot 互联",
-                "Bot 團隊、視覺化流程圖、即時舞台與 Bot 互聯",
+                "3D AI companions with memory, coding workers & rooms",
+                "3D 专属 AI 伙伴、长期记忆、后台编排编码与群聊互联",
+                "3D 專屬 AI 夥伴、長期記憶、背景編排編碼與群聊互聯",
             ),
         ),
         (
@@ -231,6 +237,41 @@ pub(crate) fn render_welcome_step(
             };
             let icon_fg = if active { accent } else { theme.fg_secondary };
 
+            let leading_visual: AnyElement = if tab == WelcomeShowcaseTab::BotSpace {
+                let bot = demo_bot_avatar("preset-orb", Some(BotAvatarColor::Coral));
+                view()
+                    .size(px(28.0))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(bot_avatar_live_passive(
+                        "onboarding-welcome-pillar-bot",
+                        &bot,
+                        BotExpressionState::Idle,
+                        28.0,
+                        theme.dark,
+                        false,
+                        avatar_clock,
+                    ))
+                    .into_element()
+            } else {
+                view()
+                    .size(px(26.0))
+                    .rounded(px(7.5))
+                    .flex_shrink_0()
+                    .bg(icon_bg)
+                    .border_1()
+                    .border_color(if active {
+                        with_alpha(accent, 0.24)
+                    } else {
+                        theme.tile_border
+                    })
+                    .items_center()
+                    .justify_center()
+                    .child(svg(icon.clone()).size(px(13.5)).text_color(icon_fg))
+                    .into_element()
+            };
+
             let card = button()
                 .on_press(move || b_click.send(OnboardingNshCommand::SelectWelcomeTab(tab)))
                 .on_mouse_enter(move |_: &MouseEvent| {
@@ -262,22 +303,7 @@ pub(crate) fn render_welcome_step(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(
-                            view()
-                                .size(px(26.0))
-                                .rounded(px(7.5))
-                                .flex_shrink_0()
-                                .bg(icon_bg)
-                                .border_1()
-                                .border_color(if active {
-                                    with_alpha(accent, 0.28)
-                                } else {
-                                    theme.tile_border
-                                })
-                                .items_center()
-                                .justify_center()
-                                .child(svg(icon.clone()).size(px(13.5)).text_color(icon_fg)),
-                        )
+                        .child(leading_visual)
                         .child(
                             text(*title)
                                 .flex_1()
@@ -498,8 +524,8 @@ fn render_color_scheme_card(
         .flex_1()
         .min_w(px(0.0))
         .flex_col()
-        .gap(px(7.0))
-        .p(px(7.0))
+        .gap(px(6.0))
+        .p(px(6.5))
         .rounded(px(11.0))
         .bg(bg)
         .border_1()
@@ -512,7 +538,7 @@ fn render_color_scheme_card(
         .child(
             view()
                 .w_full()
-                .h(px(62.0))
+                .h(px(52.0))
                 .rounded(px(6.5))
                 .overflow_hidden()
                 .border_1()
@@ -543,6 +569,362 @@ fn render_color_scheme_card(
                         .text_color(accent)
                 })),
         )
+        .into_element()
+}
+
+fn render_mini_surface_schematic(
+    style: WorkspaceSurfaceStyle,
+    frosted: bool,
+    sw: &OnboardingThemeSwatch,
+    theme: NshTheme,
+) -> AnyElement {
+    let page = sw_color(sw.background);
+    let desk = if frosted {
+        mix_hsla(
+            sw_color(sw.sidebar),
+            sw_color(sw.sidebar_primary),
+            if theme.dark { 0.16 } else { 0.10 },
+        )
+    } else {
+        sw_color(sw.sidebar)
+    };
+    let card = sw_color(sw.card);
+    let line = with_alpha(sw_color(sw.muted_fg), 0.42);
+    let line_soft = with_alpha(sw_color(sw.muted_fg), 0.24);
+    let accent = sw_color(sw.sidebar_primary);
+    let hairline = scale_alpha(sw_color(sw.border), 0.9);
+
+    let side = view()
+        .w(pct(30.0))
+        .h_full()
+        .flex_shrink_0()
+        .flex_col()
+        .gap(px(3.0))
+        .p(px(5.0))
+        .bg(if style.is_tiled() {
+            desk
+        } else {
+            with_alpha(desk, 0.0)
+        })
+        .child(view().w(pct(64.0)).h(px(2.5)).rounded_full().bg(line))
+        .child(
+            view()
+                .w(pct(84.0))
+                .h(px(3.0))
+                .rounded_full()
+                .bg(with_alpha(accent, 0.85)),
+        )
+        .child(view().w(pct(56.0)).h(px(2.5)).rounded_full().bg(line_soft));
+
+    let main_sheet = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .rounded(if style.is_floating_sheets() {
+            px(5.5)
+        } else {
+            px(0.0)
+        })
+        .bg(page)
+        .border_1()
+        .border_color(if style.is_floating_sheets() {
+            hairline
+        } else {
+            with_alpha(page, 0.0)
+        })
+        .p(px(5.0))
+        .flex_col()
+        .justify_between()
+        .child(
+            view()
+                .flex_col()
+                .gap(px(2.5))
+                .child(view().w(pct(52.0)).h(px(2.5)).rounded_full().bg(line))
+                .child(view().w(pct(76.0)).h(px(2.0)).rounded_full().bg(line_soft)),
+        )
+        .child(
+            view()
+                .w_full()
+                .h(px(8.0))
+                .rounded(px(3.0))
+                .bg(sw_color(sw.composer_surface)),
+        );
+
+    if style.is_floating_sheets() {
+        view()
+            .size_full()
+            .bg(desk)
+            .flex_row()
+            .child(side)
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .pt(px(4.5))
+                    .pr(px(4.5))
+                    .pb(px(4.5))
+                    .flex_row()
+                    .gap(px(3.5))
+                    .child(main_sheet)
+                    .child(
+                        view()
+                            .w(pct(28.0))
+                            .h_full()
+                            .rounded(px(5.5))
+                            .bg(card)
+                            .border_1()
+                            .border_color(hairline)
+                            .p(px(4.0))
+                            .flex_col()
+                            .gap(px(2.5))
+                            .child(view().w(pct(72.0)).h(px(2.5)).rounded_full().bg(line))
+                            .child(view().w(pct(54.0)).h(px(2.0)).rounded_full().bg(line_soft)),
+                    ),
+            )
+            .into_element()
+    } else {
+        view()
+            .size_full()
+            .bg(hairline)
+            .flex_row()
+            .gap(px(1.0))
+            .child(side)
+            .child(main_sheet)
+            .child(
+                view()
+                    .w(pct(26.0))
+                    .h_full()
+                    .bg(card)
+                    .p(px(4.0))
+                    .flex_col()
+                    .gap(px(2.5))
+                    .child(view().w(pct(72.0)).h(px(2.5)).rounded_full().bg(line))
+                    .child(view().w(pct(54.0)).h(px(2.0)).rounded_full().bg(line_soft)),
+            )
+            .into_element()
+    }
+}
+
+fn render_mini_sidebar_schematic(
+    style: SidebarLayoutStyle,
+    sw: &OnboardingThemeSwatch,
+) -> AnyElement {
+    let desk = sw_color(sw.sidebar);
+    let page = sw_color(sw.background);
+    let line = with_alpha(sw_color(sw.muted_fg), 0.42);
+    let line_soft = with_alpha(sw_color(sw.muted_fg), 0.24);
+    let accent = sw_color(sw.sidebar_primary);
+    let hairline = scale_alpha(sw_color(sw.border), 0.85);
+
+    let main = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .pt(px(4.0))
+        .pr(px(4.0))
+        .pb(px(4.0))
+        .child(
+            view()
+                .size_full()
+                .rounded(px(4.5))
+                .bg(page)
+                .border_1()
+                .border_color(hairline)
+                .p(px(4.5))
+                .flex_col()
+                .justify_between()
+                .child(view().w(pct(58.0)).h(px(2.5)).rounded_full().bg(line))
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(7.0))
+                        .rounded(px(2.5))
+                        .bg(sw_color(sw.composer_surface)),
+                ),
+        );
+
+    match style {
+        SidebarLayoutStyle::Classic => view()
+            .size_full()
+            .bg(desk)
+            .flex_row()
+            .child(
+                view()
+                    .w(pct(42.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .p(px(4.5))
+                    .flex_col()
+                    .gap(px(2.5))
+                    .child(view().w(pct(70.0)).h(px(2.2)).rounded_full().bg(line_soft))
+                    .child(view().w(pct(60.0)).h(px(2.2)).rounded_full().bg(line_soft))
+                    .child(
+                        view()
+                            .w(pct(86.0))
+                            .h(px(3.0))
+                            .mt(px(2.0))
+                            .rounded_full()
+                            .bg(accent),
+                    )
+                    .child(view().w(pct(64.0)).h(px(2.2)).rounded_full().bg(line)),
+            )
+            .child(main)
+            .into_element(),
+        SidebarLayoutStyle::ActivityRail => view()
+            .size_full()
+            .bg(desk)
+            .flex_row()
+            .child(
+                view()
+                    .w(px(12.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .py(px(4.5))
+                    .flex_col()
+                    .items_center()
+                    .gap(px(3.0))
+                    .bg(mix_hsla(desk, sw_color(sw.fg), 0.05))
+                    .child(view().size(px(4.5)).rounded(px(1.5)).bg(accent))
+                    .child(view().size(px(4.5)).rounded(px(1.5)).bg(line))
+                    .child(view().size(px(4.5)).rounded(px(1.5)).bg(line_soft)),
+            )
+            .child(
+                view()
+                    .w(pct(32.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .p(px(4.5))
+                    .flex_col()
+                    .gap(px(2.5))
+                    .child(view().w(pct(54.0)).h(px(2.2)).rounded_full().bg(line_soft))
+                    .child(view().w(pct(86.0)).h(px(3.0)).rounded_full().bg(accent))
+                    .child(view().w(pct(68.0)).h(px(2.2)).rounded_full().bg(line)),
+            )
+            .child(main)
+            .into_element(),
+        SidebarLayoutStyle::CompactDock => view()
+            .size_full()
+            .bg(desk)
+            .flex_row()
+            .child(
+                view()
+                    .w(pct(42.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .p(px(4.5))
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .p(px(2.0))
+                            .rounded(px(3.0))
+                            .bg(mix_hsla(desk, sw_color(sw.fg), 0.07))
+                            .flex_row()
+                            .justify_around()
+                            .child(view().size(px(4.0)).rounded(px(1.2)).bg(accent))
+                            .child(view().size(px(4.0)).rounded(px(1.2)).bg(line))
+                            .child(view().size(px(4.0)).rounded(px(1.2)).bg(line_soft)),
+                    )
+                    .child(view().w(pct(86.0)).h(px(3.0)).rounded_full().bg(accent))
+                    .child(view().w(pct(68.0)).h(px(2.2)).rounded_full().bg(line))
+                    .child(view().w(pct(76.0)).h(px(2.2)).rounded_full().bg(line_soft)),
+            )
+            .child(main)
+            .into_element(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_layout_choice_card(
+    title: &'static str,
+    subtitle: Option<&'static str>,
+    active: bool,
+    preview_height: f32,
+    preview: AnyElement,
+    theme: NshTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let accent = theme.theme_accent();
+    let bg = if active {
+        mix_hsla(
+            theme.card_surface,
+            accent,
+            if theme.dark { 0.13 } else { 0.08 },
+        )
+    } else {
+        theme.card_surface
+    };
+    let hover = if active { bg } else { theme.card_hover_bg };
+    let border = if active { accent } else { theme.card_border };
+
+    let mut label_col = view().w_full().px(px(1.5)).flex_col().gap(px(2.0)).child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0))
+            .child(
+                text(title)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.5))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active { theme.fg } else { theme.fg_secondary })
+                    .truncate(),
+            )
+            .children(active.then(|| {
+                svg(icons::check())
+                    .size(px(11.5))
+                    .flex_shrink_0()
+                    .text_color(accent)
+            })),
+    );
+
+    if let Some(sub) = subtitle {
+        label_col = label_col.child(
+            text(sub)
+                .w_full()
+                .text_size(px(10.5))
+                .line_height(px(14.5))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    }
+
+    button()
+        .on_press(on_press)
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(6.0))
+        .p(px(6.5))
+        .rounded(px(10.5))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .transition_all()
+        .duration(130.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover))
+        .active(|s| s.scale(0.985))
+        .child(
+            view()
+                .w_full()
+                .h(px(preview_height))
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .border_1()
+                .border_color(theme.tile_border)
+                .child(preview),
+        )
+        .child(label_col)
         .into_element()
 }
 
@@ -603,10 +985,263 @@ pub(crate) fn render_appearance_step(
     let palette_grid =
         render_palette_gallery(snap, metrics.content_width, ui, theme, bridge.clone());
 
-    // 3. Window Close Behavior + Frosted Glass
+    // 3. Core Workspace Layout (Visual framing + Left Nav + Right Workbench + Frosted Glass)
     let side_by_side = metrics.content_width >= 380.0;
+    let sw = &snap.active_palette;
+
+    let b_surf_sheets = bridge.clone();
+    let b_surf_tiled = bridge.clone();
+    let surface_cards = view()
+        .w_full()
+        .flex_row()
+        .gap(px(8.0))
+        .child(render_layout_choice_card(
+            locale.tr("Floating sheets", "悬浮圆角纸张", "懸浮圓角紙張"),
+            Some(locale.tr(
+                "Elevated cards over continuous canvas",
+                "独立圆角纸张悬浮于通透底板之上",
+                "獨立圓角紙張懸浮於通透底板之上",
+            )),
+            snap.surface_style.is_floating_sheets(),
+            44.0,
+            render_mini_surface_schematic(
+                WorkspaceSurfaceStyle::FloatingSheets,
+                snap.sidebar_frosted_glass,
+                sw,
+                theme,
+            ),
+            theme,
+            move || {
+                b_surf_sheets.send(OnboardingNshCommand::SetWorkspaceSurfaceStyle(
+                    WorkspaceSurfaceStyle::FloatingSheets,
+                ));
+            },
+        ))
+        .child(render_layout_choice_card(
+            locale.tr("Tiled panes", "平铺分栏", "平鋪分欄"),
+            Some(locale.tr(
+                "Edge-to-edge full-bleed split panes",
+                "贴合窗口边界并以细线紧凑分隔",
+                "貼合視窗邊緣並以細線緊湊分隔",
+            )),
+            snap.surface_style.is_tiled(),
+            44.0,
+            render_mini_surface_schematic(
+                WorkspaceSurfaceStyle::Tiled,
+                snap.sidebar_frosted_glass,
+                sw,
+                theme,
+            ),
+            theme,
+            move || {
+                b_surf_tiled.send(OnboardingNshCommand::SetWorkspaceSurfaceStyle(
+                    WorkspaceSurfaceStyle::Tiled,
+                ));
+            },
+        ));
+
+    let b_sb_classic = bridge.clone();
+    let b_sb_rail = bridge.clone();
+    let b_sb_dock = bridge.clone();
+    let sidebar_cards = view()
+        .w_full()
+        .flex_row()
+        .gap(px(8.0))
+        .child(render_layout_choice_card(
+            locale.tr("Classic list", "经典列表", "經典清單"),
+            None,
+            snap.sidebar_layout_style == SidebarLayoutStyle::Classic,
+            38.0,
+            render_mini_sidebar_schematic(SidebarLayoutStyle::Classic, sw),
+            theme,
+            move || {
+                b_sb_classic.send(OnboardingNshCommand::SetSidebarLayoutStyle(
+                    SidebarLayoutStyle::Classic,
+                ));
+            },
+        ))
+        .child(render_layout_choice_card(
+            locale.tr("Side icon bar", "侧翼图标栏", "側翼圖示欄"),
+            None,
+            snap.sidebar_layout_style == SidebarLayoutStyle::ActivityRail,
+            38.0,
+            render_mini_sidebar_schematic(SidebarLayoutStyle::ActivityRail, sw),
+            theme,
+            move || {
+                b_sb_rail.send(OnboardingNshCommand::SetSidebarLayoutStyle(
+                    SidebarLayoutStyle::ActivityRail,
+                ));
+            },
+        ))
+        .child(render_layout_choice_card(
+            locale.tr("Compact dock", "紧凑顶部坞", "緊湊頂部塢"),
+            None,
+            snap.sidebar_layout_style == SidebarLayoutStyle::CompactDock,
+            38.0,
+            render_mini_sidebar_schematic(SidebarLayoutStyle::CompactDock, sw),
+            theme,
+            move || {
+                b_sb_dock.send(OnboardingNshCommand::SetSidebarLayoutStyle(
+                    SidebarLayoutStyle::CompactDock,
+                ));
+            },
+        ));
+
+    let right_style_idx = match snap.right_workbench_style {
+        RightWorkbenchStyle::ActivityRail => 0,
+        RightWorkbenchStyle::UnifiedPanel => 1,
+    };
+    let b_rw = bridge.clone();
+    let right_workbench_row = view()
+        .w_full()
+        .px(px(12.0))
+        .py(px(9.0))
+        .rounded(px(10.5))
+        .bg(theme.card_surface)
+        .border_1()
+        .border_color(theme.card_border)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(1.5))
+                .child(
+                    text(locale.tr("Right workbench", "右侧工作台", "右側工作台"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg),
+                )
+                .child(
+                    text(locale.tr(
+                        "Docked right icon strip or integrated tabbed panel",
+                        "固定右侧图标条，或隐藏图标条改用一体化集成面板",
+                        "固定右側圖示列，或隱藏圖示列改用一體化整合面板",
+                    ))
+                    .text_size(px(10.5))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+                ),
+        )
+        .child(view().flex_shrink_0().child(segmented_control(
+            vec![
+                SegmentItem::text(locale.tr("Icon rail", "图标栏", "圖示欄")),
+                SegmentItem::text(locale.tr("Integrated", "集成面板", "整合面板")),
+            ],
+            right_style_idx,
+            false,
+            28.0,
+            false,
+            theme,
+            move |idx| {
+                let style = if idx == 0 {
+                    RightWorkbenchStyle::ActivityRail
+                } else {
+                    RightWorkbenchStyle::UnifiedPanel
+                };
+                b_rw.send(OnboardingNshCommand::SetRightWorkbenchStyle(style));
+            },
+        )));
+
+    let frosted = snap.sidebar_frosted_glass;
+    let b_frosted = bridge.clone();
+    let frosted_desc = if snap.surface_style.is_floating_sheets() {
+        locale.tr(
+            "Continuous translucent frosted glass across sidebar & gutters",
+            "为左侧导航、标题栏与悬浮纸张底板开启连续毛玻璃质感",
+            "為左側導覽、標題列與懸浮紙張底板開啟連續毛玻璃質感",
+        )
+    } else {
+        locale.tr(
+            "Translucent frosted material on the left sidebar",
+            "为停靠的左侧导航栏启用半透明毛玻璃效果",
+            "為停靠的左側導覽欄啟用半透明毛玻璃效果",
+        )
+    };
+    let frosted_row = view()
+        .w_full()
+        .px(px(12.0))
+        .py(px(9.0))
+        .rounded(px(10.5))
+        .bg(if frosted {
+            mix_hsla(
+                theme.card_surface,
+                accent,
+                if theme.dark { 0.10 } else { 0.06 },
+            )
+        } else {
+            theme.card_surface
+        })
+        .border_1()
+        .border_color(if frosted {
+            with_alpha(accent, if theme.dark { 0.34 } else { 0.26 })
+        } else {
+            theme.card_border
+        })
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(9.0))
+                .child(
+                    view()
+                        .size(px(25.0))
+                        .rounded(px(6.5))
+                        .flex_shrink_0()
+                        .bg(if frosted {
+                            theme.status_pill_bg(accent)
+                        } else {
+                            theme.tile_surface
+                        })
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg(icons::panel_left())
+                                .size(px(12.5))
+                                .text_color(if frosted { accent } else { theme.fg_muted }),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(1.5))
+                        .child(
+                            text(locale.tr(
+                                "Frosted glass backdrop",
+                                "毛玻璃通透底板",
+                                "毛玻璃通透底板",
+                            ))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                        )
+                        .child(
+                            text(frosted_desc)
+                                .text_size(px(10.5))
+                                .text_color(theme.fg_muted)
+                                .truncate(),
+                        ),
+                ),
+        )
+        .child(toggle_switch(frosted, false, theme, move || {
+            b_frosted.send(OnboardingNshCommand::SetSidebarFrostedGlass(!frosted));
+        }));
+
+    // 4. Window Close Behavior
     let b_bg_close = bridge.clone();
-    let b_quit_close = bridge.clone();
+    let b_quit_close = bridge;
     let bg_card = render_close_behavior_tile(
         icons::monitor(),
         snap.close_behavior == CloseBehavior::RunInBackground,
@@ -659,104 +1294,21 @@ pub(crate) fn render_appearance_step(
             .into_element()
     };
 
-    let frosted = snap.sidebar_frosted_glass;
-    let b_frosted = bridge;
-    let frosted_row = view()
-        .w_full()
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(px(11.0))
-        .bg(if frosted {
-            mix_hsla(
-                theme.card_surface,
-                accent,
-                if theme.dark { 0.10 } else { 0.06 },
-            )
-        } else {
-            theme.card_surface
-        })
-        .border_1()
-        .border_color(if frosted {
-            with_alpha(accent, if theme.dark { 0.36 } else { 0.28 })
-        } else {
-            theme.card_border
-        })
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_row()
-                .items_center()
-                .gap(px(9.0))
-                .child(
-                    view()
-                        .size(px(26.0))
-                        .rounded(px(7.0))
-                        .flex_shrink_0()
-                        .bg(if frosted {
-                            theme.status_pill_bg(accent)
-                        } else {
-                            theme.tile_surface
-                        })
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg(icons::panel_left())
-                                .size(px(13.0))
-                                .text_color(if frosted { accent } else { theme.fg_muted }),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(1.5))
-                        .child(
-                            text(locale.tr(
-                                "Sidebar frosted glass",
-                                "侧栏毛玻璃质感",
-                                "側欄毛玻璃質感",
-                            ))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.fg),
-                        )
-                        .child(
-                            text(locale.tr(
-                                "Translucent frosted material on the left sidebar",
-                                "为左侧导航栏启用半透明毛玻璃效果",
-                                "為左側導覽欄啟用半透明毛玻璃效果",
-                            ))
-                            .text_size(px(11.0))
-                            .text_color(theme.fg_muted)
-                            .truncate(),
-                        ),
-                ),
-        )
-        .child(toggle_switch(frosted, false, theme, move || {
-            b_frosted.send(OnboardingNshCommand::SetSidebarFrostedGlass(!frosted));
-        }));
-
     view()
         .w_full()
         .flex_col()
-        .gap(px(15.0))
+        .gap(px(14.0))
         .child(render_step_heading(
-            locale.tr("APPEARANCE", "外观与窗口", "外觀與視窗"),
+            locale.tr("APPEARANCE & LAYOUT", "外观与布局", "外觀與佈局"),
             locale.tr(
-                "Make Vibex yours",
-                "定制你的工作台外观",
-                "自訂你的工作台外觀",
+                "Style your theme & layout",
+                "定制主题与工作区布局",
+                "自訂主題與工作區佈局",
             ),
             locale.tr(
-                "Pick a color mode and palette. Every change applies across the window live.",
-                "选择明暗模式与配色方案，整个窗口会实时呈现切换效果。",
-                "選擇明暗模式與配色方案，整個視窗會即時呈現切換效果。",
+                "Pick your color mode, palette, and workspace layout. Every choice updates live.",
+                "选择明暗模式、配色方案与核心布局结构，右侧工作台将实时呈现变化。",
+                "選擇明暗模式、配色方案與核心佈局結構，右側工作台將即時呈現變化。",
             ),
             theme,
         ))
@@ -789,13 +1341,44 @@ pub(crate) fn render_appearance_step(
                 .flex_col()
                 .gap(px(8.0))
                 .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(locale.tr("Workspace layout", "工作区布局", "工作區佈局"))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Editable anytime in Settings → Layout",
+                                "后续可在 设置 → 布局 细调",
+                                "後續可在 設定 → 佈局 微調",
+                            ))
+                            .text_size(px(10.5))
+                            .text_color(theme.fg_muted),
+                        ),
+                )
+                .child(surface_cards)
+                .child(sidebar_cards)
+                .child(right_workbench_row)
+                .child(frosted_row),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
                     text(locale.tr("When closing the window", "关闭窗口时", "關閉視窗時"))
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.fg),
                 )
-                .child(close_group)
-                .child(frosted_row),
+                .child(close_group),
         )
         .into_element()
 }
@@ -1804,6 +2387,7 @@ fn render_agent_guide_action(
 pub(crate) fn render_capabilities_step(
     snap: &OnboardingNshSnapshot,
     ui: OnboardingUiSignals,
+    avatar_clock: AvatarLiveClock,
     theme: NshTheme,
     bridge: Arc<OnboardingNshBridge>,
 ) -> AnyElement {
@@ -1822,6 +2406,23 @@ pub(crate) fn render_capabilities_step(
         let b3 = bridge.clone();
         let b4 = bridge.clone();
 
+        let bot_hero = demo_bot_avatar("preset-kitty", Some(BotAvatarColor::Amber));
+        let bot_leading = view()
+            .size(px(36.0))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .child(bot_avatar_live_passive(
+                "onboarding-cap-bot-card",
+                &bot_hero,
+                BotExpressionState::Working,
+                34.0,
+                theme.dark,
+                false,
+                avatar_clock,
+            ))
+            .into_element();
+
         view()
             .w_full()
             .flex_col()
@@ -1829,14 +2430,15 @@ pub(crate) fn render_capabilities_step(
             .child(render_capability_card(
                 OnboardingCapabilityId::BotSpace,
                 selected == OnboardingCapabilityId::BotSpace,
+                Some(bot_leading),
                 icons::bot(),
-                locale.tr("Bot Space & Workflows", "Bot 空间与工作流", "Bot 空間與工作流"),
-                locale.tr("Recommended", "推荐开启", "推薦開啟"),
+                locale.tr("Vibex Bot Space", "Vibex Bot 空间", "Vibex Bot 空間"),
+                locale.tr("Signature", "旗舰特性", "旗艦特性"),
                 theme.info,
                 locale.tr(
-                    "Autonomous Bot teams, visual multi-agent DAG workflows, Peer Link & Cloud Assistants.",
-                    "切换至专属 Bot 空间，编排多 Agent 流程图、Bot 互联、定时例程与云端助手。",
-                    "切換至專屬 Bot 空間，編排多 Agent 流程圖、Bot 互聯、定時排程與雲端助手。",
+                    "Adopt expressive 3D AI companions with persistent memory—chat naturally to delegate coding workers, group rooms, routines & Live Stage.",
+                    "领养具备立体 3D 形象与长期记忆的专属 AI 伙伴，自然对话即可委派后台编码、多 Bot 群聊、定时例程与实时舞台。",
+                    "領養具備立體 3D 形象與長期記憶的專屬 AI 夥伴，自然對話即可委派背景編碼、多 Bot 群聊、定時排程與即時舞台。",
                 ),
                 bot_enabled,
                 ui,
@@ -1846,6 +2448,7 @@ pub(crate) fn render_capabilities_step(
             .child(render_capability_card(
                 OnboardingCapabilityId::ComputerUse,
                 selected == OnboardingCapabilityId::ComputerUse,
+                None,
                 icons::monitor(),
                 locale.tr(
                     "Computer Use & Browser",
@@ -1867,6 +2470,7 @@ pub(crate) fn render_capabilities_step(
             .child(render_capability_card(
                 OnboardingCapabilityId::VoiceInput,
                 selected == OnboardingCapabilityId::VoiceInput,
+                None,
                 icons::mic(),
                 locale.tr("Voice Input", "语音输入", "語音輸入"),
                 locale.tr("Local / Cloud", "本地 / 云端", "本機 / 雲端"),
@@ -1884,6 +2488,7 @@ pub(crate) fn render_capabilities_step(
             .child(render_capability_card(
                 OnboardingCapabilityId::Worktrees,
                 selected == OnboardingCapabilityId::Worktrees,
+                None,
                 icons::git_branch(),
                 locale.tr(
                     "Parallel Git Worktrees",
@@ -1962,6 +2567,7 @@ pub(crate) fn render_capabilities_step(
 fn render_capability_card(
     id: OnboardingCapabilityId,
     selected: bool,
+    custom_leading: Option<AnyElement>,
     icon: ImageSrc,
     title: &'static str,
     badge: &'static str,
@@ -1977,7 +2583,7 @@ fn render_capability_card(
         mix_hsla(
             theme.card_surface,
             accent,
-            if theme.dark { 0.13 } else { 0.075 },
+            if theme.dark { 0.12 } else { 0.07 },
         )
     } else {
         theme.card_surface
@@ -1988,10 +2594,36 @@ fn render_capability_card(
         theme.card_hover_bg
     };
     let border = if selected {
-        with_alpha(accent, if theme.dark { 0.48 } else { 0.36 })
+        with_alpha(accent, if theme.dark { 0.40 } else { 0.30 })
     } else {
         theme.card_border
     };
+
+    let leading = custom_leading.unwrap_or_else(|| {
+        view()
+            .size(px(34.0))
+            .rounded(px(9.0))
+            .flex_shrink_0()
+            .bg(if enabled || selected {
+                theme.status_pill_bg(badge_color)
+            } else {
+                theme.tile_surface
+            })
+            .border_1()
+            .border_color(if enabled || selected {
+                with_alpha(badge_color, 0.24)
+            } else {
+                theme.tile_border
+            })
+            .items_center()
+            .justify_center()
+            .child(svg(icon).size(px(16.0)).text_color(if enabled || selected {
+                badge_color
+            } else {
+                theme.fg_muted
+            }))
+            .into_element()
+    });
 
     view()
         .w_full()
@@ -2011,30 +2643,7 @@ fn render_capability_card(
         .flex_row()
         .items_center()
         .gap(px(11.0))
-        .child(
-            view()
-                .size(px(34.0))
-                .rounded(px(9.0))
-                .flex_shrink_0()
-                .bg(if enabled || selected {
-                    theme.status_pill_bg(badge_color)
-                } else {
-                    theme.tile_surface
-                })
-                .border_1()
-                .border_color(if enabled || selected {
-                    with_alpha(badge_color, 0.28)
-                } else {
-                    theme.tile_border
-                })
-                .items_center()
-                .justify_center()
-                .child(svg(icon).size(px(16.0)).text_color(if enabled || selected {
-                    badge_color
-                } else {
-                    theme.fg_muted
-                })),
-        )
+        .child(leading)
         .child(
             view()
                 .flex_1()

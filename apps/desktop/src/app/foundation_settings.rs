@@ -8222,6 +8222,63 @@ impl VibexWorkbench {
         });
     }
 
+    pub(crate) fn onboarding_set_workspace_surface_style(
+        &mut self,
+        style: vibex_desktop_model::WorkspaceSurfaceStyle,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_state.appearance.surface_style != style {
+            self.ui_state.appearance.surface_style = style;
+            self.appearance_reload_pending = true;
+            self.queue_ui_state();
+            self.publish_sidebar_invalidation();
+            self.settings_view.update(cx, |settings, cx| {
+                settings.notify_settings_changed(cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn onboarding_set_sidebar_layout_style(
+        &mut self,
+        style: vibex_desktop_model::SidebarLayoutStyle,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_state.sidebar.layout_style != style {
+            self.ui_state.sidebar.layout_style = style;
+            if !style.is_activity_rail() && self.sidebar_auto_collapsed_for_stage {
+                self.sidebar_auto_collapsed_for_stage = false;
+                self.ui_state.workbench.sidebar_visible = true;
+            }
+            self.queue_ui_state();
+            self.publish_sidebar_invalidation();
+            self.settings_view.update(cx, |settings, cx| {
+                settings.notify_settings_changed(cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn onboarding_set_right_workbench_style(
+        &mut self,
+        style: vibex_desktop_model::RightWorkbenchStyle,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_state.right_rail.style != style {
+            self.ui_state.right_rail.style = style;
+            if style.is_unified_panel() && self.right_rail_panel_open() {
+                let _ = self.set_preview_visible_flag(true);
+                self.close_right_rail(cx);
+            }
+            self.sync_unified_right_workbench_snapshot(cx);
+            self.queue_ui_state();
+            self.settings_view.update(cx, |settings, cx| {
+                settings.notify_settings_changed(cx);
+            });
+            cx.notify();
+        }
+    }
+
     pub(crate) fn onboarding_set_bot_space_enabled(
         &mut self,
         enabled: bool,

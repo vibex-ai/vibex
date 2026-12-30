@@ -22,20 +22,22 @@ pub mod showcases;
 pub mod steps;
 pub mod wiring;
 
-use std::f32::consts::TAU;
 use std::sync::Arc;
 
 use nsh_base::button;
 use nsh_core::{
     animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec},
+    canvas::CanvasGradient,
     element::{ImageSrc, overlay},
     geometry::{Point, Points},
     overlay::{Align, Placement},
     prelude::*,
 };
+use vibex_bot_ui::avatar::{AvatarLiveClock, use_avatar_clock};
+use vibex_core::{BotAvatar, BotAvatarColor, BotAvatarKind};
 use vibex_desktop_model::{
     CloseBehavior, DEFAULT_NETWORK_PROXY_BYPASS, LocaleMode, NetworkProxyMode, NetworkProxyUiState,
-    ThemeMode as ModelThemeMode,
+    RightWorkbenchStyle, SidebarLayoutStyle, ThemeMode as ModelThemeMode, WorkspaceSurfaceStyle,
 };
 use vibex_nsh_ui::{
     NshBridge, NshLocale, NshTheme, NshThemePalette, NshUiAppearance, SegmentItem, ThemeRgba,
@@ -43,6 +45,7 @@ use vibex_nsh_ui::{
     modal_scrim_motion_spec, play_motion_from_start, popover_enter_motion_spec, primary_btn,
     segmented_control, text_field, to_hsla, use_bridge_snapshot, with_alpha,
 };
+use vibex_ui::bot_avatar::gallery_preset_by_id;
 
 use crate::app::TITLE_BAR_HEIGHT;
 use crate::onboarding::{self, OnboardingAgentStatus, WelcomeShowcaseSurface};
@@ -207,7 +210,7 @@ impl WelcomeShowcaseTab {
     pub fn label(self, locale: NshLocale) -> &'static str {
         match self {
             Self::Workbench => locale.tr("Workbench", "工作台", "工作台"),
-            Self::BotSpace => locale.tr("Bot Space", "Bot 空间", "Bot 空間"),
+            Self::BotSpace => locale.tr("Vibex Bot", "Vibex Bot", "Vibex Bot"),
             Self::Mobile => locale.tr("Mobile", "移动端", "行動端"),
             Self::Tui => locale.tr("TUI", "TUI", "TUI"),
         }
@@ -221,9 +224,9 @@ impl WelcomeShowcaseTab {
                 "原生多 Agent 程式工作台",
             ),
             Self::BotSpace => locale.tr(
-                "Autonomous Bot teams & workflows",
-                "自主 Bot 团队与可视化工作流",
-                "自主 Bot 團隊與視覺化工作流",
+                "3D AI companions & Bot Space",
+                "立体 3D AI 伙伴与专属空间",
+                "立體 3D AI 夥伴與專屬空間",
             ),
             Self::Mobile => locale.tr(
                 "Stay in control anywhere",
@@ -241,7 +244,7 @@ impl WelcomeShowcaseTab {
     pub const fn platform_badge(self) -> &'static str {
         match self {
             Self::Workbench => "macOS · Win · Linux",
-            Self::BotSpace => "Bots · DAG · Live Stage",
+            Self::BotSpace => "3D · Memory · Workers",
             Self::Mobile => "iOS · Android · E2EE",
             Self::Tui => "CLI · SSH · Loopback",
         }
@@ -255,9 +258,9 @@ impl WelcomeShowcaseTab {
                 "原生 GPU 加速介面，一屏整合 60+ 程式 Agent、Git 變更、Worktree 並行分支與內建終端機。",
             ),
             Self::BotSpace => locale.tr(
-                "Coordinate autonomous Bot teammates with visual multi-agent workflows, Peer Link, Cloud Assistants, and Live Stage.",
-                "组建专属 Bot 团队，支持多 Agent 流程图编排、Bot 互联、云端助手与内置浏览器/桌面舞台。",
-                "組建專屬 Bot 團隊，支援多 Agent 流程圖編排、Bot 互聯、雲端助手與內建瀏覽器/桌面舞台。",
+                "Adopt expressive 3D Bot companions with persistent memory—chat naturally to delegate coding workers, run group rooms, routines, Live Stage & Peer Link.",
+                "领养拥有立体 3D 形象与长期记忆的专属 AI 伙伴，自然对话即可委派后台编码、多 Bot 群聊协作、定时例程与跨端互联。",
+                "領養擁有立體 3D 形象與長期記憶的專屬 AI 夥伴，自然對話即可委派背景編碼、多 Bot 群聊協作、定時排程與跨端互聯。",
             ),
             Self::Mobile => locale.tr(
                 "Scan to pair over E2E encryption, follow live turns, approve tool calls, or give Agents a virtual phone screen.",
@@ -349,6 +352,7 @@ pub struct OnboardingThemeSwatch {
     pub sidebar_accent: ThemeRgba,
     pub sidebar_primary: ThemeRgba,
     pub card: ThemeRgba,
+    pub composer_surface: ThemeRgba,
     pub muted: ThemeRgba,
     pub border: ThemeRgba,
     pub primary: ThemeRgba,
@@ -368,8 +372,9 @@ impl Default for OnboardingThemeSwatch {
             sidebar_accent: p.surface_subtle,
             sidebar_primary: p.primary,
             card: p.surface_card,
+            composer_surface: p.input_bg,
             muted: p.surface_subtle,
-            border: p.surface_hover,
+            border: ThemeRgba::from_rgba8(p.fg.r(), p.fg.g(), p.fg.b(), 26),
             primary: p.primary,
             primary_fg: p.primary_fg,
             fg: p.fg,
@@ -442,6 +447,9 @@ pub struct OnboardingNshSnapshot {
     pub opposite_palettes: Vec<OnboardingThemeSwatch>,
     pub close_behavior: CloseBehavior,
     pub sidebar_frosted_glass: bool,
+    pub surface_style: WorkspaceSurfaceStyle,
+    pub sidebar_layout_style: SidebarLayoutStyle,
+    pub right_workbench_style: RightWorkbenchStyle,
 
     // Step 3: Agents & Proxy
     pub is_local_authority: bool,
@@ -489,6 +497,9 @@ impl Default for OnboardingNshSnapshot {
             opposite_palettes: Vec::new(),
             close_behavior: CloseBehavior::RunInBackground,
             sidebar_frosted_glass: false,
+            surface_style: WorkspaceSurfaceStyle::default(),
+            sidebar_layout_style: SidebarLayoutStyle::default(),
+            right_workbench_style: RightWorkbenchStyle::default(),
             is_local_authority: true,
             refreshing_agents: false,
             agents: Vec::new(),
@@ -525,6 +536,9 @@ pub enum OnboardingNshCommand {
     },
     SetCloseBehavior(CloseBehavior),
     SetSidebarFrostedGlass(bool),
+    SetWorkspaceSurfaceStyle(WorkspaceSurfaceStyle),
+    SetSidebarLayoutStyle(SidebarLayoutStyle),
+    SetRightWorkbenchStyle(RightWorkbenchStyle),
     RefreshAgents,
     InstallManagedAgent(String),
     ConfigureAgent(String),
@@ -561,6 +575,7 @@ pub(crate) struct OnboardingUiSignals {
     pub show_all_agents: Signal<bool>,
     pub agent_search: Signal<String>,
     pub selected_capability: Signal<OnboardingCapabilityId>,
+    pub bot_showcase_preset: Signal<usize>,
     pub proxy_modal_open: Signal<bool>,
     pub proxy_mode_draft: Signal<NetworkProxyMode>,
     pub proxy_url_draft: Signal<String>,
@@ -578,6 +593,7 @@ impl OnboardingUiSignals {
             show_all_agents: signal(false),
             agent_search: signal(String::new()),
             selected_capability: signal(OnboardingCapabilityId::BotSpace),
+            bot_showcase_preset: signal(0),
             proxy_modal_open: signal(false),
             proxy_mode_draft: signal(NetworkProxyMode::System),
             proxy_url_draft: signal(String::new()),
@@ -679,6 +695,7 @@ fn showcase_transition_spec(forward: bool) -> MotionSpec {
 pub fn OnboardingNshRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot::<OnboardingNshSnapshot, OnboardingNshCommand>();
     let ui = OnboardingUiSignals::new();
+    let avatar_clock = use_avatar_clock();
 
     // Persistent motion handles so step transitions glide cleanly without
     // replaying on minor state toggles (theme picks, switches, searches).
@@ -777,6 +794,7 @@ pub fn OnboardingNshRoot() -> impl IntoElement {
             &snap,
             metrics,
             ui,
+            avatar_clock,
             theme,
             stage_motion,
             body_motion,
@@ -822,51 +840,31 @@ pub fn OnboardingNshRoot() -> impl IntoElement {
         .child(proxy_layer)
 }
 
-/// Hardware-accelerated architectural canvas backdrop with ultra-subtle dot grid
-/// and soft theme-accented ambient luminance pools.
+/// Restrained architectural backdrop with a smooth top vertical illumination
+/// wash (zero stepped circle spots or dot-grid noise).
 fn render_ambient_backdrop(width: f32, height: f32, theme: NshTheme) -> AnyElement {
     let accent = theme.theme_accent();
-    let glow_primary = with_alpha(accent, if theme.dark { 0.085 } else { 0.052 });
-    let glow_secondary = with_alpha(theme.chart_color(1), if theme.dark { 0.06 } else { 0.038 });
-    let dot_color = with_alpha(theme.fg_muted, if theme.dark { 0.10 } else { 0.095 });
+    let wash_top = with_alpha(accent, if theme.dark { 0.048 } else { 0.032 });
+    let wash_clear = with_alpha(accent, 0.0);
 
     canvas(move || {
         let mut p = Painter::new();
         let w = width.max(320.0);
         let h = height.max(320.0);
+        let grad_h = (h * 0.46).max(180.0);
 
-        // Soft layered atmospheric halos (zero harsh edges).
-        let halo_r1 = (w * 0.34).clamp(180.0, 460.0);
-        for (scale, alpha_mul) in [(1.0, 0.35), (0.68, 0.55), (0.40, 0.85)] {
-            p = p
-                .fill_color(with_alpha(glow_primary, glow_primary.a * alpha_mul))
-                .begin_path()
-                .arc(w * 0.78, h * 0.16, halo_r1 * scale, 0.0, TAU)
-                .fill();
-        }
+        let grad = CanvasGradient::linear(point(px(0.0), px(0.0)), point(px(0.0), px(grad_h)))
+            .add_color_stop(percentage(0.0), wash_top)
+            .add_color_stop(percentage(1.0), wash_clear);
 
-        let halo_r2 = (w * 0.28).clamp(150.0, 380.0);
-        for (scale, alpha_mul) in [(1.0, 0.35), (0.62, 0.60)] {
-            p = p
-                .fill_color(with_alpha(glow_secondary, glow_secondary.a * alpha_mul))
-                .begin_path()
-                .arc(w * 0.18, h * 0.86, halo_r2 * scale, 0.0, TAU)
-                .fill();
-        }
-
-        // Restrained architectural dot grid.
-        let spacing = 28.0_f32;
-        p = p.fill_color(dot_color);
-        let mut y = 18.0;
-        while y < h {
-            let mut x = 18.0;
-            while x < w {
-                p = p.begin_path().arc(x, y, 0.95, 0.0, TAU).fill();
-                x += spacing;
-            }
-            y += spacing;
-        }
-
+        p = p
+            .begin_path()
+            .rect(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(w), px(grad_h)),
+            ))
+            .fill_style(grad)
+            .fill();
         p
     })
     .absolute()
@@ -880,6 +878,7 @@ fn render_wizard_stage(
     snap: &OnboardingNshSnapshot,
     metrics: NshStageMetrics,
     ui: OnboardingUiSignals,
+    avatar_clock: AvatarLiveClock,
     theme: NshTheme,
     stage_motion: Motion,
     body_motion: Motion,
@@ -889,14 +888,14 @@ fn render_wizard_stage(
     let header = render_stepper_header(snap, theme, bridge.clone());
     let body_content = match snap.step {
         OnboardingNshStep::Welcome => {
-            steps::render_welcome_step(snap, metrics, theme, bridge.clone())
+            steps::render_welcome_step(snap, metrics, avatar_clock, theme, bridge.clone())
         }
         OnboardingNshStep::Appearance => {
             steps::render_appearance_step(snap, metrics, ui, theme, bridge.clone())
         }
         OnboardingNshStep::Agents => steps::render_agents_step(snap, ui, theme, bridge.clone()),
         OnboardingNshStep::Capabilities => {
-            steps::render_capabilities_step(snap, ui, theme, bridge.clone())
+            steps::render_capabilities_step(snap, ui, avatar_clock, theme, bridge.clone())
         }
         OnboardingNshStep::Launchpad => {
             steps::render_launchpad_step(snap, metrics, theme, bridge.clone())
@@ -905,7 +904,7 @@ fn render_wizard_stage(
     let footer = render_wizard_footer(snap, ui, theme, bridge.clone());
 
     let stage_bg = theme.canvas_bg;
-    let stage_border = with_alpha(theme.fg, if theme.dark { 0.095 } else { 0.11 });
+    let stage_border = with_alpha(theme.fg, if theme.dark { 0.085 } else { 0.095 });
     let footer_bg = mix_hsla(
         stage_bg,
         theme.surface_card,
@@ -971,6 +970,7 @@ fn render_wizard_stage(
             snap,
             metrics.showcase_width,
             ui,
+            avatar_clock,
             theme,
             showcase_motion,
             bridge,
@@ -1694,6 +1694,34 @@ fn render_proxy_modal(
 #[inline]
 pub(crate) fn sw_color(c: ThemeRgba) -> Hsla {
     to_hsla(c)
+}
+
+/// Multiplies an existing `Hsla` alpha cleanly so translucent hairline tokens
+/// (such as theme `border` at 10-15% alpha) stay subtle instead of jumping to
+/// solid opaque outlines.
+#[inline]
+pub(crate) fn scale_alpha(color: Hsla, factor: f32) -> Hsla {
+    with_alpha(color, color.a * factor)
+}
+
+/// Builds a curated volumetric 3D [`BotAvatar`] from a built-in gallery preset.
+pub(crate) fn demo_bot_avatar(
+    preset_id: &str,
+    color_override: Option<BotAvatarColor>,
+) -> BotAvatar {
+    if let Some(preset) = gallery_preset_by_id(preset_id) {
+        BotAvatar {
+            kind: BotAvatarKind::Silhouette { spec: preset.spec },
+            tile_color: color_override.unwrap_or(preset.default_color),
+            outfit: None,
+            revision: 1,
+        }
+    } else {
+        BotAvatar {
+            tile_color: color_override.unwrap_or(BotAvatarColor::Coral),
+            ..BotAvatar::default()
+        }
+    }
 }
 
 pub use wiring::{build_onboarding_nsh_palette, render_onboarding_nsh_overlay};
