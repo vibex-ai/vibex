@@ -11542,6 +11542,9 @@ impl VibexWorkbench {
                                                 .items_center()
                                                 .gap(px(TITLE_BAR_CONTROL_GAP))
                                                 .ml(px(TITLE_BAR_GROUP_GAP))
+                                                .when(activity_rail_docked && !is_macos, |row| {
+                                                    row.pl(px(8.0))
+                                                })
                                                 .child(
                                                     Button::new("navigate-back")
                                                         .small()

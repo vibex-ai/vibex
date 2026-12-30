@@ -70,16 +70,13 @@ impl VibexWorkbench {
     ///
     /// When the docked left activity rail sits immediately beside the inline
     /// directory tree, the rail already supplies the outer edge gutter, so a
-    /// tighter inner left inset avoids a wide empty channel between them.
+    /// tighter inner left inset avoids a wide empty channel while keeping
+    /// room for the `-8 px` project icon slot overhang (`SIDEBAR_ROW_ICON_SLOT_OVERHANG`).
     pub(in crate::app) fn sidebar_inner_left_pad(&self) -> Pixels {
         if self.left_activity_rail_docked(self.last_visibility)
             && self.ui_state.workbench.sidebar_visible
         {
-            if self.is_floating_sheets_style() {
-                px(4.0)
-            } else {
-                px(8.0)
-            }
+            px(10.0)
         } else {
             px(16.0)
         }
@@ -334,8 +331,17 @@ impl VibexWorkbench {
         let is_dark = cx.theme().is_dark();
         let floating_sheets = self.is_floating_sheets_style();
         let has_wallpaper = self.has_effective_wallpaper(cx);
-        let rail_bg =
-            theme::inline_sidebar_surface(&self.ui_state.appearance, has_wallpaper, is_dark);
+        let rail_bg = theme::left_activity_rail_surface(
+            &self.ui_state.appearance,
+            has_wallpaper,
+            floating_sheets,
+            is_dark,
+        );
+        let rail_border = theme::left_activity_rail_border_color(
+            &self.ui_state.appearance,
+            floating_sheets,
+            is_dark,
+        );
         let bot_enabled = self.ui_state.bot_sidebar.enabled;
         let bot_mode = bot_enabled && self.bot_shell.bot_mode;
         let active_tab = self.ui_state.workbench.active_tab.as_str();
@@ -602,13 +608,15 @@ impl VibexWorkbench {
                         this.child(
                             div()
                                 .absolute()
-                                .top(px(2.0))
-                                .right(px(1.0))
+                                .top(px(1.5))
+                                .right(px(2.0))
                                 .px(px(3.5))
+                                .py(px(1.0))
                                 .rounded_full()
                                 .bg(badge_color)
                                 .text_color(cx.theme().primary_foreground)
                                 .text_size(px(9.0))
+                                .line_height(gpui::relative(1.0))
                                 .font_semibold()
                                 .child(badge_count.min(99).to_string()),
                         )
@@ -616,9 +624,8 @@ impl VibexWorkbench {
             );
         }
 
-        let show_update_dot = (self.update_surfaces_enabled()
-            && self.update_snapshot.state.should_show_update_entry())
-            || self.agent_update_entry_visible();
+        let show_update_dot =
+            self.update_surfaces_enabled() && self.update_snapshot.state.should_show_update_entry();
 
         let bottom_stack = v_flex().items_center().gap(px(5.0)).child(
             div()
@@ -662,11 +669,9 @@ impl VibexWorkbench {
             .pb(px(10.0))
             .rounded_tl(window_radii.top_left)
             .rounded_bl(window_radii.bottom_left)
-            .when(!floating_sheets, |this| {
-                this.bg(rail_bg)
-                    .border_r_1()
-                    .border_color(cx.theme().border)
-            })
+            .bg(rail_bg)
+            .border_r_1()
+            .border_color(rail_border)
             .child(top_stack)
             .child(bottom_stack)
             .into_any_element()
