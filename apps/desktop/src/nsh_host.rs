@@ -521,4 +521,623 @@ mod tests {
         assert!(!loc.bcp47().is_empty());
         assert!(loc.to_nsh_locale().is_some());
     }
+
+    fn is_ident_char(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    fn strip_cfg_test_section(source: &str) -> &str {
+        for marker in ["\n#[cfg(test)]\n", "\n#[cfg(test)]\r\n"] {
+            if let Some(index) = source.find(marker) {
+                return &source[..index];
+            }
+        }
+        source
+    }
+
+    /// Replaces Rust comments, string literals, and char literals with spaces
+    /// while preserving newlines so line numbers and delimiter nesting stay
+    /// accurate for static source checks.
+    fn strip_comments_and_strings(source: &str) -> String {
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+        let mut out = Vec::with_capacity(len);
+        let mut i = 0usize;
+
+        while i < len {
+            let b = bytes[i];
+
+            // Line comment `// ...`
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                while i < len && bytes[i] != b'\n' {
+                    out.push(b' ');
+                    i += 1;
+                }
+                continue;
+            }
+
+            // Block comment `/* ... */` (supports nesting)
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                out.extend_from_slice(b"  ");
+                i += 2;
+                let mut depth = 1usize;
+                while i < len && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        out.extend_from_slice(b"  ");
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        out.extend_from_slice(b"  ");
+                        i += 2;
+                    } else if bytes[i] == b'\n' {
+                        out.push(b'\n');
+                        i += 1;
+                    } else {
+                        out.push(b' ');
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+
+            // Raw string literal `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+            if b == b'r' {
+                let prev_is_ident = i > 0 && is_ident_char(bytes[i - 1]);
+                let raw_prefix_ok = !prev_is_ident
+                    || ((bytes[i - 1] == b'b' || bytes[i - 1] == b'c')
+                        && (i < 2 || !is_ident_char(bytes[i - 2])));
+                if raw_prefix_ok {
+                    let mut j = i + 1;
+                    while j < len && bytes[j] == b'#' {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'"' {
+                        let hashes = j - (i + 1);
+                        let start = i;
+                        i = j + 1;
+                        out.resize(out.len() + (i - start), b' ');
+                        while i < len {
+                            if bytes[i] == b'"'
+                                && i + hashes < len
+                                && bytes[i + 1..=i + hashes].iter().all(|&c| c == b'#')
+                            {
+                                out.resize(out.len() + 1 + hashes, b' ');
+                                i += 1 + hashes;
+                                break;
+                            }
+                            out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // Normal string literal `"..."`
+            if b == b'"' {
+                out.push(b' ');
+                i += 1;
+                while i < len {
+                    let c = bytes[i];
+                    if c == b'\\' && i + 1 < len {
+                        out.push(b' ');
+                        out.push(if bytes[i + 1] == b'\n' { b'\n' } else { b' ' });
+                        i += 2;
+                    } else if c == b'"' {
+                        out.push(b' ');
+                        i += 1;
+                        break;
+                    } else {
+                        out.push(if c == b'\n' { b'\n' } else { b' ' });
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+
+            // Char literal `'a'`, `'\''`, `'\u{...}'` (preserve lifetimes like `'a` / `'static`)
+            if b == b'\'' && i + 1 < len {
+                if bytes[i + 1] == b'\\' && i + 2 < len {
+                    let mut j = i + 3;
+                    while j < len && j - i <= 16 && bytes[j] != b'\n' {
+                        if bytes[j] == b'\'' {
+                            out.resize(out.len() + (j - i + 1), b' ');
+                            i = j + 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if i == j + 1 {
+                        continue;
+                    }
+                } else if i + 2 < len && bytes[i + 1] != b'\n' && bytes[i + 2] == b'\'' {
+                    out.extend_from_slice(b"   ");
+                    i += 3;
+                    continue;
+                }
+            }
+
+            out.push(b);
+            i += 1;
+        }
+
+        String::from_utf8(out).expect("stripped ASCII/UTF-8 bytes remain valid UTF-8")
+    }
+
+    fn find_matching_paren(bytes: &[u8], open_paren: usize) -> usize {
+        let mut depth = 0usize;
+        let mut i = open_paren;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        bytes.len()
+    }
+
+    fn ident_before(bytes: &[u8], end: usize) -> Option<(usize, &str)> {
+        let mut e = end;
+        while e > 0 && bytes[e - 1].is_ascii_whitespace() {
+            e -= 1;
+        }
+        let mut s = e;
+        while s > 0 && is_ident_char(bytes[s - 1]) {
+            s -= 1;
+        }
+        (s < e).then(|| (s, std::str::from_utf8(&bytes[s..e]).unwrap_or("")))
+    }
+
+    /// Masks the argument lists of recognized Tokio off-thread dispatch calls
+    /// while preserving newlines so awaits executed inside Tokio are excluded.
+    fn mask_off_thread_calls(stripped: &str) -> String {
+        let bytes = stripped.as_bytes();
+        let mut masked = bytes.to_vec();
+
+        let direct_wrappers = [
+            "gpui_tokio::Tokio::spawn_result",
+            "gpui_tokio::Tokio::spawn",
+            "Tokio::spawn_result",
+            "Tokio::spawn",
+            "tokio::spawn",
+            "management_off_thread",
+            "run_workflow_read",
+            "run_workflow_mutation",
+        ];
+
+        for wrapper in direct_wrappers {
+            let mut search_from = 0usize;
+            while let Some(rel) = stripped[search_from..].find(wrapper) {
+                let start = search_from + rel;
+                let after = start + wrapper.len();
+                let boundary_ok = start == 0 || !is_ident_char(bytes[start - 1]);
+                let mut open = after;
+                while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+                    open += 1;
+                }
+                if boundary_ok && open < bytes.len() && bytes[open] == b'(' {
+                    let close = find_matching_paren(bytes, open);
+                    for byte in &mut masked[start..close] {
+                        if *byte != b'\n' {
+                            *byte = b' ';
+                        }
+                    }
+                    search_from = close;
+                } else {
+                    search_from = after;
+                }
+            }
+        }
+
+        // Mask `<tokio_handle>.spawn(...)` and `Tokio::handle(...).spawn(...)`,
+        // without masking GPUI foreground `cx.spawn(...)`.
+        for method in ["spawn_blocking", "spawn"] {
+            let mut search_from = 0usize;
+            while let Some(rel) = stripped[search_from..].find(method) {
+                let start = search_from + rel;
+                let after = start + method.len();
+                search_from = after;
+
+                let boundary_before = start == 0 || !is_ident_char(bytes[start - 1]);
+                let boundary_after = after == bytes.len() || !is_ident_char(bytes[after]);
+                if !boundary_before || !boundary_after {
+                    continue;
+                }
+
+                let mut dot = start;
+                while dot > 0 && bytes[dot - 1].is_ascii_whitespace() {
+                    dot -= 1;
+                }
+                if dot == 0 || bytes[dot - 1] != b'.' {
+                    continue;
+                }
+                let before_dot = dot - 1;
+
+                let mut open = after;
+                while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+                    open += 1;
+                }
+                if open >= bytes.len() || bytes[open] != b'(' {
+                    continue;
+                }
+
+                let mut receiver_end = before_dot;
+                while receiver_end > 0 && bytes[receiver_end - 1].is_ascii_whitespace() {
+                    receiver_end -= 1;
+                }
+
+                let is_tokio_receiver = if receiver_end > 0 && bytes[receiver_end - 1] == b')' {
+                    // Match `Tokio::handle(...)`
+                    let mut depth = 0usize;
+                    let mut k = receiver_end;
+                    while k > 0 {
+                        k -= 1;
+                        match bytes[k] {
+                            b')' => depth += 1,
+                            b'(' => {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    stripped[..k].trim_end().ends_with("Tokio::handle")
+                } else if let Some((_, ident)) = ident_before(bytes, receiver_end) {
+                    let lower = ident.to_ascii_lowercase();
+                    lower.contains("tokio") || lower.contains("handle") || lower == "rt"
+                } else {
+                    false
+                };
+
+                if is_tokio_receiver {
+                    let close = find_matching_paren(bytes, open);
+                    for byte in &mut masked[start..close] {
+                        if *byte != b'\n' {
+                            *byte = b' ';
+                        }
+                    }
+                }
+            }
+        }
+
+        String::from_utf8(masked).expect("masked source remains valid UTF-8")
+    }
+
+    fn statement_contains_backend_call(statement: &str) -> bool {
+        let bytes = statement.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if is_ident_char(bytes[i]) {
+                let start = i;
+                while i < bytes.len() && is_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                let ident = &statement[start..i];
+                if ident.to_ascii_lowercase().contains("backend") {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'.' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        let method_start = j;
+                        while j < bytes.len() && is_ident_char(bytes[j]) {
+                            j += 1;
+                        }
+                        if j > method_start {
+                            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            if j < bytes.len() && bytes[j] == b'(' {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        false
+    }
+
+    /// Scans production code for `backend.<service>(...).await` statements polled
+    /// directly inside GPUI foreground `cx.spawn` / `cx.spawn_in` tasks rather
+    /// than offloaded onto the Tokio runtime.
+    fn nsh_host_backend_awaited_by_foreground_tasks(source: &str) -> Vec<String> {
+        let production = strip_cfg_test_section(source);
+        let stripped = strip_comments_and_strings(production);
+        let masked = mask_off_thread_calls(&stripped);
+        let bytes = masked.as_bytes();
+        let raw_lines: Vec<&str> = production.lines().collect();
+
+        let mut violations = Vec::new();
+        for method in ["spawn_in", "spawn"] {
+            let mut search_from = 0usize;
+            while let Some(rel) = masked[search_from..].find(method) {
+                let start = search_from + rel;
+                let after = start + method.len();
+                search_from = after;
+
+                let boundary_before = start == 0 || !is_ident_char(bytes[start - 1]);
+                let boundary_after = after == bytes.len() || !is_ident_char(bytes[after]);
+                if !boundary_before || !boundary_after {
+                    continue;
+                }
+
+                let mut dot = start;
+                while dot > 0 && bytes[dot - 1].is_ascii_whitespace() {
+                    dot -= 1;
+                }
+                if dot == 0 || bytes[dot - 1] != b'.' {
+                    continue;
+                }
+                let Some((_, receiver)) = ident_before(bytes, dot - 1) else {
+                    continue;
+                };
+                if receiver != "cx" {
+                    continue;
+                }
+
+                let mut open = after;
+                while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+                    open += 1;
+                }
+                if open >= bytes.len() || bytes[open] != b'(' {
+                    continue;
+                }
+                let close = find_matching_paren(bytes, open);
+                let body = &masked[open..close];
+                let body_bytes = body.as_bytes();
+
+                let mut await_from = 0usize;
+                while let Some(aw_rel) = body[await_from..].find(".await") {
+                    let aw_pos = await_from + aw_rel;
+                    let aw_end = aw_pos + ".await".len();
+                    await_from = aw_end;
+
+                    if aw_end < body_bytes.len() && is_ident_char(body_bytes[aw_end]) {
+                        continue;
+                    }
+
+                    let mut stmt_start = aw_pos;
+                    let mut paren_depth = 0usize;
+                    let mut brace_depth = 0usize;
+                    while stmt_start > 0 {
+                        let prev = body_bytes[stmt_start - 1];
+                        match prev {
+                            b')' => paren_depth += 1,
+                            b'(' => {
+                                if paren_depth > 0 {
+                                    paren_depth -= 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            b'}' => {
+                                if paren_depth > 0
+                                    || brace_depth > 0
+                                    || body[stmt_start..aw_pos].trim().is_empty()
+                                {
+                                    brace_depth += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            b'{' => {
+                                if brace_depth > 0 {
+                                    brace_depth -= 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            b';' if paren_depth == 0 && brace_depth == 0 => break,
+                            _ => {}
+                        }
+                        stmt_start -= 1;
+                    }
+                    let stmt = &body[stmt_start..aw_pos];
+                    if statement_contains_backend_call(stmt) {
+                        let abs_offset = open + aw_pos;
+                        let line_idx = masked[..abs_offset].bytes().filter(|&b| b == b'\n').count();
+                        let preview = raw_lines
+                            .get(line_idx)
+                            .map(|line| line.trim())
+                            .unwrap_or_default();
+                        violations.push(format!("line {}: {}", line_idx + 1, preview));
+                    }
+                }
+            }
+        }
+
+        violations.sort();
+        violations.dedup();
+        violations
+    }
+
+    fn collect_nsh_host_files(src_root: &std::path::Path) -> Vec<(String, String)> {
+        fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if path.file_name().and_then(|n| n.to_str()) == Some("tests") {
+                        continue;
+                    }
+                    walk(base, &path, out);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let Some(rel) = path
+                    .strip_prefix(base)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .map(|s| s.replace('\\', "/"))
+                else {
+                    continue;
+                };
+                if rel == "nsh_host.rs"
+                    || rel.ends_with("_tests.rs")
+                    || rel.ends_with("_test.rs")
+                    || rel.ends_with("/tests.rs")
+                    || rel == "tests.rs"
+                {
+                    continue;
+                }
+                let Ok(source) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let prod = strip_cfg_test_section(&source);
+                let is_nsh_host = rel.contains("nsh")
+                    || prod.contains("mount_nsh_view")
+                    || prod.contains("NshSurfaceHost")
+                    || prod.contains("nsh_platform_gpui::AppView")
+                    || prod.contains("NshBridge");
+                if is_nsh_host {
+                    out.push((rel, source));
+                }
+            }
+        }
+
+        let mut files = Vec::new();
+        walk(src_root, src_root, &mut files);
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files
+    }
+
+    #[test]
+    fn nsh_hosts_never_await_backend_in_foreground_cx_spawn() {
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let hosts = collect_nsh_host_files(&src_root);
+        let discovered: Vec<&str> = hosts.iter().map(|(rel, _)| rel.as_str()).collect();
+
+        for required in [
+            "workflow_flowchart.rs",
+            "settings_nsh_host.rs",
+            "bot_nsh_host.rs",
+            "bot_live_pill.rs",
+            "forge_hub.rs",
+            "usage.rs",
+            "topbar_nsh.rs",
+            "management/nsh_bridge.rs",
+            "onboarding_nsh/wiring.rs",
+            "app/foundation_settings.rs",
+            "app/whats_new_wiring.rs",
+        ] {
+            assert!(
+                discovered.contains(&required),
+                "expected NSH host `{required}` to be covered by foreground cx.spawn guard; discovered: {discovered:#?}"
+            );
+        }
+
+        for (rel, source) in hosts {
+            let violations = nsh_host_backend_awaited_by_foreground_tasks(&source);
+            assert!(
+                violations.is_empty(),
+                "{rel}: offload backend async calls onto Tokio (`gpui_tokio::Tokio::spawn`, \
+                 `run_workflow_read`/`run_workflow_mutation`, `management_off_thread`, or a \
+                 Tokio handle) instead of awaiting them inside GPUI `cx.spawn`: {violations:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nsh_host_foreground_guard_catches_direct_backend_await() {
+        let bad_spawn = r#"
+fn start_run(&mut self, cx: &mut Context<Self>) {
+    cx.spawn(async move |this, cx| {
+        let result = backend
+            .management()
+            .start_automation_run(MutationRequest::new(AutomationRunStartRequest {
+                graph_id: graph.id.clone(),
+                now_ms: Some(1_000),
+            }))
+            .await;
+        let _ = this.update(cx, |_, _| {});
+    })
+    .detach();
+}
+"#;
+        assert_eq!(
+            nsh_host_backend_awaited_by_foreground_tasks(bad_spawn).len(),
+            1,
+            "direct backend await with struct literal inside cx.spawn must be flagged"
+        );
+
+        let bad_spawn_in = r#"
+fn archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    cx.spawn_in(window, async move |_, _| {
+        let _ = archive_backend.management().archive_automation_graph(id).await;
+    })
+    .detach();
+}
+"#;
+        assert_eq!(
+            nsh_host_backend_awaited_by_foreground_tasks(bad_spawn_in).len(),
+            1,
+            "direct backend await inside cx.spawn_in must be flagged"
+        );
+
+        let good_offloaded = r#"
+fn ok_cases(&mut self, cx: &mut Context<Self>) {
+    // backend.management().start_automation_run(req).await inside comment is ignored
+    let runner = gpui_tokio::Tokio::spawn(cx, async move {
+        backend.management().start_automation_run(req).await
+    });
+    let task = run_workflow_mutation(cx, async move {
+        backend.management().resume_automation_run(req).await
+    });
+    cx.spawn(async move |this, cx| {
+        let _note = "backend.management().start_automation_run(req).await";
+        let _a = runner.await;
+        let _b = task.await;
+        let _c = event_tokio
+            .spawn(async move { backend.bot().get_bot_live_snapshot().await })
+            .await;
+        let _d = management_off_thread(cx, async move {
+            backend.management().model_gateway_snapshot().await
+        })
+        .await;
+        let _ = this.update(cx, |_, _| {});
+    })
+    .detach();
+}
+"#;
+        assert!(
+            nsh_host_backend_awaited_by_foreground_tasks(good_offloaded).is_empty(),
+            "Tokio-offloaded calls, strings, and comments must not be flagged"
+        );
+    }
+
+    #[test]
+    fn workflow_flowchart_mutations_detach_tokio_tasks() {
+        let source = include_str!("workflow_flowchart.rs");
+        let production = strip_cfg_test_section(source);
+        let helper = production
+            .split_once("fn run_workflow_mutation<")
+            .and_then(|(_, tail)| tail.split_once("\n/// Outbound events"))
+            .map(|(body, _)| body)
+            .expect("run_workflow_mutation should remain inspectable");
+        assert!(
+            helper.contains("gpui_tokio::Tokio::spawn") && helper.contains(".detach();"),
+            "run_workflow_mutation must detach its Tokio task so dropping a GPUI task cannot abort an in-flight workflow mutation"
+        );
+    }
 }
