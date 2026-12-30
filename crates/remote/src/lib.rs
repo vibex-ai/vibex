@@ -10756,13 +10756,29 @@ async fn dispatch_workbench_request_part_1(
                 Some(request_id),
                 correlation_id,
             )?;
-            let mut conn = open_migrated_database(&runtime.db_path)?;
+            let conn = open_migrated_database(&runtime.db_path)?;
             let bot_home_workspace_ids: std::collections::HashSet<vibex_core::WorkspaceId> =
                 vibex_db::BotRepository::list(&conn, true)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|bot| bot.home_workspace_id)
                     .collect();
+            let sessions = SessionRepository::list(&conn, false)?;
+            let mut agent_running_workspaces = std::collections::HashSet::new();
+            let mut pending_permission_workspaces = std::collections::HashSet::new();
+            for session in &sessions {
+                match session.state {
+                    AgentSessionState::Running => {
+                        agent_running_workspaces.insert(session.workspace_id.clone());
+                    }
+                    AgentSessionState::NeedsInput => {
+                        pending_permission_workspaces.insert(session.workspace_id.clone());
+                    }
+                    _ => {}
+                }
+            }
+            let dirty_workspaces =
+                GitSnapshotRepository::dirty_workspace_ids(&conn).unwrap_or_default();
             let home_dir = runtime.db_path.parent();
             let mut workspaces = Vec::new();
             for (project, workspace) in WorkspaceRepository::list(&conn)? {
@@ -10771,9 +10787,11 @@ async fn dispatch_workbench_request_part_1(
                 {
                     continue;
                 }
-                workspaces.push(workspace_summary(
-                    &mut conn,
+                workspaces.push(workspace_summary_for_list(
                     &runtime.terminals,
+                    &agent_running_workspaces,
+                    &pending_permission_workspaces,
+                    &dirty_workspaces,
                     project,
                     workspace,
                 )?);
@@ -12291,6 +12309,40 @@ fn open_workspace_summary(
         request.mode.unwrap_or(WorkspaceMode::CurrentCheckout),
     )?;
     workspace_summary(&mut conn, &runtime.terminals, project, workspace)
+}
+
+fn workspace_summary_for_list(
+    terminals: &TerminalManager,
+    agent_running_workspaces: &std::collections::HashSet<WorkspaceId>,
+    pending_permission_workspaces: &std::collections::HashSet<WorkspaceId>,
+    dirty_workspaces: &std::collections::HashSet<String>,
+    project: vibex_core::ProjectRecord,
+    workspace: vibex_core::WorkspaceRecord,
+) -> VibexResult<ProjectWorkspaceSummary> {
+    let agent_running = agent_running_workspaces.contains(&workspace.id);
+    let pending_permission = pending_permission_workspaces.contains(&workspace.id);
+    let terminal_running = terminals
+        .list(&workspace.id)?
+        .iter()
+        .any(|session| session.status == TerminalStatus::Running);
+    // Avoid spawning full `git status` subprocesses for every workspace while
+    // listing workspaces: read `.git/HEAD` directly for the live branch and
+    // reuse the last persisted dirty snapshot.
+    let git_branch = vibex_git::current_branch_fast(&workspace.root_path);
+    let git_dirty = dirty_workspaces.contains(workspace.id.as_str());
+    Ok(ProjectWorkspaceSummary {
+        project,
+        workspace,
+        aggregate_status: WorkspaceAggregateStatus {
+            agent_running,
+            terminal_running,
+            pending_permission,
+            git_dirty,
+            sync_disconnected: false,
+        },
+        git_branch,
+        git_dirty,
+    })
 }
 
 fn workspace_summary(
@@ -18009,6 +18061,95 @@ mod tests {
 
         cleanup_db(db_path);
         cleanup_workspace(workspace_root);
+    }
+
+    #[tokio::test]
+    async fn list_workspaces_reads_live_branch_and_cached_dirty_without_git_status_writes() {
+        let (db_path, manager) = test_agent_manager("list-workspaces-fast-git");
+        let cached_root = temp_workspace_root("list-workspaces-cached");
+        let fresh_root = temp_workspace_root("list-workspaces-fresh");
+        std::fs::create_dir_all(cached_root.join(".git")).unwrap();
+        std::fs::write(
+            cached_root.join(".git").join("HEAD"),
+            "ref: refs/heads/feat/fast-list\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(fresh_root.join(".git")).unwrap();
+        std::fs::write(
+            fresh_root.join(".git").join("HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .unwrap();
+
+        let cached_ws = ensure_workspace(&db_path, &cached_root);
+        let fresh_ws = ensure_workspace(&db_path, &fresh_root);
+        {
+            let conn = open_migrated_database(&db_path).unwrap();
+            GitSnapshotRepository::upsert(
+                &conn,
+                &cached_ws.id,
+                Some("stale-branch"),
+                None,
+                true,
+                2,
+                1_000,
+            )
+            .unwrap();
+        }
+        let auth = pair_device(
+            &db_path,
+            RemoteDevicePermissionLevel::FullControl,
+            "Controller",
+        );
+        let router = build_router_with_agent_and_workbench(
+            RemoteServiceConfig::loopback_disabled(),
+            manager,
+            RemoteWorkbenchRuntime::new(db_path.clone(), TerminalManager::new()),
+        );
+
+        let response = post_workbench(
+            router,
+            RemoteOperationKind::WorkspaceFile,
+            RemoteWorkbenchRequest::ListWorkspaces(
+                vibex_core::RemoteWorkbenchListWorkspacesRequest { auth },
+            ),
+        )
+        .await;
+        assert_eq!(response.status, RemoteEnvelopeStatus::Ok);
+        let payload: vibex_core::RemoteWorkbenchListWorkspacesResponse =
+            serde_json::from_value(response.payload.unwrap()).unwrap();
+
+        let cached_summary = payload
+            .workspaces
+            .iter()
+            .find(|summary| summary.workspace.id == cached_ws.id)
+            .expect("cached workspace present");
+        assert_eq!(
+            cached_summary.git_branch.as_deref(),
+            Some("feat/fast-list"),
+            "ListWorkspaces should read the live branch directly from .git/HEAD"
+        );
+        assert!(cached_summary.git_dirty);
+        assert!(cached_summary.aggregate_status.git_dirty);
+
+        let fresh_summary = payload
+            .workspaces
+            .iter()
+            .find(|summary| summary.workspace.id == fresh_ws.id)
+            .expect("fresh workspace present");
+        assert_eq!(fresh_summary.git_branch.as_deref(), Some("main"));
+        assert!(!fresh_summary.git_dirty);
+
+        // Confirm ListWorkspaces stayed read-only and did not write a new
+        // snapshot row for `fresh_ws`.
+        let conn = open_migrated_database(&db_path).unwrap();
+        let dirty = GitSnapshotRepository::dirty_workspace_ids(&conn).unwrap();
+        assert!(dirty.contains(cached_ws.id.as_str()));
+        assert!(!dirty.contains(fresh_ws.id.as_str()));
+
+        cleanup_db(db_path);
+        cleanup_workspace(cached_root);
+        cleanup_workspace(fresh_root);
     }
 
     /// The dispatcher's own authorization helpers answer from the connection

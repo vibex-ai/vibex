@@ -217,19 +217,31 @@ struct CountingGit {
     reads: Arc<Mutex<Vec<String>>>,
     in_flight: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
+    succeed_status: Arc<Mutex<std::collections::HashSet<String>>>,
+    blocked_workspaces: Arc<Mutex<std::collections::HashSet<String>>>,
+    unblock: Arc<tokio::sync::Notify>,
 }
 
 impl CountingGit {
     fn read(&self, workspace_id: &WorkspaceId) -> impl Future<Output = ()> + Send + 'static {
-        self.reads
-            .lock()
-            .unwrap()
-            .push(workspace_id.as_str().to_string());
+        let id = workspace_id.as_str().to_string();
+        self.reads.lock().unwrap().push(id.clone());
         let in_flight = self.in_flight.clone();
         let peak = self.peak.clone();
+        let blocked = self.blocked_workspaces.clone();
+        let unblock = self.unblock.clone();
         async move {
             let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             record_peak(&peak, current);
+            loop {
+                let notified = unblock.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !blocked.lock().unwrap().contains(&id) {
+                    break;
+                }
+                notified.await;
+            }
             tokio::time::sleep(Duration::from_millis(15)).await;
             in_flight.fetch_sub(1, Ordering::SeqCst);
         }
@@ -239,9 +251,31 @@ impl CountingGit {
 impl vibex_backend::GitBackend for CountingGit {
     fn git_status(&self, workspace_id: WorkspaceId) -> BackendFuture<'_, GitStatusSummary> {
         let read = self.read(&workspace_id);
+        let should_succeed = self
+            .succeed_status
+            .lock()
+            .unwrap()
+            .contains(workspace_id.as_str());
         Box::pin(async move {
             read.await;
-            Err(BackendError::offline("test_offline", "No git"))
+            if should_succeed {
+                Ok(GitStatusSummary {
+                    workspace_id,
+                    repo_path: "/paced-repo".to_string(),
+                    branch: Some("main".to_string()),
+                    short_commit: Some("abc1234".to_string()),
+                    detached: false,
+                    dirty: false,
+                    staged_count: 0,
+                    unstaged_count: 0,
+                    untracked_count: 0,
+                    changes: Vec::new(),
+                    active_operation: None,
+                    captured_at_ms: 1,
+                })
+            } else {
+                Err(BackendError::offline("test_offline", "No git"))
+            }
         })
     }
     fn git_worktree_eligibility(
@@ -1367,4 +1401,194 @@ fn a_probe_of_a_turn_larger_than_its_byte_budget_still_judges_the_turn() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+fn session_for_workspace(index: usize) -> AgentSession {
+    let (project, workspace) = workspace_record(index);
+    AgentSession {
+        project_id: project.id,
+        workspace_id: workspace.id,
+        workspace_root: workspace.root_path,
+        workspace_mode: workspace.mode,
+        ..session(index)
+    }
+}
+
+/// On a remote runtime with many workspaces, the currently selected session's
+/// workspace is probed first and streams its Git availability into the UI
+/// before slower background workspaces finish.
+#[gpui::test]
+async fn active_remote_workspace_git_entry_streams_before_background_workspaces(
+    cx: &mut TestAppContext,
+) {
+    let Fixture {
+        workbench, cx, git, ..
+    } = fixture(cx, Some(RemoteReadPacing::Direct));
+    let records = (0..6).map(workspace_record).collect::<Vec<_>>();
+    let sessions = (0..6).map(session_for_workspace).collect::<Vec<_>>();
+    let active_session = sessions[5].clone();
+    let active_workspace_id = active_session.workspace_id.as_str().to_string();
+
+    {
+        let mut blocked = git.blocked_workspaces.lock().unwrap();
+        for (_, workspace) in &records[..5] {
+            blocked.insert(workspace.id.as_str().to_string());
+        }
+    }
+    git.succeed_status
+        .lock()
+        .unwrap()
+        .insert(active_workspace_id.clone());
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.workspaces = records.clone();
+        workbench.sessions = sessions.clone();
+        workbench.selected_session_id = Some(active_session.id.clone());
+        assert!(
+            !workbench.selected_session_supports_git(),
+            "before probing, the active workspace has no Git context yet"
+        );
+        workbench.refresh_workspace_contexts_after_overview(cx);
+    });
+
+    pump_until(cx, |cx| {
+        workbench.read_with(cx, |workbench, _| workbench.selected_session_supports_git())
+    });
+
+    let still_in_flight = workbench.read_with(cx, |workbench, _| {
+        workbench.remote_reads.workspace_contexts.in_flight()
+    });
+    assert!(
+        still_in_flight,
+        "the active workspace's Git entry must appear while background workspaces are still probing"
+    );
+    assert_eq!(
+        git.reads.lock().unwrap().first().map(String::as_str),
+        Some(active_workspace_id.as_str()),
+        "the active workspace must be scheduled first"
+    );
+
+    git.blocked_workspaces.lock().unwrap().clear();
+    git.unblock.notify_waiters();
+    pump_until(cx, |cx| {
+        workbench.read_with(cx, |workbench, _| {
+            !workbench.remote_reads.workspace_contexts.in_flight()
+        })
+    });
+    assert_eq!(
+        workbench.read_with(cx, |workbench, _| workbench.workspace_contexts.len()),
+        records.len()
+    );
+}
+
+/// If a newly selected workspace on a remote runtime has no context yet during
+/// the 30-second remote cooldown, it is probed right away while background
+/// workspaces stay throttled until the interval elapses.
+#[gpui::test]
+async fn missing_active_remote_workspace_bypasses_thirty_second_cooldown(cx: &mut TestAppContext) {
+    let Fixture {
+        workbench, cx, git, ..
+    } = fixture(cx, Some(RemoteReadPacing::Direct));
+    let initial = (0..2).map(workspace_record).collect::<Vec<_>>();
+    let settled = |cx: &mut VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            !workbench.remote_reads.workspace_contexts.in_flight()
+        })
+    };
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.workspaces = initial.clone();
+        workbench.sessions = (0..2).map(session_for_workspace).collect();
+        workbench.refresh_workspace_contexts_after_overview(cx);
+    });
+    pump_until(cx, |cx| {
+        settled(cx) && git.reads.lock().unwrap().len() == 3 * initial.len()
+    });
+
+    // Two new workspaces arrive immediately inside the 30s cooldown window;
+    // the user selects workspace 3.
+    let added_bg = workspace_record(2);
+    let added_active = workspace_record(3);
+    let active_session = session_for_workspace(3);
+    let active_workspace_id = added_active.1.id.as_str().to_string();
+    let bg_workspace_id = added_bg.1.id.as_str().to_string();
+    git.succeed_status
+        .lock()
+        .unwrap()
+        .insert(active_workspace_id.clone());
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.workspaces.push(added_bg);
+        workbench.workspaces.push(added_active);
+        workbench.sessions.push(session_for_workspace(2));
+        workbench.sessions.push(active_session.clone());
+        workbench.selected_session_id = Some(active_session.id.clone());
+        workbench.refresh_workspace_contexts_after_overview(cx);
+    });
+
+    pump_until(cx, |cx| {
+        settled(cx)
+            && workbench.read_with(cx, |workbench, _| workbench.selected_session_supports_git())
+    });
+    assert!(
+        !workbench.read_with(cx, |workbench, _| {
+            workbench.workspace_contexts.contains_key(&bg_workspace_id)
+        }),
+        "non-active background workspaces stay paced by the remote cooldown"
+    );
+
+    cx.executor()
+        .advance_clock(remote_read_pacing::WORKSPACE_CONTEXT_REMOTE_MIN_INTERVAL);
+    pump_until(cx, |cx| {
+        settled(cx)
+            && workbench.read_with(cx, |workbench, _| {
+                workbench.workspace_contexts.contains_key(&bg_workspace_id)
+            })
+    });
+}
+
+/// Overview branch summaries and single-workspace `CodeWorkbench` status
+/// updates both flip `selected_session_supports_git()` without waiting for a
+/// full multi-workspace refresh pass.
+#[gpui::test]
+async fn overview_branches_and_active_git_status_enable_git_entry_immediately(
+    cx: &mut TestAppContext,
+) {
+    let Fixture { workbench, cx, .. } = fixture(cx, Some(RemoteReadPacing::Direct));
+    let records = (0..2).map(workspace_record).collect::<Vec<_>>();
+    let sessions = (0..2).map(session).collect::<Vec<_>>();
+    let ws0 = records[0].1.id.clone();
+    let ws1 = records[1].1.id.clone();
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.workspaces = records.clone();
+        workbench.sessions = sessions.clone();
+        workbench.selected_session_id = Some(sessions[0].id.clone());
+        assert!(!workbench.selected_session_supports_git());
+
+        let mut branches = BTreeMap::new();
+        branches.insert(ws0.as_str().to_string(), "main".to_string());
+        workbench.seed_workspace_contexts_from_overview_branches(&branches);
+        assert!(
+            workbench.selected_session_supports_git(),
+            "a branch returned by list_workspaces enables the Git entry immediately"
+        );
+
+        // Workspace 1 had no branch (e.g. detached HEAD or unprobed); a live
+        // single-workspace git_status observation enables it at once.
+        workbench.selected_session_id = Some(sessions[1].id.clone());
+        assert!(!workbench.selected_session_supports_git());
+        workbench.record_active_workspace_git_status(&ws1, None, true, cx);
+        assert!(workbench.selected_session_supports_git());
+        assert!(
+            workbench
+                .workspace_contexts
+                .get(ws1.as_str())
+                .is_some_and(|ctx| ctx.git_available && ctx.git_dirty)
+        );
+
+        // A missing-repository error immediately disables the entry again.
+        workbench.record_active_workspace_git_unavailable(&ws1, cx);
+        assert!(!workbench.selected_session_supports_git());
+    });
 }

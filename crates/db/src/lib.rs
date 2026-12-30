@@ -11980,6 +11980,31 @@ impl GitSnapshotRepository {
         ))?;
         Ok(())
     }
+
+    pub fn dirty_workspace_ids(
+        conn: &Connection,
+    ) -> VibexResult<std::collections::HashSet<String>> {
+        let mut stmt = conn
+            .prepare("SELECT workspace_id FROM git_snapshots WHERE dirty != 0")
+            .map_err(storage_err(
+                "git_snapshot_query_failed",
+                "failed to prepare dirty Git snapshot query",
+            ))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(storage_err(
+                "git_snapshot_query_failed",
+                "failed to query dirty Git snapshots",
+            ))?;
+        let mut dirty = std::collections::HashSet::new();
+        for row in rows {
+            dirty.insert(row.map_err(storage_err(
+                "git_snapshot_query_failed",
+                "failed to read dirty Git snapshot row",
+            ))?);
+        }
+        Ok(dirty)
+    }
 }
 
 fn effective_worktree_identity_key(record: &ManagedWorktreeRecord) -> Option<&str> {

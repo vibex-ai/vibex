@@ -1604,6 +1604,21 @@ impl VibexWorkbench {
                 CodeWorkbenchEvent::ToggleUnifiedPinnedFileTreeRequested => {
                     this.toggle_unified_pinned_file_tree(cx);
                 }
+                CodeWorkbenchEvent::GitStatusLoaded {
+                    workspace_id,
+                    branch,
+                    dirty,
+                } => {
+                    this.record_active_workspace_git_status(
+                        workspace_id,
+                        branch.as_deref(),
+                        *dirty,
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::GitRepositoryUnavailable { workspace_id } => {
+                    this.record_active_workspace_git_unavailable(workspace_id, cx);
+                }
             },
         ));
         self._agent_subscriptions.push(cx.subscribe(
