@@ -635,6 +635,31 @@ impl ForgeHandle {
         repo: Option<ForgeRepoRef>,
         number: u64,
     ) -> VibexResult<ChangeRequestDetail> {
+        self.get_change_request_detail_inner(workspace_id, repo, number, true)
+            .await
+    }
+
+    /// Fetches live PR/MR detail without falling back to stale cached snapshots
+    /// on provider errors, so state-transition watchers (e.g. polling merge
+    /// detection) never mistake a transient/rate-limit failure for a stale
+    /// `Open` state.
+    pub(crate) async fn get_change_request_detail_live(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        number: u64,
+    ) -> VibexResult<ChangeRequestDetail> {
+        self.get_change_request_detail_inner(workspace_id, repo, number, false)
+            .await
+    }
+
+    async fn get_change_request_detail_inner(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        number: u64,
+        allow_stale_fallback: bool,
+    ) -> VibexResult<ChangeRequestDetail> {
         let (repo, ctx) = self.resolve_repo_and_ctx(workspace_id, repo).await?;
         let provider = self
             .inner
@@ -662,9 +687,10 @@ impl ForgeHandle {
                 }
                 d
             }
-            Err(err) => self
+            Err(err) if allow_stale_fallback => self
                 .load_cached::<ChangeRequestDetail>(&repo.repo_key(), "pr_detail", &cache_key)
                 .ok_or_else(|| err.into_vibex_error())?,
+            Err(err) => return Err(err.into_vibex_error()),
         };
 
         if let Ok(conn) = open_database(&self.inner.db_path) {
