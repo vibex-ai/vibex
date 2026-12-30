@@ -1,4 +1,4 @@
-//! Native GPUI renderer and `MarkdownPlugin` for inline fenced `ui` cards.
+//! Native GPUI renderer and `MarkdownPlugin` for inline fenced `vibex-card` cards.
 //!
 //! Renders structured visual and interactive cards directly inside session
 //! Markdown flows (between prose paragraphs, with streaming row placeholders,
@@ -26,8 +26,8 @@ use gpui_component::{
 use vibex_core::{FileEntryKind, IntelligentUiMode, UiTableColumn};
 use vibex_desktop_model::file_icon_descriptor;
 use vibex_ui::reply_cards::{
-    REPLY_CARD_LANGUAGE, ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token,
-    extract_unit, is_no_token, is_yes_token, less_is_better_unit, parse_file_diff_counts,
+    ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token, extract_reply_card_fence_meta,
+    extract_unit, is_no_token, is_yes_token, lower_is_better_unit, parse_file_diff_counts,
     parse_numeric_value, parse_reply_card, split_option_list,
 };
 use vibex_ui::ui_surface::compute_table_column_weights;
@@ -95,7 +95,7 @@ struct ParsedReplyCardNode {
     card_key: String,
 }
 
-/// Block-level `MarkdownPlugin` that intercepts fenced ```` ```ui <kind> ````
+/// Block-level `MarkdownPlugin` that intercepts fenced ```` ```vibex-card <kind> ````
 /// blocks and renders them as clean inline cards inside `TextView`.
 pub struct ReplyCardMarkdownPlugin {
     session_scope: String,
@@ -152,11 +152,8 @@ impl MarkdownPlugin for ReplyCardMarkdownPlugin {
         let markdown_ast::Node::Code(code) = node else {
             return None;
         };
-        let lang = code.lang.as_deref()?.trim();
-        if !lang.eq_ignore_ascii_case(REPLY_CARD_LANGUAGE) {
-            return None;
-        }
-        let card = parse_reply_card(code.meta.as_deref(), &code.value, !self.streaming);
+        let meta = extract_reply_card_fence_meta(code.lang.as_deref(), code.meta.as_deref())?;
+        let card = parse_reply_card(meta, &code.value, !self.streaming);
         let summary = card.plain_summary();
         let markdown = cx
             .node_source(node)
@@ -321,7 +318,7 @@ fn render_reply_card_frame(
     }
 
     let hover_group: SharedString = format!("rc-group:{card_key}").into();
-    let framed = !enlarged && (plain || card.kind != ReplyCardKind::Stats);
+    let framed = !enlarged && (plain || card.kind != ReplyCardKind::Kpi);
     let title = card_display_title(card, locale);
     let aside = card_header_aside(card, &memory, plain);
     let show_tools = !enlarged && card.done && (plain || !card.kind.is_interactive_reply());
@@ -493,33 +490,42 @@ fn render_reply_card_frame(
         render_plain_fallback(card, card_key, locale, cx)
     } else {
         match card.kind {
-            ReplyCardKind::Compare => render_compare_card(card, card_key, locale, cx),
-            ReplyCardKind::Stats => render_stats_card(card, cx),
+            ReplyCardKind::Matrix => render_compare_card(card, card_key, locale, cx),
+            ReplyCardKind::Kpi => render_stats_card(card, cx),
             ReplyCardKind::Chart => render_chart_card(card, card_key, cx),
-            ReplyCardKind::Usage => render_usage_card(card, cx),
-            ReplyCardKind::Checks => render_checks_card(card, cx),
-            ReplyCardKind::Steps => render_steps_card(card, cx),
-            ReplyCardKind::Points => render_points_card(card, cx),
-            ReplyCardKind::Facts => render_facts_card(card, cx),
-            ReplyCardKind::Links => render_links_card(card, callbacks, cx),
-            ReplyCardKind::Files => render_files_card(card, callbacks, cx),
-            ReplyCardKind::Timeline => render_timeline_card(card, cx),
-            ReplyCardKind::Code => render_code_card(card, card_key, cx),
-            ReplyCardKind::Todo => render_todo_card(card, card_key, &memory, locale, callbacks, cx),
-            ReplyCardKind::Draft => render_draft_card(card, card_key, locale, cx),
-            ReplyCardKind::Choice => {
+            ReplyCardKind::Quota => render_usage_card(card, cx),
+            ReplyCardKind::Status => render_state_list_card(card, cx),
+            ReplyCardKind::Summary => {
+                if card.summary_uses_points_layout() {
+                    render_points_card(card, cx)
+                } else {
+                    render_facts_card(card, cx)
+                }
+            }
+            ReplyCardKind::Refs => render_links_card(card, callbacks, cx),
+            ReplyCardKind::Changeset => render_files_card(card, callbacks, cx),
+            ReplyCardKind::Milestones => render_timeline_card(card, cx),
+            ReplyCardKind::Snippet => render_code_card(card, card_key, cx),
+            ReplyCardKind::Checklist => {
+                render_todo_card(card, card_key, &memory, locale, callbacks, cx)
+            }
+            ReplyCardKind::Compose => render_draft_card(card, card_key, locale, cx),
+            ReplyCardKind::Pick => {
                 render_choice_card(card, card_key, &memory, locale, callbacks, cx)
             }
-            ReplyCardKind::Ask => render_ask_card(card, card_key, &memory, locale, callbacks, cx),
-            ReplyCardKind::Form => render_form_card(card, card_key, &memory, locale, callbacks, cx),
-            ReplyCardKind::Gallery => render_gallery_card(card, callbacks, cx),
-            ReplyCardKind::App => render_app_card(card, card_key, locale, cx),
+            ReplyCardKind::Survey => {
+                render_ask_card(card, card_key, &memory, locale, callbacks, cx)
+            }
+            ReplyCardKind::Params => {
+                render_form_card(card, card_key, &memory, locale, callbacks, cx)
+            }
+            ReplyCardKind::Widget => render_app_card(card, card_key, locale, cx),
             ReplyCardKind::Table => render_data_table(card, card_key, cx),
         }
     };
 
     let note = (!card.kind.is_interactive_reply())
-        .then(|| card.note())
+        .then(|| card.caption())
         .flatten();
 
     v_flex()
@@ -565,13 +571,13 @@ fn card_display_title(card: &ReplyCard, locale: ResolvedLocale) -> Option<String
         return None;
     }
     match card.kind {
-        ReplyCardKind::Files if !card.rows.is_empty() => Some(format!(
+        ReplyCardKind::Changeset if !card.rows.is_empty() => Some(format!(
             "{}{}{}",
             locale::text_for(locale, "", "共变更 ", "共變更 "),
             card.rows.len(),
             locale::text_for(locale, " changed files", " 个文件", " 個檔案"),
         )),
-        ReplyCardKind::Todo if !card.rows.is_empty() => Some(format!(
+        ReplyCardKind::Checklist if !card.rows.is_empty() => Some(format!(
             "{}{}{}",
             locale::text_for(locale, "", "待办清单（", "待辦清單（"),
             card.rows.len(),
@@ -582,41 +588,30 @@ fn card_display_title(card: &ReplyCard, locale: ResolvedLocale) -> Option<String
 }
 
 fn card_header_aside(card: &ReplyCard, memory: &ReplyCardMemory, plain: bool) -> Option<String> {
-    if card.kind == ReplyCardKind::Code {
-        return card.setting("file").map(str::to_string);
+    if card.kind == ReplyCardKind::Snippet {
+        return card.path().map(str::to_string);
     }
     if plain || !card.done {
         return None;
     }
     match card.kind {
-        ReplyCardKind::Steps => {
+        ReplyCardKind::Status => {
             let done = card
                 .rows
                 .iter()
                 .filter(|r| {
                     r.get(1)
-                        .is_some_and(|s| classify_state_token(s) == ReplyCardState::Ok)
+                        .is_some_and(|s| classify_state_token(s) == ReplyCardState::Passed)
                 })
                 .count();
             Some(format!("{done} / {}", card.rows.len()))
         }
-        ReplyCardKind::Checks => {
-            let passed = card
-                .rows
-                .iter()
-                .filter(|r| {
-                    r.get(1)
-                        .is_some_and(|s| classify_state_token(s) == ReplyCardState::Ok)
-                })
-                .count();
-            Some(format!("{passed} / {}", card.rows.len()))
-        }
-        ReplyCardKind::Todo => Some(format!(
+        ReplyCardKind::Checklist => Some(format!(
             "{} / {}",
             memory.ticked_todos.len(),
             card.rows.len()
         )),
-        ReplyCardKind::Files => {
+        ReplyCardKind::Changeset => {
             let mut added = 0u64;
             let mut removed = 0u64;
             for row in &card.rows {
@@ -638,10 +633,10 @@ fn render_plain_fallback(
     locale: ResolvedLocale,
     cx: &App,
 ) -> AnyElement {
-    if matches!(card.kind, ReplyCardKind::Code | ReplyCardKind::App) {
+    if matches!(card.kind, ReplyCardKind::Snippet | ReplyCardKind::Widget) {
         return render_code_card(card, card_key, cx);
     }
-    if card.kind == ReplyCardKind::Draft {
+    if card.kind == ReplyCardKind::Compose {
         return render_draft_card(card, card_key, locale, cx);
     }
     render_data_table(card, card_key, cx)
@@ -685,7 +680,7 @@ fn render_compare_card(
         .max(card.rows.iter().map(Vec::len).max().unwrap_or(0));
     let weights = reply_card_column_weights(headers, &card.rows, col_count);
 
-    let best_name = card.setting("best").unwrap_or("");
+    let best_name = card.recommended().unwrap_or("");
     let best_col_idx = (!best_name.is_empty())
         .then(|| {
             options
@@ -957,7 +952,7 @@ fn compare_numeric_winner(row: &[String], option_count: usize) -> Option<usize> 
         }
         values.push(val);
     }
-    if !less_is_better_unit(unit.as_deref().unwrap_or("")) {
+    if !lower_is_better_unit(unit.as_deref().unwrap_or("")) {
         return None;
     }
     let min_val = values.iter().copied().fold(f64::INFINITY, f64::min);
@@ -1045,9 +1040,9 @@ fn render_chart_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
     if card.rows.is_empty() {
         return render_wait_rows(3, cx);
     }
-    let chart_kind = card.setting("kind").unwrap_or("bar").to_ascii_lowercase();
-    let unit = card.setting("unit").unwrap_or("");
-    let base_col_name = card.setting("base");
+    let chart_kind = card.chart_variant().to_ascii_lowercase();
+    let unit = card.unit().unwrap_or("");
+    let base_col_name = card.baseline();
 
     // Check if there are any numeric cells at all; degrade to table otherwise.
     let has_numbers = card.rows.iter().any(|row| {
@@ -1059,7 +1054,7 @@ fn render_chart_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
         return render_data_table(card, card_key, cx);
     }
 
-    if matches!(chart_kind.as_str(), "share" | "pie" | "donut") {
+    if matches!(chart_kind.as_str(), "donut" | "pie") {
         return render_share_chart(card, card_key, unit, cx);
     }
     if chart_kind == "column" {
@@ -1574,14 +1569,6 @@ fn render_usage_card(card: &ReplyCard, cx: &App) -> AnyElement {
     v_flex().w_full().gap_3().children(rows).into_any_element()
 }
 
-fn render_checks_card(card: &ReplyCard, cx: &App) -> AnyElement {
-    render_state_list_card(card, cx)
-}
-
-fn render_steps_card(card: &ReplyCard, cx: &App) -> AnyElement {
-    render_state_list_card(card, cx)
-}
-
 fn render_state_list_card(card: &ReplyCard, cx: &App) -> AnyElement {
     let theme = cx.theme();
     if card.rows.is_empty() {
@@ -2033,12 +2020,8 @@ fn render_code_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let raw = card.raw_body.as_deref().unwrap_or("").trim_end();
     let lang = card
-        .setting("lang")
-        .or_else(|| card.setting("language"))
-        .or_else(|| {
-            card.setting("file")
-                .map(crate::code_workbench::language_for_path)
-        })
+        .syntax()
+        .or_else(|| card.path().map(crate::code_workbench::language_for_path))
         .unwrap_or("text");
 
     let code_lines: Vec<&str> = raw.lines().collect();
@@ -2310,7 +2293,7 @@ fn render_draft_card(
     v_flex()
         .w_full()
         .gap_2()
-        .when_some(card.setting("to"), |this, to| {
+        .when_some(card.recipient(), |this, to| {
             this.child(
                 h_flex()
                     .gap_2()
@@ -2323,7 +2306,7 @@ fn render_draft_card(
                     .child(div().text_color(theme.foreground).child(to.to_string())),
             )
         })
-        .when_some(card.setting("subject"), |this, subject| {
+        .when_some(card.subject(), |this, subject| {
             this.child(
                 h_flex()
                     .gap_2()
@@ -2385,7 +2368,7 @@ fn render_choice_card(
     if card.rows.is_empty() {
         return render_wait_rows(2, cx);
     }
-    let best = card.setting("best").unwrap_or("");
+    let best = card.recommended().unwrap_or("");
     let suggested_label = locale::text_for(locale, "Suggested", "建议", "建議");
     let already_sent = memory.sent_answer.is_some();
 
@@ -2733,7 +2716,7 @@ fn render_form_card(
                     Button::new(SharedString::from(format!("rc-form-submit:{card_key}")))
                         .small()
                         .primary()
-                        .label(card.setting("submit").unwrap_or_else(|| {
+                        .label(card.action_label().unwrap_or_else(|| {
                             locale::text_for(locale, "Confirm", "确认参数", "確認參數")
                         }))
                         .on_click(move |_, window, cx| {
@@ -2753,75 +2736,6 @@ fn render_form_card(
                 ),
             )
         })
-        .into_any_element()
-}
-
-fn render_gallery_card(
-    card: &ReplyCard,
-    callbacks: Option<&ReplyCardCallbacks>,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    if card.rows.is_empty() {
-        return render_wait_rows(2, cx);
-    }
-    let items = card.rows.iter().enumerate().map(|(idx, row)| {
-        let file = row.first().cloned().unwrap_or_default();
-        let caption = row.get(1).cloned().unwrap_or_default();
-        let open_cb = callbacks.map(|cb| cb.open_file.clone());
-        let click_path = file.clone();
-
-        v_flex()
-            .id(SharedString::from(format!("rc-gallery:{idx}:{file}")))
-            .flex_1()
-            .min_w(px(160.0))
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.muted.opacity(0.25))
-            .p_2p5()
-            .gap_1()
-            .when(!click_path.is_empty() && open_cb.is_some(), |this| {
-                this.cursor_pointer().on_click(move |_, window, cx| {
-                    if let Some(cb) = open_cb.as_ref() {
-                        cb(click_path.clone(), window, cx);
-                    }
-                })
-            })
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        Icon::new(IconName::File)
-                            .size(px(14.0))
-                            .text_color(theme.info),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .child(file),
-                    ),
-            )
-            .when(!caption.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(caption),
-                )
-            })
-    });
-
-    h_flex()
-        .w_full()
-        .flex_wrap()
-        .gap_2()
-        .children(items)
         .into_any_element()
 }
 
@@ -3012,10 +2926,10 @@ fn render_wait_rows(count: usize, cx: &App) -> AnyElement {
 
 fn state_color(state: ReplyCardState, theme: &gpui_component::Theme) -> Hsla {
     match state {
-        ReplyCardState::Ok => theme.success,
-        ReplyCardState::Bad => theme.danger,
-        ReplyCardState::Warn => theme.warning,
-        ReplyCardState::Running => theme.info,
+        ReplyCardState::Passed => theme.success,
+        ReplyCardState::Failed => theme.danger,
+        ReplyCardState::Warning => theme.warning,
+        ReplyCardState::Active => theme.info,
         ReplyCardState::Pending => theme.muted_foreground,
     }
 }
@@ -3023,19 +2937,19 @@ fn state_color(state: ReplyCardState, theme: &gpui_component::Theme) -> Hsla {
 fn render_state_badge_icon(state: ReplyCardState, cx: &App) -> AnyElement {
     let theme = cx.theme();
     match state {
-        ReplyCardState::Ok => Icon::new(IconName::Check)
+        ReplyCardState::Passed => Icon::new(IconName::Check)
             .size(px(13.0))
             .text_color(theme.success)
             .into_any_element(),
-        ReplyCardState::Bad => Icon::new(IconName::Close)
+        ReplyCardState::Failed => Icon::new(IconName::Close)
             .size(px(13.0))
             .text_color(theme.danger)
             .into_any_element(),
-        ReplyCardState::Warn => Icon::new(IconName::TriangleAlert)
+        ReplyCardState::Warning => Icon::new(IconName::TriangleAlert)
             .size(px(13.0))
             .text_color(theme.warning)
             .into_any_element(),
-        ReplyCardState::Running => div()
+        ReplyCardState::Active => div()
             .size(px(9.0))
             .mt(px(2.0))
             .rounded_full()

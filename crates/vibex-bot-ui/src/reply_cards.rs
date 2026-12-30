@@ -1,24 +1,24 @@
-//! Native Shell (`nsh`) renderer for inline fenced ```` ```ui <kind> ```` reply cards
-//! inside Bot Space Markdown messages (Direct chats, Multi-Bot Group Rooms, and
-//! Peer Bot chats).
+//! Native Shell (`nsh`) renderer for inline fenced ```` ```vibex-card <kind> ````
+//! reply cards inside Bot Space Markdown messages (Direct chats, Multi-Bot
+//! Group Rooms, and Peer Bot chats).
 //!
-//! Shares the exact `vibex_ui::reply_cards` parser and semantics with Desktop
-//! project sessions so Bot replies render rich structured cards (`steps`,
-//! `checks`, `compare`, `stats`, `chart`, `usage`, `points`, `facts`, `links`,
-//! `files`, `timeline`, `code`, `todo`, `draft`, `choice`, `ask`, `form`,
-//! `gallery`, `app`, and `table`) seamlessly inside Bot bubbles.
+//! Shares the authoritative `vibex_ui::reply_cards` parser and semantics with
+//! Desktop project sessions so Bot replies render structured Vibex cards
+//! (`matrix`, `kpi`, `chart`, `quota`, `status`, `summary`, `refs`,
+//! `changeset`, `milestones`, `snippet`, `checklist`, `compose`, `pick`,
+//! `survey`, `params`, `widget`, and `table`) seamlessly inside Bot bubbles.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use nsh_base::{button, input, text_view::CustomNode};
-use nsh_core::{element::ImageSrc, prelude::*};
+use nsh_core::prelude::*;
 use vibex_core::IntelligentUiMode;
 use vibex_ui::reply_cards::{
-    REPLY_CARD_LANGUAGE, ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token,
-    extract_unit, is_no_token, is_yes_token, less_is_better_unit, parse_file_diff_counts,
-    parse_numeric_value, parse_reply_card, split_option_list,
+    ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token, extract_unit, is_no_token,
+    is_yes_token, lower_is_better_unit, parse_file_diff_counts, parse_numeric_value,
+    parse_reply_card, split_option_list,
 };
 
 use crate::{
@@ -41,9 +41,9 @@ pub struct BotReplyCardMemory {
     pub form_values: BTreeMap<usize, String>,
 }
 
-/// Reactive store provided via NSH context in `BotMainRoot` so inline `ui`
-/// cards inside any Bot bubble keep their interactive state across streaming
-/// updates and message re-renders.
+/// Reactive store provided via NSH context in `BotMainRoot` so inline
+/// `vibex-card` blocks inside any Bot bubble keep their interactive state
+/// across streaming updates and message re-renders.
 #[derive(Clone, Copy)]
 pub struct BotReplyCardStore {
     by_key: Signal<HashMap<String, BotReplyCardMemory>>,
@@ -84,31 +84,16 @@ impl Default for BotReplyCardStore {
     }
 }
 
-/// Extracts the inline UI card meta hint when a fenced code block targets `ui`
-/// (e.g. ```` ```ui steps ```` or ```` ```ui:steps ````).
+/// Extracts the inline card meta hint when a fenced code block targets
+/// `vibex-card` (e.g. ```` ```vibex-card status ```` or ```` ```vibex-card:status ````).
 pub fn extract_reply_card_fence_meta<'a>(
     language: Option<&'a str>,
     meta: Option<&'a str>,
 ) -> Option<Option<&'a str>> {
-    let lang = language?.trim();
-    if lang.eq_ignore_ascii_case(REPLY_CARD_LANGUAGE) {
-        return Some(meta);
-    }
-    let prefix_len = REPLY_CARD_LANGUAGE.len();
-    if lang.len() > prefix_len + 1
-        && lang[..prefix_len].eq_ignore_ascii_case(REPLY_CARD_LANGUAGE)
-        && lang.as_bytes()[prefix_len] == b':'
-    {
-        let inline_kind = lang[prefix_len + 1..].trim();
-        if !inline_kind.is_empty() {
-            return Some(Some(inline_kind));
-        }
-        return Some(meta);
-    }
-    None
+    vibex_ui::reply_cards::extract_reply_card_fence_meta(language, meta)
 }
 
-/// Converts a fenced ```` ```ui <kind> ```` code block into an NSH
+/// Converts a fenced ```` ```vibex-card <kind> ```` code block into an NSH
 /// [`CustomNode`] carrying its parsed summary text for selection/copying and
 /// raw source attributes for rich card rendering.
 pub fn custom_node_for_reply_card(meta: Option<&str>, source: &str, streaming: bool) -> CustomNode {
@@ -228,10 +213,10 @@ fn card_surface_bg(theme: SpaceTheme) -> Hsla {
 
 fn state_color(state: ReplyCardState, theme: SpaceTheme) -> Hsla {
     match state {
-        ReplyCardState::Ok => theme.success,
-        ReplyCardState::Bad => theme.danger,
-        ReplyCardState::Warn => theme.warning,
-        ReplyCardState::Running => theme.info,
+        ReplyCardState::Passed => theme.success,
+        ReplyCardState::Failed => theme.danger,
+        ReplyCardState::Warning => theme.warning,
+        ReplyCardState::Active => theme.info,
         ReplyCardState::Pending => theme.fg_muted,
     }
 }
@@ -249,7 +234,7 @@ fn chart_palette(theme: SpaceTheme) -> [Hsla; 5] {
 fn render_state_badge_icon(state: ReplyCardState, theme: SpaceTheme) -> AnyElement {
     let color = state_color(state, theme);
     match state {
-        ReplyCardState::Ok => view()
+        ReplyCardState::Passed => view()
             .w(px(16.0))
             .h(px(16.0))
             .flex_shrink_0()
@@ -259,7 +244,7 @@ fn render_state_badge_icon(state: ReplyCardState, theme: SpaceTheme) -> AnyEleme
             .justify_center()
             .child(svg(icons::check()).size(px(10.5)).text_color(color))
             .into_element(),
-        ReplyCardState::Bad => view()
+        ReplyCardState::Failed => view()
             .w(px(16.0))
             .h(px(16.0))
             .flex_shrink_0()
@@ -269,7 +254,7 @@ fn render_state_badge_icon(state: ReplyCardState, theme: SpaceTheme) -> AnyEleme
             .justify_center()
             .child(svg(icons::x_mark()).size(px(10.5)).text_color(color))
             .into_element(),
-        ReplyCardState::Warn => view()
+        ReplyCardState::Warning => view()
             .w(px(16.0))
             .h(px(16.0))
             .flex_shrink_0()
@@ -283,7 +268,7 @@ fn render_state_badge_icon(state: ReplyCardState, theme: SpaceTheme) -> AnyEleme
                     .text_color(color),
             )
             .into_element(),
-        ReplyCardState::Running => view()
+        ReplyCardState::Active => view()
             .w(px(16.0))
             .h(px(16.0))
             .flex_shrink_0()
@@ -319,13 +304,13 @@ fn card_display_title(card: &ReplyCard, locale: BotSpaceLocale) -> Option<String
         return None;
     }
     match card.kind {
-        ReplyCardKind::Files if !card.rows.is_empty() => Some(format!(
+        ReplyCardKind::Changeset if !card.rows.is_empty() => Some(format!(
             "{}{}{}",
             locale.tr("", "共变更 ", "共變更 "),
             card.rows.len(),
             locale.tr(" changed files", " 个文件", " 個檔案"),
         )),
-        ReplyCardKind::Todo if !card.rows.is_empty() => Some(format!(
+        ReplyCardKind::Checklist if !card.rows.is_empty() => Some(format!(
             "{}{}{}",
             locale.tr("", "待办清单（", "待辦清單（"),
             card.rows.len(),
@@ -336,30 +321,30 @@ fn card_display_title(card: &ReplyCard, locale: BotSpaceLocale) -> Option<String
 }
 
 fn card_header_aside(card: &ReplyCard, memory: &BotReplyCardMemory, plain: bool) -> Option<String> {
-    if card.kind == ReplyCardKind::Code {
-        return card.setting("file").map(str::to_string);
+    if card.kind == ReplyCardKind::Snippet {
+        return card.path().map(str::to_string);
     }
     if plain || !card.done {
         return None;
     }
     match card.kind {
-        ReplyCardKind::Steps | ReplyCardKind::Checks => {
+        ReplyCardKind::Status => {
             let done = card
                 .rows
                 .iter()
                 .filter(|r| {
                     r.get(1)
-                        .is_some_and(|s| classify_state_token(s) == ReplyCardState::Ok)
+                        .is_some_and(|s| classify_state_token(s) == ReplyCardState::Passed)
                 })
                 .count();
             Some(format!("{done} / {}", card.rows.len()))
         }
-        ReplyCardKind::Todo => Some(format!(
+        ReplyCardKind::Checklist => Some(format!(
             "{} / {}",
             memory.ticked_todos.len(),
             card.rows.len()
         )),
-        ReplyCardKind::Files => {
+        ReplyCardKind::Changeset => {
             let mut added = 0u64;
             let mut removed = 0u64;
             for row in &card.rows {
@@ -518,7 +503,7 @@ fn render_reply_card_frame(
             .into_element();
     }
 
-    let framed = plain || card.kind != ReplyCardKind::Stats;
+    let framed = plain || card.kind != ReplyCardKind::Kpi;
     let title = card_display_title(card, locale);
     let aside = card_header_aside(card, memory, plain);
     let show_tools = card.done && (plain || !card.kind.is_interactive_reply());
@@ -648,42 +633,46 @@ fn render_reply_card_frame(
         render_plain_fallback(card, theme, locale, bridge)
     } else {
         match card.kind {
-            ReplyCardKind::Compare => render_compare_card(card, theme, locale),
-            ReplyCardKind::Stats => render_stats_card(card, theme),
+            ReplyCardKind::Matrix => render_compare_card(card, theme, locale),
+            ReplyCardKind::Kpi => render_stats_card(card, theme),
             ReplyCardKind::Chart => render_chart_card(card, theme),
-            ReplyCardKind::Usage => render_usage_card(card, theme),
-            ReplyCardKind::Checks | ReplyCardKind::Steps => render_state_list_card(card, theme),
-            ReplyCardKind::Points => render_points_card(card, theme),
-            ReplyCardKind::Facts => render_facts_card(card, theme),
-            ReplyCardKind::Links => render_links_card(card, theme, bridge),
-            ReplyCardKind::Files => render_files_card(card, theme, bridge),
-            ReplyCardKind::Timeline => render_timeline_card(card, theme),
-            ReplyCardKind::Code => render_code_card(card, theme, locale, bridge),
-            ReplyCardKind::Todo => render_todo_card(card, card_key, memory, store, theme),
-            ReplyCardKind::Draft => {
+            ReplyCardKind::Quota => render_usage_card(card, theme),
+            ReplyCardKind::Status => render_state_list_card(card, theme),
+            ReplyCardKind::Summary => {
+                if card.summary_uses_points_layout() {
+                    render_points_card(card, theme)
+                } else {
+                    render_facts_card(card, theme)
+                }
+            }
+            ReplyCardKind::Refs => render_links_card(card, theme, bridge),
+            ReplyCardKind::Changeset => render_files_card(card, theme, bridge),
+            ReplyCardKind::Milestones => render_timeline_card(card, theme),
+            ReplyCardKind::Snippet => render_code_card(card, theme, locale, bridge),
+            ReplyCardKind::Checklist => render_todo_card(card, card_key, memory, store, theme),
+            ReplyCardKind::Compose => {
                 render_draft_card(card, card_key, memory, store, theme, locale, bridge)
             }
-            ReplyCardKind::Choice => {
+            ReplyCardKind::Pick => {
                 render_choice_card(card, card_key, memory, store, theme, locale, bridge)
             }
-            ReplyCardKind::Ask => {
+            ReplyCardKind::Survey => {
                 render_ask_card(card, card_key, memory, store, theme, locale, bridge)
             }
-            ReplyCardKind::Form => {
+            ReplyCardKind::Params => {
                 render_form_card(card, card_key, memory, store, theme, locale, bridge)
             }
-            ReplyCardKind::Gallery => render_gallery_card(card, theme, bridge),
-            ReplyCardKind::App => render_app_card(card, theme, locale, bridge),
+            ReplyCardKind::Widget => render_app_card(card, theme, locale, bridge),
             ReplyCardKind::Table => render_data_table(card, theme, locale),
         }
     };
     container = container.child(body);
 
     if !card.kind.is_interactive_reply()
-        && let Some(note) = card.note()
+        && let Some(caption) = card.caption()
     {
         container = container.child(
-            text(note.to_string())
+            text(caption.to_string())
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
@@ -702,10 +691,10 @@ fn render_plain_fallback(
     locale: BotSpaceLocale,
     bridge: &Arc<BotSpaceBridge>,
 ) -> AnyElement {
-    if matches!(card.kind, ReplyCardKind::Code | ReplyCardKind::App) {
+    if matches!(card.kind, ReplyCardKind::Snippet | ReplyCardKind::Widget) {
         return render_code_card(card, theme, locale, bridge);
     }
-    if card.kind == ReplyCardKind::Draft {
+    if card.kind == ReplyCardKind::Compose {
         let empty = BotReplyCardMemory::default();
         return render_draft_card(
             card,
@@ -886,7 +875,7 @@ fn render_data_table(card: &ReplyCard, theme: SpaceTheme, locale: BotSpaceLocale
     if col_count == 0 {
         return render_wait_rows(3, theme);
     }
-    let best_name = card.setting("best").map(|b| b.trim().to_ascii_lowercase());
+    let best_name = card.recommended().map(|b| b.trim().to_ascii_lowercase());
     let best_col = best_name.as_deref().and_then(|target| {
         headers.iter().position(|h| {
             let clean = h.trim().to_ascii_lowercase();
@@ -1041,13 +1030,9 @@ fn render_chart_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
     if card.rows.is_empty() {
         return render_wait_rows(4, theme);
     }
-    let kind = card
-        .setting("kind")
-        .unwrap_or("bar")
-        .trim()
-        .to_ascii_lowercase();
+    let kind = card.chart_variant().trim().to_ascii_lowercase();
     let unit = card
-        .setting("unit")
+        .unit()
         .map(str::to_string)
         .or_else(|| {
             card.rows
@@ -1058,7 +1043,7 @@ fn render_chart_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
         .unwrap_or_default();
     let palette = chart_palette(theme);
 
-    if kind == "share" || kind == "pie" || kind == "donut" {
+    if kind == "donut" || kind == "pie" {
         return render_share_chart(card, &unit, palette, theme);
     }
     if kind == "column" {
@@ -1078,7 +1063,7 @@ fn render_chart_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
         )
         .max(1);
     let is_stacked = kind == "stacked" && series_count > 1;
-    let lower_is_better = less_is_better_unit(&unit);
+    let lower_is_better = lower_is_better_unit(&unit);
 
     let max_val = if is_stacked {
         card.rows
@@ -1903,7 +1888,7 @@ fn render_code_card(
     bridge: &Arc<BotSpaceBridge>,
 ) -> AnyElement {
     let raw = card.raw_body.as_deref().unwrap_or("");
-    let lang = card.setting("lang").unwrap_or("");
+    let lang = card.syntax().unwrap_or("");
     let mut root = view().w_full().min_w(px(0.0)).gap(px(8.0));
 
     let code_copy = raw.to_string();
@@ -2115,8 +2100,8 @@ fn render_draft_card(
     locale: BotSpaceLocale,
     bridge: &Arc<BotSpaceBridge>,
 ) -> AnyElement {
-    let to = card.setting("to").unwrap_or("");
-    let subject = card.setting("subject").unwrap_or("");
+    let to = card.recipient().unwrap_or("");
+    let subject = card.subject().unwrap_or("");
     let body = card.raw_body.as_deref().unwrap_or("");
     let mut root = view().w_full().min_w(px(0.0)).gap(px(8.0));
 
@@ -2260,7 +2245,7 @@ fn render_choice_card(
     if card.rows.is_empty() {
         return render_wait_rows(2, theme);
     }
-    let best = card.setting("best").map(|s| s.trim().to_ascii_lowercase());
+    let best = card.recommended().map(|s| s.trim().to_ascii_lowercase());
     let settled = memory.sent_answer.is_some();
     let mut col = view().w_full().min_w(px(0.0)).gap(px(6.0));
 
@@ -2622,116 +2607,38 @@ fn render_form_card(
             .join(", ");
         let key_send = card_key.to_string();
         let b_send = Arc::clone(bridge);
-        col = col.child(
-            view().w_full().flex_row().justify_end().child(
-                button()
-                    .on_press(move || {
-                        if !submit_text.trim().is_empty() {
-                            store.update(&key_send, |mem| {
-                                mem.sent_answer = Some(short_summary.clone());
-                                mem.expanded_after_settled = false;
-                            });
-                            send_bot_reply_card_message(&b_send, submit_text.clone());
-                        }
-                    })
-                    .px(px(12.0))
-                    .py(px(5.5))
-                    .rounded(px(8.0))
-                    .bg(theme.primary)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.primary_hover))
-                    .child(
-                        text(locale.tr("Submit", "提交", "提交"))
+        col =
+            col.child(
+                view().w_full().flex_row().justify_end().child(
+                    button()
+                        .on_press(move || {
+                            if !submit_text.trim().is_empty() {
+                                store.update(&key_send, |mem| {
+                                    mem.sent_answer = Some(short_summary.clone());
+                                    mem.expanded_after_settled = false;
+                                });
+                                send_bot_reply_card_message(&b_send, submit_text.clone());
+                            }
+                        })
+                        .px(px(12.0))
+                        .py(px(5.5))
+                        .rounded(px(8.0))
+                        .bg(theme.primary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.primary_hover))
+                        .child(
+                            text(card.action_label().map(str::to_string).unwrap_or_else(|| {
+                                locale.tr("Submit", "提交", "提交").to_string()
+                            }))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.primary_fg),
-                    ),
-            ),
-        );
+                        ),
+                ),
+            );
     }
 
     col.into_element()
-}
-
-fn render_gallery_card(
-    card: &ReplyCard,
-    theme: SpaceTheme,
-    bridge: &Arc<BotSpaceBridge>,
-) -> AnyElement {
-    if card.rows.is_empty() {
-        return render_wait_rows(2, theme);
-    }
-    let mut strip = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_row()
-        .flex_wrap()
-        .gap(px(8.0));
-    for row in &card.rows {
-        let title = row.first().cloned().unwrap_or_default();
-        let src = row.get(1).cloned().unwrap_or_default();
-        let note = row.get(2).cloned().unwrap_or_default();
-        let b_open = Arc::clone(bridge);
-        let open_src = src.clone();
-
-        let mut tile = button()
-            .on_press(move || {
-                if !open_src.trim().is_empty() {
-                    b_open.send(BotSpaceCommand::OpenExternalUrl(open_src.clone()));
-                }
-            })
-            .w(px(160.0))
-            .rounded(px(9.0))
-            .border(px(1.0))
-            .border_color(theme.border_subtle)
-            .bg(theme.surface_subtle)
-            .overflow_hidden()
-            .cursor_pointer()
-            .hover(move |s| s.border_color(theme.border_strong))
-            .child(
-                view()
-                    .w_full()
-                    .h(px(96.0))
-                    .bg(theme.pill_track)
-                    .items_center()
-                    .justify_center()
-                    .child(if !src.trim().is_empty() {
-                        image(ImageSrc::from(src))
-                            .w_full()
-                            .h_full()
-                            .object_fit(ResizeMode::Cover)
-                            .into_element()
-                    } else {
-                        svg(icons::image_frame())
-                            .size(px(22.0))
-                            .text_color(theme.fg_muted)
-                            .into_element()
-                    }),
-            );
-        if !title.is_empty() || !note.is_empty() {
-            let mut cap = view().w_full().px(px(8.0)).py(px(6.0)).gap(px(2.0));
-            if !title.is_empty() {
-                cap = cap.child(
-                    text(title)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg)
-                        .truncate(),
-                );
-            }
-            if !note.is_empty() {
-                cap = cap.child(
-                    text(note)
-                        .text_size(px(10.5))
-                        .text_color(theme.fg_muted)
-                        .truncate(),
-                );
-            }
-            tile = tile.child(cap);
-        }
-        strip = strip.child(tile);
-    }
-    strip.into_element()
 }
 
 fn render_app_card(
@@ -2750,30 +2657,33 @@ mod tests {
     #[test]
     fn extract_reply_card_fence_meta_matches_space_and_colon_syntax() {
         assert_eq!(
-            extract_reply_card_fence_meta(Some("ui"), Some("steps")),
-            Some(Some("steps"))
+            extract_reply_card_fence_meta(Some("vibex-card"), Some("status")),
+            Some(Some("status"))
         );
         assert_eq!(
-            extract_reply_card_fence_meta(Some("UI"), Some("compare")),
-            Some(Some("compare"))
+            extract_reply_card_fence_meta(Some("VIBEX-CARD"), Some("matrix")),
+            Some(Some("matrix"))
         );
-        assert_eq!(extract_reply_card_fence_meta(Some("ui"), None), Some(None));
         assert_eq!(
-            extract_reply_card_fence_meta(Some("ui:stats"), None),
-            Some(Some("stats"))
+            extract_reply_card_fence_meta(Some("vibex-card"), None),
+            Some(None)
+        );
+        assert_eq!(
+            extract_reply_card_fence_meta(Some("vibex-card:kpi"), None),
+            Some(Some("kpi"))
         );
         assert_eq!(extract_reply_card_fence_meta(Some("rust"), None), None);
-        assert_eq!(extract_reply_card_fence_meta(None, Some("steps")), None);
+        assert_eq!(extract_reply_card_fence_meta(None, Some("status")), None);
     }
 
     #[test]
     fn custom_node_for_reply_card_encodes_summary_and_attributes() {
-        let src = "title: PR #145 进度\n| Step | State | Detail |\n| --- | --- | --- |\n| 核对分支 | done | 无冲突 |\n| 合并代码 | doing | 进行中 |\n";
-        let node = custom_node_for_reply_card(Some("steps"), src, false);
+        let src = "title: PR #145 进度\n| Item | Status | Detail |\n| --- | --- | --- |\n| 核对分支 | done | 无冲突 |\n| 合并代码 | doing | 进行中 |\n";
+        let node = custom_node_for_reply_card(Some("status"), src, false);
         assert_eq!(node.name, REPLY_CARD_CUSTOM_NODE);
         assert_eq!(
             node.attributes.get("meta").map(String::as_str),
-            Some("steps")
+            Some("status")
         );
         assert_eq!(node.attributes.get("done").map(String::as_str), Some("1"));
         assert!(node.text.contains("PR #145"));
