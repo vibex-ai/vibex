@@ -51,7 +51,6 @@ pub struct StewardDraftSignals {
     pub daily_budget_micro_usd: Signal<Option<u64>>,
     pub max_concurrent_workers: Signal<u32>,
     pub confirm_unbind: Signal<bool>,
-    pub activity_filter: Signal<StewardActivityFilter>,
 }
 
 impl StewardDraftSignals {
@@ -64,7 +63,6 @@ impl StewardDraftSignals {
             daily_budget_micro_usd: signal(DEFAULT_BUDGET_MICRO_USD),
             max_concurrent_workers: signal(DEFAULT_MAX_WORKERS),
             confirm_unbind: signal(false),
-            activity_filter: signal(StewardActivityFilter::All),
         }
     }
 
@@ -2174,11 +2172,11 @@ fn render_activity_column(
     snap: &ForgeHubSnapshot,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
-    draft: StewardDraftSignals,
+    _draft: StewardDraftSignals,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let shared_locale = locale.shared();
-    let active_filter = draft.activity_filter.get();
+    let active_filter = snap.steward_activity_filter;
     let b_refresh = bridge.clone();
 
     let mut column = view().size_full().flex_col();
@@ -2234,8 +2232,9 @@ fn render_activity_column(
             theme.surface_hover
         };
         let fg = if is_active { theme.fg } else { theme.fg_muted };
+        let b_filter = bridge.clone();
         let mut chip = button()
-            .on_press(move || draft.activity_filter.set(filter))
+            .on_press(move || b_filter.send(ForgeHubCommand::SetStewardActivityFilter(filter)))
             .h(px(24.0))
             .px(px(8.0))
             .rounded(px(6.0))

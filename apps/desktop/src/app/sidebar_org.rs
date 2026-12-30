@@ -3297,6 +3297,13 @@ impl VibexWorkbench {
         let repo_hub_git_card = self.ui_state.workbench.repo_hub_git_branch_card;
         let repo_hub_default_tab =
             repo_hub_tab_from_default(self.ui_state.workbench.repo_hub_default_tab);
+        let repo_hub_workspace_id = self
+            .ui_state
+            .workbench
+            .repo_hub_workspace_id
+            .as_deref()
+            .and_then(|id| vibex_core::WorkspaceId::parse(id).ok());
+        let repo_hub_state = self.ui_state.workbench.repo_hub.clone();
         let right_rail_mode = right_rail_mode_from_activity_id(
             self.ui_state.right_rail.selected_activity_id.as_deref(),
         );
@@ -3321,7 +3328,13 @@ impl VibexWorkbench {
             workbench.set_repo_hub_enabled(repo_hub_git_card, cx);
         });
         self.forge_hub_view.update(cx, |hub, cx| {
-            hub.set_default_tab(repo_hub_default_tab, cx);
+            hub.restore_persisted_state(
+                repo_hub_default_tab,
+                repo_hub_workspace_id,
+                repo_hub_state,
+                false,
+                cx,
+            );
         });
         self.code_right_rail.update(cx, |right_rail, cx| {
             right_rail.set_mode(right_rail_mode, cx)

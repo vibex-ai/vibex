@@ -5284,8 +5284,25 @@ impl VibexWorkbench {
                 .update(cx, |management, cx| management.clear_runtime(cx));
             self.usage_view
                 .update(cx, |usage, cx| usage.clear_backend(cx));
-            self.forge_hub_view
-                .update(cx, |hub, cx| hub.clear_backend(cx));
+            let repo_hub_default_tab =
+                repo_hub_tab_from_default(self.ui_state.workbench.repo_hub_default_tab);
+            let repo_hub_workspace_id = self
+                .ui_state
+                .workbench
+                .repo_hub_workspace_id
+                .as_deref()
+                .and_then(|id| vibex_core::WorkspaceId::parse(id).ok());
+            let repo_hub_state = self.ui_state.workbench.repo_hub.clone();
+            self.forge_hub_view.update(cx, |hub, cx| {
+                hub.clear_backend(cx);
+                hub.restore_persisted_state(
+                    repo_hub_default_tab,
+                    repo_hub_workspace_id,
+                    repo_hub_state,
+                    true,
+                    cx,
+                );
+            });
             self.workflow_flowchart_view
                 .update(cx, |wf, cx| wf.set_backend(None, cx));
             self.reset_authority_state(cx);
@@ -10962,6 +10979,19 @@ impl VibexWorkbench {
         }
 
         if target_id == LOCAL_RUNTIME_ID {
+            let returning_from_remote = self
+                .config_bound_runtime_id
+                .as_deref()
+                .is_some_and(|id| id != LOCAL_RUNTIME_ID);
+            let repo_hub_default_tab =
+                repo_hub_tab_from_default(self.ui_state.workbench.repo_hub_default_tab);
+            let repo_hub_workspace_id = self
+                .ui_state
+                .workbench
+                .repo_hub_workspace_id
+                .as_deref()
+                .and_then(|id| vibex_core::WorkspaceId::parse(id).ok());
+            let repo_hub_state = self.ui_state.workbench.repo_hub.clone();
             if let Some(runtime) = self.runtime.clone()
                 && self.local_attached.is_none()
             {
@@ -10974,8 +11004,16 @@ impl VibexWorkbench {
                 self.sync_management_pairing_context_inner(false, cx);
                 self.management_view
                     .update(cx, |management, cx| management.set_runtime(runtime, cx));
-                self.forge_hub_view
-                    .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
+                self.forge_hub_view.update(cx, |hub, cx| {
+                    hub.restore_persisted_state(
+                        repo_hub_default_tab,
+                        repo_hub_workspace_id,
+                        repo_hub_state,
+                        returning_from_remote,
+                        cx,
+                    );
+                    hub.set_backend(Arc::new(facade.clone()), cx);
+                });
                 self.workflow_flowchart_view
                     .update(cx, |wf, cx| wf.set_backend(Some(facade), cx));
             } else if let Some(facade) = self.backend_facade_for_runtime(LOCAL_RUNTIME_ID) {
@@ -10984,8 +11022,16 @@ impl VibexWorkbench {
                 self.management_view.update(cx, |management, cx| {
                     management.set_backend(facade.clone(), cx)
                 });
-                self.forge_hub_view
-                    .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
+                self.forge_hub_view.update(cx, |hub, cx| {
+                    hub.restore_persisted_state(
+                        repo_hub_default_tab,
+                        repo_hub_workspace_id,
+                        repo_hub_state,
+                        returning_from_remote,
+                        cx,
+                    );
+                    hub.set_backend(Arc::new(facade.clone()), cx);
+                });
                 self.workflow_flowchart_view
                     .update(cx, |wf, cx| wf.set_backend(Some(facade), cx));
             }

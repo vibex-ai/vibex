@@ -296,6 +296,12 @@ impl VibexWorkbench {
         let initial_repo_hub_git_card = ui_state.workbench.repo_hub_git_branch_card;
         let initial_repo_hub_default_tab =
             repo_hub_tab_from_default(ui_state.workbench.repo_hub_default_tab);
+        let initial_repo_hub_workspace_id = ui_state
+            .workbench
+            .repo_hub_workspace_id
+            .as_deref()
+            .and_then(|id| vibex_core::WorkspaceId::parse(id).ok());
+        let initial_repo_hub_state = ui_state.workbench.repo_hub.clone();
         let code_workbench = cx.new(|cx| {
             let mut workbench = CodeWorkbench::new(
                 parent,
@@ -337,7 +343,13 @@ impl VibexWorkbench {
         let usage_view = cx.new(|_| UsageView::new());
         let forge_hub_view = cx.new(|cx| {
             let mut hub = crate::forge_hub::ForgeHubView::new(window, cx);
-            hub.set_default_tab(initial_repo_hub_default_tab, cx);
+            hub.restore_persisted_state(
+                initial_repo_hub_default_tab,
+                initial_repo_hub_workspace_id,
+                initial_repo_hub_state,
+                true,
+                cx,
+            );
             hub
         });
         let workflow_flowchart_view =
@@ -1808,13 +1820,21 @@ impl VibexWorkbench {
                         hint_layer::push(window, hint_notification(kind, msg).autohide(true), cx);
                     });
                 }
-                crate::forge_hub::ForgeHubEvent::WorkspaceSelected { workspace_id } => {
+                crate::forge_hub::ForgeHubEvent::StateChanged {
+                    workspace_id,
+                    state,
+                } => {
                     if this.config_bound_runtime_id.as_deref().is_none()
                         || this.config_bound_runtime_id.as_deref() == Some(LOCAL_RUNTIME_ID)
-                        || this.workspaces.iter().any(|(_, ws)| ws.id == *workspace_id)
+                        || workspace_id.as_ref().is_some_and(|ws_id| {
+                            this.workspaces.iter().any(|(_, ws)| ws.id == *ws_id)
+                        })
                     {
-                        this.ui_state.workbench.repo_hub_workspace_id =
-                            Some(workspace_id.as_str().to_string());
+                        if let Some(workspace_id) = workspace_id {
+                            this.ui_state.workbench.repo_hub_workspace_id =
+                                Some(workspace_id.as_str().to_string());
+                        }
+                        this.ui_state.workbench.repo_hub = state.clone();
                         this.queue_ui_state();
                     }
                 }

@@ -26,8 +26,8 @@ use nsh_core::prelude::*;
 use vibex_ui::RepoHubTab;
 
 pub use crate::bridge::{
-    CreateComposerMode, DEFAULT_LIST_PANE_WIDTH, ForgeHubAppearance, ForgeHubBridge,
-    ForgeHubCommand, ForgeHubLocale, ForgeHubSnapshot, ForgeHubThemePalette,
+    CiStatusFilter, CreateComposerMode, DEFAULT_LIST_PANE_WIDTH, ForgeHubAppearance,
+    ForgeHubBridge, ForgeHubCommand, ForgeHubLocale, ForgeHubSnapshot, ForgeHubThemePalette,
     ForgeHubWorkspaceOption, ForgeStewardBotOption, MAX_LIST_PANE_WIDTH, MIN_DETAIL_PANE_WIDTH,
     MIN_LIST_PANE_WIDTH, PendingForkPreviewConfirmation, PendingMergeConfirmation, PrQuickFilter,
     PrSubTab, ThemeRgba, clamp_list_pane_width,
@@ -199,8 +199,10 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     );
 
     let stage_size = signal((1120.0_f32, 720.0_f32));
-    let list_width = signal(DEFAULT_LIST_PANE_WIDTH);
+    let initial_list_width = snapshot.with_untracked(|snap| snap.list_pane_width);
+    let list_width = signal(initial_list_width);
     let list_resizing = signal(false);
+    let last_host_list_width = stored(initial_list_width);
 
     let header_popover = signal(HeaderPopover::None);
     let scope_search = signal(String::new());
@@ -286,6 +288,12 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             last_workspace_id.with(|slot| std::mem::replace(slot, snap_ref.workspace_id.clone()));
         if prev_ws != snap_ref.workspace_id {
             branches_signals.reset_for_workspace();
+        }
+        let host_list_width = snap_ref.list_pane_width;
+        let prev_host_list_width =
+            last_host_list_width.with(|slot| std::mem::replace(slot, host_list_width));
+        if (prev_host_list_width - host_list_width).abs() > 0.5 && !list_resizing.get_untracked() {
+            list_width.set(host_list_width);
         }
         let prev_pr = last_pr.with(|slot| std::mem::replace(slot, sel_pr));
         if prev_pr != sel_pr {
@@ -619,6 +627,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                     list_resizing,
                     stage_size,
                     theme_memo,
+                    b_main.clone(),
                 ));
 
             view()
@@ -901,10 +910,12 @@ fn render_split_handle(
     list_resizing: Signal<bool>,
     stage_size: Signal<(f32, f32)>,
     theme_memo: Memo<ForgeTheme>,
+    bridge: Arc<ForgeHubBridge>,
 ) -> impl IntoElement {
     let hovered = signal(false);
     let drag_start = stored(Option::<(f32, f32)>::None);
     let last_tap_ms = stored(Option::<f64>::None);
+    let b_release = bridge;
 
     view()
         .absolute()
@@ -949,13 +960,16 @@ fn render_split_handle(
                     hit
                 });
                 if is_double_click {
-                    list_width.set(clamp_list_pane_width(DEFAULT_LIST_PANE_WIDTH, stage_w));
+                    let reset_w = clamp_list_pane_width(DEFAULT_LIST_PANE_WIDTH, stage_w);
+                    list_width.set(reset_w);
+                    b_release.send(ForgeHubCommand::SetListPaneWidth(DEFAULT_LIST_PANE_WIDTH));
                 }
                 return;
             }
             last_tap_ms.with(|slot| *slot = None);
             let final_w = clamp_list_pane_width(start_w + (ev.page.x.0 - start_x), stage_w);
             list_width.set(final_w);
+            b_release.send(ForgeHubCommand::SetListPaneWidth(final_w));
         })
         .on_responder_terminate(move |_ev: &ResponderEvent| {
             drag_start.with(|slot| *slot = None);

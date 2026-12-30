@@ -228,6 +228,7 @@ impl VibexWorkbench {
             return;
         }
         self.ui_state.workbench.repo_hub_default_tab = tab;
+        self.ui_state.workbench.repo_hub.active_tab = None;
         let resolved = repo_hub_tab_from_default(tab);
         self.forge_hub_view.update(cx, |hub, cx| {
             hub.set_default_tab(resolved, cx);

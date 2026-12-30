@@ -414,6 +414,7 @@ pub(in crate::app) fn clear_remembered_workbench_layout(state: &mut DesktopUiSta
     state.workbench.sidebar_width = defaults.sidebar_width;
     state.workbench.preview_width = defaults.preview_width;
     state.workbench.right_rail_width = defaults.right_rail_width;
+    state.workbench.repo_hub.list_pane_width = None;
     state.preview = vibex_desktop_model::PreviewUiState {
         editor_recovery,
         ..vibex_desktop_model::PreviewUiState::default()

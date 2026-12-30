@@ -2018,7 +2018,16 @@ impl VibexWorkbench {
                 usage.activate(session_filter, cx);
             });
         } else if self.ui_state.workbench.active_tab == "forge" {
-            let workspace_id = self.resolve_active_forge_workspace_id();
+            let workspace_id = if self
+                .config_bound_runtime_id
+                .as_deref()
+                .is_some_and(|id| id != LOCAL_RUNTIME_ID)
+            {
+                self.forge_hub_view.read(cx).current_workspace_id()
+            } else {
+                self.resolve_active_forge_workspace_id()
+                    .or_else(|| self.forge_hub_view.read(cx).current_workspace_id())
+            };
             self.forge_hub_view.update(cx, |hub, cx| {
                 hub.activate(workspace_id, None, false, cx);
                 if !was_forge {
@@ -4328,6 +4337,9 @@ impl VibexWorkbench {
             .repo_hub_workspace_id
             .as_deref()
             .and_then(|saved_id| {
+                if self.workspaces.is_empty() {
+                    return vibex_core::WorkspaceId::parse(saved_id).ok();
+                }
                 self.workspaces
                     .iter()
                     .find(|(project, ws)| {
@@ -4533,10 +4545,16 @@ impl VibexWorkbench {
                             this.reconcile_sidebar_state();
                             this.ui_state.workbench.repo_hub_workspace_id =
                                 Some(workspace_id.as_str().to_string());
+                            this.ui_state.workbench.repo_hub.all_projects_scope = false;
+                            this.ui_state
+                                .workbench
+                                .repo_hub
+                                .clear_workspace_selections();
                             this.queue_ui_state();
                             this.refresh_workspace_contexts(cx);
                         }
                         this.forge_hub_view.update(cx, |hub, cx| {
+                            hub.set_all_projects_scope_false();
                             hub.activate(Some(workspace_id), None, false, cx);
                             hub.refresh_available_workspaces(false, cx);
                         });
@@ -4585,6 +4603,7 @@ impl VibexWorkbench {
         self.new_session_open = false;
         self.new_session_error = None;
         self.clear_suggestions();
+        let explicit_workspace = workspace_id.is_some();
         let resolved_ws = workspace_id.or_else(|| {
             if self
                 .config_bound_runtime_id
@@ -4594,8 +4613,14 @@ impl VibexWorkbench {
                 self.forge_hub_view.read(cx).current_workspace_id()
             } else {
                 self.resolve_active_forge_workspace_id()
+                    .or_else(|| self.forge_hub_view.read(cx).current_workspace_id())
             }
         });
+        let can_persist_repo_hub = self.config_bound_runtime_id.as_deref().is_none()
+            || self.config_bound_runtime_id.as_deref() == Some(LOCAL_RUNTIME_ID)
+            || resolved_ws
+                .as_ref()
+                .is_some_and(|ws_id| self.workspaces.iter().any(|(_, ws)| ws.id == *ws_id));
         if self.ui_state.workbench.active_tab == "forge"
             && focus_pr_number.is_none()
             && !open_create_pr
@@ -4603,11 +4628,22 @@ impl VibexWorkbench {
         {
             self.sync_config_target_views(cx);
             self.forge_hub_view.update(cx, |hub, cx| {
-                hub.activate(resolved_ws, None, false, cx);
+                if explicit_workspace {
+                    hub.set_all_projects_scope_false();
+                }
+                hub.activate(resolved_ws.clone(), None, false, cx);
                 if exited_bot_mode {
                     hub.trigger_page_enter(cx);
                 }
             });
+            if explicit_workspace && can_persist_repo_hub {
+                if let Some(ws_id) = resolved_ws {
+                    self.ui_state.workbench.repo_hub_workspace_id =
+                        Some(ws_id.as_str().to_string());
+                }
+                self.ui_state.workbench.repo_hub = self.forge_hub_view.read(cx).persisted_state();
+                self.queue_ui_state();
+            }
             if sidebar_was_open || exited_bot_mode {
                 cx.notify();
             }
@@ -4616,12 +4652,21 @@ impl VibexWorkbench {
         self.sync_current_navigation_entry();
         self.ui_state.workbench.active_tab = "forge".to_string();
         self.sync_agent_streaming_surface_visibility();
-        self.queue_ui_state();
         self.sync_config_target_views(cx);
         self.forge_hub_view.update(cx, |hub, cx| {
-            hub.activate(resolved_ws, focus_pr_number, open_create_pr, cx);
+            if explicit_workspace {
+                hub.set_all_projects_scope_false();
+            }
+            hub.activate(resolved_ws.clone(), focus_pr_number, open_create_pr, cx);
             hub.trigger_page_enter(cx);
         });
+        if (explicit_workspace || focus_pr_number.is_some()) && can_persist_repo_hub {
+            if let Some(ws_id) = resolved_ws {
+                self.ui_state.workbench.repo_hub_workspace_id = Some(ws_id.as_str().to_string());
+            }
+            self.ui_state.workbench.repo_hub = self.forge_hub_view.read(cx).persisted_state();
+        }
+        self.queue_ui_state();
         self.push_current_navigation_entry();
         cx.notify();
     }

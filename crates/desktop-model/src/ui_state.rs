@@ -1012,6 +1012,10 @@ pub struct WorkbenchUiState {
     /// remains usable independently of active project sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_hub_workspace_id: Option<String>,
+    /// Last Repo Hub scope, tab, filters, and clicked selections so restarts
+    /// resume the exact view the user left off on.
+    #[serde(default, skip_serializing_if = "RepoHubUiState::is_default")]
+    pub repo_hub: RepoHubUiState,
     /// Display order of the `Projects | Bots` switcher at the top of the left
     /// sidebar when Bot mode is enabled.
     #[serde(default, skip_serializing_if = "SidebarModeTabOrder::is_default")]
@@ -1111,6 +1115,208 @@ impl RepoHubDefaultTab {
     }
 }
 
+/// Last clicked top-level tab inside Repo Hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoHubActiveTab {
+    ChangeRequests,
+    Issues,
+    CiRuns,
+    Releases,
+    Projects,
+    Branches,
+    Automation,
+}
+
+/// Last clicked PR quick-filter pill inside Repo Hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoHubPrQuickFilter {
+    Mine,
+    ReviewRequested,
+    Draft,
+}
+
+/// Last clicked PR detail sub-tab inside Repo Hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoHubPrSubTab {
+    #[default]
+    Overview,
+    Checks,
+    Files,
+}
+
+impl RepoHubPrSubTab {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Overview)
+    }
+}
+
+/// Last clicked CI list status filter pill inside Repo Hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoHubCiStatusFilter {
+    #[default]
+    All,
+    Failing,
+    Passing,
+    Running,
+}
+
+impl RepoHubCiStatusFilter {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::All)
+    }
+}
+
+/// Last clicked Automation activity filter pill inside Repo Hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoHubStewardActivityFilter {
+    #[default]
+    All,
+    WaitingApproval,
+    Failed,
+    Done,
+}
+
+impl RepoHubStewardActivityFilter {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::All)
+    }
+}
+
+const fn default_repo_hub_state_filter_str() -> &'static str {
+    "open"
+}
+
+fn default_repo_hub_state_filter() -> String {
+    default_repo_hub_state_filter_str().to_string()
+}
+
+fn is_default_repo_hub_state_filter(value: &str) -> bool {
+    value == default_repo_hub_state_filter_str()
+}
+
+/// Persisted Repo Hub navigation, filter, and item-selection state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoHubUiState {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub all_projects_scope: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab: Option<RepoHubActiveTab>,
+    #[serde(
+        default = "default_repo_hub_state_filter",
+        skip_serializing_if = "is_default_repo_hub_state_filter"
+    )]
+    pub state_filter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_filter: Option<RepoHubPrQuickFilter>,
+    #[serde(default, skip_serializing_if = "RepoHubPrSubTab::is_default")]
+    pub pr_sub_tab: RepoHubPrSubTab,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_pr_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_issue_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_ci_run_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "RepoHubCiStatusFilter::is_default")]
+    pub ci_status_filter: RepoHubCiStatusFilter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_workflow_filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_release_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_board_id: Option<String>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub git_history_all_branches: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_history_branch_filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_commit_hash: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "RepoHubStewardActivityFilter::is_default"
+    )]
+    pub steward_activity_filter: RepoHubStewardActivityFilter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_pane_width: Option<f32>,
+}
+
+impl Default for RepoHubUiState {
+    fn default() -> Self {
+        Self {
+            all_projects_scope: false,
+            active_tab: None,
+            state_filter: default_repo_hub_state_filter(),
+            quick_filter: None,
+            pr_sub_tab: RepoHubPrSubTab::default(),
+            selected_pr_number: None,
+            selected_issue_number: None,
+            selected_ci_run_id: None,
+            ci_status_filter: RepoHubCiStatusFilter::default(),
+            ci_workflow_filter: None,
+            selected_release_tag: None,
+            selected_board_id: None,
+            git_history_all_branches: true,
+            git_history_branch_filter: None,
+            selected_commit_hash: None,
+            steward_activity_filter: RepoHubStewardActivityFilter::default(),
+            list_pane_width: None,
+        }
+    }
+}
+
+impl RepoHubUiState {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn clear_workspace_selections(&mut self) {
+        self.selected_pr_number = None;
+        self.selected_issue_number = None;
+        self.selected_ci_run_id = None;
+        self.ci_workflow_filter = None;
+        self.selected_release_tag = None;
+        self.selected_board_id = None;
+        self.git_history_all_branches = true;
+        self.git_history_branch_filter = None;
+        self.selected_commit_hash = None;
+    }
+
+    pub fn normalize(&mut self) {
+        if !matches!(
+            self.state_filter.as_str(),
+            "open" | "merged" | "closed" | "all"
+        ) {
+            self.state_filter = default_repo_hub_state_filter();
+        }
+        if self.all_projects_scope && self.active_tab == Some(RepoHubActiveTab::Branches) {
+            self.active_tab = Some(RepoHubActiveTab::ChangeRequests);
+        }
+        if self.active_tab == Some(RepoHubActiveTab::Issues) && self.state_filter == "merged" {
+            self.state_filter = default_repo_hub_state_filter();
+        }
+        self.ci_workflow_filter = bounded_optional(self.ci_workflow_filter.take(), 256);
+        self.selected_release_tag = bounded_optional(self.selected_release_tag.take(), 256);
+        self.selected_board_id = bounded_optional(self.selected_board_id.take(), 256);
+        self.git_history_branch_filter =
+            bounded_optional(self.git_history_branch_filter.take(), 256);
+        if self.git_history_all_branches {
+            self.git_history_branch_filter = None;
+        } else if self.git_history_branch_filter.is_none() {
+            self.git_history_all_branches = true;
+        }
+        self.selected_commit_hash = bounded_optional(self.selected_commit_hash.take(), 128);
+        self.list_pane_width = self
+            .list_pane_width
+            .filter(|w| w.is_finite())
+            .map(|w| w.clamp(260.0, 440.0));
+    }
+}
+
 impl Default for WorkbenchUiState {
     fn default() -> Self {
         Self {
@@ -1135,6 +1341,7 @@ impl Default for WorkbenchUiState {
             repo_hub_git_branch_card: true,
             repo_hub_default_tab: RepoHubDefaultTab::default(),
             repo_hub_workspace_id: None,
+            repo_hub: RepoHubUiState::default(),
             sidebar_mode_tab_order: SidebarModeTabOrder::default(),
             bottom_terminal_span: BottomTerminalSpan::default(),
             topbar_show_history_buttons: true,
@@ -4178,6 +4385,7 @@ impl DesktopUiStateV1 {
             bounded_optional(self.workbench.selected_workspace_id.take(), 256);
         self.workbench.repo_hub_workspace_id =
             bounded_optional(self.workbench.repo_hub_workspace_id.take(), 256);
+        self.workbench.repo_hub.normalize();
         self.workbench.selected_session_id =
             bounded_optional(self.workbench.selected_session_id.take(), 256);
         self.workbench.selected_file_path =
@@ -4424,6 +4632,7 @@ impl DesktopUiStateV1 {
             .is_some_and(|id| !references.workspace_ids.contains(id))
         {
             self.workbench.repo_hub_workspace_id = None;
+            self.workbench.repo_hub.clear_workspace_selections();
         }
         if self
             .workbench
@@ -8748,6 +8957,86 @@ mod tests {
             reloaded.workbench.repo_hub_default_tab,
             RepoHubDefaultTab::Issues
         );
+    }
+
+    #[test]
+    fn repo_hub_ui_state_round_trips_normalizes_and_clears_stale_workspace_selections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        // Default state omits the `repoHub` key to preserve existing payload shape.
+        let default_json = serde_json::to_string(&DesktopUiStateV1::default()).unwrap();
+        assert!(!default_json.contains("\"repoHub\""));
+
+        let mut state = DesktopUiStateV1::default();
+        state.workbench.repo_hub_workspace_id = Some("ws_target".to_string());
+        state.workbench.repo_hub = RepoHubUiState {
+            all_projects_scope: false,
+            active_tab: Some(RepoHubActiveTab::Branches),
+            state_filter: "merged".to_string(),
+            quick_filter: Some(RepoHubPrQuickFilter::ReviewRequested),
+            pr_sub_tab: RepoHubPrSubTab::Files,
+            selected_pr_number: Some(42),
+            selected_issue_number: Some(17),
+            selected_ci_run_id: Some(9001),
+            ci_status_filter: RepoHubCiStatusFilter::Failing,
+            ci_workflow_filter: Some("CI".to_string()),
+            selected_release_tag: Some("v0.2.1".to_string()),
+            selected_board_id: Some("board_1".to_string()),
+            git_history_all_branches: false,
+            git_history_branch_filter: Some("feat/memory".to_string()),
+            selected_commit_hash: Some("abcdef123456".to_string()),
+            steward_activity_filter: RepoHubStewardActivityFilter::WaitingApproval,
+            list_pane_width: Some(372.0),
+        };
+
+        store.save(&state).unwrap();
+        let mut reloaded = store.load_or_default(4_000).unwrap().state;
+        assert_eq!(
+            reloaded.workbench.repo_hub_workspace_id.as_deref(),
+            Some("ws_target")
+        );
+        assert_eq!(reloaded.workbench.repo_hub, state.workbench.repo_hub);
+
+        // Normalization clamps invalid filter/width values and reconciles all-projects + Branches.
+        reloaded.workbench.repo_hub.all_projects_scope = true;
+        reloaded.workbench.repo_hub.state_filter = "bogus".to_string();
+        reloaded.workbench.repo_hub.list_pane_width = Some(999.0);
+        reloaded.workbench.repo_hub.git_history_all_branches = true;
+        reloaded.workbench.repo_hub.git_history_branch_filter = Some("stale".to_string());
+        reloaded.normalize().unwrap();
+        assert_eq!(
+            reloaded.workbench.repo_hub.active_tab,
+            Some(RepoHubActiveTab::ChangeRequests)
+        );
+        assert_eq!(reloaded.workbench.repo_hub.state_filter, "open");
+        assert_eq!(reloaded.workbench.repo_hub.list_pane_width, Some(440.0));
+        assert_eq!(reloaded.workbench.repo_hub.git_history_branch_filter, None);
+
+        // Stale workspace cleanup drops workspace-scoped selections while keeping user preferences.
+        reloaded.cleanup_stale_ids(&UiStateReferences::default());
+        assert_eq!(reloaded.workbench.repo_hub_workspace_id, None);
+        assert_eq!(reloaded.workbench.repo_hub.selected_pr_number, None);
+        assert_eq!(reloaded.workbench.repo_hub.selected_issue_number, None);
+        assert_eq!(reloaded.workbench.repo_hub.selected_ci_run_id, None);
+        assert_eq!(reloaded.workbench.repo_hub.ci_workflow_filter, None);
+        assert_eq!(reloaded.workbench.repo_hub.selected_release_tag, None);
+        assert_eq!(reloaded.workbench.repo_hub.selected_board_id, None);
+        assert_eq!(reloaded.workbench.repo_hub.selected_commit_hash, None);
+        assert_eq!(
+            reloaded.workbench.repo_hub.pr_sub_tab,
+            RepoHubPrSubTab::Files
+        );
+        assert_eq!(
+            reloaded.workbench.repo_hub.ci_status_filter,
+            RepoHubCiStatusFilter::Failing
+        );
+        assert_eq!(
+            reloaded.workbench.repo_hub.steward_activity_filter,
+            RepoHubStewardActivityFilter::WaitingApproval
+        );
+        assert_eq!(reloaded.workbench.repo_hub.list_pane_width, Some(440.0));
     }
 
     #[test]

@@ -63,35 +63,22 @@ fn take_state_filter_slide(tab_tag: u8, state_filter: &str) -> Option<(f32, f32)
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CiStatusFilter {
-    #[default]
-    All,
-    Failing,
-    Passing,
-    Running,
-}
+pub use crate::bridge::CiStatusFilter;
 
 #[derive(Clone, Copy)]
 pub struct CiListFilterSignals {
     pub search_draft: Signal<String>,
-    pub status: Signal<CiStatusFilter>,
-    pub workflow: Signal<Option<String>>,
 }
 
 impl CiListFilterSignals {
     pub fn new() -> Self {
         Self {
             search_draft: signal(String::new()),
-            status: signal(CiStatusFilter::All),
-            workflow: signal(None),
         }
     }
 
     pub fn reset(&self) {
         self.search_draft.set(String::new());
-        self.status.set(CiStatusFilter::All);
-        self.workflow.set(None);
     }
 }
 
@@ -418,8 +405,8 @@ pub fn render_master_list(
     } else if snap.active_tab == RepoHubTab::CiRuns {
         let ci_query = ci_filters.search_draft.get();
         let has_ci_query = !ci_query.trim().is_empty();
-        let active_status = ci_filters.status.get();
-        let active_workflow = ci_filters.workflow.get();
+        let active_status = snap.ci_status_filter;
+        let active_workflow = snap.ci_workflow_filter.clone();
 
         let search_bar = view()
             .w_full()
@@ -498,9 +485,10 @@ pub fn render_master_list(
                 rgba(0x00000000).into()
             };
             let fg = if active { theme.fg } else { theme.fg_muted };
+            let b_status = bridge.clone();
             let mut seg = button()
                 .on_press(move || {
-                    ci_filters.status.set(st);
+                    b_status.send(ForgeHubCommand::SetCiStatusFilter(st));
                 })
                 .flex_1()
                 .h(px(23.0))
@@ -549,7 +537,13 @@ pub fn render_master_list(
                 distinct_workflows.push(run.workflow_name.clone());
             }
         }
-        if distinct_workflows.len() > 1 {
+        if let Some(active_wf) = active_workflow.as_ref()
+            && !active_wf.trim().is_empty()
+            && !distinct_workflows.iter().any(|w| w == active_wf)
+        {
+            distinct_workflows.insert(0, active_wf.clone());
+        }
+        if distinct_workflows.len() > 1 || active_workflow.is_some() {
             let mut wf_row = view()
                 .w_full()
                 .flex_row()
@@ -559,16 +553,16 @@ pub fn render_master_list(
             for wf in distinct_workflows.into_iter().take(6) {
                 let active = active_workflow.as_deref() == Some(wf.as_str());
                 let wf_toggle = wf.clone();
+                let b_wf = bridge.clone();
                 wf_row = wf_row.child(
                     button()
                         .on_press(move || {
-                            if ci_filters.workflow.get_untracked().as_deref()
-                                == Some(wf_toggle.as_str())
-                            {
-                                ci_filters.workflow.set(None);
+                            let next = if active {
+                                None
                             } else {
-                                ci_filters.workflow.set(Some(wf_toggle.clone()));
-                            }
+                                Some(wf_toggle.clone())
+                            };
+                            b_wf.send(ForgeHubCommand::SetCiWorkflowFilter(next));
                         })
                         .h(px(22.0))
                         .px(px(8.0))
@@ -1125,8 +1119,8 @@ pub fn render_master_list(
                         theme,
                     ));
                 } else {
-                    let status_filter = ci_filters.status.get();
-                    let workflow_filter = ci_filters.workflow.get();
+                    let status_filter = snap.ci_status_filter;
+                    let workflow_filter = snap.ci_workflow_filter.as_deref();
                     let query_lower = ci_filters.search_draft.get().trim().to_ascii_lowercase();
                     let filtered_runs: Vec<_> = snap
                         .ci_runs
@@ -1141,7 +1135,7 @@ pub fn render_master_list(
                             if !status_ok {
                                 return false;
                             }
-                            if let Some(wf) = workflow_filter.as_deref()
+                            if let Some(wf) = workflow_filter
                                 && run.workflow_name != wf
                             {
                                 return false;
@@ -1187,14 +1181,20 @@ pub fn render_master_list(
                                     .text_size(px(12.0))
                                     .text_color(theme.fg_muted),
                                 )
-                                .child(ghost_btn(
-                                    locale.tr("Reset filters", "重置筛选", "重設篩選"),
-                                    None,
-                                    false,
-                                    false,
-                                    theme,
-                                    move || ci_filters.reset(),
-                                )),
+                                .child({
+                                    let b_reset = bridge.clone();
+                                    ghost_btn(
+                                        locale.tr("Reset filters", "重置筛选", "重設篩選"),
+                                        None,
+                                        false,
+                                        false,
+                                        theme,
+                                        move || {
+                                            ci_filters.reset();
+                                            b_reset.send(ForgeHubCommand::ResetCiFilters);
+                                        },
+                                    )
+                                }),
                         );
                     }
 
