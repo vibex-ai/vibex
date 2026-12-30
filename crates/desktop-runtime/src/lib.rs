@@ -5179,6 +5179,7 @@ impl ScheduledHandle {
 pub struct AutomationHandle {
     db_path: PathBuf,
     manager: Arc<AgentManager>,
+    tokio_handle: tokio::runtime::Handle,
     mutation_guard: ManagementMutationGuard,
 }
 
@@ -6067,6 +6068,12 @@ impl DesktopRuntime {
                 }
             }
         }
+        let automation_handle = AutomationHandle {
+            db_path: db_path.clone(),
+            manager: manager.clone(),
+            tokio_handle: tokio::runtime::Handle::current(),
+            mutation_guard: ManagementMutationGuard::default(),
+        };
         let remote_dispatcher = remote_dispatcher
             // The same service the desktop writes through, listeners and all.
             // Without this a paired client's Provider write lands in the
@@ -6142,11 +6149,7 @@ impl DesktopRuntime {
                 computer_source_cell = cell;
                 Arc::new(source)
             })
-            .with_automation_source(Arc::new(AutomationSource::new(AutomationHandle {
-                db_path: db_path.clone(),
-                manager: manager.clone(),
-                mutation_guard: ManagementMutationGuard::default(),
-            })))
+            .with_automation_source(Arc::new(AutomationSource::new(automation_handle.clone())))
             .with_agent_runtime_probe_source(Arc::new(providers.clone()))
             .with_agent_usage_source(Arc::new(AgentUsageSource {
                 usage: usage.clone(),
@@ -6337,11 +6340,6 @@ impl DesktopRuntime {
         };
         let scheduled_handle = ScheduledHandle {
             db_path: db_path.clone(),
-            mutation_guard: ManagementMutationGuard::default(),
-        };
-        let automation_handle = AutomationHandle {
-            db_path: db_path.clone(),
-            manager: manager.clone(),
             mutation_guard: ManagementMutationGuard::default(),
         };
         let operator = OperatorRuntimeController::new(
