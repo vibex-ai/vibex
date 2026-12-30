@@ -29,6 +29,10 @@ pub(in crate::app) struct FoundationSettings {
     pub(in crate::app) local_clients_status: LocalClientsSettingsState,
     /// The read or the write of that listener in flight.
     pub(in crate::app) local_clients_task: Option<Task<()>>,
+    /// Global Model Gateway `User-Agent` mode loaded for the General page.
+    pub(in crate::app) gateway_user_agent_mode: Option<vibex_core::GatewayUserAgentMode>,
+    /// In-flight read or update of the Model Gateway `User-Agent` mode.
+    pub(in crate::app) gateway_user_agent_task: Option<Task<()>>,
     /// The Compute workers page: workers, jobs, receipts, and its tasks.
     pub(in crate::app) compute_workers: app_compute_workers::ComputeWorkersHost,
     /// The Phone control page: paired phones, live presence, and allowlist tasks.
@@ -231,6 +235,8 @@ impl FoundationSettings {
             storage_usage_task: None,
             local_clients_status: LocalClientsSettingsState::Unloaded,
             local_clients_task: None,
+            gateway_user_agent_mode: None,
+            gateway_user_agent_task: None,
             compute_workers: Default::default(),
             phone_devices: Default::default(),
             storage_cleanup_task: None,
@@ -308,6 +314,8 @@ impl FoundationSettings {
         self.compute_workers.reset();
         self.local_clients_status = LocalClientsSettingsState::Unloaded;
         self.local_clients_task = None;
+        self.gateway_user_agent_mode = None;
+        self.gateway_user_agent_task = None;
         self.storage_usage_state = SettingsStorageUsageState::Unloaded;
         self.storage_usage_task = None;
         self.browser_profile_sources = SettingsBrowserProfileSources::Unloaded;
@@ -319,7 +327,10 @@ impl FoundationSettings {
             SettingsSection::Archived => self.request_archived_sessions_load(cx),
             SettingsSection::HelperAi => self.request_helper_ai_catalog_load(cx),
             SettingsSection::ComputeWorkers => self.refresh_compute_workers(cx),
-            SettingsSection::General => self.request_local_clients_refresh(cx),
+            SettingsSection::General => {
+                self.request_local_clients_refresh(cx);
+                self.request_gateway_user_agent_refresh(cx);
+            }
             SettingsSection::Data => self.request_storage_usage_probe(cx),
             SettingsSection::Phone => self.refresh_phone_devices(cx),
             _ => {}
@@ -374,6 +385,7 @@ impl FoundationSettings {
         }
         if section == SettingsSection::General {
             self.request_local_clients_refresh(cx);
+            self.request_gateway_user_agent_refresh(cx);
         }
         if section == SettingsSection::Connections {
             self.reload_connections_profiles();
@@ -481,6 +493,100 @@ impl FoundationSettings {
         cx.defer(move |cx| {
             settings.update(cx, |settings, cx| settings.read_local_clients(cx));
         });
+    }
+
+    pub(in crate::app) fn request_gateway_user_agent_refresh(&mut self, cx: &mut Context<Self>) {
+        let settings = cx.entity();
+        cx.defer(move |cx| {
+            settings.update(cx, |settings, cx| settings.read_gateway_user_agent_mode(cx));
+        });
+    }
+
+    pub(in crate::app) fn read_gateway_user_agent_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.helper_ai_backend(cx) else {
+            self.gateway_user_agent_mode = None;
+            cx.notify();
+            return;
+        };
+        let management = backend.management().clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { management.model_gateway_snapshot().await });
+        self.gateway_user_agent_task = Some(cx.spawn(async move |entity, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.gateway_user_agent_task = None;
+                if let Ok(Ok(snapshot)) = outcome {
+                    this.gateway_user_agent_mode = Some(snapshot.settings.policy.user_agent_mode);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(in crate::app) fn set_gateway_user_agent_mode(
+        &mut self,
+        mode: vibex_core::GatewayUserAgentMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.gateway_user_agent_task.is_some() {
+            return;
+        }
+        let Some(backend) = self.helper_ai_backend(cx) else {
+            return;
+        };
+        let previous = self.gateway_user_agent_mode;
+        self.gateway_user_agent_mode = Some(mode);
+        let management = backend.management().clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let snapshot = management.model_gateway_snapshot().await?;
+            let settings = &snapshot.settings;
+            let request = vibex_core::GatewaySettingsUpdateRequest {
+                display_name: settings.display_name.clone(),
+                token_limit: settings.policy.token_limit,
+                account_limits: settings.policy.account_limits.clone(),
+                translate: settings.policy.translate,
+                user_agent_mode: Some(mode),
+                account_updates: Vec::new(),
+                error_rate_warn_percent: settings.policy.error_rate_warn_percent,
+                latency_warn_ms: settings.policy.latency_warn_ms,
+                default_connect_timeout_ms: settings.policy.default_connect_timeout_ms,
+                default_request_timeout_ms: settings.policy.default_request_timeout_ms,
+                default_stream_idle_timeout_ms: settings.policy.default_stream_idle_timeout_ms,
+                cooldown_overrides_ms: settings.policy.cooldown_overrides_ms.clone(),
+                expected_revision: settings.revision,
+            };
+            management
+                .update_model_gateway_settings(vibex_backend::MutationRequest::new(request))
+                .await
+        });
+        self.gateway_user_agent_task = Some(cx.spawn(async move |entity, cx| {
+            let outcome = match runner.await {
+                Ok(Ok(snapshot)) => Ok(snapshot),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = entity.update(cx, |this, cx| {
+                this.gateway_user_agent_task = None;
+                match outcome {
+                    Ok(snapshot) => {
+                        this.gateway_user_agent_mode =
+                            Some(snapshot.settings.policy.user_agent_mode);
+                    }
+                    Err(message) => {
+                        this.gateway_user_agent_mode = previous;
+                        <Self as crate::settings_nsh_host::SettingsHostAccess>::notify_hint(
+                            this,
+                            NotificationType::Error,
+                            message,
+                            None,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     pub(in crate::app) fn request_helper_ai_catalog_load(&mut self, cx: &mut Context<Self>) {
@@ -4858,6 +4964,9 @@ impl FoundationSettings {
             active_dark_swatch,
             theme_palette_cards: self.theme_palette_cards.clone(),
             proxy_testing: self.proxy_test_task.is_some(),
+            gateway_user_agent_mode: self.gateway_user_agent_mode.unwrap_or_default(),
+            gateway_user_agent_busy: self.gateway_user_agent_task.is_some(),
+            gateway_user_agent_available: has_backend,
             local_clients,
             phone_devices: Arc::new(self.phone_devices.snapshot()),
             compute_workers: Arc::new(self.compute_workers.snapshot()),
@@ -5134,6 +5243,9 @@ impl FoundationSettings {
             }
             SettingsCommand::TestNetworkProxy => {
                 self.test_network_proxy(cx);
+            }
+            SettingsCommand::SetGatewayUserAgentMode(mode) => {
+                self.set_gateway_user_agent_mode(mode, cx);
             }
             SettingsCommand::SetNotificationsEnabled(enabled) => {
                 self.set_notifications_enabled(enabled, cx);

@@ -1112,9 +1112,15 @@ let plan = plan_members(&members, route.strategy, rotation, &observations, route
 
 ### Advanced metadata consumption and request virtualization
 
-- The model gateway now consumes per-Provider auth header mode, extra body JSON,
-  User-Agent pass-through, TLS acceptance, connect/request timeouts, and model
+- The model gateway consumes per-Provider auth header mode, extra body JSON,
+  User-Agent override, TLS acceptance, connect/request timeouts, and model
   aliases.
+- `GatewayPolicy::user_agent_mode` (`GatewayUserAgentMode::{PassThrough,
+  GatewayDefault}`) defaults to `PassThrough`, so Model Gateway forwards each
+  Agent CLI's native inbound `User-Agent` header upstream unless the user
+  switches the gateway default to `GatewayDefault` (`vibex-model-gateway/1`),
+  sets a per-Provider override (`pass_through` or `default`), or configures an
+  explicit `User-Agent` literal header on the Provider.
 - `autoRefreshModels` remains UI metadata; model refresh is still an explicit
   action.
 - Auth modes override the protocol default; Anthropic keeps its version header.

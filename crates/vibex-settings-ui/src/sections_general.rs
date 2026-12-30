@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use nsh_base::button;
 use nsh_core::{element::ImageSrc, prelude::*};
+use vibex_core::GatewayUserAgentMode;
 use vibex_desktop_model::{
     BACKGROUND_IMAGE_MAX_BLUR_PERCENT, BACKGROUND_IMAGE_MAX_DIM_PERCENT, BackgroundImageFit,
     CloseBehavior, EditorAutosaveMode, LocaleMode, MAX_EDITOR_AUTOSAVE_DELAY_MS, NetworkProxyMode,
@@ -579,11 +580,63 @@ pub fn render_general_page(
     })
     .into_element();
 
+    let b_gateway_ua = bridge.clone();
+    let gateway_ua_row = dynamic(move || {
+        let snap = snap_sig.get();
+        let stacked = stacked_sig.get();
+        let ua_idx = match snap.gateway_user_agent_mode {
+            GatewayUserAgentMode::PassThrough => 0,
+            GatewayUserAgentMode::GatewayDefault => 1,
+        };
+        let disabled = snap.gateway_user_agent_busy || !snap.gateway_user_agent_available;
+        let b_ua = b_gateway_ua.clone();
+        let ua_title = locale.tr(
+            "Agent User-Agent",
+            "Agent 请求头 (User-Agent)",
+            "Agent 請求標頭 (User-Agent)",
+        );
+        setting_row(
+            ua_title,
+            Some(
+                locale
+                    .tr(
+                        "Forward each Agent CLI's native User-Agent header through Model Gateway, or send Vibex's gateway User-Agent. Individual Providers can override this.",
+                        "通过模型网关转发请求时，默认透传各个 Agent CLI 原生的 User-Agent 请求头，或改用 Vibex 网关请求头。单个供应商可单独覆盖。",
+                        "透過模型閘道轉發請求時，預設透傳各個 Agent CLI 原生的 User-Agent 請求標頭，或改用 Vibex 閘道請求標頭。單一供應商可單獨覆蓋。",
+                    )
+                    .to_string(),
+            ),
+            segmented_control(
+                vec![
+                    SegmentItem::text(locale.tr("Agent CLI", "Agent CLI 原生", "Agent CLI 原生")),
+                    SegmentItem::text(locale.tr("Vibex", "Vibex 网关", "Vibex 閘道")),
+                ],
+                ua_idx,
+                true,
+                30.0,
+                disabled,
+                theme,
+                move |idx| {
+                    let mode = if idx == 1 {
+                        GatewayUserAgentMode::GatewayDefault
+                    } else {
+                        GatewayUserAgentMode::PassThrough
+                    };
+                    b_ua.send(SettingsCommand::SetGatewayUserAgentMode(mode));
+                },
+            ),
+            stacked,
+            is_highlighted(signals, ua_title),
+            theme,
+        )
+    })
+    .into_element();
+
     let proxy_card = settings_card(
         Some(locale.tr("Network", "网络", "網路")),
         None,
         None,
-        vec![proxy_mode_row, proxy_custom_block],
+        vec![proxy_mode_row, proxy_custom_block, gateway_ua_row],
         theme,
     );
 

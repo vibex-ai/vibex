@@ -564,6 +564,7 @@ mod tests {
             session: None,
             stream: false,
             user_agent: None,
+            default_user_agent_mode: vibex_core::GatewayUserAgentMode::PassThrough,
             group_id: Some(group_id.to_string()),
             probe: true,
             request_id: vibex_core::RequestId::new(),

@@ -863,11 +863,7 @@ impl ManagementCenter {
                 .auth_header_mode
                 .clone()
                 .unwrap_or_else(|| "auto".to_string()),
-            user_agent_mode: profile
-                .metadata
-                .user_agent_mode
-                .clone()
-                .unwrap_or_else(|| "default".to_string()),
+            user_agent_mode: profile.metadata.user_agent_mode.clone().unwrap_or_default(),
             preselect_fetched_models: profile.metadata.auto_refresh_models,
             allow_insecure_tls: !allow_insecure_tls_locked && profile.metadata.tls_accept_invalid,
             allow_insecure_tls_locked,
@@ -1458,6 +1454,7 @@ impl ManagementCenter {
             translate_openai_responses: policy.translate.openai_responses,
             translate_anthropic_messages: policy.translate.anthropic_messages,
             translate_google_gemini: policy.translate.google_generative_ai,
+            user_agent_mode: policy.user_agent_mode,
             error_rate_alert_pct: policy
                 .error_rate_warn_percent
                 .map(|v| v.to_string())

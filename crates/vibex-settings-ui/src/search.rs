@@ -126,6 +126,31 @@ pub fn settings_search_candidates_with_visibility(
         },
         SettingsSearchCandidate {
             section: SettingsSection::General,
+            title: t(
+                "Agent User-Agent",
+                "Agent 请求头 (User-Agent)",
+                "Agent 請求標頭 (User-Agent)",
+            ),
+            description: t(
+                "Forward each Agent CLI's native User-Agent header or use Vibex's gateway User-Agent",
+                "选择透传各个 Agent CLI 原生 User-Agent 请求头或使用 Vibex 网关请求头",
+                "選擇透傳各個 Agent CLI 原生 User-Agent 請求標頭或使用 Vibex 閘道請求標頭",
+            ),
+            keywords: &[
+                "user-agent",
+                "ua",
+                "header",
+                "gateway",
+                "agent",
+                "cli",
+                "pass-through",
+                "请求头",
+                "透传",
+                "原生",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::General,
             title: t("System notifications", "系统通知", "系統通知"),
             description: t(
                 "Master switch for desktop notifications",

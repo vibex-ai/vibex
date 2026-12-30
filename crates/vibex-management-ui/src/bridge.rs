@@ -7,8 +7,8 @@ use std::sync::Arc;
 use vibex_core::{
     AgentAuthMethodKind, AgentAutoUpdateMode, AgentBuiltinTool, AgentInstallStatus,
     AgentManagedInstallProgress, AgentManagedInstallStatus, AgentPerAgentUpdatePolicy,
-    AgentProgramPreference, GatewayKeyState, GatewayTokenWindow, InstalledPlugin,
-    MarketEnvRequirement, McpMarketEntry, McpMarketTransportFilter, McpServer,
+    AgentProgramPreference, GatewayKeyState, GatewayTokenWindow, GatewayUserAgentMode,
+    InstalledPlugin, MarketEnvRequirement, McpMarketEntry, McpMarketTransportFilter, McpServer,
     McpServerDiscoveryResponse, McpServerEnvEntry, McpServerHeaderEntry, McpServerScopeKind,
     McpServerTransportKind, ModelCatalogAvailability, PluginAdvisory, PluginAutoUpdatePolicy,
     PluginCategory, PluginCheckReport, PluginDetailResponse, PluginId, PluginLifecycleState,
@@ -1441,6 +1441,7 @@ pub struct GatewaySettingsView {
     pub translate_openai_responses: bool,
     pub translate_anthropic_messages: bool,
     pub translate_google_gemini: bool,
+    pub user_agent_mode: GatewayUserAgentMode,
     pub error_rate_alert_pct: String,
     pub latency_alert_ms: String,
     pub connect_timeout_ms: String,
@@ -1462,6 +1463,7 @@ impl Default for GatewaySettingsView {
             translate_openai_responses: true,
             translate_anthropic_messages: true,
             translate_google_gemini: true,
+            user_agent_mode: GatewayUserAgentMode::PassThrough,
             error_rate_alert_pct: String::new(),
             latency_alert_ms: String::new(),
             connect_timeout_ms: String::new(),
@@ -2535,6 +2537,9 @@ pub enum ManagementCommand {
     SetGatewayProtocolTranslation {
         protocol: String,
         enabled: bool,
+    },
+    SetGatewayUserAgentMode {
+        mode: GatewayUserAgentMode,
     },
     SaveGatewaySettings(GatewaySettingsSubmit),
 

@@ -692,6 +692,9 @@ impl ManagementCenter {
                     self.set_gateway_translation(direction, enabled, cx);
                 }
             }
+            ManagementCommand::SetGatewayUserAgentMode { mode } => {
+                self.set_gateway_user_agent_mode(mode, cx);
+            }
             ManagementCommand::SaveGatewaySettings(submit) => {
                 self.nsh_save_gateway_settings(submit, cx);
             }
@@ -2316,12 +2319,11 @@ impl ManagementCenter {
                 }
                 profile.metadata.auth_header_mode = Some(mode);
             }
-            ProviderBehaviourPatch::UserAgentMode(mode) => {
-                if !matches!(mode.as_str(), "default" | "pass_through") {
-                    return;
-                }
-                profile.metadata.user_agent_mode = Some(mode);
-            }
+            ProviderBehaviourPatch::UserAgentMode(mode) => match mode.as_str() {
+                "" | "inherit" => profile.metadata.user_agent_mode = None,
+                "default" | "pass_through" => profile.metadata.user_agent_mode = Some(mode),
+                _ => return,
+            },
             ProviderBehaviourPatch::RouteGroupsOnly(flag) => {
                 profile.metadata.only_through_route_groups = flag;
             }

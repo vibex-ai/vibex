@@ -653,7 +653,8 @@ pub struct ModelProviderMetadata {
     /// A JSON object merged into the request body; never carries a Secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_body_json: Option<String>,
-    /// `default` or `pass_through` for the Agent's User-Agent.
+    /// Optional per-Provider override (`default` or `pass_through`) for the
+    /// gateway's `User-Agent` header; `None` follows `GatewayPolicy::user_agent_mode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_agent_mode: Option<String>,
     /// Only meaningful for a custom or local Provider; requires confirmation.

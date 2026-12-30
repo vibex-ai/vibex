@@ -22,8 +22,8 @@ use vibex_config_switch::{ProviderConfigService, secrets};
 use vibex_core::{
     GatewayConversationPin, GatewayFailureKind, GatewayPinScope, GatewayPolicy,
     GatewayRequestOutcome, GatewayRouteAttempt, GatewayRouteTrace, GatewayRoutingStrategy,
-    GatewayTokenWindow, GatewayTokenWindowUsage, ModelGatewayRequestLog, ModelGatewayRuntimeState,
-    ModelGatewaySettings, ModelGatewayStatus, ModelProviderAccountState,
+    GatewayTokenWindow, GatewayTokenWindowUsage, GatewayUserAgentMode, ModelGatewayRequestLog,
+    ModelGatewayRuntimeState, ModelGatewaySettings, ModelGatewayStatus, ModelProviderAccountState,
     ModelProviderCredentialReference, ModelProviderEndpoint, ModelProviderEndpointKind,
     ModelProviderProfileId, ModelProviderProfileStatus, RequestId,
 };
@@ -1738,7 +1738,10 @@ impl ModelGatewayService {
             user_agent: headers
                 .get(reqwest::header::USER_AGENT)
                 .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
                 .map(str::to_string),
+            default_user_agent_mode: snapshot.settings.policy.user_agent_mode,
             group_id,
             probe: probe.armed,
             request_id: RequestId::new(),
@@ -2940,7 +2943,15 @@ impl ModelGatewayService {
                 }
                 let client = self.client_for_key(credential.proxy_url.as_deref(), &member.metadata);
                 let mut request = client.post(&url).json(&body);
-                if member.metadata.user_agent_mode.as_deref() == Some("pass_through")
+                let has_explicit_provider_user_agent = member
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"));
+                if !has_explicit_provider_user_agent
+                    && resolve_user_agent_pass_through(
+                        member.metadata.user_agent_mode.as_deref(),
+                        prepared.default_user_agent_mode,
+                    )
                     && let Some(user_agent) = prepared.user_agent.as_deref()
                 {
                     request = request.header(reqwest::header::USER_AGENT, user_agent);
@@ -3551,6 +3562,8 @@ pub struct PreparedCall {
     pub session: Option<String>,
     pub stream: bool,
     pub user_agent: Option<String>,
+    /// Gateway-wide default `User-Agent` mode captured when the call was prepared.
+    pub default_user_agent_mode: GatewayUserAgentMode,
     /// The group that produced this call. A gateway request always names one:
     /// groups are the only models the listener serves.
     pub group_id: Option<String>,
@@ -4411,6 +4424,22 @@ pub fn resolved_provider_headers(
         })
         .filter(|(name, _)| !name.is_empty())
         .collect()
+}
+
+/// Resolves whether the gateway should forward the inbound Agent CLI's native
+/// `User-Agent` header upstream.
+///
+/// An explicit per-Provider override (`pass_through` or `default`) wins; when
+/// omitted (`None`), the global `GatewayPolicy::user_agent_mode` applies.
+fn resolve_user_agent_pass_through(
+    provider_override: Option<&str>,
+    gateway_default: GatewayUserAgentMode,
+) -> bool {
+    match provider_override.map(str::trim) {
+        Some("pass_through") => true,
+        Some("default") => false,
+        _ => gateway_default == GatewayUserAgentMode::PassThrough,
+    }
 }
 
 /// Adds a Provider's resolved headers to a request, skipping any name or value
@@ -6589,6 +6618,7 @@ mod inflight_tests {
             session: None,
             stream,
             user_agent: None,
+            default_user_agent_mode: GatewayUserAgentMode::PassThrough,
             group_id: Some(group_id.to_string()),
             probe,
             request_id: RequestId::new(),

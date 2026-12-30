@@ -22,12 +22,12 @@ use vibex_config_switch::ProviderConfigService;
 use vibex_config_switch::secrets;
 use vibex_core::{
     AgentCredential, AgentCredentialStatus, GatewayConversationPin, GatewayFailureKind,
-    GatewayPolicy, GatewayRequestOutcome, GatewayTokenWindow, ModelProviderAccountState,
-    ModelProviderCatalogEntry, ModelProviderCredentialReference, ModelProviderEndpoint,
-    ModelProviderEndpointKind, ModelProviderHeaderReference, ModelProviderHeaderValue,
-    ModelProviderHeaderVariable, ModelProviderProfileId, ModelProviderProfileStatus,
-    ModelProviderProfileUpdateRequest, ModelProviderProxyPolicy, ProjectionSecretReference,
-    ProviderSecretSetupState, RequestId,
+    GatewayPolicy, GatewayRequestOutcome, GatewayTokenWindow, GatewayUserAgentMode,
+    ModelProviderAccountState, ModelProviderCatalogEntry, ModelProviderCredentialReference,
+    ModelProviderEndpoint, ModelProviderEndpointKind, ModelProviderHeaderReference,
+    ModelProviderHeaderValue, ModelProviderHeaderVariable, ModelProviderProfileId,
+    ModelProviderProfileStatus, ModelProviderProfileUpdateRequest, ModelProviderProxyPolicy,
+    ProjectionSecretReference, ProviderSecretSetupState, RequestId,
 };
 use vibex_db::{
     GatewayConversationPinRepository, GatewayTokenWindowRepository,
@@ -46,6 +46,8 @@ struct Recorded {
     api_key: Option<String>,
     trace: Option<String>,
     session: Option<String>,
+    user_agent: Option<String>,
+    user_agent_values: Vec<String>,
     body: Option<Value>,
 }
 
@@ -132,6 +134,16 @@ async fn mock_handler(
             .get("x-opencode-session")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
+        recorded.user_agent = headers
+            .get(header::USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        recorded.user_agent_values = headers
+            .get_all(header::USER_AGENT)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_string)
+            .collect();
         recorded.body = serde_json::from_slice(&body).ok();
     }
     let refused_status = state.refuse.as_ref().and_then(|(refused, status)| {
@@ -4619,6 +4631,146 @@ async fn provider_headers_reach_the_upstream() {
     assert_eq!(recorded.session.as_deref(), Some("sess-42"));
 
     drop(recorded);
+    gateway_task.abort();
+    upstream_task.abort();
+    service.shutdown().await;
+    cleanup(path);
+}
+
+/// The gateway defaults to passing each Agent CLI's native `User-Agent`
+/// header upstream, allows switching globally to Vibex's gateway `User-Agent`,
+/// and lets individual Providers override either choice without emitting
+/// duplicate `User-Agent` headers.
+#[tokio::test]
+async fn user_agent_mode_defaults_to_agent_cli_pass_through_and_respects_overrides() {
+    let path = database_path();
+    let (upstream_url, recorder, upstream_task) = mock_upstream(200, chat_stream(), None).await;
+
+    let config = ProviderConfigService::new(&path);
+    let upstream = seed_upstream(
+        &config,
+        &upstream_url,
+        WireProtocol::ChatCompletions,
+        &["deepseek-chat"],
+        "sk-test",
+    );
+    let group = point_gateway_at(&path, upstream.clone(), GatewayPolicy::default());
+    let (service, gateway_url, gateway_task) = gateway(&path).await;
+
+    let send_with_ua = |ua: &str| {
+        let url = format!("{gateway_url}/v1/chat/completions");
+        let model = group_model(&group, "deepseek-chat");
+        let ua = ua.to_string();
+        async move {
+            let response = reqwest::Client::new()
+                .post(url)
+                .header(header::HOST, "127.0.0.1")
+                .header(header::USER_AGENT, ua)
+                .json(&json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.text().await.unwrap();
+            assert_eq!(status, 200, "{body}");
+        }
+    };
+
+    let set_global_ua = |mode: GatewayUserAgentMode| {
+        let conn = open_database(&path).unwrap();
+        let mut settings = vibex_db::ModelGatewaySettingsRepository::get_or_create(&conn).unwrap();
+        let expected_revision = settings.revision;
+        settings.policy.user_agent_mode = mode;
+        settings.revision = expected_revision + 1;
+        vibex_db::ModelGatewaySettingsRepository::update(&conn, &settings, expected_revision)
+            .unwrap();
+        service.invalidate_snapshot();
+    };
+
+    let set_provider_ua = |mode: Option<&str>, custom_header: Option<&str>| {
+        let mut profile = config
+            .list_model_provider_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == upstream)
+            .unwrap();
+        profile.metadata.user_agent_mode = mode.map(str::to_string);
+        profile.headers = custom_header
+            .map(|value| {
+                vec![ModelProviderHeaderReference {
+                    name: "User-Agent".to_string(),
+                    value: ModelProviderHeaderValue::NonSecretLiteral(value.to_string()),
+                    redacted_hint: "custom ua".to_string(),
+                }]
+            })
+            .unwrap_or_default();
+        let revision = profile.revision;
+        config
+            .update_model_provider_profile(ModelProviderProfileUpdateRequest {
+                profile,
+                expected_revision: revision,
+            })
+            .unwrap();
+        service.invalidate_snapshot();
+    };
+
+    // 1. Default global policy (PassThrough) + unset Provider override -> forwards Agent CLI UA.
+    send_with_ua("claude-cli/2.1.0 (external, cli)").await;
+    {
+        let recorded = recorder.lock().await;
+        assert_eq!(
+            recorded.user_agent.as_deref(),
+            Some("claude-cli/2.1.0 (external, cli)")
+        );
+        assert_eq!(recorded.user_agent_values.len(), 1);
+    }
+
+    // 2. Global policy set to GatewayDefault + unset Provider override -> uses Vibex gateway UA.
+    set_global_ua(GatewayUserAgentMode::GatewayDefault);
+    send_with_ua("claude-cli/2.1.0 (external, cli)").await;
+    {
+        let recorded = recorder.lock().await;
+        assert_eq!(
+            recorded.user_agent.as_deref(),
+            Some("vibex-model-gateway/1")
+        );
+        assert_eq!(recorded.user_agent_values.len(), 1);
+    }
+
+    // 3. Global policy GatewayDefault + Provider override pass_through -> forwards Agent CLI UA.
+    set_provider_ua(Some("pass_through"), None);
+    send_with_ua("gemini-cli/0.74.1").await;
+    {
+        let recorded = recorder.lock().await;
+        assert_eq!(recorded.user_agent.as_deref(), Some("gemini-cli/0.74.1"));
+        assert_eq!(recorded.user_agent_values.len(), 1);
+    }
+
+    // 4. Global policy PassThrough + Provider override default -> uses Vibex gateway UA.
+    set_global_ua(GatewayUserAgentMode::PassThrough);
+    set_provider_ua(Some("default"), None);
+    send_with_ua("codex_cli_rs/0.180.0").await;
+    {
+        let recorded = recorder.lock().await;
+        assert_eq!(
+            recorded.user_agent.as_deref(),
+            Some("vibex-model-gateway/1")
+        );
+        assert_eq!(recorded.user_agent_values.len(), 1);
+    }
+
+    // 5. Explicit Provider User-Agent header takes precedence with no duplicate header.
+    set_provider_ua(None, Some("custom-vendor-ua/9.0"));
+    send_with_ua("claude-cli/2.1.0").await;
+    {
+        let recorded = recorder.lock().await;
+        assert_eq!(recorded.user_agent.as_deref(), Some("custom-vendor-ua/9.0"));
+        assert_eq!(recorded.user_agent_values.len(), 1);
+    }
+
     gateway_task.abort();
     upstream_task.abort();
     service.shutdown().await;

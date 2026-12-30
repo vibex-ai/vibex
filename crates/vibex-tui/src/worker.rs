@@ -2999,6 +2999,7 @@ impl Dispatch {
                     token_limit: settings.policy.token_limit,
                     account_limits: settings.policy.account_limits.clone(),
                     translate: settings.policy.translate,
+                    user_agent_mode: Some(settings.policy.user_agent_mode),
                     account_updates: vec![vibex_core::GatewayAccountUpdate {
                         model_provider_profile_id: profile,
                         credential_id: credential,
@@ -3049,6 +3050,7 @@ impl Dispatch {
                     token_limit: token_limit.unwrap_or(settings.policy.token_limit),
                     account_limits: settings.policy.account_limits.clone(),
                     translate: settings.policy.translate,
+                    user_agent_mode: Some(settings.policy.user_agent_mode),
                     account_updates: Vec::new(),
                     error_rate_warn_percent: settings.policy.error_rate_warn_percent,
                     latency_warn_ms: settings.policy.latency_warn_ms,

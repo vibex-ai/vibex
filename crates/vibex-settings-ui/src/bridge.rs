@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use vibex_core::{
     AgentAutoUpdateMode, AgentUpdateCheckInterval, BrowserCaptureQuality, ComputerApprovalPolicy,
-    IntelligentUiMode,
+    GatewayUserAgentMode, IntelligentUiMode,
 };
 use vibex_desktop_model::{
     AppearanceUiState, BackgroundImageFit, BottomTerminalSpan, BrowserLinkOpenMode,
@@ -1237,6 +1237,9 @@ pub struct SettingsSnapshot {
     pub active_dark_swatch: ThemeSwatchColors,
     pub theme_palette_cards: Arc<[ThemePaletteCardSnapshot]>,
     pub proxy_testing: bool,
+    pub gateway_user_agent_mode: GatewayUserAgentMode,
+    pub gateway_user_agent_busy: bool,
+    pub gateway_user_agent_available: bool,
     pub local_clients: LocalClientsStatusSnapshot,
     pub phone_devices: Arc<PhoneDevicesSnapshot>,
     pub compute_workers: Arc<ComputeWorkersSnapshot>,
@@ -1317,6 +1320,9 @@ impl Default for SettingsSnapshot {
             active_dark_swatch: ThemeSwatchColors::default(),
             theme_palette_cards: Arc::from([]),
             proxy_testing: false,
+            gateway_user_agent_mode: GatewayUserAgentMode::PassThrough,
+            gateway_user_agent_busy: false,
+            gateway_user_agent_available: false,
             local_clients: LocalClientsStatusSnapshot::Loading,
             phone_devices: Arc::new(PhoneDevicesSnapshot::default()),
             compute_workers: Arc::new(ComputeWorkersSnapshot::default()),
@@ -1368,6 +1374,7 @@ pub enum SettingsCommand {
     SetNetworkProxyUrl(String),
     SetNetworkProxyBypass(String),
     TestNetworkProxy,
+    SetGatewayUserAgentMode(GatewayUserAgentMode),
     SetNotificationsEnabled(bool),
     SetLocalClientsEnabled(bool),
     RefreshLocalClients,

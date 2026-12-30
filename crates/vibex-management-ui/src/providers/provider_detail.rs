@@ -1767,7 +1767,7 @@ fn render_settings_tab(
     let pid_auth = detail.id.clone();
     let b_auth = bridge.clone();
 
-    let ua_modes = ["default", "pass_through"];
+    let ua_modes = ["", "pass_through", "default"];
     let ua_idx = ua_modes
         .iter()
         .position(|m| *m == detail.user_agent_mode.as_str())
@@ -1827,8 +1827,13 @@ fn render_settings_tab(
                 None,
                 segmented_control(
                     vec![
-                        SegmentItem::text(locale.tr("Default", "默认", "預設")),
-                        SegmentItem::text(locale.tr("Pass-through", "透传", "透傳")),
+                        SegmentItem::text(locale.tr("Follow global", "跟随全局", "跟隨全域")),
+                        SegmentItem::text(locale.tr(
+                            "Agent CLI",
+                            "Agent CLI 原生",
+                            "Agent CLI 原生",
+                        )),
+                        SegmentItem::text(locale.tr("Vibex", "Vibex 网关", "Vibex 閘道")),
                     ],
                     ua_idx,
                     true,
@@ -1836,7 +1841,7 @@ fn render_settings_tab(
                     busy,
                     theme,
                     move |idx| {
-                        let mode = ua_modes.get(idx).copied().unwrap_or("default");
+                        let mode = ua_modes.get(idx).copied().unwrap_or("");
                         b_ua.send(ManagementCommand::PatchProviderBehaviour {
                             profile_id: pid_ua.clone(),
                             patch: ProviderBehaviourPatch::UserAgentMode(mode.to_string()),

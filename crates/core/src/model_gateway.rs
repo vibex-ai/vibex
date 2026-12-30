@@ -385,6 +385,38 @@ impl GatewayAccountLimits {
     }
 }
 
+/// Which `User-Agent` header the local gateway sends upstream when a Provider
+/// does not configure a per-Provider override.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayUserAgentMode {
+    /// Forward the inbound Agent CLI's native `User-Agent` header.
+    #[default]
+    PassThrough,
+    /// Send Vibex's gateway `User-Agent` (`vibex-model-gateway/1`).
+    #[serde(rename = "default")]
+    GatewayDefault,
+}
+
+impl GatewayUserAgentMode {
+    pub const ALL: [Self; 2] = [Self::PassThrough, Self::GatewayDefault];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::PassThrough => "pass_through",
+            Self::GatewayDefault => "default",
+        }
+    }
+
+    pub fn from_id(value: &str) -> Option<Self> {
+        match value.trim() {
+            "pass_through" => Some(Self::PassThrough),
+            "default" => Some(Self::GatewayDefault),
+            _ => None,
+        }
+    }
+}
+
 /// Durable routing policy for the local gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -394,6 +426,10 @@ pub struct GatewayPolicy {
     pub token_limit: Option<GatewayTokenLimit>,
     #[serde(default)]
     pub translate: GatewayTranslatePolicy,
+    /// Default `User-Agent` forwarding mode when a Provider leaves
+    /// `ModelProviderMetadata::user_agent_mode` unset.
+    #[serde(default)]
+    pub user_agent_mode: GatewayUserAgentMode,
     /// Concurrency and rate limits, keyed by credential id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub account_limits: BTreeMap<RequestId, GatewayAccountLimits>,
@@ -431,6 +467,7 @@ impl Default for GatewayPolicy {
             enabled: true,
             token_limit: None,
             translate: GatewayTranslatePolicy::default(),
+            user_agent_mode: GatewayUserAgentMode::default(),
             account_limits: BTreeMap::new(),
             preferred_keys: BTreeMap::new(),
             error_rate_warn_percent: None,
@@ -1728,6 +1765,12 @@ pub struct GatewaySettingsUpdateRequest {
     /// allowed.
     #[serde(default)]
     pub translate: GatewayTranslatePolicy,
+    /// Default `User-Agent` forwarding mode for the gateway.
+    ///
+    /// `None` preserves the stored policy value so older callers that omit the
+    /// field do not overwrite the user's choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent_mode: Option<GatewayUserAgentMode>,
     /// Routing-state changes submitted with this write.
     ///
     /// These are commands, not a snapshot: only the Keys named here are
@@ -2158,6 +2201,40 @@ mod tests {
             serde_json::from_str(r#"{"enabled":true,"routing":"ordered","pin":"conversation"}"#)
                 .unwrap();
         assert!(bare.preferred_keys.is_empty());
+        assert_eq!(bare.user_agent_mode, GatewayUserAgentMode::PassThrough);
+    }
+
+    #[test]
+    fn gateway_user_agent_mode_defaults_to_pass_through_and_round_trips() {
+        assert_eq!(
+            GatewayPolicy::default().user_agent_mode,
+            GatewayUserAgentMode::PassThrough
+        );
+        for (mode, expected) in [
+            (GatewayUserAgentMode::PassThrough, "\"pass_through\""),
+            (GatewayUserAgentMode::GatewayDefault, "\"default\""),
+        ] {
+            let encoded = serde_json::to_string(&mode).unwrap();
+            assert_eq!(encoded, expected);
+            let decoded: GatewayUserAgentMode = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, mode);
+            assert_eq!(GatewayUserAgentMode::from_id(mode.id()), Some(mode));
+        }
+
+        let policy = GatewayPolicy {
+            user_agent_mode: GatewayUserAgentMode::GatewayDefault,
+            ..GatewayPolicy::default()
+        };
+        let encoded = serde_json::to_string(&policy).unwrap();
+        assert!(
+            encoded.contains("\"userAgentMode\":\"default\""),
+            "{encoded}"
+        );
+        let decoded: GatewayPolicy = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.user_agent_mode,
+            GatewayUserAgentMode::GatewayDefault
+        );
     }
 
     #[test]

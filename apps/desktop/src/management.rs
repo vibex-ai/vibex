@@ -9338,6 +9338,7 @@ impl ManagementCenter {
             // the write replaces the policy, and a routing change must not
             // silently re-enable a direction the user turned off.
             translate: snapshot.settings.policy.translate,
+            user_agent_mode: Some(snapshot.settings.policy.user_agent_mode),
             // Account commands are one-shot: an unrelated edit sends none, so
             // it cannot re-apply a toggle the user already made.
             account_updates: Vec::new(),
@@ -9669,6 +9670,16 @@ impl ManagementCenter {
             move |request| direction.set(&mut request.translate, allowed),
             cx,
         );
+    }
+
+    /// Chooses whether the gateway forwards Agent CLI native User-Agent headers
+    /// or sends its own default when a Provider has no per-Provider override.
+    fn set_gateway_user_agent_mode(
+        &mut self,
+        mode: vibex_core::GatewayUserAgentMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_gateway_settings(move |request| request.user_agent_mode = Some(mode), cx);
     }
 
     /// Turns one Key on or off without touching its Provider or its secret.
@@ -18291,6 +18302,7 @@ mod gateway_surface_tests {
                 anthropic_messages: false,
                 ..vibex_core::GatewayTranslatePolicy::default()
             },
+            user_agent_mode: vibex_core::GatewayUserAgentMode::GatewayDefault,
             ..vibex_core::GatewayPolicy::default()
         };
         let request = vibex_core::GatewaySettingsUpdateRequest {
@@ -18298,6 +18310,7 @@ mod gateway_surface_tests {
             token_limit: None,
             account_limits: policy.account_limits.clone(),
             translate: policy.translate,
+            user_agent_mode: Some(policy.user_agent_mode),
             account_updates: Vec::new(),
             error_rate_warn_percent: policy.error_rate_warn_percent,
             latency_warn_ms: policy.latency_warn_ms,
@@ -18318,6 +18331,11 @@ mod gateway_surface_tests {
         assert!(
             !request.translate.anthropic_messages,
             "a routing edit must not re-enable a direction the user turned off"
+        );
+        assert_eq!(
+            request.user_agent_mode,
+            Some(vibex_core::GatewayUserAgentMode::GatewayDefault),
+            "unrelated gateway edits must carry the stored User-Agent mode forward"
         );
     }
 

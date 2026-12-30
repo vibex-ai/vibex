@@ -2351,6 +2351,9 @@ impl vibex_remote::RemoteManagementSnapshotSource for ManagementSnapshotSource {
         policy.token_limit = request.token_limit;
         policy.account_limits = request.account_limits;
         policy.translate = request.translate;
+        if let Some(user_agent_mode) = request.user_agent_mode {
+            policy.user_agent_mode = user_agent_mode;
+        }
         policy.error_rate_warn_percent = request.error_rate_warn_percent;
         policy.latency_warn_ms = request.latency_warn_ms;
         policy.default_connect_timeout_ms = request.default_connect_timeout_ms;

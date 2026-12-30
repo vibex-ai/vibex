@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use nsh_base::button;
 use nsh_core::prelude::*;
-use vibex_core::{GatewayKeyState, GatewayTokenWindow};
+use vibex_core::{GatewayKeyState, GatewayTokenWindow, GatewayUserAgentMode};
 use vibex_nsh_ui::{
     NshLocale, NshTheme, SegmentItem, UnderlineTabItem, centered_stage, ghost_btn, icon_btn, icons,
     muted_pill, primary_btn, secondary_btn, secret_field, section_card, segmented_control,
@@ -1537,7 +1537,73 @@ fn render_gateway_settings_tab(
         theme,
     );
 
-    // 2. Protocol translation (4 switches, applied immediately)
+    // 2. Request headers (User-Agent forwarding mode, applied immediately)
+    let ua_idx = match gs.user_agent_mode {
+        GatewayUserAgentMode::PassThrough => 0,
+        GatewayUserAgentMode::GatewayDefault => 1,
+    };
+    let b_ua = bridge.clone();
+    let request_headers_card = section_card(
+        Some(locale.tr("Request headers", "请求头", "請求標頭")),
+        Some(locale.tr(
+            "Choose which User-Agent header the gateway sends upstream when a Provider has no override.",
+            "选择供应商未单独覆盖时，网关向上游发送的 User-Agent 请求头。",
+            "選擇供應商未單獨覆蓋時，閘道向上游傳送的 User-Agent 請求標頭。",
+        )),
+        None,
+        vec![
+            view()
+                .w_full()
+                .p(px(8.0))
+                .child(
+                    tonal_tile(theme)
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            text("User-Agent")
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg),
+                        )
+                        .child(segmented_control(
+                            vec![
+                                SegmentItem::text(locale.tr(
+                                    "Agent CLI",
+                                    "Agent CLI 原生",
+                                    "Agent CLI 原生",
+                                )),
+                                SegmentItem::text(locale.tr(
+                                    "Vibex",
+                                    "Vibex 网关",
+                                    "Vibex 閘道",
+                                )),
+                            ],
+                            ua_idx,
+                            true,
+                            28.0,
+                            busy,
+                            theme,
+                            move |idx| {
+                                let mode = if idx == 1 {
+                                    GatewayUserAgentMode::GatewayDefault
+                                } else {
+                                    GatewayUserAgentMode::PassThrough
+                                };
+                                b_ua.send(ManagementCommand::SetGatewayUserAgentMode { mode });
+                            },
+                        )),
+                )
+                .into_element(),
+        ],
+        theme,
+    );
+
+    // 3. Protocol translation (4 switches, applied immediately)
     let directions = [
         (
             "openai-chat",
@@ -1742,6 +1808,7 @@ fn render_gateway_settings_tab(
         .flex_col()
         .gap(px(16.0))
         .child(token_limit_card)
+        .child(request_headers_card)
         .child(translation_card)
         .child(defaults_card)
         .into_element()
