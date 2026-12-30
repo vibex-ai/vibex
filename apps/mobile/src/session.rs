@@ -21458,6 +21458,90 @@ fn format_running_file_operation(
     Some(format!("{prefix} {name}"))
 }
 
+fn format_running_command_action(
+    description: Option<&str>,
+    fallback_command: Option<&str>,
+    locale: vibex_ui::locale::Locale,
+) -> String {
+    if let Some(desc) = description {
+        let cleaned = clean_inline_code_excerpt(desc, 64);
+        if !cleaned.is_empty() {
+            let prefix = locale.text_filled("Running", "运行", "執行", &[]);
+            let already_prefixed = match locale {
+                vibex_ui::locale::Locale::ZhCn => {
+                    cleaned.starts_with("运行") || cleaned.starts_with("正在运行")
+                }
+                vibex_ui::locale::Locale::ZhTw => {
+                    cleaned.starts_with("執行") || cleaned.starts_with("正在執行")
+                }
+                _ => cleaned
+                    .get(..8)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("running ")),
+            };
+            return if already_prefixed {
+                cleaned
+            } else {
+                format!("{prefix} · {cleaned}")
+            };
+        }
+    }
+    let command_text = fallback_command
+        .map(vibex_ui::timeline::display_command)
+        .map(|cmd| clean_inline_code_excerpt(cmd, 44))
+        .unwrap_or_default();
+    if command_text.is_empty() {
+        locale.text_filled("Running command", "运行终端命令", "執行終端命令", &[])
+    } else {
+        format!(
+            "{} · {command_text}",
+            locale.text_filled("Running", "运行", "執行", &[])
+        )
+    }
+}
+
+fn command_tool_fallback(tool: &vibex_core::ToolCallPayload) -> Option<String> {
+    let summary = vibex_ui::timeline::activity_target(
+        &tool.summary,
+        vibex_ui::timeline::ActivityKind::Command,
+    )
+    .trim();
+    let uninformative = summary.is_empty()
+        || summary.eq_ignore_ascii_case(tool.tool_name.trim())
+        || summary.starts_with("ACP tool call")
+        || summary.ends_with(": {}")
+        || (summary.contains('_')
+            && !summary.contains(char::is_whitespace)
+            && summary
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'));
+    if !uninformative {
+        return Some(summary.to_owned());
+    }
+    let raw_sources = [
+        tool.raw_extension
+            .as_ref()
+            .and_then(|ext| ext.raw_input.as_deref()),
+        tool.input_summary.as_deref(),
+    ];
+    for source in raw_sources.into_iter().flatten() {
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(source)
+        else {
+            continue;
+        };
+        for key in ["command", "command_line", "CommandLine", "cmd", "script"] {
+            if let Some(cmd) = map
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                return Some(cmd.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// Extracts a stable, concise live action line for an actively running turn so
 /// Fluid Cloud / Live Updates shows what the Agent is currently doing instead
 /// of a static "Working…" placeholder, without churning on every streamed token.
@@ -21484,21 +21568,32 @@ fn extract_running_action_detail_for_locale(
         }
         match &item.payload {
             TimelinePayload::Command(cmd) => {
-                let text = clean_inline_code_excerpt(&cmd.command, 44);
-                return if text.is_empty() {
-                    Some(locale.text_filled("Running command", "运行终端命令", "執行終端命令", &[]))
-                } else {
-                    Some(format!(
-                        "{} · {text}",
-                        locale.text_filled("Running", "运行", "執行", &[])
-                    ))
-                };
+                let description = vibex_ui::timeline::command_description(cmd);
+                return Some(format_running_command_action(
+                    description.as_deref(),
+                    Some(&cmd.command),
+                    locale,
+                ));
             }
             TimelinePayload::ToolCall(tool) => {
                 if let Some(file_op) = tool_detail::file_operation(tool)
                     && let Some(formatted) = format_running_file_operation(&file_op, locale)
                 {
                     return Some(formatted);
+                }
+                if vibex_ui::timeline::generic_activity_kind(&tool.tool_name, &tool.summary)
+                    == vibex_ui::timeline::ActivityKind::Command
+                {
+                    let description = vibex_desktop_model::extension_description(
+                        tool.raw_extension.as_ref(),
+                        tool.input_summary.as_deref(),
+                    );
+                    let fallback = command_tool_fallback(tool);
+                    return Some(format_running_command_action(
+                        description.as_deref(),
+                        fallback.as_deref(),
+                        locale,
+                    ));
                 }
                 let label = clean_inline_code_excerpt(&tool.summary, 40);
                 let label = if label.is_empty() {
@@ -36570,12 +36665,106 @@ mod background_send_reconciliation_tests {
                 payload,
             };
 
-        // Active command takes priority with command excerpt.
+        // Active command prefers readable description over raw shell command.
+        let mut desc_meta = std::collections::BTreeMap::new();
+        desc_meta.insert(
+            "description".into(),
+            "Run desktop UI guard, fmt, and onboarding tests".into(),
+        );
+        let described_cmd_items = vec![make_item(
+            1,
+            vibex_core::TimelineItemKind::Command,
+            TimelinePayload::Command(vibex_core::CommandPayload {
+                command: "pnpm check:desktop-ui && cargo fmt --check && cargo nextest run".into(),
+                cwd: None,
+                status: vibex_core::CommandStatus::Started,
+                exit_code: None,
+                output_summary: None,
+                raw_extension: Some(vibex_core::AgentEventRawExtension::new(
+                    Vec::new(),
+                    Some(r#"{"command_line":"pnpm check:desktop-ui && cargo fmt --check"}"#.into()),
+                    None,
+                    Vec::new(),
+                    desc_meta,
+                    false,
+                )),
+            }),
+        )];
+        let described_detail = super::extract_running_action_detail_for_locale(
+            &described_cmd_items,
+            vibex_ui::locale::Locale::ZhCn,
+        )
+        .expect("described command detail");
+        assert_eq!(
+            described_detail,
+            "运行 · Run desktop UI guard, fmt, and onboarding tests"
+        );
+
+        // Command with raw_input toolSummary / toolAction prefers the readable summary
+        // and avoids duplicating the leading locale verb.
+        let tool_summary_cmd = vec![make_item(
+            1,
+            vibex_core::TimelineItemKind::Command,
+            TimelinePayload::Command(vibex_core::CommandPayload {
+                command: "cargo clippy --locked".into(),
+                cwd: None,
+                status: vibex_core::CommandStatus::Started,
+                exit_code: None,
+                output_summary: None,
+                raw_extension: Some(vibex_core::AgentEventRawExtension::new(
+                    Vec::new(),
+                    Some(
+                        r#"{"CommandLine":"cargo clippy --locked","toolAction":"Running clippy checks"}"#
+                            .into(),
+                    ),
+                    None,
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    false,
+                )),
+            }),
+        )];
+        assert_eq!(
+            super::extract_running_action_detail_for_locale(
+                &tool_summary_cmd,
+                vibex_ui::locale::Locale::En,
+            )
+            .as_deref(),
+            Some("Running clippy checks")
+        );
+
+        // Command-type ToolCall also prefers readable description over raw command.
+        let described_cmd_tool = vec![make_item(
+            1,
+            vibex_core::TimelineItemKind::ToolCall,
+            TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                tool_call_id: "tc-cmd-1".into(),
+                tool_name: "run_command".into(),
+                status: vibex_core::ToolCallStatus::Started,
+                summary: "Running run_command".into(),
+                input_summary: Some(
+                    r#"{"CommandLine":"cargo nextest run -p vibex-mobile","toolSummary":"运行移动端单测"}"#
+                        .into(),
+                ),
+                output_summary: None,
+                raw_extension: None,
+            }),
+        )];
+        assert_eq!(
+            super::extract_running_action_detail_for_locale(
+                &described_cmd_tool,
+                vibex_ui::locale::Locale::ZhCn,
+            )
+            .as_deref(),
+            Some("运行移动端单测")
+        );
+
+        // Undescribed active command strips `cd <dir> &&` prefix and falls back to command.
         let cmd_items = vec![make_item(
             1,
             vibex_core::TimelineItemKind::Command,
             TimelinePayload::Command(vibex_core::CommandPayload {
-                command: "cargo clippy -p vibex-mobile".into(),
+                command: "cd /workspace && cargo clippy -p vibex-mobile".into(),
                 cwd: None,
                 status: vibex_core::CommandStatus::Started,
                 exit_code: None,

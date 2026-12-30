@@ -677,9 +677,11 @@ pub fn claude_subagent_message_correlation_id(
 }
 
 /// Event metadata a collapsed (summary-depth) row still carries: the keys that
-/// say where the row belongs and what a collapsed subagent card states, rather
-/// than what the row holds. Every value is a short label or a number.
-const SUMMARY_META_KEYS: [&str; 7] = [
+/// say where the row belongs, what a collapsed subagent card states, and the
+/// short human-readable intent description a collapsed command row displays
+/// instead of its raw shell command line. Every value is a short label or a
+/// number (already bounded to [`RAW_EVENT_SUMMARY_LIMIT`] bytes).
+const SUMMARY_META_KEYS: [&str; 11] = [
     CLAUDE_PARENT_TOOL_USE_ID_META_KEY,
     CLAUDE_SUBAGENT_REF_META_KEY,
     CLAUDE_TOOL_NAME_META_KEY,
@@ -687,6 +689,10 @@ const SUMMARY_META_KEYS: [&str; 7] = [
     CLAUDE_AGENT_TOTAL_TOKENS_META_KEY,
     CLAUDE_AGENT_DURATION_MS_META_KEY,
     CLAUDE_AGENT_TOOL_USE_COUNT_META_KEY,
+    "description",
+    "tool_summary",
+    "tool_action",
+    "prompt",
 ];
 
 const RAW_EVENT_TEXT_LIMIT: usize = 4_096;
@@ -3656,6 +3662,72 @@ mod tests {
             .expect("the invocation survives a summary");
         assert!(extension.content_blocks.is_empty());
         assert!(extension.raw_input.is_some());
+    }
+
+    #[test]
+    fn a_summary_command_preserves_description_meta_while_dropping_output_detail() {
+        let session_id = VibexSessionId::new();
+        let mut meta = BTreeMap::new();
+        meta.insert(
+            "description".into(),
+            "Run desktop UI guard, fmt, and onboarding tests".into(),
+        );
+        meta.insert("tool_summary".into(), "Desktop UI guard".into());
+        meta.insert("exit_code".into(), "1".into());
+        let item = TimelineItem {
+            id: TimelineItemId::new(),
+            session_id,
+            sequence: 1,
+            timestamp_ms: 1,
+            source: TimelineSource::Provider,
+            kind: TimelineItemKind::Command,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::Command(CommandPayload {
+                command: "pnpm check:desktop-ui && cargo fmt --check".into(),
+                cwd: Some("/workspace".into()),
+                status: CommandStatus::Started,
+                exit_code: None,
+                output_summary: None,
+                raw_extension: Some(AgentEventRawExtension::new(
+                    Vec::new(),
+                    Some(r#"{"command_line":"pnpm check:desktop-ui && cargo fmt --check"}"#.into()),
+                    Some(
+                        AgentEventRawOutput::new(AgentEventRawOutputMode::Snapshot, "long output")
+                            .0,
+                    ),
+                    Vec::new(),
+                    meta,
+                    false,
+                )),
+            }),
+        };
+
+        let remote = item.into_remote_summary();
+        assert_eq!(remote.payload_depth, TimelinePayloadDepth::Summary);
+        let TimelinePayload::Command(cmd) = &remote.payload else {
+            panic!("command payload must survive summary");
+        };
+        let ext = cmd
+            .raw_extension
+            .as_ref()
+            .expect("command extension survives summary");
+        assert!(ext.raw_output.is_none());
+        assert_eq!(
+            ext.meta.get("description").map(String::as_str),
+            Some("Run desktop UI guard, fmt, and onboarding tests")
+        );
+        assert_eq!(
+            ext.meta.get("tool_summary").map(String::as_str),
+            Some("Desktop UI guard")
+        );
+        assert!(
+            !ext.meta.contains_key("exit_code"),
+            "non-summary detail meta keys must still be stripped"
+        );
     }
 
     #[test]
