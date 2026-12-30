@@ -938,6 +938,7 @@ mod tests {
             prompt_template: "Review the diff".to_string(),
             provider_kind: Some(ProviderKind::Acp),
             provider_profile_id: None,
+            runtime_selection: None,
             safety: None,
             workspace_root: None,
             workspace_mode: Some(WorkspaceMode::CurrentCheckout),
@@ -981,6 +982,7 @@ mod tests {
         let condition = AutomationEdgeCondition {
             kind: AutomationEdgeConditionKind::OnSuccess,
             expression: None,
+            max_retries: None,
         };
         assert!(
             draft

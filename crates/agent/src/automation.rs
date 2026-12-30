@@ -2935,8 +2935,8 @@ mod tests {
                     },
                 },
                 AutomationEdgeCreateRequest {
-                    source_node_id: n_review,
-                    target_node_id: n_build,
+                    source_node_id: n_review.clone(),
+                    target_node_id: n_build.clone(),
                     condition: AutomationEdgeCondition {
                         kind: AutomationEdgeConditionKind::OnFailure,
                         expression: Some("Changes needed · up to 3".to_string()),
@@ -2961,18 +2961,37 @@ mod tests {
         assert!(prompts[0].contains("Add OAuth PKCE validation"));
         assert!(prompts[2].contains("Add null guard on token parser"));
 
-        // Verify user-configured YOLO / BypassAll posture was preserved on the Build session.
+        // Verify user-configured YOLO / BypassAll posture was preserved on the Build sessions
+        // while the Review node (with safety unset) remained clamped to default WorkspaceWrite.
+        // `run_steps` returns newest `(attempt, created_at_ms)` first, so filter by `node_id`.
         let steps = run_steps(&manager, &run.id);
-        let build_step = steps
+        let build_steps: Vec<_> = steps
             .iter()
-            .find(|s| s.attempt == 2 && s.session_id.is_some())
+            .filter(|s| s.node_id == n_build && s.session_id.is_some())
+            .collect();
+        assert_eq!(build_steps.len(), 2);
+        for build_step in build_steps {
+            let session = manager
+                .get_session(build_step.session_id.as_ref().unwrap())
+                .await
+                .unwrap();
+            assert!(session.safety.bypass_all_permissions);
+            assert_eq!(session.safety.permission_mode, PermissionMode::BypassAll);
+        }
+
+        let review_step = steps
+            .iter()
+            .find(|s| s.node_id == n_review && s.attempt == 2 && s.session_id.is_some())
             .unwrap();
-        let session = manager
-            .get_session(build_step.session_id.as_ref().unwrap())
+        let review_session = manager
+            .get_session(review_step.session_id.as_ref().unwrap())
             .await
             .unwrap();
-        assert!(session.safety.bypass_all_permissions);
-        assert_eq!(session.safety.permission_mode, PermissionMode::BypassAll);
+        assert!(!review_session.safety.bypass_all_permissions);
+        assert_eq!(
+            review_session.safety.permission_mode,
+            PermissionMode::WorkspaceWrite
+        );
 
         cleanup_db(db_path);
     }

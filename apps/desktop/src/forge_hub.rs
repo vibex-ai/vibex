@@ -8313,9 +8313,12 @@ mod tests {
     ) {
         cx.update(gpui_tokio::init);
         cx.update(gpui_component::init);
+        // `ForgeHubView::new` mounts `nsh_platform_gpui::AppView`, whose background
+        // `"nsh-engine"` thread wakes GPUI's foreground queue from a foreign thread.
+        cx.executor().allow_parking();
 
-        let ws_a = WorkspaceId::parse("ws_repo_alpha").expect("valid workspace id");
-        let ws_b = WorkspaceId::parse("ws_repo_beta").expect("valid workspace id");
+        let ws_a = WorkspaceId::parse("workspace_repo_alpha").expect("valid workspace id");
+        let ws_b = WorkspaceId::parse("workspace_repo_beta").expect("valid workspace id");
         let saved = RepoHubUiState {
             all_projects_scope: false,
             active_tab: Some(RepoHubActiveTab::Branches),
@@ -8348,8 +8351,9 @@ mod tests {
             view
         });
 
-        let events: std::rc::Rc<std::cell::RefCell<Vec<(Option<WorkspaceId>, RepoHubUiState)>>> =
-            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        type RepoHubStateEvents =
+            std::rc::Rc<std::cell::RefCell<Vec<(Option<WorkspaceId>, RepoHubUiState)>>>;
+        let events: RepoHubStateEvents = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let events_sink = events.clone();
         let _sub = cx.update(|_, cx| {
             cx.subscribe(&hub, move |_, event, _| {

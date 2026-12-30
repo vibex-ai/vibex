@@ -2413,6 +2413,9 @@ mod tests {
         cx.update(gpui_component::init);
         cx.update(gpui_tokio::init);
         cx.update(|cx| cx.set_reduce_motion(true));
+        // `DirectoryPickerDialog::browse_with_fallback` dispatches directory reads
+        // onto Tokio's worker pool, which wakes GPUI from a foreign OS thread.
+        cx.executor().allow_parking();
 
         let picked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let picked_cb = picked.clone();

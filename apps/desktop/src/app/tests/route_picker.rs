@@ -885,6 +885,9 @@ fn onboarding_full_window_flow_renders_and_transitions_cleanly(cx: &mut gpui::Te
     cx.update(gpui_component::init);
     cx.update(hint_layer::init);
     cx.update(|cx| cx.set_reduce_motion(true));
+    // Default onboarding renders through NSH (`OnboardingRenderer::Nsh`), whose
+    // background `"nsh-engine"` thread wakes the GPUI foreground queue on mount.
+    cx.executor().allow_parking();
     let workbench = Rc::new(RefCell::new(None));
     let slot = workbench.clone();
     let (_, cx) = cx.add_window_view(|window, cx| {
@@ -1065,6 +1068,9 @@ fn nsh_onboarding_flow_handles_all_five_steps_capabilities_and_dual_renderer_ree
 
     cx.update(gpui_component::init);
     cx.update(|cx| cx.set_reduce_motion(true));
+    // Mounting `OnboardingRenderer::Nsh` spawns the background `"nsh-engine"`
+    // thread, which wakes the GPUI foreground queue from a foreign thread.
+    cx.executor().allow_parking();
 
     let (workbench, cx) = cx.add_window_view(|window, cx| {
         let mut ui_state = DesktopUiStateV1::default();
