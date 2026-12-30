@@ -1,0 +1,227 @@
+{
+  "schema": 1,
+  "version": "0.2.2",
+  "presentation": "modal",
+  "items": [
+    {
+      "id": "workspace-layouts",
+      "kind": "highlight",
+      "surfaces": ["desktop"],
+      "title": {
+        "en": "Customizable workspace layouts & Floating Sheets",
+        "zh-CN": "新增可定制的工作区布局与悬浮纸片界面风格",
+        "zh-TW": "新增可自訂的工作區佈局與懸浮紙片介面風格"
+      },
+      "summary": {
+        "en": "Switch between Floating Sheets and Tiled styles, 3 left navigation modes, and a rail-less Unified Panel in Settings -> Layout.",
+        "zh-CN": "支持悬浮纸片与经典平铺风格、3 种左侧导航架构及无活动栏一体化右侧面板，统一在「设置 → 布局」调整。",
+        "zh-TW": "支援懸浮紙片與經典平鋪風格、3 種左側導覽架構及無活動列一體化右側面板，統一在「設定 → 佈局」調整。"
+      },
+      "detail": {
+        "blocks": [
+          {
+            "type": "image",
+            "src": "media/0.2.2/workspace-layouts-en.webp",
+            "zhSrc": "media/0.2.2/workspace-layouts-zh.webp",
+            "aspectRatio": "16:9",
+            "alt": {
+              "en": "Floating Sheets visual style, 3 left navigation modes, and rail-less Unified Panel in Settings -> Layout",
+              "zh-CN": "悬浮纸片界面风格、3 种左侧导航架构与无活动栏一体化右侧面板，以及「设置 → 布局」配置面板",
+              "zh-TW": "懸浮紙片介面風格、3 種左側導覽架構與無活動列一體化右側面板，以及「設定 → 佈局」設定面板"
+            },
+            "caption": {
+              "en": "Settings -> Layout: Floating Sheets, 3 left navigation modes, and Unified Panel",
+              "zh-CN": "设置 → 布局：悬浮纸片、3 种左侧导航架构与一体化右侧面板",
+              "zh-TW": "設定 → 佈局：懸浮紙片、3 種左側導覽架構與一體化右側面板"
+            }
+          },
+          {
+            "type": "text",
+            "content": {
+              "en": "- Choose **Floating Sheets** (default, with a continuous frosted backdrop) or classic **Tiled** framing.\n- Switch left navigation between **Classic**, **Activity Rail**, and **Compact Dock**, and view multiple instances as horizontal **Tabs** or grouped trees.\n- Enable **Unified Panel** for a rail-less right workbench with on-demand tabs, a vertical tool launcher, and an optional pinned file-tree split.",
+              "zh-CN": "- 可在 **悬浮纸片**（默认，连续磨砂玻璃背景）与经典 **平铺** 两种视觉框架间自由切换。\n- 左侧导航提供 **经典 / 活动栏 / 紧凑停靠** 三种模式，多实例视图支持顶部横向 **标签页** 与分组树。\n- 开启 **一体化面板** 即可去掉右侧活动栏，按需打开内置工具与插件标签页，并支持固定文件树分屏。",
+              "zh-TW": "- 可在 **懸浮紙片**（預設，連續毛玻璃背景）與經典 **平鋪** 兩種視覺框架間自由切換。\n- 左側導覽提供 **經典 / 活動列 / 緊湊停靠** 三種模式，多實例檢視支援頂部橫向 **分頁** 與分組樹。\n- 開啟 **一體化面板** 即可移除右側活動列，按需開啟內建工具與外掛分頁，並支援釘選檔案樹分割。"
+            }
+          }
+        ]
+      },
+      "action": {
+        "kind": "open_settings_section",
+        "section": "layout",
+        "label": {
+          "en": "Open Layout",
+          "zh-CN": "布局设置",
+          "zh-TW": "佈局設定"
+        }
+      }
+    },
+    {
+      "id": "cloud-assistants",
+      "kind": "highlight",
+      "surfaces": ["desktop", "mobile", "tui"],
+      "title": {
+        "en": "Vibex Bot now supports Muse, Manus & Dots Cloud Assistants",
+        "zh-CN": "Vibex Bot 支持 Muse、Manus、Dots 云端助手接入",
+        "zh-TW": "Vibex Bot 支援 Muse、Manus、Dots 雲端助手接入"
+      },
+      "summary": {
+        "en": "Install Cloud Assistant Bot extensions from the plugin marketplace and add them to Vibex Bot to team up across tasks.",
+        "zh-CN": "插件市场提供这些云端助手 Bot 扩展插件，下载插件添加到 Vibex Bot 中，Vibex Bot 就可以与云端助手组队协作。",
+        "zh-TW": "外掛市場提供這些雲端助手 Bot 擴充外掛，下載外掛加入到 Vibex Bot 中，Vibex Bot 就可以與雲端助手組隊協作。"
+      },
+      "detail": {
+        "blocks": [
+          {
+            "type": "image",
+            "src": "media/0.2.2/cloud-assistants-en.webp",
+            "zhSrc": "media/0.2.2/cloud-assistants-zh.webp",
+            "aspectRatio": "16:9",
+            "alt": {
+              "en": "Muse, Dots, and Manus Bot Extensions in the plugin marketplace connected into Vibex Bot for multi-Bot teamwork",
+              "zh-CN": "插件市场中的 Muse、Dots、Manus Bot 扩展插件接入 Vibex Bot 并组队协作",
+              "zh-TW": "外掛市場中的 Muse、Dots、Manus Bot 擴充外掛接入 Vibex Bot 並組隊協作"
+            },
+            "caption": {
+              "en": "Plugins -> Bot Extensions (Muse, Dots, Manus) & multi-Bot teamwork",
+              "zh-CN": "插件市场 Bot 扩展（Muse / Dots / Manus）与 Vibex Bot 组队协作",
+              "zh-TW": "外掛市場 Bot 擴充（Muse / Dots / Manus）與 Vibex Bot 組隊協作"
+            }
+          },
+          {
+            "type": "text",
+            "content": {
+              "en": "- Install **Muse**, **Manus**, **Dots**, and more Cloud Assistant connectors from **Config Center -> Plugins** (`Bot Extensions`), then connect them from the Bot sidebar `+` menu with custom 3D avatars and plugin logos.\n- Chat with streaming and inline image attachments, delegate tasks via collapsible **Cloud Handoff Cards**, and collaborate in Bot Rooms with **Needs you** approvals.\n- Syncs conversations and approvals only — never shares your local files, code, or terminal.",
+              "zh-CN": "- 在 **配置中心 → 插件**（`Bot 扩展`）下载 **Muse、Manus、Dots** 等云端助手插件，并从 Bot 侧边栏 `+` 菜单快速接入，支持插件 Logo 与实时 3D 形象定制。\n- 支持流式对话与图片附件直出，Vibex Bot 可通过可折叠的 **云端委派卡片** 与云端助手组队协作，并在 **Needs you** 中统一审批。\n- 仅同步对话与审批，绝不向云端开放你的本机文件、代码或终端权限。",
+              "zh-TW": "- 在 **設定中心 → 外掛**（`Bot 擴充`）下載 **Muse、Manus、Dots** 等雲端助手外掛，並從 Bot 側邊欄 `+` 選單快速接入，支援外掛 Logo 與即時 3D 形象自訂。\n- 支援串流對話與圖片附件直出，Vibex Bot 可透過可摺疊的 **雲端委派卡片** 與雲端助手組隊協作，並在 **Needs you** 中統一審批。\n- 僅同步對話與審批，絕不向雲端開放你的本機檔案、程式碼或終端權限。"
+            }
+          }
+        ]
+      },
+      "action": {
+        "kind": "open_plugins",
+        "label": {
+          "en": "Browse connectors",
+          "zh-CN": "浏览连接器",
+          "zh-TW": "瀏覽連接器"
+        }
+      },
+      "requiresHostMinVersion": "0.2.2"
+    },
+    {
+      "id": "mobile-live-updates",
+      "kind": "highlight",
+      "surfaces": ["desktop", "mobile"],
+      "title": {
+        "en": "Android Live Updates, Fluid Cloud & 3D Bot avatars",
+        "zh-CN": "安卓实况通知、流体云胶囊与 3D Bot 形象",
+        "zh-TW": "安卓即時動態、流體雲膠囊與 3D Bot 形象"
+      },
+      "summary": {
+        "en": "Track running Agents and Bots in Android 16+ status capsules and lock-screen cards with guided permission setup.",
+        "zh-CN": "在 Android 16+ 实况胶囊、ColorOS 流体云与锁屏卡片实时查看任务进度，支持立体 3D Bot 形象与权限引导。",
+        "zh-TW": "在 Android 16+ 即時膠囊、ColorOS 流體雲與鎖定畫面卡片即時檢視任務進度，支援立體 3D Bot 形象與權限引導。"
+      },
+      "detail": {
+        "blocks": [
+          {
+            "type": "image",
+            "src": "media/0.2.2/mobile-live-updates-en.webp",
+            "zhSrc": "media/0.2.2/mobile-live-updates-zh.webp",
+            "aspectRatio": "16:9",
+            "alt": {
+              "en": "Android 16 Live Updates and ColorOS 16 Fluid Cloud status capsule, expanded card, and 3D Bot avatar live card",
+              "zh-CN": "Android 16 实况通知与 ColorOS 16 流体云顶部胶囊、展开卡片及 3D Bot 实况卡片示意",
+              "zh-TW": "Android 16 即時動態與 ColorOS 16 流體雲頂部膠囊、展開卡片及 3D Bot 即時卡片示意"
+            },
+            "caption": {
+              "en": "Android 16 Live Updates, ColorOS 16 Fluid Cloud capsule, and 3D Bot avatars",
+              "zh-CN": "Android 16 实况通知、ColorOS 16 流体云胶囊与立体 3D Bot 形象",
+              "zh-TW": "Android 16 即時動態、ColorOS 16 流體雲膠囊與立體 3D Bot 形象"
+            }
+          },
+          {
+            "type": "text",
+            "content": {
+              "en": "- Real-time **Android 16+ Live Updates** and **ColorOS 16 Fluid Cloud** capsules with live timers, lock-screen privacy redaction, multi-Agent composite logos, and volumetric **3D Bot avatars**.\n- Dual-priority rich notifications prevent missed approvals while avoiding duplicate alerts.\n- Open **Settings -> Notifications** to complete the guided permission checklist or trigger a 10-second test capsule.",
+              "zh-CN": "- 原生支持 **Android 16+ 实况通知** 与 **ColorOS 16 流体云** 胶囊，展示实时计时、锁屏隐私脱敏、多 Agent 组合图标与立体 **3D Bot 形象**。\n- 双优先级富通知既能及时提醒关键审批，又避免与实况完成态重复打扰。\n- 前往 **设置 → 通知** 即可查看权限清单、保活指南，并一键触发 10 秒测试胶囊。",
+              "zh-TW": "- 原生支援 **Android 16+ 即時動態** 與 **ColorOS 16 流體雲** 膠囊，展示即時計時、鎖定畫面隱私脫敏、多 Agent 組合圖示與立體 **3D Bot 形象**。\n- 雙優先權富通知既能及時提醒關鍵審批，又避免與即時動態完成態重複打擾。\n- 前往 **設定 → 通知** 即可檢視權限清單、保活指南，並一鍵觸發 10 秒測試膠囊。"
+            }
+          }
+        ]
+      },
+      "action": {
+        "kind": "open_settings_section",
+        "section": "notifications",
+        "label": {
+          "en": "Notifications",
+          "zh-CN": "通知设置",
+          "zh-TW": "通知設定"
+        }
+      }
+    },
+    {
+      "id": "inline-ui-and-canvas",
+      "kind": "highlight",
+      "surfaces": ["desktop", "mobile", "tui"],
+      "title": {
+        "en": "Smart UI cards and web canvas refinements",
+        "zh-CN": "智能 UI 卡片与网页进一步优化",
+        "zh-TW": "智慧 UI 卡片與網頁進一步最佳化"
+      },
+      "summary": {
+        "en": "Native rendering for 16 inline Vibex card types across Desktop, Mobile, and TUI, plus Agent Canvas comment pins, edit mode, viewport presets, and file previews.",
+        "zh-CN": "桌面、移动与 TUI 原生渲染 16 类内嵌 Vibex 卡片；Agent Canvas 新增空间批注钉、编辑模式、视口预设与文件悬停预览。",
+        "zh-TW": "桌面、行動與 TUI 原生渲染 16 類內嵌 Vibex 卡片；Agent Canvas 新增空間批註釘、編輯模式、視口預設與檔案懸停預覽。"
+      },
+      "detail": {
+        "blocks": [
+          {
+            "type": "text",
+            "content": {
+              "en": "- Agents can embed 16 native `vibex-card` types (comparison matrices, KPIs, charts, status lists, changesets, milestones, forms, and more) directly in Markdown across **Desktop**, **Mobile**, and **TUI**.\n- **Agent Canvas** adds `Preview`, `Comment`, and `Edit` modes, spatial comment pins with version switching, responsive viewport presets (`Desktop` / `Tablet` / `Mobile`), and one-click export.\n- Inline code uses theme-adaptive tinted pills, and workspace `file:line` chips show syntax-highlighted hover previews.",
+              "zh-CN": "- Agent 可在 Markdown 回复中直接嵌入 16 类原生 `vibex-card` 卡片（方案对比、指标、图表、状态、变更集、里程碑、表单等），覆盖 **桌面、移动与 TUI**。\n- **Agent Canvas** 支持 `预览 / 批注 / 编辑` 模式、Figma 风格空间批注钉与版本切换、桌面/平板/手机视口预设及一键导出。\n- 行内代码自动适配主题微着色胶囊，工作区 `file:line` 芯片支持悬停语法高亮预览。",
+              "zh-TW": "- Agent 可在 Markdown 回覆中直接嵌入 16 類原生 `vibex-card` 卡片（方案對比、指標、圖表、狀態、變更集、里程碑、表單等），涵蓋 **桌面、行動與 TUI**。\n- **Agent Canvas** 支援 `預覽 / 批註 / 編輯` 模式、Figma 風格空間批註釘與版本切換、桌面/平板/手機視口預設及一鍵匯出。\n- 行內程式碼自動適配主題微著色膠囊，工作區 `file:line` 晶片支援懸停語法高亮預覽。"
+            }
+          }
+        ]
+      },
+      "requiresHostMinVersion": "0.2.2"
+    },
+    {
+      "id": "workflows-drafts-and-tray",
+      "kind": "highlight",
+      "surfaces": ["desktop", "mobile", "tui"],
+      "title": {
+        "en": "Composer Drafts, Live Tokens, Bento Tray & Workflows (Beta)",
+        "zh-CN": "输入框草稿、实时 Token、Bento 托盘与工作流（Beta）",
+        "zh-TW": "輸入框草稿、即時 Token、Bento 托盤與工作流（Beta）"
+      },
+      "summary": {
+        "en": "Park prompt drafts with Shift+Cmd+S, watch live tokens, customize the Bento tray, or enable Multi-Agent Workflows (Beta) in Developer settings.",
+        "zh-CN": "支持快捷键输入框草稿、实时与单轮 Token 及可定制 Bento 托盘；可在「设置 → 开发者」开启多 Agent 工作流（Beta）。",
+        "zh-TW": "支援快速鍵輸入框草稿、即時與單輪 Token 及可自訂 Bento 托盤；可在「設定 → 開發者」開啟多 Agent 工作流（Beta）。"
+      },
+      "detail": {
+        "blocks": [
+          {
+            "type": "text",
+            "content": {
+              "en": "- **Composer Drafts & Live Tokens:** save unfinished prompts with `Shift+Cmd+S` (`Shift+Super+S`), edit collapsed long pastes inline, and watch live & per-turn token counts.\n- **Bento System Tray:** monitor active sessions, approvals, quotas, Bots, Runtime Health, and Repo & CI right from the customizable 4-column tray panel.\n- **Multi-Agent Workflows (Beta):** enable under **Settings -> Developer -> Experimental features** to run parallel DAG workflows with per-step Agent/Model/Permission settings, verification checks, inline approvals, and checkpoint retry across Desktop, Mobile, and TUI (`Alt+W`).",
+              "zh-CN": "- **输入框草稿与实时 Token：** 按 `⇧⌘S`（`Shift+Super+S`）保存草稿并原子交换恢复，支持长粘贴弹窗内联编辑与实时/单轮 Token 统计。\n- **Bento 系统托盘：** 在可定制 4 列托盘面板中随时掌握活跃会话、待审批、配额、Bot、运行健康与 Repo & CI 状态。\n- **多 Agent 工作流（Beta）：** 可在 **设置 → 开发者 → 实验性功能** 开启，跨桌面、移动与 TUI（`Alt+W`）编排并行 DAG 工作流、校验节点、行内审批与断点重试。",
+              "zh-TW": "- **輸入框草稿與即時 Token：** 按 `⇧⌘S`（`Shift+Super+S`）儲存草稿並原子交換還原，支援長貼上彈窗內聯編輯與即時/單輪 Token 統計。\n- **Bento 系統托盤：** 在可自訂 4 欄托盤面板中隨時掌握活躍會話、待審批、配額、Bot、執行健康與 Repo & CI 狀態。\n- **多 Agent 工作流（Beta）：** 可在 **設定 → 開發者 → 實驗性功能** 開啟，跨桌面、行動與 TUI（`Alt+W`）編排平行 DAG 工作流、驗證節點、行內審批與斷點重試。"
+            }
+          }
+        ]
+      },
+      "action": {
+        "kind": "open_release_notes",
+        "label": {
+          "en": "Release notes",
+          "zh-CN": "查看完整日志",
+          "zh-TW": "查看完整日誌"
+        }
+      },
+      "requiresHostMinVersion": "0.2.2"
+    }
+  ]
+}

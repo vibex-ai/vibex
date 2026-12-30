@@ -590,7 +590,7 @@ impl PluginCloudAssistantBridge {
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "vibex-cloud-assistant", "version": "0.2.1" }
+                "clientInfo": { "name": "vibex-cloud-assistant", "version": env!("CARGO_PKG_VERSION") }
             }
         });
         let initialized_note = json!({
