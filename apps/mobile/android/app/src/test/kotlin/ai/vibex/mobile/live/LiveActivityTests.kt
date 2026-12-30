@@ -138,7 +138,7 @@ class LiveActivityTests {
             hostName = "公司",
             leadKey = "running:s1",
             leadSessionId = "s1",
-            leadTitle = "Kettu vs Vibex 产品与 UI/UX 对比分析",
+            leadTitle = "桌面端与移动端 UI/UX 架构对比分析与优化",
             leadAgentId = "antigravity",
             leadAgentName = "antigravity",
             isHeterogeneous = true,
@@ -146,7 +146,7 @@ class LiveActivityTests {
             totalActiveCount = 2,
             elapsedMinutes = 2,
             activeItems = listOf(
-                LiveActiveItem("s1", "Kettu vs Vibex 产品与 UI/UX 对比分析", "antigravity", "antigravity", isWaiting = false, startedAtMs = 1L),
+                LiveActiveItem("s1", "桌面端与移动端 UI/UX 架构对比分析与优化", "antigravity", "antigravity", isWaiting = false, startedAtMs = 1L),
                 LiveActiveItem("s2", "修复后台同步", "deepseek-harness", "deepseek-harness", isWaiting = false, startedAtMs = 2L),
             ),
         )
