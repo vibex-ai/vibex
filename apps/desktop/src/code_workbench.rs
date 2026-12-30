@@ -18536,14 +18536,13 @@ impl CodeWorkbench {
         let side_chat_pane_id = pane_id.clone();
         let tabs_menu_entity = cx.weak_entity();
         let tabs_menu_pane_id = pane_id.clone();
-        let terminal_available = self.workspace.is_some() && self.terminal_transport.is_some();
-        let browser_available = self.workspace.is_some() && self.browser_transport.is_some();
+        let workspace_available = self.workspace.is_some();
+        let terminal_available = workspace_available && self.terminal_transport.is_some();
+        let browser_available = workspace_available && self.browser_transport.is_some();
         let show_side_chat = self.side_chat_supported;
-        let side_chat_available =
-            show_side_chat && self.parent.is_some() && self.workspace.is_some();
+        let side_chat_available = show_side_chat && self.parent.is_some() && workspace_available;
         let is_detached = self.preview_detached;
         let is_fullscreen = self.preview_panel_fullscreen;
-        let new_browser_label = locale::text("New browser", "新建浏览器", "新增瀏覽器");
         // The file browser reads this machine's disk, so it is only offered
         // while the project itself is on this machine.
         let file_browser_available = self.local_workspace_root.is_some();
@@ -18721,6 +18720,7 @@ impl CodeWorkbench {
                     .child(if unified_mode {
                         let new_tab_pane_id = pane_id.clone();
                         let has_open_tabs = !tabs.is_empty();
+                        let new_tab_label = locale::text("New tab", "新建标签页", "新增分頁");
                         Button::new(format!("preview-pane-new:{pane_id}"))
                             .small()
                             .ghost()
@@ -18729,7 +18729,11 @@ impl CodeWorkbench {
                             .flex_none()
                             .icon(IconName::Plus)
                             .text_color(cx.theme().muted_foreground)
-                            .tooltip(locale::text("New tab", "新建标签页", "新增分頁"))
+                            .tooltip(new_tab_label)
+                            .accessibility_label(new_tab_label)
+                            .when(show_editor_chrome, |button| {
+                                button.debug_selector(|| "preview-pane-new".to_string())
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if has_open_tabs {
                                     this.preview.focused_pane_id = new_tab_pane_id.clone();
@@ -18740,6 +18744,7 @@ impl CodeWorkbench {
                             }))
                             .into_any_element()
                     } else {
+                        let new_tab_label = locale::text("New tab", "新建标签页", "新增分頁");
                         Button::new(format!("preview-pane-new:{pane_id}"))
                             .small()
                             .ghost()
@@ -18748,11 +18753,11 @@ impl CodeWorkbench {
                             .flex_none()
                             .icon(IconName::Plus)
                             .text_color(cx.theme().muted_foreground)
-                            .tooltip(locale::text(
-                                "New preview tab",
-                                "新建预览标签",
-                                "新增預覽標籤",
-                            ))
+                            .tooltip(new_tab_label)
+                            .accessibility_label(new_tab_label)
+                            .when(show_editor_chrome, |button| {
+                                button.debug_selector(|| "preview-pane-new".to_string())
+                            })
                             .dropdown_menu(move |menu, _, _| {
                                 let terminal_entity = new_terminal_entity.clone();
                                 let terminal_pane_id = new_terminal_pane_id.clone();
@@ -18762,7 +18767,50 @@ impl CodeWorkbench {
                                 let file_pane_id = open_file_pane_id.clone();
                                 let sc_entity = side_chat_entity.clone();
                                 let sc_pane_id = side_chat_pane_id.clone();
-                                let mut menu = menu.min_w(px(176.0)).max_w(px(176.0));
+                                let mut menu = menu
+                                    .min_w(px(176.0))
+                                    .max_w(px(176.0))
+                                    .item(
+                                        PopupMenuItem::new(locale::text(
+                                            "New terminal",
+                                            "新建终端",
+                                            "新增終端",
+                                        ))
+                                        .icon(IconName::SquareTerminal)
+                                        .disabled(!terminal_available)
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let _ = terminal_entity.update(cx, |this, cx| {
+                                                    this.request_new_preview_terminal(
+                                                        window.window_handle(),
+                                                        Some(terminal_pane_id.clone()),
+                                                        None,
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        ),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(locale::text(
+                                            "New browser",
+                                            "新建浏览器",
+                                            "新增瀏覽器",
+                                        ))
+                                        .icon(IconName::Globe)
+                                        .disabled(!browser_available)
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let _ = browser_entity.update(cx, |this, cx| {
+                                                    this.open_browser_new_tab(
+                                                        Some(browser_pane_id.clone()),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        ),
+                                    );
                                 if show_side_chat {
                                     menu = menu.item(
                                         PopupMenuItem::new(locale::text(
@@ -18786,48 +18834,7 @@ impl CodeWorkbench {
                                         ),
                                     );
                                 }
-                                menu.item(
-                                    PopupMenuItem::new(locale::text(
-                                        "New terminal",
-                                        "新建终端",
-                                        "新增終端",
-                                    ))
-                                    .icon(IconName::SquareTerminal)
-                                    .disabled(!terminal_available)
-                                    .on_click(
-                                        move |_, window, cx| {
-                                            let _ = terminal_entity.update(cx, |this, cx| {
-                                                this.request_new_preview_terminal(
-                                                    window.window_handle(),
-                                                    Some(terminal_pane_id.clone()),
-                                                    None,
-                                                    cx,
-                                                )
-                                            });
-                                        },
-                                    ),
-                                )
-                                .item(
-                                    PopupMenuItem::new(locale::text(
-                                        "New browser",
-                                        "新建浏览器",
-                                        "新增瀏覽器",
-                                    ))
-                                    .icon(IconName::Globe)
-                                    .disabled(!browser_available)
-                                    .on_click(
-                                        move |_, window, cx| {
-                                            let _ = browser_entity.update(cx, |this, cx| {
-                                                this.open_browser_new_tab(
-                                                    Some(browser_pane_id.clone()),
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
-                                        },
-                                    ),
-                                )
-                                .item(
+                                menu.separator().item(
                                     PopupMenuItem::new(locale::text(
                                         "Open file",
                                         "打开文件",
@@ -18850,296 +18857,251 @@ impl CodeWorkbench {
                             })
                             .into_any_element()
                     })
-                    // The strip's own actions stay pinned to its end, so the
-                    // "new tab" button can sit with the tabs and these do not.
+                    // Keep the trailing chrome compact so tabs own the strip:
+                    // creation actions live under "+", secondary tab and window
+                    // commands live in the overflow menu, and only the overflow
+                    // trigger, full-screen/dock toggle, and close button stay
+                    // pinned to the trailing edge.
                     .child(div().flex_1())
                     .child(
-                        Button::new(format!("preview-pane-tabs-menu:{pane_id}"))
-                            .small()
-                            .ghost()
-                            .compact()
-                            .ml_1()
-                            .mr_1()
+                        h_flex()
                             .flex_none()
-                            .icon(IconName::Ellipsis)
-                            .text_color(cx.theme().muted_foreground)
-                            .tooltip(locale::text("Tab actions", "标签操作", "標籤操作"))
-                            .dropdown_menu(move |menu, _, _| {
-                                let entity = tabs_menu_entity.clone();
-                                let menu_pane_id = tabs_menu_pane_id.clone();
-                                let close_all_entity = tabs_menu_entity.clone();
-                                let close_all_pane_id = tabs_menu_pane_id.clone();
-                                let close_left_entity = tabs_menu_entity.clone();
-                                let menu_left_pane_id = tabs_menu_pane_id.clone();
-                                let close_right_entity = tabs_menu_entity.clone();
-                                let menu_right_pane_id = tabs_menu_pane_id.clone();
-                                menu.min_w(px(208.0))
-                                    .max_w(px(208.0))
-                                    .item(
-                                        PopupMenuItem::new(locale::text(
-                                            "Close other tabs",
-                                            "关闭其他标签",
-                                            "關閉其他標籤",
-                                        ))
-                                        .icon(
-                                            Icon::default()
-                                                .path("icons/vibex/chevrons-right-left.svg"),
-                                        )
-                                        .disabled(!can_close_other_tabs)
-                                        .on_click(
-                                            move |_, _, cx| {
-                                                let _ = entity.update(cx, |this, cx| {
-                                                    let active = this
-                                                        .preview
-                                                        .active_tab_id(&menu_pane_id)
-                                                        .map(str::to_string);
-                                                    if let Some(active) = active {
-                                                        this.close_other_tabs(
-                                                            active,
-                                                            menu_pane_id.clone(),
-                                                            cx,
-                                                        );
-                                                    }
-                                                });
-                                            },
-                                        ),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(locale::text(
-                                            "Close all tabs",
-                                            "关闭所有标签",
-                                            "關閉所有標籤",
-                                        ))
-                                        .icon(
-                                            Icon::default()
-                                                .path("icons/vibex/chevrons-down-up.svg"),
-                                        )
-                                        .disabled(!can_close_all_tabs)
-                                        .on_click(
-                                            move |_, _, cx| {
-                                                let _ = close_all_entity.update(cx, |this, cx| {
-                                                    this.close_all_tabs(
-                                                        close_all_pane_id.clone(),
-                                                        cx,
-                                                    )
-                                                });
-                                            },
-                                        ),
-                                    )
-                                    .separator()
-                                    .item(
-                                        PopupMenuItem::new(locale::text(
-                                            "Close tabs to the left",
-                                            "关闭左侧标签",
-                                            "關閉左側標籤",
-                                        ))
-                                        .icon(IconName::ChevronLeft)
-                                        .on_click(
-                                            move |_, _, cx| {
-                                                let _ = close_left_entity.update(cx, |this, cx| {
-                                                    let active = this
-                                                        .preview
-                                                        .active_tab_id(&menu_left_pane_id)
-                                                        .map(str::to_string);
-                                                    if let Some(active) = active {
-                                                        this.close_tabs_to_side(
-                                                            active,
-                                                            menu_left_pane_id.clone(),
-                                                            true,
-                                                            cx,
-                                                        );
-                                                    }
-                                                });
-                                            },
-                                        ),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(locale::text(
-                                            "Close tabs to the right",
-                                            "关闭右侧标签",
-                                            "關閉右側標籤",
-                                        ))
-                                        .icon(IconName::ChevronRight)
-                                        .on_click(
-                                            move |_, _, cx| {
-                                                let _ =
-                                                    close_right_entity.update(cx, |this, cx| {
+                            .items_center()
+                            .gap_1()
+                            .pl_1()
+                            .pr_1p5()
+                            .child({
+                                let more_label = if show_editor_chrome {
+                                    locale::text("Editor actions", "编辑器操作", "編輯器操作")
+                                } else {
+                                    locale::text("Tab actions", "标签操作", "標籤操作")
+                                };
+                                Button::new(format!("preview-pane-tabs-menu:{pane_id}"))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .size(px(26.0))
+                                    .icon(IconName::Ellipsis)
+                                    .tooltip(more_label)
+                                    .accessibility_label(more_label)
+                                    .when(show_editor_chrome, |button| {
+                                        button.debug_selector(|| "preview-pane-more".to_string())
+                                    })
+                                    .dropdown_menu(move |menu, _, _| {
+                                        let entity = tabs_menu_entity.clone();
+                                        let menu_pane_id = tabs_menu_pane_id.clone();
+                                        let close_all_entity = tabs_menu_entity.clone();
+                                        let close_all_pane_id = tabs_menu_pane_id.clone();
+                                        let close_left_entity = tabs_menu_entity.clone();
+                                        let menu_left_pane_id = tabs_menu_pane_id.clone();
+                                        let close_right_entity = tabs_menu_entity.clone();
+                                        let menu_right_pane_id = tabs_menu_pane_id.clone();
+                                        let mut menu = menu
+                                            .min_w(px(216.0))
+                                            .max_w(px(240.0))
+                                            .item(
+                                                PopupMenuItem::new(locale::text(
+                                                    "Close other tabs",
+                                                    "关闭其他标签",
+                                                    "關閉其他標籤",
+                                                ))
+                                                .icon(Icon::default().path(
+                                                    "icons/vibex/chevrons-right-left.svg",
+                                                ))
+                                                .disabled(!can_close_other_tabs)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = entity.update(cx, |this, cx| {
                                                         let active = this
                                                             .preview
-                                                            .active_tab_id(&menu_right_pane_id)
+                                                            .active_tab_id(&menu_pane_id)
                                                             .map(str::to_string);
                                                         if let Some(active) = active {
-                                                            this.close_tabs_to_side(
+                                                            this.close_other_tabs(
                                                                 active,
-                                                                menu_right_pane_id.clone(),
-                                                                false,
+                                                                menu_pane_id.clone(),
                                                                 cx,
                                                             );
                                                         }
                                                     });
-                                            },
-                                        ),
-                                    )
-                            }),
-                    )
-                    .when(show_editor_chrome, |strip| {
-                        strip.child(
-                            h_flex()
-                                .flex_none()
-                                .items_center()
-                                .gap_1()
-                                .pr_1p5()
-                                .child(div().mx_0p5().h(px(16.0)).w(px(1.0)).bg(cx.theme().border))
-                                .when(show_side_chat, |this| {
-                                    this.child(
-                                        Button::new("preview-open-side-chat")
-                                            .xsmall()
-                                            .ghost()
-                                            .compact()
-                                            .size(px(26.0))
-                                            .icon(
-                                                Icon::default()
-                                                    .path("icons/vibex/message-square.svg"),
+                                                }),
                                             )
-                                            .tooltip(locale::text("Side Chat", "侧聊", "側聊"))
-                                            .accessibility_label(locale::text(
-                                                "Side Chat",
-                                                "侧聊",
-                                                "側聊",
-                                            ))
-                                            .disabled(!side_chat_available)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.request_open_side_chat(None, cx)
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new("preview-new-terminal")
-                                        .xsmall()
-                                        .ghost()
-                                        .compact()
-                                        .size(px(26.0))
-                                        .icon(IconName::SquareTerminal)
-                                        .tooltip(locale::text(
-                                            "New terminal",
-                                            "新建终端",
-                                            "新增終端",
-                                        ))
-                                        .debug_selector(|| "preview-new-terminal".to_string())
-                                        .disabled(!terminal_available)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.request_new_preview_terminal(
-                                                window.window_handle(),
-                                                None,
-                                                None,
-                                                cx,
+                                            .item(
+                                                PopupMenuItem::new(locale::text(
+                                                    "Close all tabs",
+                                                    "关闭所有标签",
+                                                    "關閉所有標籤",
+                                                ))
+                                                .icon(Icon::default().path(
+                                                    "icons/vibex/chevrons-down-up.svg",
+                                                ))
+                                                .disabled(!can_close_all_tabs)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ =
+                                                        close_all_entity.update(cx, |this, cx| {
+                                                            this.close_all_tabs(
+                                                                close_all_pane_id.clone(),
+                                                                cx,
+                                                            )
+                                                        });
+                                                }),
                                             )
-                                        })),
-                                )
-                                .child(
-                                    Button::new("preview-new-browser")
-                                        .xsmall()
-                                        .ghost()
-                                        .compact()
-                                        .size(px(26.0))
-                                        .icon(IconName::Globe)
-                                        .tooltip(new_browser_label)
-                                        .accessibility_label(new_browser_label)
-                                        .debug_selector(|| "preview-new-browser".to_string())
-                                        .disabled(!browser_available)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_browser_new_tab(None, window, cx)
-                                        })),
-                                )
-                                .child(div().mx_0p5().h(px(16.0)).w(px(1.0)).bg(cx.theme().border))
-                                .when(unified_mode && self.workspace.is_some(), |this| {
-                                    this.child(
-                                        Button::new("unified-pin-file-tree")
-                                            .xsmall()
-                                            .ghost()
-                                            .compact()
-                                            .size(px(26.0))
-                                            .selected(unified_pin_file_tree)
-                                            .icon(
-                                                Icon::default().path("icons/vibex/columns-2.svg"),
+                                            .separator()
+                                            .item(
+                                                PopupMenuItem::new(locale::text(
+                                                    "Close tabs to the left",
+                                                    "关闭左侧标签",
+                                                    "關閉左側標籤",
+                                                ))
+                                                .icon(IconName::ChevronLeft)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = close_left_entity.update(
+                                                        cx,
+                                                        |this, cx| {
+                                                            let active = this
+                                                                .preview
+                                                                .active_tab_id(&menu_left_pane_id)
+                                                                .map(str::to_string);
+                                                            if let Some(active) = active {
+                                                                this.close_tabs_to_side(
+                                                                    active,
+                                                                    menu_left_pane_id.clone(),
+                                                                    true,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                }),
                                             )
-                                            .tooltip(if unified_pin_file_tree {
-                                                locale::text(
-                                                    "Unpin file tree split",
-                                                    "取消固定文件树分栏",
-                                                    "取消固定檔案樹分欄",
-                                                )
-                                            } else {
-                                                locale::text(
-                                                    "Pin file tree split",
-                                                    "并排固定文件树",
-                                                    "並排固定檔案樹",
-                                                )
-                                            })
-                                            .on_click(cx.listener(|_, _, _, cx| {
-                                                cx.emit(
-                                                    CodeWorkbenchEvent::ToggleUnifiedPinnedFileTreeRequested,
+                                            .item(
+                                                PopupMenuItem::new(locale::text(
+                                                    "Close tabs to the right",
+                                                    "关闭右侧标签",
+                                                    "關閉右側標籤",
+                                                ))
+                                                .icon(IconName::ChevronRight)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = close_right_entity.update(
+                                                        cx,
+                                                        |this, cx| {
+                                                            let active = this
+                                                                .preview
+                                                                .active_tab_id(&menu_right_pane_id)
+                                                                .map(str::to_string);
+                                                            if let Some(active) = active {
+                                                                this.close_tabs_to_side(
+                                                                    active,
+                                                                    menu_right_pane_id.clone(),
+                                                                    false,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                }),
+                                            );
+                                        if show_editor_chrome && !is_detached {
+                                            menu = menu.separator();
+                                            if unified_mode && workspace_available {
+                                                let pin_entity = tabs_menu_entity.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(if unified_pin_file_tree {
+                                                        locale::text(
+                                                            "Unpin file tree split",
+                                                            "取消固定文件树分栏",
+                                                            "取消固定檔案樹分欄",
+                                                        )
+                                                    } else {
+                                                        locale::text(
+                                                            "Pin file tree split",
+                                                            "并排固定文件树",
+                                                            "並排固定檔案樹",
+                                                        )
+                                                    })
+                                                    .icon(
+                                                        Icon::default()
+                                                            .path("icons/vibex/columns-2.svg"),
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = pin_entity.update(cx, |_, cx| {
+                                                            cx.emit(
+                                                                CodeWorkbenchEvent::ToggleUnifiedPinnedFileTreeRequested,
+                                                            );
+                                                        });
+                                                    }),
                                                 );
-                                            })),
-                                    )
-                                })
-                                .child(
+                                            }
+                                            let popout_entity = tabs_menu_entity.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(locale::text(
+                                                    "Pop out editor window",
+                                                    "弹出编辑器窗口",
+                                                    "彈出編輯器視窗",
+                                                ))
+                                                .icon(IconName::ExternalLink)
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = popout_entity.update(cx, |this, cx| {
+                                                        this.request_preview_window(
+                                                            window.window_handle(),
+                                                            true,
+                                                            cx,
+                                                        )
+                                                    });
+                                                }),
+                                            );
+                                        }
+                                        menu
+                                    })
+                            })
+                            .when(show_editor_chrome, |this| {
+                                let dock_label = locale::text(
+                                    "Dock editor into the main window",
+                                    "将编辑器嵌入主窗口",
+                                    "將編輯器嵌入主視窗",
+                                );
+                                let fullscreen_label = if is_fullscreen {
+                                    locale::text("Exit full screen", "退出全屏", "退出全螢幕")
+                                } else {
+                                    locale::text("Full screen", "全屏", "全螢幕")
+                                };
+                                let close_label =
+                                    locale::text("Close editor", "关闭编辑器", "關閉編輯器");
+                                this.child(if is_detached {
                                     Button::new("toggle-preview-window")
                                         .xsmall()
                                         .ghost()
                                         .compact()
                                         .size(px(26.0))
-                                        .icon(if is_detached {
-                                            IconName::PanelRightClose
-                                        } else {
-                                            IconName::ExternalLink
-                                        })
-                                        .tooltip(if is_detached {
-                                            locale::text(
-                                                "Dock editor into the main window",
-                                                "将编辑器嵌入主窗口",
-                                                "將編輯器嵌入主視窗",
-                                            )
-                                        } else {
-                                            locale::text(
-                                                "Pop out editor window",
-                                                "弹出编辑器窗口",
-                                                "彈出編輯器視窗",
-                                            )
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                        .icon(IconName::PanelRightClose)
+                                        .tooltip(dock_label)
+                                        .accessibility_label(dock_label)
+                                        .debug_selector(|| "toggle-preview-window".to_string())
+                                        .on_click(cx.listener(|this, _, window, cx| {
                                             this.request_preview_window(
                                                 window.window_handle(),
-                                                !is_detached,
+                                                false,
                                                 cx,
                                             )
-                                        })),
-                                )
-                                .when(!is_detached, |this| {
-                                    this.child(
-                                        Button::new("toggle-preview-fullscreen")
-                                            .xsmall()
-                                            .ghost()
-                                            .compact()
-                                            .size(px(26.0))
-                                            .icon(if is_fullscreen {
-                                                IconName::Minimize
-                                            } else {
-                                                IconName::Maximize
-                                            })
-                                            .tooltip(if is_fullscreen {
-                                                locale::text(
-                                                    "Exit full screen",
-                                                    "退出全屏",
-                                                    "退出全螢幕",
-                                                )
-                                            } else {
-                                                locale::text("Full screen", "全屏", "全螢幕")
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_fullscreen(cx);
-                                            })),
-                                    )
+                                        }))
+                                        .into_any_element()
+                                } else {
+                                    Button::new("toggle-preview-fullscreen")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .size(px(26.0))
+                                        .icon(if is_fullscreen {
+                                            IconName::Minimize
+                                        } else {
+                                            IconName::Maximize
+                                        })
+                                        .tooltip(fullscreen_label)
+                                        .accessibility_label(fullscreen_label)
+                                        .debug_selector(|| "toggle-preview-fullscreen".to_string())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_fullscreen(cx);
+                                        }))
+                                        .into_any_element()
                                 })
                                 .child(
                                     Button::new("close-preview-panel")
@@ -19148,17 +19110,15 @@ impl CodeWorkbench {
                                         .compact()
                                         .size(px(26.0))
                                         .icon(IconName::Close)
-                                        .tooltip(locale::text(
-                                            "Close editor",
-                                            "关闭编辑器",
-                                            "關閉編輯器",
-                                        ))
+                                        .tooltip(close_label)
+                                        .accessibility_label(close_label)
+                                        .debug_selector(|| "close-preview-panel".to_string())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.request_close_preview_panel(cx)
                                         })),
-                                ),
-                        )
-                    })
+                                )
+                            }),
+                    )
                     // The drop cue is painted over the strip's bottom edge, not
                     // as a border, so it costs the tabs no height.
                     .when(tab_group_drop_active, |this| {
@@ -43894,12 +43854,14 @@ mod tests {
         );
     }
 
-    // The editor header keeps the browser entry beside the terminal one, in the
-    // create group that precedes the window controls. One click there opens a
-    // page in the pane in front of the reader instead of making them find the
-    // tab strip's "+" menu.
+    // The editor tab strip keeps its trailing chrome to three aligned controls
+    // (overflow menu, full-screen or dock toggle, and close) so open tabs keep
+    // most of the header width. Creating terminals, browsers, and side chats
+    // lives under "+" rather than repeating as fixed header buttons.
     #[gpui::test]
-    fn the_editor_header_offers_the_browser_beside_the_terminal(cx: &mut gpui::TestAppContext) {
+    fn the_editor_header_keeps_trailing_chrome_to_three_aligned_controls(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let (workbench, cx) = fixture_workbench(cx);
         let transport = std::sync::Arc::new(IdleBrowserTransport::default());
         workbench.update(cx, |workbench, cx| {
@@ -43911,25 +43873,66 @@ mod tests {
             let _ = window.draw(cx);
         });
 
-        let terminal = cx
-            .debug_bounds("preview-new-terminal")
-            .expect("the header's terminal entry should be laid out");
-        let browser = cx
-            .debug_bounds("preview-new-browser")
-            .expect("the header's browser entry should be laid out");
+        let new_tab = cx
+            .debug_bounds("preview-pane-new")
+            .expect("the '+' tab creation trigger should be laid out");
+        let more = cx
+            .debug_bounds("preview-pane-more")
+            .expect("the trailing overflow trigger should be laid out");
+        let fullscreen = cx
+            .debug_bounds("toggle-preview-fullscreen")
+            .expect("the full-screen toggle should be laid out while docked");
+        let close = cx
+            .debug_bounds("close-preview-panel")
+            .expect("the close button should be laid out");
 
-        assert_eq!(
-            browser.size, terminal.size,
-            "the two create actions share one control size"
-        );
-        assert_eq!(
-            browser.center().y,
-            terminal.center().y,
-            "the browser sits on the terminal's row"
+        assert_eq!(more.size, fullscreen.size);
+        assert_eq!(fullscreen.size, close.size);
+        assert_eq!(more.center().y, fullscreen.center().y);
+        assert_eq!(fullscreen.center().y, close.center().y);
+        assert!(new_tab.origin.x < more.origin.x);
+        assert!(more.origin.x < fullscreen.origin.x);
+        assert!(fullscreen.origin.x < close.origin.x);
+        assert!(
+            cx.debug_bounds("preview-new-terminal").is_none(),
+            "terminal creation lives under '+' instead of crowding the trailing strip"
         );
         assert!(
-            browser.origin.x > terminal.origin.x,
-            "the browser follows the terminal inside the create group"
+            cx.debug_bounds("preview-new-browser").is_none(),
+            "browser creation lives under '+' instead of crowding the trailing strip"
+        );
+        assert!(
+            cx.debug_bounds("toggle-preview-window").is_none(),
+            "popping out a docked editor lives in the overflow menu"
+        );
+
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_preview_detached(true, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let more = cx
+            .debug_bounds("preview-pane-more")
+            .expect("the trailing overflow trigger should remain laid out when detached");
+        let dock = cx
+            .debug_bounds("toggle-preview-window")
+            .expect("the dock toggle should replace full screen while detached");
+        let close = cx
+            .debug_bounds("close-preview-panel")
+            .expect("the close button should remain laid out when detached");
+
+        assert_eq!(more.size, dock.size);
+        assert_eq!(dock.size, close.size);
+        assert_eq!(more.center().y, dock.center().y);
+        assert_eq!(dock.center().y, close.center().y);
+        assert!(more.origin.x < dock.origin.x);
+        assert!(dock.origin.x < close.origin.x);
+        assert!(
+            cx.debug_bounds("toggle-preview-fullscreen").is_none(),
+            "full screen is replaced by the dock toggle while detached"
         );
     }
 
@@ -47597,7 +47600,7 @@ mod tests {
             .map(|(body, _)| body)
             .expect("preview pane should remain inspectable");
         assert!(pane_header.contains("if show_side_chat {"));
-        assert!(pane_header.contains(".when(show_side_chat, |this| {"));
+        assert!(!pane_header.contains("preview-open-side-chat"));
 
         let empty_state = source
             .split_once("    fn render_preview_empty_state(")
