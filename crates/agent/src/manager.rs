@@ -10895,38 +10895,44 @@ next step, never echo runtime instructions, and never let predicting input repla
 
 /// The per-turn Intelligent UI nudge injected on human turns when Intelligent
 /// UI is in Native-only mode.
-const VIBEX_USE_INTELLIGENT_UI_NATIVE_PROMPT: &str = "Runtime instruction: Intelligent UI is \
-available in native mode (inline Markdown `ui` cards plus `vibex_render_ui` and `vibex_update_ui`). \
-For structured visuals embedded directly anywhere inside your Markdown reply, prefer fenced `ui` \
-blocks (settings one per line, then a Markdown table): `ui compare` (with `best:` for the \
-recommended option), `ui stats` (Name | Value | Change), `ui chart` (kind: bar/column/line/area/\
-stacked/share, unit:, base:), `ui usage` (What | Used | Limit | Note), `ui checks` (Name | State | \
-Detail), `ui steps` (Step | State | Detail), `ui points` (Point | Why | Figure), `ui facts` \
-(Name | Value), `ui files` (Path | +added -removed | Note), `ui links` (Name | URL | State | Note), \
-`ui timeline` (Time | What | Detail | State), `ui code` (annotated code + Mark | Note), `ui todo` \
-(What | How), `ui draft` (to, subject, --- body), `ui choice` (Option | Why | Cost), `ui ask` \
-(Question | Options | Suggested), or `ui form` (Name | Value | Unit). Put the conclusion in \
-`title:`; skip cards for short answers and use at most two inline cards per reply. Use \
-`vibex_render_ui` (with `interaction: \"blocking\"`) when you must pause and collect structured \
-form input before continuing.";
+const VIBEX_USE_INTELLIGENT_UI_NATIVE_PROMPT: &str = "Runtime instruction: Vibex Intelligent UI is \
+enabled in native mode (inline fenced `vibex-card` blocks plus `vibex_render_ui` and \
+`vibex_update_ui`). Default to plain Markdown for ordinary prose, lists, and code snippets. When a \
+compact visual or interactive block materially improves readability, emit a fenced \
+`vibex-card <kind>` block with optional top header lines (`title:`, `caption:`, `recommended:`, \
+`variant:`, `unit:`, `baseline:`, `path:`, `syntax:`, `recipient:`, `subject:`, `action:`) \
+followed by a Markdown table or body (at most two cards per reply; make `title:` a concise \
+takeaway): `matrix` (option comparison, `recommended:` marks the preferred column), `kpi` (Metric \
+| Value | Delta), `chart` (`variant: bar|column|line|area|stacked|donut`, `unit:`, `baseline:`), \
+`quota` (Resource | Used | Limit | Note), `status` (Item | Status | Detail for checks or rollout \
+steps), `summary` (Field | Value or Point | Detail | Metric), `changeset` (File | Delta | \
+Summary), `refs` (Label | URL | Status | Detail), `milestones` (When | Event | Detail | Status), \
+`snippet` (`syntax:`, `path:`, code body + optional Callout | Explanation table), `checklist` \
+(Action | Guidance), `compose` (`recipient:`, `subject:`, `---` body), `pick` (Option | Rationale \
+| Impact), `survey` (Prompt | Choices | Default), or `params` (Param | Value | Unit, `action:`). \
+Use `vibex_render_ui` with `interaction: \"blocking\"` when you must pause and collect structured \
+user input before proceeding.";
 
 /// The per-turn Intelligent UI nudge injected on human turns when Intelligent
 /// UI is in Full mode (inline cards, native surfaces, plus sandboxed HTML canvas).
-const VIBEX_USE_INTELLIGENT_UI_FULL_PROMPT: &str = "Runtime instruction: Intelligent UI is \
-available in full mode (inline Markdown `ui` cards, `vibex_render_ui`, `vibex_update_ui`, and \
-`vibex_render_html`). For structured visuals embedded directly anywhere inside your Markdown \
-reply, prefer fenced `ui` blocks (settings one per line, then a Markdown table): `ui compare` \
-(with `best:` for the recommended option), `ui stats` (Name | Value | Change), `ui chart` (kind: \
-bar/column/line/area/stacked/share, unit:, base:), `ui usage` (What | Used | Limit | Note), \
-`ui checks` (Name | State | Detail), `ui steps` (Step | State | Detail), `ui points` (Point | Why \
-| Figure), `ui facts` (Name | Value), `ui files` (Path | +added -removed | Note), `ui links` \
-(Name | URL | State | Note), `ui timeline` (Time | What | Detail | State), `ui code` (annotated \
-code + Mark | Note), `ui todo` (What | How), `ui draft` (to, subject, --- body), `ui choice` \
-(Option | Why | Cost), `ui ask` (Question | Options | Suggested), `ui form` (Name | Value | Unit), \
-or `ui app` (self-contained HTML widget). Put the conclusion in `title:`; skip cards for short \
-answers and use at most two inline cards per reply. Use `vibex_render_ui` (with \
-`interaction: \"blocking\"`) when you must pause and wait for structured user form input, and use \
-`vibex_render_html` for bespoke interactive HTML/SVG canvases that need persistent live preview.";
+const VIBEX_USE_INTELLIGENT_UI_FULL_PROMPT: &str = "Runtime instruction: Vibex Intelligent UI is \
+enabled in full mode (inline fenced `vibex-card` blocks, `vibex_render_ui`, `vibex_update_ui`, and \
+`vibex_render_html`). Default to plain Markdown for ordinary prose, lists, and code snippets. When \
+a compact visual or interactive block materially improves readability, emit a fenced \
+`vibex-card <kind>` block with optional top header lines (`title:`, `caption:`, `recommended:`, \
+`variant:`, `unit:`, `baseline:`, `path:`, `syntax:`, `recipient:`, `subject:`, `action:`) \
+followed by a Markdown table or body (at most two cards per reply; make `title:` a concise \
+takeaway): `matrix` (option comparison, `recommended:` marks the preferred column), `kpi` (Metric \
+| Value | Delta), `chart` (`variant: bar|column|line|area|stacked|donut`, `unit:`, `baseline:`), \
+`quota` (Resource | Used | Limit | Note), `status` (Item | Status | Detail for checks or rollout \
+steps), `summary` (Field | Value or Point | Detail | Metric), `changeset` (File | Delta | \
+Summary), `refs` (Label | URL | Status | Detail), `milestones` (When | Event | Detail | Status), \
+`snippet` (`syntax:`, `path:`, code body + optional Callout | Explanation table), `checklist` \
+(Action | Guidance), `compose` (`recipient:`, `subject:`, `---` body), `pick` (Option | Rationale \
+| Impact), `survey` (Prompt | Choices | Default), `params` (Param | Value | Unit, `action:`), or \
+`widget` (self-contained HTML/SVG micro-widget). Use `vibex_render_ui` with `interaction: \
+\"blocking\"` when you must pause for structured user input, and use `vibex_render_html` for \
+bespoke interactive HTML/SVG canvases that need persistent live preview.";
 
 fn intelligent_ui_prompt_for_mode(mode: vibex_core::IntelligentUiMode) -> Option<&'static str> {
     match mode {
@@ -12072,11 +12078,11 @@ mod tests {
         assert!(full.contains("vibex_render_html"));
 
         assert!(title_echoes_injected_context(
-            "Runtime instruction: Intelligent UI is available in native mode",
+            "Runtime instruction: Vibex Intelligent UI is enabled in native mode",
             VIBEX_USE_INTELLIGENT_UI_NATIVE_PROMPT,
         ));
         assert!(title_echoes_injected_context(
-            "Runtime instruction: Intelligent UI is available in full mode",
+            "Runtime instruction: Vibex Intelligent UI is enabled in full mode",
             VIBEX_USE_INTELLIGENT_UI_FULL_PROMPT,
         ));
     }
@@ -12107,8 +12113,8 @@ mod tests {
             "calling vibex_set_session_title with a short",
             "Runtime instruction: as you finish this turn, when there is a natural, concrete follow-up",
             "call vibex_predict_input once with one concise predicted next user message",
-            "Runtime instruction: Intelligent UI is available in full mode",
-            "For structured visuals embedded directly anywhere inside your Markdown reply",
+            "Runtime instruction: Vibex Intelligent UI is enabled in full mode",
+            "When a compact visual or interactive block materially improves readability",
             "This session has delegated work running in child Agent sessions.",
             "never let a reaction replace your answer",
         ] {

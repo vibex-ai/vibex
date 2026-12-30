@@ -396,7 +396,7 @@ pub fn reactive_block(
 }
 
 /// Renders a live-streaming reactive Markdown block (for example an in-progress
-/// Bot group room reply) so partial fenced ```` ```ui <kind> ```` cards stay
+/// Bot group room reply) so partial fenced ```` ```vibex-card <kind> ```` cards stay
 /// in streaming state until finalized.
 pub fn reactive_streaming_block(
     content: impl Fn() -> String + 'static,

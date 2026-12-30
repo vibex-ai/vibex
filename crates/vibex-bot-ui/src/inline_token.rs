@@ -1817,7 +1817,7 @@ fn handle_bot_markdown_image_press(img: &MarkdownImage, bridge: &Arc<BotSpaceBri
 }
 
 /// Renders Bot Markdown (final or streaming) with interactive colored inline
-/// reference tokens, inline ```` ```ui <kind> ```` reply cards, bounded inline
+/// reference tokens, inline ```` ```vibex-card <kind> ```` reply cards, bounded inline
 /// image previews with click-to-lightbox support, and clickable external links.
 pub fn render_bot_markdown_with_tokens(
     markdown: &str,
@@ -3090,9 +3090,9 @@ mod tests {
 
         let sample = concat!(
             "顺便说明一下：\n\n",
-            "```ui steps\n",
+            "```vibex-card status\n",
             "title: PR #145 合入与边角修复进度\n",
-            "| Step | State | Detail |\n",
+            "| Item | Status | Detail |\n",
             "| --- | --- | --- |\n",
             "| 核对分支 | done | 无冲突 |\n",
             "| 合入主分支 | doing | 正在合入 |\n",
@@ -3110,14 +3110,14 @@ mod tests {
                 block,
                 Block::Custom(node) if node.name == crate::reply_cards::REPLY_CARD_CUSTOM_NODE
             )),
-            "expected ```ui steps fence to become a vibex-reply-card CustomNode block"
+            "expected ```vibex-card status fence to become a vibex-reply-card CustomNode block"
         );
         assert!(
             !transformed
                 .blocks
                 .iter()
                 .any(|block| matches!(block, Block::CodeBlock(_))),
-            "ui card fence must not fall back to a plain CodeBlock"
+            "vibex-card fence must not fall back to a plain CodeBlock"
         );
 
         #[derive(Default)]
@@ -3146,7 +3146,7 @@ mod tests {
             let theme = SpaceTheme::from_snapshot(&snap);
             let (bridge, _rx) = BotSpaceBridge::new(snap);
             super::render_bot_markdown_with_tokens(
-                "```ui steps\ntitle: PR #145 进度\n| Step | State | Detail |\n| --- | --- | --- |\n| 核对分支 | done | 无冲突 |\n| 合并 | doing | 进行中 |\n```",
+                "```vibex-card status\ntitle: PR #145 进度\n| Item | Status | Detail |\n| --- | --- | --- |\n| 核对分支 | done | 无冲突 |\n| 合并 | doing | 进行中 |\n```",
                 false,
                 &[],
                 &[],

@@ -1,4 +1,4 @@
-//! Native mobile (`nsh`) renderer for inline fenced ```` ```ui <kind> ````
+//! Native mobile (`nsh`) renderer for inline fenced ```` ```vibex-card <kind> ````
 //! Agent reply cards across Project Sessions, Bot Direct Chats, Bot Group
 //! Rooms, and Markdown document previews.
 //!
@@ -16,11 +16,11 @@ use nsh_base::{
     button, input,
     text_view::{Block, CustomNode, Document, ListItem},
 };
-use nsh_core::{element::ImageSrc, prelude::*};
+use nsh_core::prelude::*;
 use vibex_ui::reply_cards::{
-    REPLY_CARD_LANGUAGE, ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token,
-    extract_unit, is_no_token, is_yes_token, less_is_better_unit, parse_file_diff_counts,
-    parse_numeric_value, parse_reply_card, split_option_list,
+    ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token, extract_unit, is_no_token,
+    is_yes_token, lower_is_better_unit, parse_file_diff_counts, parse_numeric_value,
+    parse_reply_card, split_option_list,
 };
 
 use crate::{
@@ -38,7 +38,7 @@ const MAX_STORED_CARDS: usize = 256;
 
 /// Callback invoked when an interactive reply card submits a user reply.
 pub type ReplyCardSendAction = Rc<dyn Fn(&str)>;
-/// Callback invoked when a `files` reply card taps a workspace path (`path, line`).
+/// Callback invoked when a `changeset` reply card taps a workspace path (`path, line`).
 pub type ReplyCardOpenFileAction = Rc<dyn Fn(&str, Option<u32>)>;
 
 /// Scoped action callbacks provided via NSH context by chat screens
@@ -141,31 +141,16 @@ impl Default for MobileReplyCardStore {
     }
 }
 
-/// Extracts the inline UI card meta hint when a fenced code block targets `ui`
-/// (e.g. ```` ```ui steps ```` or ```` ```ui:steps ````).
+/// Extracts the inline card meta hint when a fenced code block targets
+/// `vibex-card` (e.g. ```` ```vibex-card status ```` or ```` ```vibex-card:status ````).
 pub fn extract_reply_card_fence_meta<'a>(
     language: Option<&'a str>,
     meta: Option<&'a str>,
 ) -> Option<Option<&'a str>> {
-    let lang = language?.trim();
-    if lang.eq_ignore_ascii_case(REPLY_CARD_LANGUAGE) {
-        return Some(meta);
-    }
-    let prefix_len = REPLY_CARD_LANGUAGE.len();
-    if lang.len() > prefix_len + 1
-        && lang[..prefix_len].eq_ignore_ascii_case(REPLY_CARD_LANGUAGE)
-        && lang.as_bytes()[prefix_len] == b':'
-    {
-        let inline_kind = lang[prefix_len + 1..].trim();
-        if !inline_kind.is_empty() {
-            return Some(Some(inline_kind));
-        }
-        return Some(meta);
-    }
-    None
+    vibex_ui::reply_cards::extract_reply_card_fence_meta(language, meta)
 }
 
-/// Converts a fenced ```` ```ui <kind> ```` code block into an NSH
+/// Converts a fenced ```` ```vibex-card <kind> ```` code block into an NSH
 /// [`CustomNode`] carrying its plain-text summary for selection/copying and
 /// raw source attributes for rich mobile card rendering.
 pub fn custom_node_for_reply_card(meta: Option<&str>, source: &str, streaming: bool) -> CustomNode {
@@ -189,7 +174,7 @@ pub fn custom_node_for_reply_card(meta: Option<&str>, source: &str, streaming: b
 }
 
 /// Walks a parsed Markdown [`Document`] and rewrites any fenced
-/// ```` ```ui <kind> ```` code blocks into [`Block::Custom`] reply card nodes.
+/// ```` ```vibex-card <kind> ```` code blocks into [`Block::Custom`] reply card nodes.
 pub fn transform_document_reply_cards(mut document: Document, streaming: bool) -> Document {
     document.blocks = document
         .blocks
@@ -311,10 +296,10 @@ pub fn render_mobile_reply_card_node(node: &CustomNode) -> AnyElement {
 
 fn state_color(state: ReplyCardState) -> Hsla {
     match state {
-        ReplyCardState::Ok => theme::accent_success(),
-        ReplyCardState::Bad => theme::accent_red(),
-        ReplyCardState::Warn => theme::accent_yellow(),
-        ReplyCardState::Running => theme::accent_blue(),
+        ReplyCardState::Passed => theme::accent_success(),
+        ReplyCardState::Failed => theme::accent_red(),
+        ReplyCardState::Warning => theme::accent_yellow(),
+        ReplyCardState::Active => theme::accent_blue(),
         ReplyCardState::Pending => theme::text_muted(),
     }
 }
@@ -322,7 +307,7 @@ fn state_color(state: ReplyCardState) -> Hsla {
 fn render_state_badge_icon(state: ReplyCardState) -> AnyElement {
     let color = state_color(state);
     match state {
-        ReplyCardState::Ok => view()
+        ReplyCardState::Passed => view()
             .w(px(18.0))
             .h(px(18.0))
             .flex_shrink_0()
@@ -332,7 +317,7 @@ fn render_state_badge_icon(state: ReplyCardState) -> AnyElement {
             .justify_center()
             .child(svg(icon!("check")).size(px(11.0)).text_color(color))
             .into_element(),
-        ReplyCardState::Bad => view()
+        ReplyCardState::Failed => view()
             .w(px(18.0))
             .h(px(18.0))
             .flex_shrink_0()
@@ -342,7 +327,7 @@ fn render_state_badge_icon(state: ReplyCardState) -> AnyElement {
             .justify_center()
             .child(svg(icon!("x")).size(px(11.0)).text_color(color))
             .into_element(),
-        ReplyCardState::Warn => view()
+        ReplyCardState::Warning => view()
             .w(px(18.0))
             .h(px(18.0))
             .flex_shrink_0()
@@ -356,7 +341,7 @@ fn render_state_badge_icon(state: ReplyCardState) -> AnyElement {
                     .text_color(color),
             )
             .into_element(),
-        ReplyCardState::Running => view()
+        ReplyCardState::Active => view()
             .w(px(18.0))
             .h(px(18.0))
             .flex_shrink_0()
@@ -392,13 +377,13 @@ fn card_display_title(card: &ReplyCard) -> Option<String> {
         return None;
     }
     match card.kind {
-        ReplyCardKind::Files if !card.rows.is_empty() => Some(copy::fill(
+        ReplyCardKind::Changeset if !card.rows.is_empty() => Some(copy::fill(
             "{count} changed files",
             "共变更 {count} 个文件",
             "共變更 {count} 個檔案",
             &[("count", card.rows.len().to_string())],
         )),
-        ReplyCardKind::Todo if !card.rows.is_empty() => Some(copy::fill(
+        ReplyCardKind::Checklist if !card.rows.is_empty() => Some(copy::fill(
             "{count} next steps",
             "待办清单（{count} 项）",
             "待辦清單（{count} 項）",
@@ -409,30 +394,30 @@ fn card_display_title(card: &ReplyCard) -> Option<String> {
 }
 
 fn card_header_aside(card: &ReplyCard, memory: &MobileReplyCardMemory) -> Option<String> {
-    if card.kind == ReplyCardKind::Code {
-        return card.setting("file").map(str::to_string);
+    if card.kind == ReplyCardKind::Snippet {
+        return card.path().map(str::to_string);
     }
     if !card.done {
         return None;
     }
     match card.kind {
-        ReplyCardKind::Steps | ReplyCardKind::Checks => {
+        ReplyCardKind::Status => {
             let done = card
                 .rows
                 .iter()
                 .filter(|r| {
                     r.get(1)
-                        .is_some_and(|s| classify_state_token(s) == ReplyCardState::Ok)
+                        .is_some_and(|s| classify_state_token(s) == ReplyCardState::Passed)
                 })
                 .count();
             Some(format!("{done} / {}", card.rows.len()))
         }
-        ReplyCardKind::Todo => Some(format!(
+        ReplyCardKind::Checklist => Some(format!(
             "{} / {}",
             memory.ticked_todos.len(),
             card.rows.len()
         )),
-        ReplyCardKind::Files => {
+        ReplyCardKind::Changeset => {
             let mut added = 0u64;
             let mut removed = 0u64;
             for row in &card.rows {
@@ -587,7 +572,7 @@ fn render_reply_card_frame(
             .into_element();
     }
 
-    let framed = card.kind != ReplyCardKind::Stats;
+    let framed = card.kind != ReplyCardKind::Kpi;
     let title = card_display_title(card);
     let aside = card_header_aside(card, memory);
     let show_tools = card.done && !card.kind.is_interactive_reply();
@@ -724,32 +709,36 @@ fn render_reply_card_frame(
         render_data_table(card)
     } else {
         match card.kind {
-            ReplyCardKind::Compare | ReplyCardKind::Table => render_data_table(card),
-            ReplyCardKind::Stats => render_stats_card(card),
+            ReplyCardKind::Matrix | ReplyCardKind::Table => render_data_table(card),
+            ReplyCardKind::Kpi => render_stats_card(card),
             ReplyCardKind::Chart => render_chart_card(card),
-            ReplyCardKind::Usage => render_usage_card(card),
-            ReplyCardKind::Checks | ReplyCardKind::Steps => render_state_list_card(card),
-            ReplyCardKind::Points => render_points_card(card),
-            ReplyCardKind::Facts => render_facts_card(card),
-            ReplyCardKind::Links => render_links_card(card),
-            ReplyCardKind::Files => render_files_card(card, actions),
-            ReplyCardKind::Timeline => render_timeline_card(card),
-            ReplyCardKind::Code | ReplyCardKind::App => render_code_card(card),
-            ReplyCardKind::Todo => render_todo_card(card, card_key, memory, store),
-            ReplyCardKind::Draft => render_draft_card(card, card_key, memory, store, actions),
-            ReplyCardKind::Choice => render_choice_card(card, card_key, memory, store, actions),
-            ReplyCardKind::Ask => render_ask_card(card, card_key, memory, store, actions),
-            ReplyCardKind::Form => render_form_card(card, card_key, memory, store, actions),
-            ReplyCardKind::Gallery => render_gallery_card(card),
+            ReplyCardKind::Quota => render_usage_card(card),
+            ReplyCardKind::Status => render_state_list_card(card),
+            ReplyCardKind::Summary => {
+                if card.summary_uses_points_layout() {
+                    render_points_card(card)
+                } else {
+                    render_facts_card(card)
+                }
+            }
+            ReplyCardKind::Refs => render_links_card(card),
+            ReplyCardKind::Changeset => render_files_card(card, actions),
+            ReplyCardKind::Milestones => render_timeline_card(card),
+            ReplyCardKind::Snippet | ReplyCardKind::Widget => render_code_card(card),
+            ReplyCardKind::Checklist => render_todo_card(card, card_key, memory, store),
+            ReplyCardKind::Compose => render_draft_card(card, card_key, memory, store, actions),
+            ReplyCardKind::Pick => render_choice_card(card, card_key, memory, store, actions),
+            ReplyCardKind::Survey => render_ask_card(card, card_key, memory, store, actions),
+            ReplyCardKind::Params => render_form_card(card, card_key, memory, store, actions),
         }
     };
     container = container.child(body);
 
     if !card.kind.is_interactive_reply()
-        && let Some(note) = card.note()
+        && let Some(caption) = card.caption()
     {
         container = container.child(
-            text(note.to_string())
+            text(caption.to_string())
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
@@ -920,7 +909,7 @@ fn render_data_table(card: &ReplyCard) -> AnyElement {
     if col_count == 0 {
         return render_wait_rows(3);
     }
-    let best_name = card.setting("best").map(|b| b.trim().to_ascii_lowercase());
+    let best_name = card.recommended().map(|b| b.trim().to_ascii_lowercase());
     let best_col = best_name.as_deref().and_then(|target| {
         headers.iter().position(|h| {
             let clean = h.trim().to_ascii_lowercase();
@@ -1075,13 +1064,9 @@ fn render_chart_card(card: &ReplyCard) -> AnyElement {
     if card.rows.is_empty() {
         return render_wait_rows(4);
     }
-    let kind = card
-        .setting("kind")
-        .unwrap_or("bar")
-        .trim()
-        .to_ascii_lowercase();
+    let kind = card.chart_variant().trim().to_ascii_lowercase();
     let unit = card
-        .setting("unit")
+        .unit()
         .map(str::to_string)
         .or_else(|| {
             card.rows
@@ -1092,7 +1077,7 @@ fn render_chart_card(card: &ReplyCard) -> AnyElement {
         .unwrap_or_default();
     let palette = theme::chart_palette();
 
-    if kind == "share" || kind == "pie" || kind == "donut" {
+    if kind == "donut" || kind == "pie" {
         return render_share_chart(card, &unit, palette);
     }
     if kind == "column" {
@@ -1112,7 +1097,7 @@ fn render_chart_card(card: &ReplyCard) -> AnyElement {
         )
         .max(1);
     let is_stacked = kind == "stacked" && series_count > 1;
-    let lower_is_better = less_is_better_unit(&unit);
+    let lower_is_better = lower_is_better_unit(&unit);
 
     let max_val = if is_stacked {
         card.rows
@@ -1923,7 +1908,7 @@ fn render_timeline_card(card: &ReplyCard) -> AnyElement {
 
 fn render_code_card(card: &ReplyCard) -> AnyElement {
     let raw = card.raw_body.as_deref().unwrap_or("");
-    let lang = card.setting("lang").unwrap_or("");
+    let lang = card.syntax().unwrap_or("");
     let mut root = view().w_full().min_w(px(0.0)).gap(px(8.0));
 
     let code_copy = raw.to_string();
@@ -2141,8 +2126,8 @@ fn render_draft_card(
     store: MobileReplyCardStore,
     actions: &MobileReplyCardActions,
 ) -> AnyElement {
-    let to = card.setting("to").unwrap_or("");
-    let subject = card.setting("subject").unwrap_or("");
+    let to = card.recipient().unwrap_or("");
+    let subject = card.subject().unwrap_or("");
     let body = card.raw_body.as_deref().unwrap_or("");
     let mut root = view().w_full().min_w(px(0.0)).gap(px(9.0));
 
@@ -2285,7 +2270,7 @@ fn render_choice_card(
     if card.rows.is_empty() {
         return render_wait_rows(2);
     }
-    let best = card.setting("best").map(|s| s.trim().to_ascii_lowercase());
+    let best = card.recommended().map(|s| s.trim().to_ascii_lowercase());
     let settled = memory.sent_answer.is_some();
     let info = theme::accent_blue();
     let ok = theme::accent_success();
@@ -2649,114 +2634,40 @@ fn render_form_card(
             .join(", ");
         let key_send = card_key.to_string();
         let actions_send = actions.clone();
-        col = col.child(
-            view().w_full().flex_row().justify_end().child(
-                button()
-                    .on_press(move || {
-                        if !submit_text.trim().is_empty() {
-                            store.update(&key_send, |mem| {
-                                mem.sent_answer = Some(short_summary.clone());
-                                mem.expanded_after_settled = false;
-                            });
-                            actions_send.send(&submit_text);
-                        }
-                    })
-                    .min_h(px(38.0))
-                    .px(px(16.0))
-                    .py(px(8.0))
-                    .rounded(px(theme::RADIUS_CONTROL))
-                    .bg(theme::action_primary)
-                    .active(|s| s.opacity(0.8))
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        text(copy::text("Submit", "提交", "提交"))
+        col =
+            col.child(
+                view().w_full().flex_row().justify_end().child(
+                    button()
+                        .on_press(move || {
+                            if !submit_text.trim().is_empty() {
+                                store.update(&key_send, |mem| {
+                                    mem.sent_answer = Some(short_summary.clone());
+                                    mem.expanded_after_settled = false;
+                                });
+                                actions_send.send(&submit_text);
+                            }
+                        })
+                        .min_h(px(38.0))
+                        .px(px(16.0))
+                        .py(px(8.0))
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(theme::action_primary)
+                        .active(|s| s.opacity(0.8))
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text(card.action_label().map(str::to_string).unwrap_or_else(|| {
+                                copy::text("Submit", "提交", "提交").to_string()
+                            }))
                             .text_size(px(theme::font_caption()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::action_primary_label),
-                    ),
-            ),
-        );
+                        ),
+                ),
+            );
     }
 
     col.into_element()
-}
-
-fn render_gallery_card(card: &ReplyCard) -> AnyElement {
-    if card.rows.is_empty() {
-        return render_wait_rows(2);
-    }
-    let mut strip = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_row()
-        .flex_wrap()
-        .gap(px(8.0));
-    for row in &card.rows {
-        let title = row.first().cloned().unwrap_or_default();
-        let src = row.get(1).cloned().unwrap_or_default();
-        let note = row.get(2).cloned().unwrap_or_default();
-        let open_src = src.clone();
-
-        let mut tile = button()
-            .on_press(move || {
-                if !open_src.trim().is_empty() {
-                    markdown::open_external_link_if_allowed(&open_src);
-                }
-            })
-            .flex_grow(1.0)
-            .flex_shrink(1.0)
-            .min_w(px(136.0))
-            .rounded(px(theme::RADIUS_CARD))
-            .border_1()
-            .border_color(theme::hairline)
-            .bg(theme::fill)
-            .overflow_hidden()
-            .active(|s| s.opacity(0.8))
-            .child(
-                view()
-                    .w_full()
-                    .h(px(104.0))
-                    .bg(theme::block_inset)
-                    .items_center()
-                    .justify_center()
-                    .child(if !src.trim().is_empty() {
-                        image(ImageSrc::from(src))
-                            .w_full()
-                            .h_full()
-                            .object_fit(ResizeMode::Cover)
-                            .into_element()
-                    } else {
-                        svg(icon!("image"))
-                            .size(px(22.0))
-                            .text_color(theme::text_muted)
-                            .into_element()
-                    }),
-            );
-        if !title.is_empty() || !note.is_empty() {
-            let mut cap = view().w_full().px(px(9.0)).py(px(7.0)).gap(px(2.0));
-            if !title.is_empty() {
-                cap = cap.child(
-                    text(title)
-                        .text_size(px(theme::font_micro()))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::foreground)
-                        .truncate(),
-                );
-            }
-            if !note.is_empty() {
-                cap = cap.child(
-                    text(note)
-                        .text_size(px(theme::font_hint()))
-                        .text_color(theme::text_muted)
-                        .truncate(),
-                );
-            }
-            tile = tile.child(cap);
-        }
-        strip = strip.child(tile);
-    }
-    strip.into_element()
 }
 
 #[cfg(test)]
@@ -2769,25 +2680,28 @@ mod tests {
     #[test]
     fn extract_reply_card_fence_meta_supports_space_and_colon_syntax() {
         assert_eq!(
-            extract_reply_card_fence_meta(Some("ui"), Some("steps")),
-            Some(Some("steps"))
+            extract_reply_card_fence_meta(Some("vibex-card"), Some("status")),
+            Some(Some("status"))
         );
         assert_eq!(
-            extract_reply_card_fence_meta(Some("UI"), Some("compare")),
-            Some(Some("compare"))
+            extract_reply_card_fence_meta(Some("VIBEX-CARD"), Some("matrix")),
+            Some(Some("matrix"))
         );
-        assert_eq!(extract_reply_card_fence_meta(Some("ui"), None), Some(None));
         assert_eq!(
-            extract_reply_card_fence_meta(Some("ui:stats"), None),
-            Some(Some("stats"))
+            extract_reply_card_fence_meta(Some("vibex-card"), None),
+            Some(None)
+        );
+        assert_eq!(
+            extract_reply_card_fence_meta(Some("vibex-card:kpi"), None),
+            Some(Some("kpi"))
         );
         assert_eq!(extract_reply_card_fence_meta(Some("rust"), None), None);
-        assert_eq!(extract_reply_card_fence_meta(None, Some("steps")), None);
+        assert_eq!(extract_reply_card_fence_meta(None, Some("status")), None);
     }
 
     #[test]
-    fn transform_document_reply_cards_rewrites_ui_code_fences_only() {
-        let md = "Intro\n\n```ui steps\ntitle: Release\n| Step | State | Detail |\n| --- | --- | --- |\n| Build | done | OK |\n```\n\n```rust\nfn main() {}\n```";
+    fn transform_document_reply_cards_rewrites_vibex_card_code_fences_only() {
+        let md = "Intro\n\n```vibex-card status\ntitle: Release\n| Item | Status | Detail |\n| --- | --- | --- |\n| Build | done | OK |\n```\n\n```rust\nfn main() {}\n```";
         let doc = Parser::new()
             .options(MarkdownOptions::default())
             .markdown(md);
@@ -2795,7 +2709,7 @@ mod tests {
         assert!(transformed.blocks.iter().any(|b| matches!(
             b,
             Block::Custom(node) if node.name == REPLY_CARD_CUSTOM_NODE
-                && node.attributes.get("meta").map(String::as_str) == Some("steps")
+                && node.attributes.get("meta").map(String::as_str) == Some("status")
         )));
         assert!(transformed.blocks.iter().any(|b| matches!(
             b,
@@ -2804,9 +2718,9 @@ mod tests {
     }
 
     #[component]
-    fn MobileReplyCardStepsRoot() -> impl IntoElement {
+    fn MobileReplyCardStatusRoot() -> impl IntoElement {
         markdown::install_text_view_parts();
-        let md = "已启动任务：\n\n```ui steps\ntitle: PR #145 进度\n| Step | State | Detail |\n| --- | --- | --- |\n| 核对分支 | done | 无冲突 |\n| 合并代码 | doing | 正在执行 |\n```";
+        let md = "已启动任务：\n\n```vibex-card status\ntitle: PR #145 进度\n| Item | Status | Detail |\n| --- | --- | --- |\n| 核对分支 | done | 无冲突 |\n| 合并代码 | doing | 正在执行 |\n```";
         view().size_full().child(markdown::static_block(
             md.to_string(),
             theme::font_body(),
@@ -2815,11 +2729,11 @@ mod tests {
     }
 
     #[test]
-    fn mobile_markdown_mounts_fenced_ui_steps_card() {
+    fn mobile_markdown_mounts_fenced_vibex_card_status() {
         let prev = copy::preference();
         copy::set_preference(copy::LanguagePreference::SimplifiedChinese);
 
-        let mut config = EngineConfig::new(Root::of::<MobileReplyCardStepsRoot>());
+        let mut config = EngineConfig::new(Root::of::<MobileReplyCardStatusRoot>());
         config.viewport = nsh_core::geometry::Size::new(px(390.0), px(720.0));
         let mut app = Headless::start(config).unwrap();
 

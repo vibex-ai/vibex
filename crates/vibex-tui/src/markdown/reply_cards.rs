@@ -1,5 +1,5 @@
-//! Character-grid renderer for inline fenced ```` ```ui <kind> ```` Agent reply
-//! cards inside the Vibex TUI.
+//! Character-grid renderer for inline fenced ```` ```vibex-card <kind> ````
+//! Agent reply cards inside the Vibex TUI.
 //!
 //! Consumes the shared [`vibex_ui::reply_cards`] parser so Desktop, Bot Space,
 //! Mobile, and TUI share identical fence syntax and semantics while rendering
@@ -11,7 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use vibex_ui::reply_cards::{
     ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token, extract_unit, is_no_token,
-    is_yes_token, less_is_better_unit, parse_file_diff_counts, parse_numeric_value,
+    is_yes_token, lower_is_better_unit, parse_file_diff_counts, parse_numeric_value,
     parse_reply_card, split_option_list,
 };
 
@@ -54,37 +54,41 @@ pub(super) fn render_reply_card(
     }
 
     match card.kind {
-        ReplyCardKind::Compare | ReplyCardKind::Table => {
+        ReplyCardKind::Matrix | ReplyCardKind::Table => {
             render_data_table(builder, &card, indent, tier);
         }
-        ReplyCardKind::Stats => render_stats(builder, &card, indent, tier),
+        ReplyCardKind::Kpi => render_stats(builder, &card, indent, tier),
         ReplyCardKind::Chart => render_chart(builder, &card, indent, tier),
-        ReplyCardKind::Usage => render_usage(builder, &card, indent, tier),
-        ReplyCardKind::Checks | ReplyCardKind::Steps => {
+        ReplyCardKind::Quota => render_usage(builder, &card, indent, tier),
+        ReplyCardKind::Status => {
             render_state_list(builder, &card, indent, tier);
         }
-        ReplyCardKind::Points => render_points(builder, &card, indent, tier),
-        ReplyCardKind::Facts => render_facts(builder, &card, indent, tier),
-        ReplyCardKind::Links => render_links(builder, &card, indent, tier),
-        ReplyCardKind::Files => render_files(builder, &card, indent, tier),
-        ReplyCardKind::Timeline => render_timeline(builder, &card, indent, tier),
-        ReplyCardKind::Code | ReplyCardKind::App => render_code(builder, &card, indent, tier),
-        ReplyCardKind::Todo => render_todo(builder, &card, indent, tier),
-        ReplyCardKind::Draft => render_draft(builder, &card, indent, tier),
-        ReplyCardKind::Choice => render_choice(builder, &card, indent, tier),
-        ReplyCardKind::Ask => render_ask(builder, &card, indent, tier),
-        ReplyCardKind::Form => render_form(builder, &card, indent, tier),
-        ReplyCardKind::Gallery => render_gallery(builder, &card, indent, tier),
+        ReplyCardKind::Summary => {
+            if card.summary_uses_points_layout() {
+                render_points(builder, &card, indent, tier);
+            } else {
+                render_facts(builder, &card, indent, tier);
+            }
+        }
+        ReplyCardKind::Refs => render_links(builder, &card, indent, tier),
+        ReplyCardKind::Changeset => render_files(builder, &card, indent, tier),
+        ReplyCardKind::Milestones => render_timeline(builder, &card, indent, tier),
+        ReplyCardKind::Snippet | ReplyCardKind::Widget => render_code(builder, &card, indent, tier),
+        ReplyCardKind::Checklist => render_todo(builder, &card, indent, tier),
+        ReplyCardKind::Compose => render_draft(builder, &card, indent, tier),
+        ReplyCardKind::Pick => render_choice(builder, &card, indent, tier),
+        ReplyCardKind::Survey => render_ask(builder, &card, indent, tier),
+        ReplyCardKind::Params => render_form(builder, &card, indent, tier),
     }
 
     if !card.kind.is_interactive_reply()
-        && let Some(note) = card.note()
+        && let Some(caption) = card.caption()
     {
         push_body_line(
             builder,
             indent,
             tier,
-            vec![Span::styled(note.to_string(), builder.theme.muted())],
+            vec![Span::styled(caption.to_string(), builder.theme.muted())],
         );
     }
 }
@@ -167,10 +171,10 @@ fn state_glyph_and_style(
     tier: GlyphTier,
 ) -> (&'static str, Style) {
     match state {
-        ReplyCardState::Ok => (glyphs::check_mark(tier), theme.success()),
-        ReplyCardState::Bad => (glyphs::ballot_x(tier), theme.danger()),
-        ReplyCardState::Warn => ("!", theme.warning()),
-        ReplyCardState::Running => (
+        ReplyCardState::Passed => (glyphs::check_mark(tier), theme.success()),
+        ReplyCardState::Failed => (glyphs::ballot_x(tier), theme.danger()),
+        ReplyCardState::Warning => ("!", theme.warning()),
+        ReplyCardState::Active => (
             glyphs::unread_marker(tier),
             Style::default().fg(theme.roles.accent_running),
         ),
@@ -192,25 +196,22 @@ fn delta_style(change: &str, theme: &TuiTheme) -> Style {
 fn card_kind_label(kind: ReplyCardKind, builder: &Builder<'_>) -> &'static str {
     let loc = builder.strings.locale;
     match kind {
-        ReplyCardKind::Compare => loc.text("Comparison", "对比", "對比"),
-        ReplyCardKind::Stats => loc.text("Summary", "指标概览", "指標概覽"),
+        ReplyCardKind::Matrix => loc.text("Comparison", "方案对比", "方案對比"),
+        ReplyCardKind::Kpi => loc.text("Metrics", "指标概览", "指標概覽"),
         ReplyCardKind::Chart => loc.text("Chart", "图表", "圖表"),
-        ReplyCardKind::Usage => loc.text("Usage", "用量", "用量"),
-        ReplyCardKind::Checks => loc.text("Checks", "检查项", "檢查項"),
-        ReplyCardKind::Steps => loc.text("Progress", "进度", "進度"),
-        ReplyCardKind::Points => loc.text("Key points", "要点", "要點"),
-        ReplyCardKind::Facts => loc.text("Details", "详情", "詳情"),
-        ReplyCardKind::Links => loc.text("Links", "链接", "連結"),
-        ReplyCardKind::Files => loc.text("Files", "文件", "檔案"),
-        ReplyCardKind::Timeline => loc.text("Timeline", "时间线", "時間線"),
-        ReplyCardKind::Code => loc.text("Code", "代码", "程式碼"),
-        ReplyCardKind::Todo => loc.text("Next steps", "待办清单", "待辦清單"),
-        ReplyCardKind::Draft => loc.text("Draft", "草稿", "草稿"),
-        ReplyCardKind::Choice => loc.text("Choose an option", "请选择", "請選擇"),
-        ReplyCardKind::Ask => loc.text("Questions", "需要确认", "需要確認"),
-        ReplyCardKind::Form => loc.text("Parameters", "参数填写", "參數填寫"),
-        ReplyCardKind::Gallery => loc.text("Gallery", "图片", "圖片"),
-        ReplyCardKind::App => loc.text("Widget", "交互组件", "互動元件"),
+        ReplyCardKind::Quota => loc.text("Quota", "配额与用量", "配額與用量"),
+        ReplyCardKind::Status => loc.text("Status", "状态与进度", "狀態與進度"),
+        ReplyCardKind::Summary => loc.text("Summary", "摘要", "摘要"),
+        ReplyCardKind::Refs => loc.text("References", "参考链接", "參考連結"),
+        ReplyCardKind::Changeset => loc.text("Changeset", "变更文件", "變更檔案"),
+        ReplyCardKind::Milestones => loc.text("Milestones", "里程碑", "里程碑"),
+        ReplyCardKind::Snippet => loc.text("Snippet", "代码片段", "程式碼片段"),
+        ReplyCardKind::Checklist => loc.text("Checklist", "待办清单", "待辦清單"),
+        ReplyCardKind::Compose => loc.text("Draft", "消息草稿", "訊息草稿"),
+        ReplyCardKind::Pick => loc.text("Decision", "选择方案", "選擇方案"),
+        ReplyCardKind::Survey => loc.text("Questions", "需要确认", "需要確認"),
+        ReplyCardKind::Params => loc.text("Parameters", "参数配置", "參數配置"),
+        ReplyCardKind::Widget => loc.text("Widget", "交互组件", "互動元件"),
         ReplyCardKind::Table => loc.text("Table", "表格", "表格"),
     }
 }
@@ -224,13 +225,13 @@ fn card_display_title(card: &ReplyCard, builder: &Builder<'_>) -> Option<String>
     }
     let loc = builder.strings.locale;
     match card.kind {
-        ReplyCardKind::Files if !card.rows.is_empty() => Some(loc.text_filled(
+        ReplyCardKind::Changeset if !card.rows.is_empty() => Some(loc.text_filled(
             "{count} changed files",
             "共变更 {count} 个文件",
             "共變更 {count} 個檔案",
             &[("count", card.rows.len().to_string())],
         )),
-        ReplyCardKind::Todo if !card.rows.is_empty() => Some(loc.text_filled(
+        ReplyCardKind::Checklist if !card.rows.is_empty() => Some(loc.text_filled(
             "{count} next steps",
             "待办清单（{count} 项）",
             "待辦清單（{count} 項）",
@@ -241,25 +242,25 @@ fn card_display_title(card: &ReplyCard, builder: &Builder<'_>) -> Option<String>
 }
 
 fn card_header_aside(card: &ReplyCard) -> Option<String> {
-    if card.kind == ReplyCardKind::Code {
-        return card.setting("file").map(str::to_string);
+    if card.kind == ReplyCardKind::Snippet {
+        return card.path().map(str::to_string);
     }
     if !card.done {
         return None;
     }
     match card.kind {
-        ReplyCardKind::Steps | ReplyCardKind::Checks => {
+        ReplyCardKind::Status => {
             let done = card
                 .rows
                 .iter()
                 .filter(|r| {
                     r.get(1)
-                        .is_some_and(|s| classify_state_token(s) == ReplyCardState::Ok)
+                        .is_some_and(|s| classify_state_token(s) == ReplyCardState::Passed)
                 })
                 .count();
             Some(format!("{done} / {}", card.rows.len()))
         }
-        ReplyCardKind::Files => {
+        ReplyCardKind::Changeset => {
             let mut added = 0u64;
             let mut removed = 0u64;
             for row in &card.rows {
@@ -403,7 +404,7 @@ fn render_data_table(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize,
         return;
     }
 
-    let best_name = card.setting("best").map(|b| b.trim().to_ascii_lowercase());
+    let best_name = card.recommended().map(|b| b.trim().to_ascii_lowercase());
     let best_col = best_name.as_deref().and_then(|target| {
         headers.iter().position(|h| {
             let clean = h.trim().to_ascii_lowercase();
@@ -609,13 +610,9 @@ fn render_chart(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
         push_loading_placeholder(builder, indent, tier);
         return;
     }
-    let kind = card
-        .setting("kind")
-        .unwrap_or("bar")
-        .trim()
-        .to_ascii_lowercase();
+    let kind = card.chart_variant().trim().to_ascii_lowercase();
     let unit = card
-        .setting("unit")
+        .unit()
         .map(str::to_string)
         .or_else(|| {
             card.rows
@@ -627,7 +624,7 @@ fn render_chart(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
     let palette = chart_colors(builder.theme);
     let (fill_ch, empty_ch) = bar_glyphs(tier);
 
-    if kind == "share" || kind == "pie" || kind == "donut" {
+    if kind == "donut" || kind == "pie" {
         render_share_chart(builder, card, &unit, palette, indent, tier);
         return;
     }
@@ -645,7 +642,7 @@ fn render_chart(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
         )
         .max(1);
     let is_stacked = kind == "stacked" && series_count > 1;
-    let lower_is_better = less_is_better_unit(&unit);
+    let lower_is_better = lower_is_better_unit(&unit);
 
     let max_val = if is_stacked {
         card.rows
@@ -1103,7 +1100,7 @@ fn render_timeline(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, t
 
 fn render_code(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier: GlyphTier) {
     let raw = card.raw_body.as_deref().unwrap_or("");
-    let lang = card.setting("lang");
+    let lang = card.syntax();
     let base = builder.theme.code().fg(builder.theme.markdown.code);
     let border = Style::default().fg(builder.theme.markdown.table_border);
     let rail = format!("{} ", glyphs::connector(tier));
@@ -1184,7 +1181,7 @@ fn render_todo(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier:
 
 fn render_draft(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier: GlyphTier) {
     let loc = builder.strings.locale;
-    if let Some(to) = card.setting("to").filter(|s| !s.is_empty()) {
+    if let Some(to) = card.recipient() {
         push_body_line(
             builder,
             indent,
@@ -1198,7 +1195,7 @@ fn render_draft(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
             ],
         );
     }
-    if let Some(subject) = card.setting("subject").filter(|s| !s.is_empty()) {
+    if let Some(subject) = card.subject() {
         push_body_line(
             builder,
             indent,
@@ -1229,7 +1226,7 @@ fn render_choice(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tie
         push_loading_placeholder(builder, indent, tier);
         return;
     }
-    let best = card.setting("best").map(|s| s.trim().to_ascii_lowercase());
+    let best = card.recommended().map(|s| s.trim().to_ascii_lowercase());
     let loc = builder.strings.locale;
 
     for (idx, row) in card.rows.iter().enumerate() {
@@ -1353,42 +1350,6 @@ fn render_form(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier:
     }
 }
 
-fn render_gallery(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier: GlyphTier) {
-    if card.rows.is_empty() {
-        push_loading_placeholder(builder, indent, tier);
-        return;
-    }
-    let img_label = builder.strings.transcript_image();
-    for row in &card.rows {
-        let title = row.first().cloned().unwrap_or_default();
-        let src = row.get(1).cloned().unwrap_or_default();
-        let note = row.get(2).cloned().unwrap_or_default();
-
-        let mut spans = vec![Span::styled(
-            format!("[{img_label}] "),
-            Style::default().fg(builder.theme.markdown.special),
-        )];
-        if !title.is_empty() {
-            spans.push(Span::styled(title, builder.theme.strong()));
-        }
-        if !src.is_empty() {
-            spans.push(Span::styled(
-                format!(" <{src}>"),
-                Style::default().fg(builder.theme.markdown.link_target),
-            ));
-        }
-        push_body_line(builder, indent, tier, spans);
-        if !note.is_empty() {
-            push_body_line(
-                builder,
-                indent,
-                tier,
-                vec![Span::raw("  "), Span::styled(note, builder.theme.muted())],
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::locale::{Locale, Strings};
@@ -1410,8 +1371,8 @@ mod tests {
     }
 
     #[test]
-    fn parser_turns_ui_and_ui_colon_fences_into_reply_card_blocks() {
-        let md = "Intro\n\n```ui steps\ntitle: PR #145\n| Step | State | Detail |\n| --- | --- | --- |\n| Check | done | Clean |\n```\n\n```ui:stats\n| Name | Value |\n| --- | --- |\n| Latency | 12ms |\n```\n\n```rust\nfn main() {}\n```";
+    fn parser_turns_vibex_card_and_colon_fences_into_reply_card_blocks() {
+        let md = "Intro\n\n```vibex-card status\ntitle: PR #145\n| Item | Status | Detail |\n| --- | --- | --- |\n| Check | done | Clean |\n```\n\n```vibex-card:kpi\n| Metric | Value |\n| --- | --- |\n| Latency | 12ms |\n```\n\n```rust\nfn main() {}\n```";
         let doc = parse_markdown(MarkdownInput::new(md, "", 0));
         let cards: Vec<_> = doc
             .blocks
@@ -1426,9 +1387,9 @@ mod tests {
             })
             .collect();
         assert_eq!(cards.len(), 2);
-        assert_eq!(cards[0].0, Some("steps"));
+        assert_eq!(cards[0].0, Some("status"));
         assert!(cards[0].1);
-        assert_eq!(cards[1].0, Some("stats"));
+        assert_eq!(cards[1].0, Some("kpi"));
         assert!(cards[1].1);
         assert!(doc.blocks.iter().any(|b| matches!(
             &b.kind,
@@ -1437,32 +1398,32 @@ mod tests {
     }
 
     #[test]
-    fn renders_steps_compare_chart_and_usage_in_unicode_and_ascii_without_raw_pipes() {
+    fn renders_status_matrix_chart_and_quota_in_unicode_and_ascii_without_raw_pipes() {
         let md = concat!(
-            "```ui steps\n",
+            "```vibex-card status\n",
             "title: PR #145 进度\n",
-            "| Step | State | Detail |\n",
+            "| Item | Status | Detail |\n",
             "| --- | --- | --- |\n",
             "| 核对分支 | done | 无冲突 |\n",
             "| 合并代码 | doing | 进行中 |\n",
             "```\n\n",
-            "```ui compare\n",
+            "```vibex-card matrix\n",
             "title: Runtime choice\n",
-            "best: Local\n",
+            "recommended: Local\n",
             "| Feature | Local | Cloud |\n",
             "| --- | --- | --- |\n",
             "| Offline | yes | no |\n",
             "```\n\n",
-            "```ui chart\n",
-            "kind: bar\n",
+            "```vibex-card chart\n",
+            "variant: bar\n",
             "unit: ms\n",
             "| Stage | Cost |\n",
             "| --- | --- |\n",
             "| Parse | 12 |\n",
             "| Render | 24 |\n",
             "```\n\n",
-            "```ui usage\n",
-            "| Quota | Used | Limit | Note |\n",
+            "```vibex-card quota\n",
+            "| Resource | Used | Limit | Note |\n",
             "| --- | --- | --- | --- |\n",
             "| Memory | 68 | 100 | Peak |\n",
             "```\n",
@@ -1505,8 +1466,8 @@ mod tests {
     }
 
     #[test]
-    fn narrow_terminal_wraps_compare_and_streaming_card_settles_cleanly() {
-        let md = "```ui compare\ntitle: Compact\nbest: A\n| Key | A | B |\n| --- | --- | --- |\n| Speed | fast | slow |\n```\n";
+    fn narrow_terminal_wraps_matrix_and_streaming_card_settles_cleanly() {
+        let md = "```vibex-card matrix\ntitle: Compact\nrecommended: A\n| Key | A | B |\n| --- | --- | --- |\n| Speed | fast | slow |\n```\n";
         let theme = test_theme(GlyphMode::Unicode, ColorMode::TrueColor);
         let strings = Strings::for_locale(Locale::En);
 
@@ -1516,7 +1477,7 @@ mod tests {
 
         let mut stream = StreamingMarkdown::new();
         stream.push(
-            "```ui steps\ntitle: Build\n",
+            "```vibex-card status\ntitle: Build\n",
             &theme,
             60,
             strings,
@@ -1524,7 +1485,7 @@ mod tests {
         );
         assert!(stream.rendered().text().contains("Build"));
         stream.push(
-            "| Step | State |\n| --- | --- |\n| Compile | done |\n```\n\nDone.",
+            "| Item | Status |\n| --- | --- |\n| Compile | done |\n```\n\nDone.",
             &theme,
             60,
             strings,

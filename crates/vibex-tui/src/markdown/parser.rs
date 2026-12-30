@@ -1151,35 +1151,26 @@ pub fn normalize_language(language: &str) -> String {
 }
 
 /// Splits a Markdown fence info string into `(normalized_language, meta)`,
-/// supporting both ```` ```ui steps ```` and ```` ```ui:steps ````.
+/// supporting both ```` ```vibex-card status ```` and ```` ```vibex-card:status ````.
 fn split_fence_info(info: &str) -> (Option<String>, Option<String>) {
     let trimmed = info.trim();
     if trimmed.is_empty() {
         return (None, None);
     }
+    if let Some(meta) = vibex_ui::reply_cards::parse_reply_card_fence_info(trimmed) {
+        return (
+            Some(vibex_ui::reply_cards::REPLY_CARD_LANGUAGE.to_string()),
+            meta,
+        );
+    }
     let mut parts = trimmed.splitn(2, char::is_whitespace);
     let first = parts.next().unwrap_or("");
     let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
-    let ui_prefix = vibex_ui::reply_cards::REPLY_CARD_LANGUAGE;
-    if first.len() > ui_prefix.len() + 1
-        && first
-            .get(..ui_prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(ui_prefix))
-        && first.as_bytes()[ui_prefix.len()] == b':'
-    {
-        let inline_kind = first[ui_prefix.len() + 1..].trim();
-        let meta = if !inline_kind.is_empty() {
-            Some(inline_kind.to_string())
-        } else {
-            rest.map(str::to_string)
-        };
-        return (Some(ui_prefix.to_string()), meta);
-    }
     (Some(normalize_language(first)), rest.map(str::to_string))
 }
 
 /// Checks whether a sliced fenced code block already contains its closing
-/// fence line, so a closed inline `ui` card settles immediately even while
+/// fence line, so a closed inline `vibex-card` settles immediately even while
 /// trailing prose below it is still streaming.
 fn has_closing_fence(slice: &str) -> bool {
     fn strip_quote_prefix(line: &str) -> &str {
