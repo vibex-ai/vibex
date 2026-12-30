@@ -1667,6 +1667,82 @@ pub fn desk_surface(appearance: &AppearanceUiState, has_wallpaper: bool, is_dark
     }
 }
 
+/// Surface fill for the dedicated far-left vertical Activity Rail.
+///
+/// Offsets both tonal depth and frosted-glass opacity relative to the adjacent
+/// left sidebar so the narrow icon strip reads as a distinct anchored edge in
+/// both `FloatingSheets` and `Tiled` modes across light, dark, and frosted
+/// glass palettes.
+///
+/// In `FloatingSheets` mode with frosted glass enabled, the window baseplate
+/// (`desk_surface`) already paints the continuous translucent glass layer
+/// underneath, so this returns a calibrated deepening overlay that composites
+/// over `desk_surface` without losing glass translucency.
+pub fn left_activity_rail_surface(
+    appearance: &AppearanceUiState,
+    has_wallpaper: bool,
+    floating_sheets: bool,
+    is_dark: bool,
+) -> Hsla {
+    let shift_lightness = |mut color: Hsla, dark_delta: f32, light_delta: f32| -> Hsla {
+        if is_dark {
+            color.l = if color.l >= 0.075 {
+                (color.l - dark_delta).max(0.015)
+            } else {
+                (color.l + 0.035).min(0.14)
+            };
+        } else {
+            color.l = (color.l - light_delta).max(0.0);
+        }
+        color
+    };
+
+    if floating_sheets {
+        if appearance.sidebar_frosted_glass {
+            let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "sidebar");
+            let tint = shift_lightness(authored, 0.06, 0.085);
+            let overlay_alpha = if appearance.high_contrast {
+                if is_dark { 0.44 } else { 0.40 }
+            } else if is_dark {
+                0.34
+            } else {
+                0.30
+            };
+            return tint.alpha(overlay_alpha);
+        }
+        let base = desk_surface(appearance, has_wallpaper, is_dark);
+        return shift_lightness(base, 0.032, 0.042);
+    }
+
+    let mut rail = inline_sidebar_surface(appearance, has_wallpaper, is_dark);
+    rail = shift_lightness(rail, 0.032, 0.042);
+    if appearance.sidebar_frosted_glass {
+        rail.a = (rail.a + 0.11).clamp(0.30, 0.96);
+    }
+    rail
+}
+
+/// Subtle right-edge divider separating the left Activity Rail from the
+/// adjacent directory sidebar or floating sheet column.
+pub fn left_activity_rail_border_color(
+    appearance: &AppearanceUiState,
+    floating_sheets: bool,
+    is_dark: bool,
+) -> Hsla {
+    if floating_sheets || appearance.sidebar_frosted_glass {
+        let fg = semantic_color_for(&active_theme(model_mode(is_dark)), "foreground");
+        let alpha = if appearance.high_contrast {
+            0.32
+        } else if is_dark {
+            0.10
+        } else {
+            0.09
+        };
+        return fg.alpha(alpha);
+    }
+    semantic_color("border", is_dark)
+}
+
 /// Elevated `Sheet` paper fill placed over the `Desk` baseplate in
 /// `WorkspaceSurfaceStyle::FloatingSheets` mode.
 pub fn sheet_surface(is_dark: bool) -> Hsla {
@@ -2529,6 +2605,23 @@ mod tests {
                 sidebar_frosted_section_surface(is_dark, true, true).a
                     > sidebar_frosted_section_surface(is_dark, true, false).a
             );
+        }
+
+        // Left activity rail separates from the adjacent sidebar in both
+        // color depth and frosted opacity across FloatingSheets and Tiled modes.
+        let frosted = AppearanceUiState::default();
+        for is_dark in [true, false] {
+            let tiled_sidebar = inline_sidebar_surface(&frosted, false, is_dark);
+            let tiled_rail = left_activity_rail_surface(&frosted, false, false, is_dark);
+            assert!(tiled_rail.a > tiled_sidebar.a);
+            assert!((tiled_rail.l - tiled_sidebar.l).abs() > 0.01);
+
+            let floating_overlay = left_activity_rail_surface(&frosted, false, true, is_dark);
+            assert!(floating_overlay.a > 0.20 && floating_overlay.a < 0.50);
+            assert!((floating_overlay.l - tiled_sidebar.l).abs() > 0.01);
+
+            let soft_border = left_activity_rail_border_color(&frosted, true, is_dark);
+            assert!(soft_border.a > 0.05 && soft_border.a < 0.20);
         }
     }
 

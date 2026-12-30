@@ -4028,7 +4028,7 @@ impl VibexWorkbench {
                 });
         let any_right_docked =
             preview_docked || right_rail_docked || (agent_open && !unified_right_style);
-        let center_left_pad = if floating_sheets && !sidebar_docked && !activity_rail_docked {
+        let center_left_pad = if floating_sheets && !sidebar_docked {
             FLOATING_SHEET_OUTER_MARGIN
         } else {
             0.0
