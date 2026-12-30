@@ -3980,7 +3980,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-tokio"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "gpui-fast",
@@ -11132,7 +11132,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vibex-agent"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -11155,7 +11155,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-agent-acp"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "agent-client-protocol-schema",
  "async-trait",
@@ -11183,7 +11183,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-agent-claude"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -11194,7 +11194,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-agent-codex"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -11205,7 +11205,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-app-update"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -11227,7 +11227,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-backend"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -11244,7 +11244,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-backup"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "rusqlite",
  "serde",
@@ -11256,7 +11256,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-bot"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -11272,7 +11272,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-bot-ui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "futures-channel",
@@ -11288,7 +11288,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-brands"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "image",
  "resvg 0.49.0",
@@ -11296,7 +11296,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-browser"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -11323,7 +11323,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-client"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -11343,7 +11343,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-computer"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -11363,7 +11363,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-config-switch"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "command-group",
@@ -11389,7 +11389,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-content"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "pdfium-render",
  "quick-xml 0.41.0",
@@ -11404,7 +11404,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
@@ -11422,7 +11422,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-db"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "dirs 6.0.0",
  "rusqlite",
@@ -11436,7 +11436,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-desktop"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -11527,7 +11527,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-desktop-model"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -11541,7 +11541,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-desktop-runtime"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -11604,7 +11604,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-diagnostics"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "serde",
@@ -11622,7 +11622,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-forge"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -11643,7 +11643,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-forge-ui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -11657,7 +11657,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-fs"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ignore",
  "regex",
@@ -11670,7 +11670,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-git"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "fs2",
  "serde",
@@ -11681,7 +11681,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-im-channel"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -11705,18 +11705,18 @@ dependencies = [
 
 [[package]]
 name = "vibex-installer-env"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "vibex-locale"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "vibex-management-ui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "nsh-base",
  "nsh-core",
@@ -11730,7 +11730,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-mobile"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -11767,7 +11767,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-mobile-pairing"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -11780,7 +11780,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-mobile-ui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "alacritty_terminal",
  "nsh-base",
@@ -11800,7 +11800,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-model-catalog"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "reqwest 0.13.4",
  "serde",
@@ -11812,7 +11812,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-model-gateway"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -11834,7 +11834,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-nsh-ui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -11848,7 +11848,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-operator"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -11870,7 +11870,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-phone"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -11888,7 +11888,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-realtime"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -11910,7 +11910,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-relay"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -11928,7 +11928,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-relay-server"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "futures-util",
@@ -11947,7 +11947,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-remote"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -11982,7 +11982,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-remote-client"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -12020,7 +12020,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-server"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -12057,7 +12057,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-settings-ui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "nsh-base",
  "nsh-core",
@@ -12071,7 +12071,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-speech"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -12097,7 +12097,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-terminal"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "alacritty_terminal",
  "libc",
@@ -12111,7 +12111,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-terminal-ui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "alacritty_terminal",
  "serde",
@@ -12120,7 +12120,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-topbar-ui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -12136,7 +12136,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-tui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12173,7 +12173,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-ui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "gpui-component",
  "gpui-fast",
@@ -12196,7 +12196,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-usage-ui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "nsh-base",
@@ -12210,7 +12210,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-workspace-snapshot"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "globset",
