@@ -1700,24 +1700,26 @@ pub fn left_activity_rail_surface(
     if floating_sheets {
         if appearance.sidebar_frosted_glass {
             let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "sidebar");
-            let tint = shift_lightness(authored, 0.06, 0.085);
+            let tint = shift_lightness(authored, 0.025, 0.04);
             let overlay_alpha = if appearance.high_contrast {
-                if is_dark { 0.44 } else { 0.40 }
+                if is_dark { 0.24 } else { 0.22 }
             } else if is_dark {
-                0.34
+                0.14
             } else {
-                0.30
+                0.13
             };
             return tint.alpha(overlay_alpha);
         }
         let base = desk_surface(appearance, has_wallpaper, is_dark);
-        return shift_lightness(base, 0.032, 0.042);
+        return shift_lightness(base, 0.018, 0.024);
     }
 
     let mut rail = inline_sidebar_surface(appearance, has_wallpaper, is_dark);
-    rail = shift_lightness(rail, 0.032, 0.042);
     if appearance.sidebar_frosted_glass {
-        rail.a = (rail.a + 0.11).clamp(0.30, 0.96);
+        rail = shift_lightness(rail, 0.016, 0.022);
+        rail.a = (rail.a + 0.05).clamp(0.24, 0.96);
+    } else {
+        rail = shift_lightness(rail, 0.018, 0.024);
     }
     rail
 }
@@ -1732,11 +1734,11 @@ pub fn left_activity_rail_border_color(
     if floating_sheets || appearance.sidebar_frosted_glass {
         let fg = semantic_color_for(&active_theme(model_mode(is_dark)), "foreground");
         let alpha = if appearance.high_contrast {
-            0.32
+            0.22
         } else if is_dark {
-            0.10
+            0.06
         } else {
-            0.09
+            0.065
         };
         return fg.alpha(alpha);
     }
@@ -2613,15 +2615,15 @@ mod tests {
         for is_dark in [true, false] {
             let tiled_sidebar = inline_sidebar_surface(&frosted, false, is_dark);
             let tiled_rail = left_activity_rail_surface(&frosted, false, false, is_dark);
-            assert!(tiled_rail.a > tiled_sidebar.a);
+            assert!(tiled_rail.a > tiled_sidebar.a && tiled_rail.a - tiled_sidebar.a <= 0.06);
             assert!((tiled_rail.l - tiled_sidebar.l).abs() > 0.01);
 
             let floating_overlay = left_activity_rail_surface(&frosted, false, true, is_dark);
-            assert!(floating_overlay.a > 0.20 && floating_overlay.a < 0.50);
+            assert!(floating_overlay.a > 0.08 && floating_overlay.a < 0.25);
             assert!((floating_overlay.l - tiled_sidebar.l).abs() > 0.01);
 
             let soft_border = left_activity_rail_border_color(&frosted, true, is_dark);
-            assert!(soft_border.a > 0.05 && soft_border.a < 0.20);
+            assert!(soft_border.a > 0.03 && soft_border.a < 0.12);
         }
     }
 
