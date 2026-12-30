@@ -635,21 +635,7 @@ pub fn format_message_count(count: usize, locale: BotSpaceLocale) -> String {
 }
 
 pub fn is_default_bot_home_title(title: &str, bot_name: &str) -> bool {
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let bot_trimmed = bot_name.trim();
-    if !bot_trimmed.is_empty() {
-        let expected_home = format!("{bot_trimmed} Home");
-        let expected_topic = format!("{bot_trimmed} Topic");
-        if trimmed.eq_ignore_ascii_case(&expected_home)
-            || trimmed.eq_ignore_ascii_case(&expected_topic)
-        {
-            return true;
-        }
-    }
-    trimmed.eq_ignore_ascii_case("home") || trimmed.eq_ignore_ascii_case("topic")
+    vibex_core::is_default_bot_home_title(title, bot_name)
 }
 
 /// Resolves a concise single-line display title for a Bot direct topic in the

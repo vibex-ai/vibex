@@ -3844,10 +3844,16 @@ impl FoundationSettings {
             .find(|(project, _)| project.id == preview.session.project_id)
             .map(|(project, _)| project.name.clone())
             .unwrap_or_else(|| preview.session.workspace_root.clone());
-        let title = if preview.session.title.trim().is_empty() {
+        let resolved_title =
+            if vibex_core::is_bot_home_root_path(&preview.session.workspace_root, None) {
+                vibex_core::resolve_bot_session_display_title(&preview.session.title, "", true)
+            } else {
+                preview.session.title.clone()
+            };
+        let title = if resolved_title.trim().is_empty() {
             locale::text("Untitled session", "未命名会话", "未命名會話").to_string()
         } else {
-            preview.session.title.clone()
+            resolved_title
         };
         let archived_time = relative_time_label(
             preview

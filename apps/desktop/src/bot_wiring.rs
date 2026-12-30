@@ -2995,6 +2995,30 @@ impl VibexWorkbench {
             || self.is_bot_home_root_path(&session.workspace_root)
     }
 
+    /// Resolves a clean user-facing display title for `session`, stripping the
+    /// legacy `"{bot_name} Home"` suffix for Bot sessions across all desktop
+    /// surfaces (tray panel, search, drafts, settings, plugins).
+    pub(super) fn display_session_title(&self, session: &AgentSession) -> String {
+        if let Some(bot) = self.bot_for_session(&session.id) {
+            let is_home = bot.home_session_id.as_ref() == Some(&session.id)
+                || self
+                    .bot_shell
+                    .home_sessions_by_bot
+                    .get(&bot.id)
+                    .and_then(|topics| topics.iter().find(|t| t.session_id == session.id))
+                    .is_some_and(|t| t.is_home);
+            return vibex_core::resolve_bot_session_display_title(
+                &session.title,
+                &bot.name,
+                is_home,
+            );
+        }
+        if self.is_bot_session_record(session) {
+            return vibex_core::resolve_bot_session_display_title(&session.title, "", true);
+        }
+        session.title.clone()
+    }
+
     /// Returns workspaces and sessions with all Bot isolated `home` workspaces
     /// and Bot home sessions removed, for project lists, sidebar projections,
     /// and project pickers.

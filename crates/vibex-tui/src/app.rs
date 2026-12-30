@@ -8126,11 +8126,19 @@ impl App {
         (session.title == fallback || session.title == title).then_some(title)
     }
 
+    fn normalized_session_title(&self, session: &AgentSession) -> String {
+        if self.is_bot_session_record(session) {
+            vibex_core::resolve_bot_session_display_title(&session.title, "", true)
+        } else {
+            session.title.clone()
+        }
+    }
+
     /// The label a session row shows: its own title, or the name of the
     /// scheduled message it is waiting to send.
     pub fn session_row_title(&self, session: &AgentSession) -> String {
         self.pending_scheduled_session_title(session)
-            .unwrap_or_else(|| session.title.clone())
+            .unwrap_or_else(|| self.normalized_session_title(session))
     }
 
     /// Record the name a creation's first message gives its session.
@@ -8565,7 +8573,7 @@ impl App {
             .unwrap_or_default()
             .iter()
             .find(|session| &session.id == session_id)
-            .map(|session| session.title.clone())
+            .map(|session| self.normalized_session_title(session))
     }
 
     /// Whether one session has a turn running, by id.

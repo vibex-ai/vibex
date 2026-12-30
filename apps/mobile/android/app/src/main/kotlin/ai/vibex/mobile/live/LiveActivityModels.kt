@@ -849,10 +849,17 @@ object LiveActivityPresentation {
             cleaned == "主话题" ||
             cleaned == "主話題" ||
             (botLabel.isNotEmpty() && (
-                cleaned.equals("$botLabel Home", ignoreCase = true) ||
+                cleaned.equals(botLabel, ignoreCase = true) ||
+                    cleaned.equals("$botLabel Home", ignoreCase = true) ||
                     cleaned.equals("$botLabel Topic", ignoreCase = true)
                 ))
-        if (!isPlaceholder) return cleaned
+        if (!isPlaceholder) {
+            if (cleaned.length > 5 && cleaned.endsWith(" Home", ignoreCase = true)) {
+                val stripped = cleaned.dropLast(5).trim()
+                if (stripped.isNotEmpty()) return stripped
+            }
+            return cleaned
+        }
         return botLabel.ifBlank { tr(lang, "Bot session", "Bot 会话", "Bot 工作階段") }
     }
 

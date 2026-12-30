@@ -1481,7 +1481,8 @@ impl App {
                 session_title: None,
             };
         };
-        let session_title = session.title.trim();
+        let resolved_title = self.session_row_title(session);
+        let session_title = resolved_title.trim();
         NotificationMessage {
             agent: Some(self.session_agent_label(session)),
             sentence: sentence.to_string(),

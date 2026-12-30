@@ -3108,6 +3108,92 @@ pub fn is_bot_home_root_path(raw_path: &str, vibex_home: Option<&std::path::Path
     false
 }
 
+/// Strips a legacy trailing `" Home"` suffix (case-insensitive) from a Bot
+/// session title when the preceding name is non-empty.
+pub fn strip_legacy_bot_home_suffix(title: &str) -> Option<&str> {
+    let trimmed = title.trim();
+    if trimmed.len() <= 5 {
+        return None;
+    }
+    let split_at = trimmed.len() - 5;
+    if !trimmed.is_char_boundary(split_at) {
+        return None;
+    }
+    let (prefix, suffix) = trimmed.split_at(split_at);
+    if suffix.eq_ignore_ascii_case(" home") {
+        let cleaned = prefix.trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+/// Returns `true` when `title` is empty or matches a default/legacy placeholder
+/// title for `bot_name`'s direct Home or Topic session (including `"{bot_name}"`,
+/// legacy `"{bot_name} Home"`, `"{bot_name} Topic"`, `"Home"`, or `"Topic"`).
+pub fn is_default_bot_home_title(title: &str, bot_name: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bot_trimmed = bot_name.trim();
+    if !bot_trimmed.is_empty() {
+        let expected_home = format!("{bot_trimmed} Home");
+        let expected_topic = format!("{bot_trimmed} Topic");
+        if trimmed.eq_ignore_ascii_case(bot_trimmed)
+            || trimmed.eq_ignore_ascii_case(&expected_home)
+            || trimmed.eq_ignore_ascii_case(&expected_topic)
+        {
+            return true;
+        }
+    }
+    trimmed.eq_ignore_ascii_case("home") || trimmed.eq_ignore_ascii_case("topic")
+}
+
+/// Resolves a clean user-facing display title for a Bot session across general
+/// Vibex surfaces (tray panel, search, usage, notifications, TUI, mobile).
+///
+/// Never exposes the legacy `"{bot_name} Home"` suffix: a Bot's Home session
+/// (or any session still carrying a default Home/Topic placeholder) resolves
+/// cleanly to the Bot's live name, while user-named sub-topics preserve their
+/// custom title.
+pub fn resolve_bot_session_display_title(raw_title: &str, bot_name: &str, is_home: bool) -> String {
+    let trimmed = raw_title.trim();
+    let bot_trimmed = bot_name.trim();
+
+    if is_home {
+        if !bot_trimmed.is_empty()
+            && (is_default_bot_home_title(trimmed, bot_trimmed)
+                || strip_legacy_bot_home_suffix(trimmed).is_some()
+                || is_internal_provenance_envelope_text(trimmed))
+        {
+            return bot_trimmed.to_string();
+        }
+        if let Some(stripped) = strip_legacy_bot_home_suffix(trimmed) {
+            return stripped.to_string();
+        }
+        if !trimmed.is_empty() && !is_internal_provenance_envelope_text(trimmed) {
+            return trimmed.to_string();
+        }
+        return bot_trimmed.to_string();
+    }
+
+    if !bot_trimmed.is_empty()
+        && (is_default_bot_home_title(trimmed, bot_trimmed)
+            || is_internal_provenance_envelope_text(trimmed))
+    {
+        return bot_trimmed.to_string();
+    }
+    if let Some(stripped) = strip_legacy_bot_home_suffix(trimmed) {
+        return stripped.to_string();
+    }
+    if !trimmed.is_empty() && !is_internal_provenance_envelope_text(trimmed) {
+        return trimmed.to_string();
+    }
+    bot_trimmed.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3148,6 +3234,45 @@ mod tests {
         let encoded = serde_json::to_string(&record).unwrap();
         let decoded: BotRecord = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, record);
+    }
+
+    #[test]
+    fn bot_session_display_title_strips_legacy_home_suffix_and_preserves_topics() {
+        assert_eq!(strip_legacy_bot_home_suffix("胶囊 Home"), Some("胶囊"));
+        assert_eq!(strip_legacy_bot_home_suffix("小猫 home"), Some("小猫"));
+        assert_eq!(strip_legacy_bot_home_suffix("Home"), None);
+        assert_eq!(strip_legacy_bot_home_suffix("胶囊"), None);
+
+        assert!(is_default_bot_home_title("胶囊", "胶囊"));
+        assert!(is_default_bot_home_title("胶囊 Home", "胶囊"));
+        assert!(is_default_bot_home_title("胶囊 Topic", "胶囊"));
+        assert!(is_default_bot_home_title("Home", "胶囊"));
+        assert!(!is_default_bot_home_title("发布周报", "胶囊"));
+
+        assert_eq!(
+            resolve_bot_session_display_title("胶囊 Home", "胶囊", true),
+            "胶囊"
+        );
+        assert_eq!(
+            resolve_bot_session_display_title("小猫 Home", "橘猫", true),
+            "橘猫"
+        );
+        assert_eq!(
+            resolve_bot_session_display_title("胶囊 Home", "", true),
+            "胶囊"
+        );
+        assert_eq!(
+            resolve_bot_session_display_title("胶囊", "胶囊", true),
+            "胶囊"
+        );
+        assert_eq!(
+            resolve_bot_session_display_title("发布周报", "小猫", false),
+            "发布周报"
+        );
+        assert_eq!(
+            resolve_bot_session_display_title("小猫 Home", "小猫", false),
+            "小猫"
+        );
     }
 
     #[test]

@@ -101,9 +101,17 @@ impl UsageBackendKey {
 pub struct UsageView {
     backends: Vec<BackendFacade>,
     backend_keys: Vec<UsageBackendKey>,
+    today_backends: Vec<BackendFacade>,
+    today_backend_keys: Vec<UsageBackendKey>,
     slow_backends: HashMap<usize, Instant>,
     request: AgentUsageStatisticsRequest,
     statistics: Option<Arc<AgentUsageStatistics>>,
+    today_statistics: Option<Arc<AgentUsageStatistics>>,
+    today_loading: bool,
+    today_stale: bool,
+    today_date: Option<chrono::NaiveDate>,
+    today_generation: u64,
+    today_refresh_task: Option<Task<()>>,
     loading: bool,
     stale: bool,
     error: Option<(String, String)>,
@@ -135,9 +143,17 @@ impl UsageView {
         Self {
             backends: Vec::new(),
             backend_keys: Vec::new(),
+            today_backends: Vec::new(),
+            today_backend_keys: Vec::new(),
             slow_backends: HashMap::new(),
             request: AgentUsageStatisticsRequest::default(),
             statistics: None,
+            today_statistics: None,
+            today_loading: false,
+            today_stale: true,
+            today_date: None,
+            today_generation: 0,
+            today_refresh_task: None,
             loading: false,
             stale: false,
             error: None,
@@ -163,12 +179,177 @@ impl UsageView {
         self.set_backends(vec![backend], cx);
     }
 
-    pub(crate) fn cached_statistics(&self) -> Option<Arc<AgentUsageStatistics>> {
-        self.statistics.clone()
+    /// Returns the independent unfiltered Today (`AgentUsageRange::Today`)
+    /// usage snapshot used by the quick control panel, unaffected by range,
+    /// host, or dimension filters changed inside Usage Statistics.
+    pub(crate) fn cached_today_statistics(&self) -> Option<Arc<AgentUsageStatistics>> {
+        let today = chrono::Local::now().date_naive();
+        if self.today_date == Some(today) {
+            self.today_statistics.clone()
+        } else {
+            None
+        }
     }
 
     pub(crate) fn cached_subscription_quotas(&self) -> Arc<[AgentSubscriptionQuota]> {
         self.subscription_quotas.clone()
+    }
+
+    /// Synchronizes the backend list used for independent Today usage tracking
+    /// (typically all connected local + remote runtimes).
+    pub(crate) fn sync_today_backends(
+        &mut self,
+        bindings: Vec<(UsageBackendKey, BackendFacade)>,
+        cx: &mut Context<Self>,
+    ) {
+        if bindings.is_empty() {
+            if !self.today_backends.is_empty() || !self.today_backend_keys.is_empty() {
+                self.today_backends.clear();
+                self.today_backend_keys.clear();
+                self.today_statistics = None;
+                self.today_loading = false;
+                self.today_stale = true;
+                self.today_date = None;
+                self.today_generation = self.today_generation.saturating_add(1);
+                self.today_refresh_task = None;
+            }
+            return;
+        }
+        let mut next_keys = Vec::with_capacity(bindings.len());
+        let mut next_backends = Vec::with_capacity(bindings.len());
+        for (key, backend) in bindings {
+            next_keys.push(key);
+            next_backends.push(backend);
+        }
+        if !self.today_backends.is_empty() && self.today_backend_keys == next_keys {
+            self.today_backends = next_backends;
+            self.ensure_today_statistics_fresh(cx);
+            return;
+        }
+        self.today_backend_keys = next_keys;
+        self.today_backends = next_backends;
+        self.today_statistics = None;
+        self.today_stale = true;
+        self.today_date = None;
+        self.refresh_today_statistics(cx);
+    }
+
+    /// Triggers an async Today-only statistics refresh when missing, invalidated
+    /// by a recent agent turn, or after local midnight rollover. Cheap no-op
+    /// when Today's cache is already fresh or a refresh is in flight.
+    pub(crate) fn ensure_today_statistics_fresh(&mut self, cx: &mut Context<Self>) {
+        if self.today_loading {
+            return;
+        }
+        let today = chrono::Local::now().date_naive();
+        if self.today_statistics.is_none() || self.today_stale || self.today_date != Some(today) {
+            self.refresh_today_statistics(cx);
+        }
+    }
+
+    pub(crate) fn refresh_today_statistics(&mut self, cx: &mut Context<Self>) {
+        let backends = if !self.today_backends.is_empty() {
+            self.today_backends.clone()
+        } else {
+            self.backends.clone()
+        };
+        if backends.is_empty() {
+            return;
+        }
+        self.today_generation = self.today_generation.saturating_add(1);
+        let generation = self.today_generation;
+        self.today_loading = true;
+        let query_date = chrono::Local::now().date_naive();
+        let request = AgentUsageStatisticsRequest {
+            range: AgentUsageRange::Today,
+            ..Default::default()
+        };
+        let sort_metric = request.sort_metric;
+        let sort_direction = request.sort_direction;
+        let entity = cx.weak_entity();
+        if backends.len() == 1 {
+            let backend = backends.into_iter().next().expect("single backend");
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend
+                    .agent()
+                    .usage_statistics(request)
+                    .await
+                    .map_err(|error| (error.code, error.message))
+            });
+            self.today_refresh_task = Some(cx.spawn(async move |_, cx| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.today_generation != generation {
+                        return;
+                    }
+                    this.today_loading = false;
+                    if let Ok(Ok(statistics)) = outcome {
+                        this.today_statistics = Some(Arc::new(statistics));
+                        this.today_date = Some(query_date);
+                        this.today_stale = false;
+                        cx.notify();
+                    }
+                });
+            }));
+        } else {
+            let (tx, mut rx) = unbounded();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                let backend_count = backends.len();
+                run_multi_backend_usage_fanout(
+                    backend_count,
+                    HashSet::new(),
+                    sort_metric,
+                    sort_direction,
+                    MULTI_INSTANCE_COALESCE_WINDOW,
+                    MULTI_INSTANCE_LATE_TIMEOUT,
+                    move |idx| {
+                        let backend = backends[idx].clone();
+                        let req = request.clone();
+                        async move {
+                            backend
+                                .agent()
+                                .usage_statistics(req)
+                                .await
+                                .map_err(|error| (error.code, error.message))
+                        }
+                    },
+                    tx,
+                )
+                .await;
+            });
+            self.today_refresh_task = Some(cx.spawn(async move |_, cx| {
+                while let Some(update) = rx.next().await {
+                    let keep_going = entity.update(cx, |this, cx| {
+                        if this.today_generation != generation {
+                            return false;
+                        }
+                        match update {
+                            UsageFanoutUpdate::Snapshot { statistics, .. } => {
+                                this.today_statistics = Some(statistics);
+                                this.today_date = Some(query_date);
+                                this.today_loading = false;
+                                this.today_stale = false;
+                                cx.notify();
+                            }
+                            UsageFanoutUpdate::Failed { .. }
+                            | UsageFanoutUpdate::TailSettled { .. } => {
+                                this.today_loading = false;
+                            }
+                        }
+                        true
+                    });
+                    if !matches!(keep_going, Ok(true)) {
+                        return;
+                    }
+                }
+                let _ = runner.await;
+                let _ = entity.update(cx, |this, _| {
+                    if this.today_generation == generation {
+                        this.today_loading = false;
+                    }
+                });
+            }));
+        }
     }
 
     pub fn set_backends(&mut self, backends: Vec<BackendFacade>, cx: &mut Context<Self>) {
@@ -230,14 +411,26 @@ impl UsageView {
         self.push_snapshot_if_mounted(cx);
         cx.notify();
         self.refresh(cx);
+        if self.today_backends.is_empty() {
+            self.today_stale = true;
+            self.refresh_today_statistics(cx);
+        }
         self.refresh_quotas(false, cx);
     }
 
     pub fn clear_backend(&mut self, cx: &mut Context<Self>) {
         self.backends.clear();
         self.backend_keys.clear();
+        self.today_backends.clear();
+        self.today_backend_keys.clear();
         self.slow_backends.clear();
         self.statistics = None;
+        self.today_statistics = None;
+        self.today_loading = false;
+        self.today_stale = true;
+        self.today_date = None;
+        self.today_generation = self.today_generation.saturating_add(1);
+        self.today_refresh_task = None;
         self.loading = false;
         self.stale = false;
         self.error = None;
@@ -308,6 +501,7 @@ impl UsageView {
 
     pub fn invalidate(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.stale = true;
+        self.today_stale = true;
         self.mark_dirty();
         if !visible {
             self.pending_invalidation_refresh = false;
@@ -2275,6 +2469,42 @@ mod tests {
             assert!(usage.statistics.is_none());
             assert!(usage.loading);
             assert_eq!(usage.backend_keys, vec![key_remote]);
+        });
+    }
+
+    #[gpui::test]
+    fn switching_usage_range_preserves_independent_today_statistics(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        cx.executor().allow_parking();
+        cx.update(gpui_tokio::init);
+        cx.update(gpui_component::init);
+        let view = cx.new(|_| UsageView::new());
+
+        view.update(cx, |usage, cx| {
+            let mut today_stats = empty_statistics();
+            today_stats.totals.requests = 9;
+            today_stats.totals.total_tokens.value = Some(42_000);
+            usage.today_statistics = Some(Arc::new(today_stats));
+            usage.today_date = Some(chrono::Local::now().date_naive());
+            usage.today_stale = false;
+            usage.today_loading = false;
+
+            let mut monthly_stats = empty_statistics();
+            monthly_stats.totals.requests = 1142;
+            monthly_stats.totals.total_tokens.value = Some(4_985_100_000);
+            usage.statistics = Some(Arc::new(monthly_stats));
+
+            // Switching ranges or toggling filters in Usage Statistics must never
+            // alter the tray panel's independent Today snapshot.
+            usage.choose_range(AgentUsageRange::Last30Days, cx);
+            usage.choose_range(AgentUsageRange::AllTime, cx);
+            usage.choose_range(AgentUsageRange::Last7Days, cx);
+
+            let today = usage
+                .cached_today_statistics()
+                .expect("today stats should remain intact across range switches");
+            assert_eq!(today.totals.requests, 9);
+            assert_eq!(today.totals.total_tokens.value, Some(42_000));
         });
     }
 }

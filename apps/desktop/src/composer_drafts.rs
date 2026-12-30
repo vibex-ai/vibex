@@ -1181,7 +1181,8 @@ impl VibexWorkbench {
                 }),
             PromptDraftTarget::Session(session_id) => {
                 self.registered_session(session_id.as_str()).map(|session| {
-                    let trimmed = session.title.trim();
+                    let display = self.display_session_title(session);
+                    let trimmed = display.trim();
                     if !trimmed.is_empty() {
                         trimmed.to_string()
                     } else {
@@ -1853,7 +1854,7 @@ impl VibexWorkbench {
                         ),
                         ComposerDraftScope::Session { session_id } => self
                             .registered_session(session_id)
-                            .map(|session| session.title.clone()),
+                            .map(|session| self.display_session_title(session)),
                     })
                 } else {
                     None

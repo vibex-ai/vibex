@@ -1075,6 +1075,10 @@ impl ForgeHubView {
         &self.ci_runs
     }
 
+    pub(crate) fn cached_repo_name(&self) -> Option<String> {
+        self.repo.as_ref().map(|repo| repo.full_name())
+    }
+
     pub(crate) fn activate_issue(
         &mut self,
         workspace_id: Option<WorkspaceId>,

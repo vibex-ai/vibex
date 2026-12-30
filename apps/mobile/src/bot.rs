@@ -6013,23 +6013,11 @@ fn current_local_snooze_presets(
 }
 
 pub(crate) fn is_default_bot_topic_title(title: &str, bot_name: &str) -> bool {
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
+    if vibex_core::is_default_bot_home_title(title, bot_name) {
         return true;
     }
-    let bot_trimmed = bot_name.trim();
-    if !bot_trimmed.is_empty() {
-        let expected_home = format!("{bot_trimmed} Home");
-        let expected_topic = format!("{bot_trimmed} Topic");
-        if trimmed.eq_ignore_ascii_case(&expected_home)
-            || trimmed.eq_ignore_ascii_case(&expected_topic)
-        {
-            return true;
-        }
-    }
-    trimmed.eq_ignore_ascii_case("home")
-        || trimmed.eq_ignore_ascii_case("topic")
-        || trimmed.eq_ignore_ascii_case("main")
+    let trimmed = title.trim();
+    trimmed.eq_ignore_ascii_case("main")
         || trimmed.eq_ignore_ascii_case("main chat")
         || trimmed.eq_ignore_ascii_case("new session")
         || trimmed == "新会话"

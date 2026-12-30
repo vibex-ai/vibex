@@ -4939,7 +4939,50 @@ impl BotService {
             }
         }
         drop(conn);
+        self.normalize_legacy_bot_home_session_titles();
         self.cleanup_orphaned_bot_home_projects();
+    }
+
+    /// Normalizes legacy `"{bot_name} Home"` session titles in SQLite to just
+    /// the Bot's clean name so every surface (tray panel, usage statistics,
+    /// search, TUI, mobile, IM bindings) displays the Bot name directly.
+    fn normalize_legacy_bot_home_session_titles(&self) {
+        let Ok(conn) = self.open() else {
+            return;
+        };
+        let Ok(all_bots) = BotRepository::list(&conn, true) else {
+            return;
+        };
+        for bot in all_bots {
+            let bot_name = bot.name.trim();
+            if bot_name.is_empty() {
+                continue;
+            }
+            let Ok(links) = BotSessionRepository::list_by_bot(&conn, &bot.id) else {
+                continue;
+            };
+            for link in links {
+                if link.kind != BotSessionKind::Home {
+                    continue;
+                }
+                let Ok(Some(session)) = SessionRepository::get(&conn, &link.session_id) else {
+                    continue;
+                };
+                if session.deleted_at_ms.is_some() {
+                    continue;
+                }
+                let is_primary =
+                    link.is_home || bot.home_session_id.as_ref() == Some(&link.session_id);
+                let expected_legacy = format!("{bot_name} Home");
+                let needs_cleanup = session.title.trim().eq_ignore_ascii_case(&expected_legacy)
+                    || (is_primary
+                        && (session.title.trim().eq_ignore_ascii_case("home")
+                            || vibex_core::strip_legacy_bot_home_suffix(&session.title).is_some()));
+                if needs_cleanup && session.title != bot_name {
+                    let _ = SessionRepository::update_title(&conn, &link.session_id, bot_name);
+                }
+            }
+        }
     }
 
     /// Soft-deletes any active Bot `home` project/workspace/sessions under
@@ -5153,7 +5196,7 @@ impl BotService {
                 runtime: runtime_selection,
                 workspace_root: paths.home_dir.to_string_lossy().to_string(),
                 workspace_mode: WorkspaceMode::CurrentCheckout,
-                title: Some(format!("{name} Home")),
+                title: Some(name.clone()),
                 safety: Some(safety),
                 session_id: None,
                 defer_runtime_materialization: true,
@@ -5365,6 +5408,8 @@ impl BotService {
         })?;
         let paths = self.home_fs.paths_for_slug(&bot.slug);
 
+        let previous_name = bot.name.clone();
+        let mut name_changed = false;
         if let Some(name) = request.name {
             let trimmed = name.trim();
             if trimmed.is_empty() {
@@ -5373,7 +5418,10 @@ impl BotService {
                     "bot name must not be empty",
                 ));
             }
-            bot.name = trimmed.to_string();
+            if bot.name != trimmed {
+                name_changed = true;
+                bot.name = trimmed.to_string();
+            }
             self.home_fs.write_managed_agents_md(&paths, &bot.name)?;
         }
         if let Some(description) = request.description {
@@ -5432,6 +5480,32 @@ impl BotService {
         }
         bot.updated_at_ms = unix_timestamp_ms();
         BotRepository::update(&conn, &bot)?;
+        if name_changed && let Ok(links) = BotSessionRepository::list_by_bot(&conn, &bot.id) {
+            for link in links {
+                if link.kind != BotSessionKind::Home {
+                    continue;
+                }
+                let Ok(Some(session)) = SessionRepository::get(&conn, &link.session_id) else {
+                    continue;
+                };
+                if session.deleted_at_ms.is_some() {
+                    continue;
+                }
+                let is_primary =
+                    link.is_home || bot.home_session_id.as_ref() == Some(&link.session_id);
+                let had_default_title =
+                    vibex_core::is_default_bot_home_title(&session.title, &previous_name)
+                        || (is_primary
+                            && vibex_core::strip_legacy_bot_home_suffix(&session.title).is_some());
+                if had_default_title
+                    && session.title != bot.name
+                    && let Ok(updated_session) =
+                        SessionRepository::update_title(&conn, &link.session_id, &bot.name)
+                {
+                    self.manager.announce_created_session(&updated_session);
+                }
+            }
+        }
         if bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
             && let Some(ref account_id) = bot.cloud_assistant_account_id
             && let Some(cloud) = self.cloud_assistants()
@@ -5931,7 +6005,7 @@ impl BotService {
                 runtime,
                 workspace_root: paths.home_dir.to_string_lossy().to_string(),
                 workspace_mode: WorkspaceMode::CurrentCheckout,
-                title: Some(format!("{} Home", bot.name)),
+                title: Some(bot.name.clone()),
                 safety: Some(bot.safety.clone()),
                 session_id: None,
                 defer_runtime_materialization: true,

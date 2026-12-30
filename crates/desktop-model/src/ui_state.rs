@@ -3187,16 +3187,22 @@ pub enum TrayWidgetKind {
     SubscriptionQuota,
     WorkflowsStatus,
     QuickActions,
+    BotsOverview,
+    RuntimeHealth,
+    RepoHubStatus,
 }
 
 impl TrayWidgetKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::ActiveSessions,
         Self::PendingApprovals,
         Self::TodayUsage,
         Self::SubscriptionQuota,
         Self::WorkflowsStatus,
         Self::QuickActions,
+        Self::BotsOverview,
+        Self::RuntimeHealth,
+        Self::RepoHubStatus,
     ];
 
     pub const fn default_size(self) -> TrayWidgetSize {
@@ -3207,6 +3213,9 @@ impl TrayWidgetKind {
             Self::SubscriptionQuota => TrayWidgetSize::Wide4x1,
             Self::WorkflowsStatus => TrayWidgetSize::Wide4x1,
             Self::QuickActions => TrayWidgetSize::Wide4x1,
+            Self::BotsOverview => TrayWidgetSize::Wide4x1,
+            Self::RuntimeHealth => TrayWidgetSize::Small2x1,
+            Self::RepoHubStatus => TrayWidgetSize::Small2x1,
         }
     }
 }
@@ -3306,20 +3315,32 @@ impl TrayPresetId {
                     size: TrayWidgetSize::Large4x2,
                 },
                 TrayWidgetItem {
-                    kind: TrayWidgetKind::WorkflowsStatus,
-                    size: TrayWidgetSize::Wide4x1,
-                },
-                TrayWidgetItem {
-                    kind: TrayWidgetKind::SubscriptionQuota,
-                    size: TrayWidgetSize::Wide4x1,
+                    kind: TrayWidgetKind::PendingApprovals,
+                    size: TrayWidgetSize::Small2x1,
                 },
                 TrayWidgetItem {
                     kind: TrayWidgetKind::TodayUsage,
                     size: TrayWidgetSize::Small2x1,
                 },
                 TrayWidgetItem {
-                    kind: TrayWidgetKind::PendingApprovals,
+                    kind: TrayWidgetKind::BotsOverview,
+                    size: TrayWidgetSize::Wide4x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::RuntimeHealth,
                     size: TrayWidgetSize::Small2x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::RepoHubStatus,
+                    size: TrayWidgetSize::Small2x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::WorkflowsStatus,
+                    size: TrayWidgetSize::Wide4x1,
+                },
+                TrayWidgetItem {
+                    kind: TrayWidgetKind::SubscriptionQuota,
+                    size: TrayWidgetSize::Wide4x1,
                 },
             ],
         }

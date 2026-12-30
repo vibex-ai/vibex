@@ -342,6 +342,9 @@ impl SystemTray {
         if self.tray_panel_opening {
             return;
         }
+        self.workbench.update(cx, |workbench, cx| {
+            workbench.ensure_tray_today_usage_fresh(cx)
+        });
         let snapshot = self.workbench.read(cx).build_tray_panel_snapshot(cx);
         let options = tray_panel_window_options(self.application_id.clone(), cx);
         let view_slot: Rc<RefCell<Option<Entity<TrayPanelView>>>> = Rc::new(RefCell::new(None));
@@ -428,6 +431,7 @@ impl SystemTray {
                         let Some(view) = weak_view.upgrade() else {
                             return false;
                         };
+                        workbench.update(cx, |wb, cx| wb.ensure_tray_today_usage_fresh(cx));
                         let snapshot = workbench.read(cx).build_tray_panel_snapshot(cx);
                         view.update(cx, |panel, cx| panel.update_snapshot(snapshot, cx));
                         true
@@ -468,6 +472,22 @@ impl SystemTray {
                     });
                 });
             }
+            TrayPanelAction::OpenBot(bot_id) => {
+                self.close_bento_panel(cx);
+                self.with_visible_window(cx, move |workbench, _, cx| {
+                    workbench.update(cx, |workbench, cx| {
+                        workbench.open_bot_from_tray(bot_id, cx);
+                    });
+                });
+            }
+            TrayPanelAction::OpenBots => {
+                self.close_bento_panel(cx);
+                self.with_visible_window(cx, |workbench, _, cx| {
+                    workbench.update(cx, |workbench, cx| {
+                        workbench.open_bots_from_tray(cx);
+                    });
+                });
+            }
             TrayPanelAction::OpenWorkflows => {
                 self.close_bento_panel(cx);
                 self.with_visible_window(cx, |workbench, _, cx| {
@@ -482,18 +502,18 @@ impl SystemTray {
                     workbench.update(cx, |workbench, cx| workbench.open_management_from_tray(cx));
                 });
             }
+            TrayPanelAction::OpenRepoHub => {
+                self.close_bento_panel(cx);
+                self.with_visible_window(cx, |workbench, _, cx| {
+                    workbench.update(cx, |workbench, cx| workbench.open_repo_hub_from_tray(cx));
+                });
+            }
             TrayPanelAction::OpenSettings => {
                 self.close_bento_panel(cx);
                 self.with_visible_window(cx, |workbench, window, cx| {
                     workbench.update(cx, |workbench, cx| {
                         workbench.open_settings_from_tray(window, cx)
                     });
-                });
-            }
-            TrayPanelAction::OpenComputerUse => {
-                self.close_bento_panel(cx);
-                self.with_visible_window(cx, |workbench, _, cx| {
-                    workbench.update(cx, |workbench, cx| workbench.open_computer_panel(cx));
                 });
             }
             TrayPanelAction::Quit => {

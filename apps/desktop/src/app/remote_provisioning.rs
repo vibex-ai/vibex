@@ -9625,7 +9625,7 @@ impl VibexWorkbench {
                 id: session.id.clone(),
                 workspace_id: session.workspace_id.clone(),
                 project_id: session.project_id.clone(),
-                title: session.title.clone(),
+                title: self.display_session_title(session),
                 agent_id: session.agent_id.to_string(),
                 state: state_str.to_string(),
                 created_at_ms: session.created_at_ms,
@@ -11037,44 +11037,51 @@ impl VibexWorkbench {
     /// Pushes the active [`UsageRuntimeFilter`]'s online backend set to
     /// [`UsageView`] so `All instances` aggregates usage across every online
     /// machine while a single-instance filter queries only that host.
+    pub(in crate::app) fn all_usage_backend_bindings(
+        &self,
+    ) -> Vec<(crate::usage::UsageBackendKey, BackendFacade)> {
+        let mut list = Vec::new();
+        if let Some(local) = self.backend_binding_for_runtime(LOCAL_RUNTIME_ID) {
+            list.push(local);
+        }
+        for rt in &self.runtime_registry.runtimes {
+            if let Some(remote) = self.backend_binding_for_runtime(&rt.id) {
+                list.push(remote);
+            }
+        }
+        if list.is_empty()
+            && let Some(remote) = self.remote_client.as_ref()
+        {
+            list.push((
+                crate::usage::UsageBackendKey::new(
+                    remote.runtime_id.clone(),
+                    Arc::as_ptr(&remote.backend) as usize,
+                ),
+                remote.backend.facade(),
+            ));
+        }
+        list
+    }
+
     pub(in crate::app) fn sync_usage_view_backends(&mut self, cx: &mut Context<Self>) {
         let resolved = self
             .usage_runtime_filter
             .resolved(|id| self.runtime_registry.remote(id).is_some());
         self.usage_runtime_filter = resolved.clone();
 
+        let all_bindings = self.all_usage_backend_bindings();
         let bindings: Vec<(crate::usage::UsageBackendKey, BackendFacade)> = match resolved {
-            UsageRuntimeFilter::All => {
-                let mut list = Vec::new();
-                if let Some(local) = self.backend_binding_for_runtime(LOCAL_RUNTIME_ID) {
-                    list.push(local);
-                }
-                for rt in &self.runtime_registry.runtimes {
-                    if let Some(remote) = self.backend_binding_for_runtime(&rt.id) {
-                        list.push(remote);
-                    }
-                }
-                if list.is_empty()
-                    && let Some(remote) = self.remote_client.as_ref()
-                {
-                    list.push((
-                        crate::usage::UsageBackendKey::new(
-                            remote.runtime_id.clone(),
-                            Arc::as_ptr(&remote.backend) as usize,
-                        ),
-                        remote.backend.facade(),
-                    ));
-                }
-                list
-            }
+            UsageRuntimeFilter::All => all_bindings.clone(),
             UsageRuntimeFilter::Instance(ref runtime_id) => self
                 .backend_binding_for_runtime(runtime_id)
                 .into_iter()
                 .collect(),
         };
 
-        self.usage_view
-            .update(cx, |usage, cx| usage.sync_backends(bindings, cx));
+        self.usage_view.update(cx, |usage, cx| {
+            usage.sync_today_backends(all_bindings, cx);
+            usage.sync_backends(bindings, cx);
+        });
     }
 
     /// Renders the compact inline `InstanceScopePicker` pill in the top bar
@@ -11466,7 +11473,7 @@ impl VibexWorkbench {
                     project_id: session.project_id.clone(),
                     runtime_name: runtime_name.clone(),
                     is_local,
-                    title: session.title.clone(),
+                    title: self.display_session_title(session),
                     agent_id: session.agent_id.to_string(),
                     is_error: row_state == AgentSessionState::Error,
                     updated_at_ms: session.updated_at_ms,

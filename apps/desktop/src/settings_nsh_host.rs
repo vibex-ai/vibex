@@ -2094,10 +2094,17 @@ impl ImChannelsController {
         has_backend: bool,
         project_names: &BTreeMap<String, String>,
     ) -> ImChannelsSnapshot {
-        let session_titles: HashMap<&str, &str> = self
+        let session_titles: HashMap<&str, String> = self
             .recent_sessions
             .iter()
-            .map(|s| (s.id.as_str(), s.title.as_str()))
+            .map(|s| {
+                let title = if vibex_core::is_bot_home_root_path(&s.workspace_root, None) {
+                    vibex_core::resolve_bot_session_display_title(&s.title, "", true)
+                } else {
+                    s.title.clone()
+                };
+                (s.id.as_str(), title)
+            })
             .collect();
 
         let channels = self
@@ -2176,12 +2183,21 @@ impl ImChannelsController {
                                 };
                                 let session_title = b
                                     .title
-                                    .clone()
+                                    .as_deref()
+                                    .map(|raw| {
+                                        if b.target_bot_id.is_some() {
+                                            vibex_core::resolve_bot_session_display_title(
+                                                raw, "", true,
+                                            )
+                                        } else {
+                                            raw.to_string()
+                                        }
+                                    })
                                     .or_else(|| {
                                         session_titles
                                             .get(b.session_id.as_str())
                                             .filter(|t| !t.trim().is_empty())
-                                            .map(|t| (*t).to_string())
+                                            .cloned()
                                     })
                                     .unwrap_or_else(|| b.session_id.as_str().to_string());
                                 ImSessionBindingRow {
@@ -2227,14 +2243,20 @@ impl ImChannelsController {
             .recent_sessions
             .iter()
             .take(12)
-            .map(|s| ImRecentSessionOption {
-                session_id: s.id.as_str().to_string(),
-                title: if s.title.trim().is_empty() {
-                    s.id.as_str().to_string()
-                } else {
-                    s.title.clone()
-                },
-                project_name: project_names.get(s.project_id.as_str()).cloned(),
+            .map(|s| {
+                let display_title = session_titles
+                    .get(s.id.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| s.title.clone());
+                ImRecentSessionOption {
+                    session_id: s.id.as_str().to_string(),
+                    title: if display_title.trim().is_empty() {
+                        s.id.as_str().to_string()
+                    } else {
+                        display_title
+                    },
+                    project_name: project_names.get(s.project_id.as_str()).cloned(),
+                }
             })
             .collect();
 
@@ -2324,9 +2346,14 @@ pub(crate) fn build_archived_snapshot(
             .get(&agent_id)
             .cloned()
             .unwrap_or_else(|| (agent_id.clone(), agent_id.clone()));
+        let title = if vibex_core::is_bot_home_root_path(&session.workspace_root, None) {
+            vibex_core::resolve_bot_session_display_title(&session.title, "", true)
+        } else {
+            session.title.clone()
+        };
         ArchivedSessionItem {
             id: session.id.as_str().to_string(),
-            title: session.title.clone(),
+            title,
             workspace_root: session.workspace_root.clone(),
             agent_id,
             agent_label,

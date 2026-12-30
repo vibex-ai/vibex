@@ -2097,12 +2097,36 @@ impl VibexWorkbench {
         self.open_workflows(cx);
     }
 
+    pub(crate) fn open_repo_hub_from_tray(&mut self, cx: &mut Context<Self>) {
+        self.open_forge_hub(None, None, false, cx);
+    }
+
+    pub(crate) fn open_bot_from_tray(&mut self, bot_id: vibex_core::BotId, cx: &mut Context<Self>) {
+        self.select_bot_space_bot(bot_id, cx);
+    }
+
+    pub(crate) fn open_bots_from_tray(&mut self, cx: &mut Context<Self>) {
+        self.enter_bot_mode(cx);
+    }
+
     pub(crate) fn open_session_from_tray(
         &mut self,
         session_id: VibexSessionId,
         cx: &mut Context<Self>,
     ) {
+        if let Some(bot_id) = self.bot_for_session(&session_id).map(|b| b.id.clone()) {
+            self.select_bot_space_topic(bot_id, session_id, cx);
+            return;
+        }
         self.focus_session_from_notification(session_id.as_str(), cx);
+    }
+
+    pub(crate) fn ensure_tray_today_usage_fresh(&mut self, cx: &mut Context<Self>) {
+        let bindings = self.all_usage_backend_bindings();
+        self.usage_view.update(cx, |usage, cx| {
+            usage.sync_today_backends(bindings, cx);
+            usage.ensure_today_statistics_fresh(cx);
+        });
     }
 
     pub(crate) fn set_tray_widgets(
@@ -2119,6 +2143,9 @@ impl VibexWorkbench {
         &self,
         cx: &gpui::App,
     ) -> crate::tray_panel::TrayPanelSnapshot {
+        use chrono::Timelike as _;
+        use vibex_core::{BotExpressionState, ChangeRequestState, CheckRollupState};
+
         let mut sessions: Vec<&AgentSession> = self
             .sessions
             .iter()
@@ -2160,11 +2187,44 @@ impl VibexWorkbench {
         let active_sessions = sessions
             .iter()
             .take(6)
-            .map(|s| crate::tray_panel::TraySessionSummary {
-                id: s.id.clone(),
-                title: s.title.clone(),
-                agent_label: s.agent_id.as_str().to_string(),
-                state: s.state,
+            .map(|s| {
+                let bot_avatar = self.bot_for_session(&s.id).map(|bot| {
+                    let expression =
+                        self.bot_shell
+                            .statuses
+                            .iter()
+                            .find(|st| st.bot.id == bot.id)
+                            .map(|st| st.expression)
+                            .unwrap_or_else(|| {
+                                if bot.paused {
+                                    BotExpressionState::Paused
+                                } else {
+                                    match s.state {
+                                        AgentSessionState::Running
+                                        | AgentSessionState::Initializing => {
+                                            BotExpressionState::Working
+                                        }
+                                        AgentSessionState::NeedsInput
+                                        | AgentSessionState::Error => BotExpressionState::NeedsYou,
+                                        _ => BotExpressionState::Idle,
+                                    }
+                                }
+                            });
+                    crate::tray_panel::TrayBotAvatarInfo {
+                        bot_id: bot.id.clone(),
+                        bot_name: bot.name.clone(),
+                        avatar: bot.avatar.clone(),
+                        expression,
+                    }
+                });
+                crate::tray_panel::TraySessionSummary {
+                    id: s.id.clone(),
+                    title: self.display_session_title(s),
+                    agent_id: s.agent_id.as_str().to_string(),
+                    agent_label: runtime_agent_label(&self.agent_snapshots, &s.agent_id),
+                    state: s.state,
+                    bot_avatar,
+                }
             })
             .collect();
 
@@ -2173,7 +2233,7 @@ impl VibexWorkbench {
             .filter(|s| s.state == AgentSessionState::NeedsInput)
             .map(|s| crate::tray_panel::TrayApprovalSummary {
                 session_id: s.id.clone(),
-                session_title: s.title.clone(),
+                session_title: self.display_session_title(s),
             })
             .collect();
         if let Some(sid) = self.timeline.session_id.clone()
@@ -2184,7 +2244,7 @@ impl VibexWorkbench {
                 .sessions
                 .iter()
                 .find(|s| s.id == sid)
-                .map(|s| s.title.clone())
+                .map(|s| self.display_session_title(s))
                 .unwrap_or_else(|| sid.as_str().to_string());
             pending_approvals.insert(
                 0,
@@ -2195,20 +2255,14 @@ impl VibexWorkbench {
             );
         }
 
-        let stats = self.usage_view.read(cx).cached_statistics();
-        let (today_tokens, total_requests, usage_buckets) = if let Some(stats) = stats {
+        let today_stats = self.usage_view.read(cx).cached_today_statistics();
+        let current_hour = chrono::Local::now().hour() as usize;
+        let (today_tokens, total_requests, usage_buckets) = if let Some(stats) = today_stats {
             let total_tokens = stats.totals.total_tokens.value.unwrap_or(0);
-            let buckets = stats
-                .trend_buckets
-                .iter()
-                .rev()
-                .take(7)
-                .rev()
-                .map(|b| crate::tray_panel::TrayUsageBucket {
-                    label: b.label.clone(),
-                    tokens: b.aggregate.total_tokens.value.unwrap_or(0),
-                })
-                .collect();
+            let buckets = crate::tray_panel::aggregate_today_usage_buckets(
+                &stats.trend_buckets,
+                current_hour,
+            );
             (total_tokens, stats.totals.requests, buckets)
         } else {
             (0, 0, Vec::new())
@@ -2243,6 +2297,173 @@ impl VibexWorkbench {
             }
         }
 
+        let mut bots: Vec<crate::tray_panel::TrayBotSummary> = self
+            .bot_shell
+            .bots
+            .iter()
+            .filter(|bot| bot.archived_at_ms.is_none())
+            .map(|bot| {
+                let status = self.bot_shell.statuses.iter().find(|s| s.bot.id == bot.id);
+                let expression = status.map(|s| s.expression).unwrap_or_else(|| {
+                    if bot.paused {
+                        BotExpressionState::Paused
+                    } else {
+                        BotExpressionState::Idle
+                    }
+                });
+                let active_workers = status.map(|s| s.active_workers.len()).unwrap_or(0);
+                let needs_you_count = status.map(|s| s.needs_you.len()).unwrap_or_else(|| {
+                    self.bot_shell
+                        .needs_you
+                        .iter()
+                        .filter(|entry| entry.bot_id == bot.id)
+                        .count()
+                });
+                let unread_count = status.map(|s| s.unread_count).unwrap_or_else(|| {
+                    self.bot_shell
+                        .unread_bot_counts
+                        .get(&bot.id)
+                        .copied()
+                        .unwrap_or(0)
+                });
+                crate::tray_panel::TrayBotSummary {
+                    bot_id: bot.id.clone(),
+                    name: bot.name.clone(),
+                    avatar: bot.avatar.clone(),
+                    expression,
+                    paused: bot.paused,
+                    active_workers,
+                    needs_you_count,
+                    unread_count,
+                }
+            })
+            .collect();
+        bots.sort_by(|a, b| {
+            let rank = |bot: &crate::tray_panel::TrayBotSummary| -> u8 {
+                if bot.needs_you_count > 0 || bot.expression == BotExpressionState::NeedsYou {
+                    0
+                } else if !bot.paused && bot.expression == BotExpressionState::Working {
+                    1
+                } else if bot.unread_count > 0 {
+                    2
+                } else if !bot.paused {
+                    3
+                } else {
+                    4
+                }
+            };
+            rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
+        });
+
+        let active_rt_id = self.runtime_registry.active_runtime_id();
+        let mut runtimes = Vec::with_capacity(1 + self.runtime_registry.runtimes.len());
+        runtimes.push(crate::tray_panel::TrayRuntimeEntry {
+            id: LOCAL_RUNTIME_ID.to_string(),
+            name: self
+                .local_runtime_name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| locale::text("Local", "本机", "本機").to_string()),
+            route_label: locale::text("Local", "本地", "本機").to_string(),
+            state: if self.backend_binding_for_runtime(LOCAL_RUNTIME_ID).is_some()
+                || (active_rt_id == LOCAL_RUNTIME_ID && self.backend.is_some())
+            {
+                crate::tray_panel::TrayRuntimeHealthState::Online
+            } else {
+                crate::tray_panel::TrayRuntimeHealthState::Offline
+            },
+            is_active: active_rt_id == LOCAL_RUNTIME_ID,
+        });
+        for rt in &self.runtime_registry.runtimes {
+            let (state, route_label) = match self.runtime_pool.state(&rt.id) {
+                Some(crate::runtime_pool::RuntimeConnectionState::Online { route }) => (
+                    crate::tray_panel::TrayRuntimeHealthState::Online,
+                    match route {
+                        crate::runtime_pool::RuntimeRouteBadge::Ssh => "SSH",
+                        crate::runtime_pool::RuntimeRouteBadge::Wsl => "WSL",
+                        crate::runtime_pool::RuntimeRouteBadge::LocalNetwork => "LAN",
+                        crate::runtime_pool::RuntimeRouteBadge::Relay => "Relay",
+                    }
+                    .to_string(),
+                ),
+                Some(
+                    crate::runtime_pool::RuntimeConnectionState::Connecting { .. }
+                    | crate::runtime_pool::RuntimeConnectionState::Reconnecting { .. },
+                ) => (
+                    crate::tray_panel::TrayRuntimeHealthState::Connecting,
+                    locale::text("Connecting", "连接中", "連線中").to_string(),
+                ),
+                Some(crate::runtime_pool::RuntimeConnectionState::NeedsAttention { .. }) => (
+                    crate::tray_panel::TrayRuntimeHealthState::Attention,
+                    locale::text("Attention", "需处理", "需處理").to_string(),
+                ),
+                Some(crate::runtime_pool::RuntimeConnectionState::Paused) => (
+                    crate::tray_panel::TrayRuntimeHealthState::Paused,
+                    locale::text("Paused", "已暂停", "已暫停").to_string(),
+                ),
+                Some(crate::runtime_pool::RuntimeConnectionState::Offline { .. }) | None => {
+                    let is_active_connected = self
+                        .remote_client
+                        .as_ref()
+                        .is_some_and(|c| c.runtime_id == rt.id);
+                    if is_active_connected {
+                        (
+                            crate::tray_panel::TrayRuntimeHealthState::Online,
+                            if rt.credential.is_relay_only() {
+                                "Relay"
+                            } else {
+                                "Remote"
+                            }
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            crate::tray_panel::TrayRuntimeHealthState::Offline,
+                            locale::text("Offline", "离线", "離線").to_string(),
+                        )
+                    }
+                }
+            };
+            runtimes.push(crate::tray_panel::TrayRuntimeEntry {
+                id: rt.id.clone(),
+                name: rt.display_label(),
+                route_label,
+                state,
+                is_active: active_rt_id == rt.id,
+            });
+        }
+
+        let forge_view = self.forge_hub_view.read(cx);
+        let open_prs = forge_view
+            .cached_prs()
+            .iter()
+            .filter(|pr| {
+                matches!(
+                    pr.state,
+                    ChangeRequestState::Open | ChangeRequestState::Draft
+                )
+            })
+            .count();
+        let mut ci_running = 0usize;
+        let mut ci_failing = 0usize;
+        let mut ci_passing = 0usize;
+        for run in forge_view.cached_ci_runs() {
+            match run.status {
+                CheckRollupState::Pending => ci_running += 1,
+                CheckRollupState::Failing => ci_failing += 1,
+                CheckRollupState::Passing => ci_passing += 1,
+                CheckRollupState::None | CheckRollupState::Cancelled => {}
+            }
+        }
+        let repo_hub = crate::tray_panel::TrayRepoHubSummary {
+            repo_name: forge_view.cached_repo_name(),
+            open_prs,
+            ci_running,
+            ci_failing,
+            ci_passing,
+            git_pending_commits: self.git_pending_commit_count,
+        };
+
         let workflows = self.workflow_flowchart_view.read(cx).live_summary();
         let widgets = self.ui_state.desktop_behavior.tray_widgets.clone();
 
@@ -2255,6 +2476,9 @@ impl VibexWorkbench {
             usage_buckets,
             quotas,
             workflows,
+            bots,
+            runtimes,
+            repo_hub,
             widgets,
         }
     }

@@ -2913,7 +2913,7 @@ impl ImChannelService {
                 runtime: desired_rt,
                 workspace_root: home_root,
                 workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
-                title: Some(format!("{} Home", bot.name)),
+                title: Some(bot.name.clone()),
                 safety: Some(bot.safety.clone()),
                 session_id: None,
                 defer_runtime_materialization: true,

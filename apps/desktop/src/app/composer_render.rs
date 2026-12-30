@@ -5850,7 +5850,7 @@ impl VibexWorkbench {
     pub(in crate::app) fn copy_conversation(&mut self, cx: &mut Context<Self>) {
         let title = self
             .view_session()
-            .map(|session| session.title.trim().to_string())
+            .map(|session| self.display_session_title(session).trim().to_string())
             .filter(|title| !title.is_empty());
         let turns = self.conversation_turns_cached();
         let mut out = String::new();
