@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use gpui::{
-    ClipboardItem, Context, EventEmitter, IntoElement, ParentElement as _, Render, Styled as _,
-    Task, Window, div,
+    App, AppContext as _, ClipboardItem, Context, EventEmitter, IntoElement, ParentElement as _,
+    Render, Styled as _, Task, Window, div,
 };
 use vibex_backend::{BackendFacade, MutationRequest, WorkspaceSummary};
 use vibex_core::{
@@ -63,6 +63,51 @@ const MAX_ZOOM: f32 = 1.45;
 const LIVE_POLL_INTERVAL_MS: u64 = 1_500;
 
 struct WorkflowUndoNotification;
+
+struct WorkflowRefreshPayload {
+    graphs: Vec<AutomationGraph>,
+    selected_id: Option<AutomationGraphId>,
+    runs: Vec<AutomationRun>,
+    selected_run_id: Option<AutomationRunId>,
+    steps: Vec<AutomationRunStep>,
+    catalog: Option<SessionRuntimeOptionCatalog>,
+    workspaces: Option<Vec<WorkspaceSummary>>,
+    scheduled: Option<Vec<ScheduledTask>>,
+}
+
+/// Runs a cancellable workflow read off the GPUI foreground thread on Tokio so
+/// SQLite/remote calls never stall painting or panic for lack of a reactor.
+fn run_workflow_read<T, F>(cx: &App, future: F) -> Task<Option<T>>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = T> + Send + 'static,
+{
+    if gpui_tokio::Tokio::initialized(cx) {
+        let runner = gpui_tokio::Tokio::spawn(cx, future);
+        cx.background_spawn(async move { runner.await.ok() })
+    } else {
+        cx.background_spawn(async move { Some(future.await) })
+    }
+}
+
+/// Runs a workflow mutation on Tokio and detaches the Tokio task so dropping
+/// the GPUI task never aborts an in-flight backend write.
+fn run_workflow_mutation<T, F>(cx: &App, future: F) -> Task<Option<T>>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = T> + Send + 'static,
+{
+    if gpui_tokio::Tokio::initialized(cx) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        gpui_tokio::Tokio::spawn(cx, async move {
+            let _ = tx.send(future.await);
+        })
+        .detach();
+        cx.background_spawn(async move { rx.await.ok() })
+    } else {
+        cx.background_spawn(async move { Some(future.await) })
+    }
+}
 
 /// Outbound events emitted by [`WorkflowFlowchartView`] to [`crate::app::VibexWorkbench`].
 #[derive(Debug, Clone)]
@@ -273,8 +318,8 @@ impl WorkflowFlowchartView {
         let preferred_run_id = self.selected_run_id.clone();
         let fetch_catalog = show_loading || self.runtime_catalog.is_none();
 
-        self.refresh_task = Some(cx.spawn(async move |this, cx| {
-            let graphs_res = backend
+        let task = run_workflow_read(cx, async move {
+            let graphs = backend
                 .management()
                 .automation_graphs(AutomationGraphListRequest {
                     workspace_id: None,
@@ -282,23 +327,7 @@ impl WorkflowFlowchartView {
                     include_deleted: false,
                     limit: Some(100),
                 })
-                .await;
-
-            let graphs = match graphs_res {
-                Ok(graphs) => graphs,
-                Err(error) => {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.generation != generation {
-                            return;
-                        }
-                        this.loading = false;
-                        this.error = Some(error.message);
-                        this.snapshot_dirty = true;
-                        cx.notify();
-                    });
-                    return;
-                }
-            };
+                .await?;
 
             let selected_id = preferred_graph_id
                 .filter(|id| graphs.iter().any(|g| g.id == *id))
@@ -335,17 +364,17 @@ impl WorkflowFlowchartView {
                 None => Vec::new(),
             };
 
-            let catalog_opt = if fetch_catalog {
+            let catalog = if fetch_catalog {
                 backend.agent().list_runtime_options().await.ok()
             } else {
                 None
             };
-            let workspaces_opt = if fetch_catalog {
+            let workspaces = if fetch_catalog {
                 backend.workspace().list_workspaces().await.ok()
             } else {
                 None
             };
-            let scheduled_opt = if fetch_catalog {
+            let scheduled = if fetch_catalog {
                 backend
                     .management()
                     .scheduled_tasks(ScheduledTaskListRequest {
@@ -360,23 +389,63 @@ impl WorkflowFlowchartView {
                 None
             };
 
+            Ok::<WorkflowRefreshPayload, vibex_backend::BackendError>(WorkflowRefreshPayload {
+                graphs,
+                selected_id,
+                runs,
+                selected_run_id,
+                steps,
+                catalog,
+                workspaces,
+                scheduled,
+            })
+        });
+
+        self.refresh_task = Some(cx.spawn(async move |this, cx| {
+            let Some(outcome) = task.await else {
+                let _ = this.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return;
+                    }
+                    this.loading = false;
+                    this.snapshot_dirty = true;
+                    cx.notify();
+                });
+                return;
+            };
+            let payload = match outcome {
+                Ok(payload) => payload,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.generation != generation {
+                            return;
+                        }
+                        this.loading = false;
+                        this.error = Some(error.message);
+                        this.snapshot_dirty = true;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
                 }
                 this.loading = false;
-                this.graphs = graphs;
-                this.selected_graph_id = selected_id;
-                this.runs = runs;
-                this.selected_run_id = selected_run_id;
-                this.steps = steps;
-                if let Some(catalog) = catalog_opt {
+                this.graphs = payload.graphs;
+                this.selected_graph_id = payload.selected_id;
+                this.runs = payload.runs;
+                this.selected_run_id = payload.selected_run_id;
+                this.steps = payload.steps;
+                if let Some(catalog) = payload.catalog {
                     this.runtime_catalog = Some(catalog);
                 }
-                if let Some(workspaces) = workspaces_opt {
+                if let Some(workspaces) = payload.workspaces {
                     this.workspaces = workspaces;
                 }
-                if let Some(scheduled) = scheduled_opt {
+                if let Some(scheduled) = payload.scheduled {
                     this.scheduled_tasks = scheduled;
                 }
                 if let Some(graph) = this.selected_graph() {
@@ -1011,15 +1080,18 @@ impl WorkflowFlowchartView {
         self.snapshot_dirty = true;
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            let result = backend
+        let task = run_workflow_mutation(cx, async move {
+            backend
                 .management()
                 .create_automation_graph(MutationRequest::new(req))
-                .await;
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.mutating = false;
                 match result {
-                    Ok(graph) => {
+                    Some(Ok(graph)) => {
                         this.selected_graph_id = Some(graph.id.clone());
                         this.selected_run_id = None;
                         this.selected_node_id = graph.nodes.first().map(|n| n.id.clone());
@@ -1028,8 +1100,12 @@ impl WorkflowFlowchartView {
                         }
                         this.refresh(cx);
                     }
-                    Err(error) => {
+                    Some(Err(error)) => {
                         this.error = Some(error.message);
+                        this.snapshot_dirty = true;
+                        cx.notify();
+                    }
+                    None => {
                         this.snapshot_dirty = true;
                         cx.notify();
                     }
@@ -1157,24 +1233,31 @@ impl WorkflowFlowchartView {
         self.snapshot_dirty = true;
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            let result = backend
+        let task = run_workflow_mutation(cx, async move {
+            backend
                 .management()
                 .update_automation_graph(MutationRequest::new(req))
-                .await;
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.mutating = false;
-                if let Err(err) = result {
-                    this.error = Some(err.message);
-                } else {
-                    this.status_notice = Some(
-                        locale::text(
-                            "Workflow settings saved",
-                            "工作流设置已保存",
-                            "工作流設定已儲存",
-                        )
-                        .to_string(),
-                    );
+                match result {
+                    Some(Err(err)) => {
+                        this.error = Some(err.message);
+                    }
+                    Some(Ok(_)) => {
+                        this.status_notice = Some(
+                            locale::text(
+                                "Workflow settings saved",
+                                "工作流设置已保存",
+                                "工作流設定已儲存",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    None => {}
                 }
                 this.refresh(cx);
             });
@@ -1199,110 +1282,110 @@ impl WorkflowFlowchartView {
         self.snapshot_dirty = true;
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            let result: Result<(), String> = async {
-                if let Some(old_id) = existing_task_id {
-                    let _ = backend.management().delete_scheduled_task(old_id).await;
-                }
-                let now = unix_timestamp_ms();
-                let new_trigger = match preset {
-                    WorkflowSchedulePreset::Manual => AutomationGraphTrigger::Manual,
-                    WorkflowSchedulePreset::EveryHour
-                    | WorkflowSchedulePreset::Every6Hours
-                    | WorkflowSchedulePreset::Daily9Am => {
-                        let (schedule, next_run_at_ms) = match preset {
-                            WorkflowSchedulePreset::EveryHour => (
-                                ScheduledTaskSchedule::Interval(ScheduledTaskIntervalSchedule {
-                                    every_seconds: 3_600,
-                                    start_at_ms: now,
-                                    end_at_ms: None,
-                                }),
-                                Some(now + 3_600_000),
-                            ),
-                            WorkflowSchedulePreset::Every6Hours => (
-                                ScheduledTaskSchedule::Interval(ScheduledTaskIntervalSchedule {
-                                    every_seconds: 21_600,
-                                    start_at_ms: now,
-                                    end_at_ms: None,
-                                }),
-                                Some(now + 21_600_000),
-                            ),
-                            WorkflowSchedulePreset::Daily9Am => (
-                                ScheduledTaskSchedule::Daily(ScheduledTaskDailySchedule {
-                                    local_time_minutes: 9 * 60,
-                                    timezone: "UTC".to_string(),
-                                    start_at_ms: now,
-                                    end_at_ms: None,
-                                }),
-                                Some(now + 86_400_000),
-                            ),
-                            WorkflowSchedulePreset::Manual => unreachable!(),
-                        };
-                        let created = backend
-                            .management()
-                            .create_scheduled_task(MutationRequest::new(
-                                ScheduledTaskCreateRequest {
-                                    title: format!("Workflow: {}", graph.title),
-                                    prompt: graph.description.clone().unwrap_or_default(),
-                                    project_id: graph.project_id.clone(),
-                                    workspace_id: graph.workspace_id.clone(),
-                                    workspace_root: graph.workspace_root.clone(),
-                                    workspace_mode: graph.workspace_mode,
-                                    provider_kind: graph
-                                        .provider_kind
-                                        .unwrap_or(ProviderKind::Claude),
-                                    provider_profile_id: graph.provider_profile_id.clone(),
-                                    schedule,
-                                    safety: None,
-                                    next_run_at_ms,
-                                },
-                            ))
-                            .await
-                            .map_err(|e| e.message)?;
-                        AutomationGraphTrigger::ScheduledTask(AutomationGraphScheduledTaskTrigger {
-                            scheduled_task_id: created.id,
-                        })
-                    }
-                };
-                backend
-                    .management()
-                    .update_automation_graph(MutationRequest::new(AutomationGraphUpdateRequest {
-                        id: graph.id,
-                        title: None,
-                        description: None,
-                        clear_description: false,
-                        project_id: None,
-                        clear_project_id: false,
-                        workspace_id: None,
-                        clear_workspace_id: false,
-                        workspace_root: None,
-                        workspace_mode: None,
-                        provider_kind: None,
-                        clear_provider_kind: false,
-                        provider_profile_id: None,
-                        clear_provider_profile_id: false,
-                        trigger: Some(new_trigger),
-                        status: None,
-                    }))
-                    .await
-                    .map_err(|e| e.message)?;
-                Ok(())
+        let task = run_workflow_mutation(cx, async move {
+            if let Some(old_id) = existing_task_id {
+                let _ = backend.management().delete_scheduled_task(old_id).await;
             }
-            .await;
+            let now = unix_timestamp_ms();
+            let new_trigger = match preset {
+                WorkflowSchedulePreset::Manual => AutomationGraphTrigger::Manual,
+                WorkflowSchedulePreset::EveryHour
+                | WorkflowSchedulePreset::Every6Hours
+                | WorkflowSchedulePreset::Daily9Am => {
+                    let (schedule, next_run_at_ms) = match preset {
+                        WorkflowSchedulePreset::EveryHour => (
+                            ScheduledTaskSchedule::Interval(ScheduledTaskIntervalSchedule {
+                                every_seconds: 3_600,
+                                start_at_ms: now,
+                                end_at_ms: None,
+                            }),
+                            Some(now + 3_600_000),
+                        ),
+                        WorkflowSchedulePreset::Every6Hours => (
+                            ScheduledTaskSchedule::Interval(ScheduledTaskIntervalSchedule {
+                                every_seconds: 21_600,
+                                start_at_ms: now,
+                                end_at_ms: None,
+                            }),
+                            Some(now + 21_600_000),
+                        ),
+                        WorkflowSchedulePreset::Daily9Am => (
+                            ScheduledTaskSchedule::Daily(ScheduledTaskDailySchedule {
+                                local_time_minutes: 9 * 60,
+                                timezone: "UTC".to_string(),
+                                start_at_ms: now,
+                                end_at_ms: None,
+                            }),
+                            Some(now + 86_400_000),
+                        ),
+                        WorkflowSchedulePreset::Manual => unreachable!(),
+                    };
+                    let created = backend
+                        .management()
+                        .create_scheduled_task(MutationRequest::new(ScheduledTaskCreateRequest {
+                            title: format!("Workflow: {}", graph.title),
+                            prompt: graph.description.clone().unwrap_or_default(),
+                            project_id: graph.project_id.clone(),
+                            workspace_id: graph.workspace_id.clone(),
+                            workspace_root: graph.workspace_root.clone(),
+                            workspace_mode: graph.workspace_mode,
+                            provider_kind: graph.provider_kind.unwrap_or(ProviderKind::Claude),
+                            provider_profile_id: graph.provider_profile_id.clone(),
+                            schedule,
+                            safety: None,
+                            next_run_at_ms,
+                        }))
+                        .await
+                        .map_err(|e| e.message)?;
+                    AutomationGraphTrigger::ScheduledTask(AutomationGraphScheduledTaskTrigger {
+                        scheduled_task_id: created.id,
+                    })
+                }
+            };
+            backend
+                .management()
+                .update_automation_graph(MutationRequest::new(AutomationGraphUpdateRequest {
+                    id: graph.id,
+                    title: None,
+                    description: None,
+                    clear_description: false,
+                    project_id: None,
+                    clear_project_id: false,
+                    workspace_id: None,
+                    clear_workspace_id: false,
+                    workspace_root: None,
+                    workspace_mode: None,
+                    provider_kind: None,
+                    clear_provider_kind: false,
+                    provider_profile_id: None,
+                    clear_provider_profile_id: false,
+                    trigger: Some(new_trigger),
+                    status: None,
+                }))
+                .await
+                .map_err(|e| e.message)?;
+            Ok::<(), String>(())
+        });
 
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.mutating = false;
-                if let Err(err) = result {
-                    this.error = Some(err);
-                } else {
-                    this.status_notice = Some(
-                        locale::text(
-                            "Workflow trigger updated",
-                            "工作流触发计划已更新",
-                            "工作流觸發計畫已更新",
-                        )
-                        .to_string(),
-                    );
+                match result {
+                    Some(Err(err)) => {
+                        this.error = Some(err);
+                    }
+                    Some(Ok(())) => {
+                        this.status_notice = Some(
+                            locale::text(
+                                "Workflow trigger updated",
+                                "工作流触发计划已更新",
+                                "工作流觸發計畫已更新",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    None => {}
                 }
                 this.refresh(cx);
             });
@@ -1336,12 +1419,14 @@ impl WorkflowFlowchartView {
         let archive_backend = backend.clone();
         let archive_id = graph_id.clone();
         let view_weak = cx.weak_entity();
-        cx.spawn(async move |_, cx| {
-            if let Err(error) = archive_backend
+        let archive_task = run_workflow_mutation(cx, async move {
+            archive_backend
                 .management()
                 .archive_automation_graph(archive_id)
                 .await
-            {
+        });
+        cx.spawn(async move |_, cx| {
+            if let Some(Err(error)) = archive_task.await {
                 let _ = view_weak.update(cx, |this, cx| {
                     this.error = Some(error.message);
                     this.refresh(cx);
@@ -1372,11 +1457,14 @@ impl WorkflowFlowchartView {
                     this.snapshot_dirty = true;
                     this.emit_summary(cx);
                     cx.notify();
-                    cx.spawn(async move |this, cx| {
+                    let restore_task = run_workflow_mutation(cx, async move {
                         let _ = restore_backend
                             .management()
                             .set_automation_graph_status(restore_id, AutomationGraphStatus::Active)
                             .await;
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let _ = restore_task.await;
                         let _ = this.update(cx, |this, cx| this.refresh(cx));
                     })
                     .detach();
@@ -1403,8 +1491,8 @@ impl WorkflowFlowchartView {
         self.snapshot_dirty = true;
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            let result = backend
+        let task = run_workflow_mutation(cx, async move {
+            backend
                 .management()
                 .start_automation_run(MutationRequest::new(AutomationRunStartRequest {
                     graph_id: graph.id.clone(),
@@ -1415,16 +1503,20 @@ impl WorkflowFlowchartView {
                     from_node_id: None,
                     now_ms: Some(unix_timestamp_ms()),
                 }))
-                .await;
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(run) => {
+                    Some(Ok(run)) => {
                         this.selected_run_id = Some(run.id);
                         this.view_mode = WorkflowNshViewMode::Flowchart;
                     }
-                    Err(error) => {
+                    Some(Err(error)) => {
                         this.error = Some(error.message);
                     }
+                    None => {}
                 }
                 this.refresh(cx);
             });
@@ -1444,17 +1536,20 @@ impl WorkflowFlowchartView {
         self.snapshot_dirty = true;
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            let result = backend
+        let task = run_workflow_mutation(cx, async move {
+            backend
                 .management()
                 .resume_automation_run(MutationRequest::new(AutomationRunResumeRequest {
                     run_id: run.id,
                     note: (!trimmed_note.is_empty()).then_some(trimmed_note),
                     now_ms: Some(unix_timestamp_ms()),
                 }))
-                .await;
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                if let Err(error) = result {
+                if let Some(Err(error)) = result {
                     this.error = Some(error.message);
                 }
                 this.refresh(cx);
@@ -1482,7 +1577,7 @@ impl WorkflowFlowchartView {
         self.snapshot_dirty = true;
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
+        let task = run_workflow_mutation(cx, async move {
             let resolve_res = backend
                 .agent()
                 .resolve_permission(MutationRequest::new(ResolvePermissionRequest {
@@ -1505,7 +1600,7 @@ impl WorkflowFlowchartView {
                 }))
                 .await;
 
-            let resume_res = match resolve_res {
+            match resolve_res {
                 Ok(_) => match backend
                     .management()
                     .resume_automation_run(MutationRequest::new(AutomationRunResumeRequest {
@@ -1526,10 +1621,12 @@ impl WorkflowFlowchartView {
                     Err(err) => Err(err),
                 },
                 Err(err) => Err(err),
-            };
-
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let resume_res = task.await;
             let _ = this.update(cx, |this, cx| {
-                if let Err(err) = resume_res {
+                if let Some(Err(err)) = resume_res {
                     this.error = Some(err.message);
                 }
                 this.refresh(cx);
@@ -1549,17 +1646,20 @@ impl WorkflowFlowchartView {
         self.snapshot_dirty = true;
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            let result = backend
+        let task = run_workflow_mutation(cx, async move {
+            backend
                 .management()
                 .cancel_automation_run(MutationRequest::new(AutomationRunCancelRequest {
                     run_id: run.id,
                     now_ms: Some(unix_timestamp_ms()),
                     reason: Some("Canceled from Workflow Flowchart".to_string()),
                 }))
-                .await;
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                if let Err(error) = result {
+                if let Some(Err(error)) = result {
                     this.error = Some(error.message);
                 }
                 this.refresh(cx);
@@ -2016,14 +2116,17 @@ impl WorkflowFlowchartView {
         self.snapshot_dirty = true;
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            let result = backend
+        let task = run_workflow_mutation(cx, async move {
+            backend
                 .management()
                 .replace_automation_definition(MutationRequest::new(req))
-                .await;
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.mutating = false;
-                if let Err(error) = result {
+                if let Some(Err(error)) = result {
                     this.error = Some(error.message);
                 }
                 this.refresh(cx);

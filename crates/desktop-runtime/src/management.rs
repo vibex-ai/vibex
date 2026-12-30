@@ -1177,6 +1177,10 @@ impl ScheduledHandle {
 }
 
 impl AutomationHandle {
+    fn spawn_handle(&self) -> tokio::runtime::Handle {
+        tokio::runtime::Handle::try_current().unwrap_or_else(|_| self.tokio_handle.clone())
+    }
+
     pub fn list(&self, request: AutomationGraphListRequest) -> VibexResult<Vec<AutomationGraph>> {
         AutomationGraphRepository::list(&migrated(&self.db_path)?, request)
     }
@@ -1243,7 +1247,7 @@ impl AutomationHandle {
         let (graph, run) = AutomationGraphRunner::new(&self.manager).prepare_run(request)?;
         let manager = Arc::clone(&self.manager);
         let run_for_task = run.clone();
-        tokio::spawn(async move {
+        self.spawn_handle().spawn(async move {
             let _ = AutomationGraphRunner::new(&manager)
                 .execute_run(graph, run_for_task, now_ms)
                 .await;
@@ -1268,7 +1272,7 @@ impl AutomationHandle {
             } => {
                 let manager = Arc::clone(&self.manager);
                 let run_for_task = run.clone();
-                tokio::spawn(async move {
+                self.spawn_handle().spawn(async move {
                     let runner = AutomationGraphRunner::new(&manager);
                     let _ = runner
                         .execute_run_with_initial_loopbacks(
@@ -1290,11 +1294,9 @@ impl AutomationHandle {
             .claim(format!("automation:cancel-run:{}", request.run_id))?;
         let (canceled, active_sessions) =
             AutomationGraphRunner::new(&self.manager).cancel_run_collecting_sessions(request)?;
-        if !active_sessions.is_empty()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
+        if !active_sessions.is_empty() {
             let manager = Arc::clone(&self.manager);
-            handle.spawn(async move {
+            self.spawn_handle().spawn(async move {
                 for sid in active_sessions {
                     let _ = manager.interrupt(&sid).await;
                 }
@@ -1317,17 +1319,15 @@ impl AutomationHandle {
             return;
         };
         let handle = self.clone();
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let _ = handle
-                    .resume_run(AutomationRunResumeRequest {
-                        run_id,
-                        note,
-                        now_ms: None,
-                    })
-                    .await;
-            });
-        }
+        self.spawn_handle().spawn(async move {
+            let _ = handle
+                .resume_run(AutomationRunResumeRequest {
+                    run_id,
+                    note,
+                    now_ms: None,
+                })
+                .await;
+        });
     }
 
     pub fn list_runs(&self, request: AutomationRunListRequest) -> VibexResult<Vec<AutomationRun>> {
@@ -1911,5 +1911,330 @@ mod tests {
         guard
             .claim("fresh-key")
             .expect("drop must release key even after poison recovery");
+    }
+
+    #[test]
+    fn automation_handle_runs_and_resumes_from_non_tokio_thread() {
+        use std::task::{Context, Poll, Waker};
+        use std::time::{Duration, Instant};
+
+        fn poll_immediate<F: Future>(future: F) -> F::Output {
+            let mut future = std::pin::pin!(future);
+            let mut cx = Context::from_waker(Waker::noop());
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(output) => output,
+                Poll::Pending => panic!("automation handle start/resume unexpectedly pended"),
+            }
+        }
+
+        fn wait_for_run_status(
+            handle: &AutomationHandle,
+            graph_id: &AutomationGraphId,
+            run_id: &vibex_core::AutomationRunId,
+            expected: vibex_core::AutomationRunStatus,
+        ) -> AutomationRun {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let runs = handle
+                    .list_runs(AutomationRunListRequest {
+                        graph_id: Some(graph_id.clone()),
+                        status: None,
+                        limit: Some(10),
+                    })
+                    .expect("list runs");
+                if let Some(run) = runs.into_iter().find(|r| r.id == *run_id)
+                    && run.status == expected
+                {
+                    return run;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for automation run {run_id} to reach {expected:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let workspace_dir = directory.path().join("workspace");
+        fs::create_dir_all(&workspace_dir).expect("create workspace");
+        fs::write(workspace_dir.join("marker.txt"), "ok").expect("write marker");
+        let db_path = directory.path().join("vibex.db");
+        let conn = migrated(&db_path).expect("migrate db");
+        let (project, workspace) = vibex_db::WorkspaceRepository::ensure(
+            &conn,
+            &workspace_dir,
+            vibex_core::WorkspaceMode::CurrentCheckout,
+        )
+        .expect("ensure workspace");
+        let session_id = vibex_core::VibexSessionId::new();
+        let session = vibex_core::AgentSession {
+            id: session_id.clone(),
+            title: "Automation approval test".to_string(),
+            project_id: project.id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: vibex_core::AgentId::parse("codex").expect("agent id"),
+            state: vibex_core::AgentSessionState::Idle,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            last_message_at_ms: 1_000,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: Default::default(),
+            terminal: None,
+        };
+        vibex_db::SessionRepository::insert(&conn, &session).expect("insert session");
+        drop(conn);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let manager = Arc::new(vibex_agent::AgentManager::new(&db_path).expect("agent manager"));
+        let handle = AutomationHandle {
+            db_path: db_path.clone(),
+            manager,
+            tokio_handle: runtime.handle().clone(),
+            mutation_guard: ManagementMutationGuard::default(),
+        };
+
+        let check_graph = handle
+            .create(AutomationGraphCreateRequest {
+                title: "Off-Tokio file check".to_string(),
+                description: None,
+                project_id: Some(project.id.clone()),
+                workspace_id: Some(workspace.id.clone()),
+                workspace_root: workspace.root_path.clone(),
+                workspace_mode: workspace.mode,
+                provider_kind: Some(vibex_core::ProviderKind::Codex),
+                provider_profile_id: None,
+                trigger: vibex_core::AutomationGraphTrigger::Manual,
+                nodes: vec![vibex_core::AutomationNodeCreateRequest {
+                    id: None,
+                    kind: vibex_core::AutomationNodeKind::FileCheck,
+                    title: "Check marker".to_string(),
+                    config: vibex_core::AutomationNodeConfig::FileCheck(
+                        vibex_core::AutomationFileCheckConfig {
+                            path_pattern: "marker.txt".to_string(),
+                            condition: "exists".to_string(),
+                        },
+                    ),
+                    position: None,
+                }],
+                edges: Vec::new(),
+            })
+            .expect("create check graph");
+
+        let gate_id = vibex_core::AutomationNodeId::new();
+        let file_id = vibex_core::AutomationNodeId::new();
+        let approval_graph = handle
+            .create(AutomationGraphCreateRequest {
+                title: "Off-Tokio approval workflow".to_string(),
+                description: None,
+                project_id: Some(project.id.clone()),
+                workspace_id: Some(workspace.id.clone()),
+                workspace_root: workspace.root_path.clone(),
+                workspace_mode: workspace.mode,
+                provider_kind: Some(vibex_core::ProviderKind::Codex),
+                provider_profile_id: None,
+                trigger: vibex_core::AutomationGraphTrigger::Manual,
+                nodes: vec![
+                    vibex_core::AutomationNodeCreateRequest {
+                        id: Some(gate_id.clone()),
+                        kind: vibex_core::AutomationNodeKind::ApprovalGate,
+                        title: "Approve".to_string(),
+                        config: vibex_core::AutomationNodeConfig::ApprovalGate(
+                            vibex_core::AutomationApprovalGateConfig {
+                                title: "Approve step".to_string(),
+                                details: "Continue after approval".to_string(),
+                                risk_category: vibex_core::PermissionRiskCategory::Command,
+                                allowed_responses: vec![
+                                    vibex_core::PermissionResponseKind::Approve,
+                                    vibex_core::PermissionResponseKind::Deny,
+                                ],
+                            },
+                        ),
+                        position: None,
+                    },
+                    vibex_core::AutomationNodeCreateRequest {
+                        id: Some(file_id.clone()),
+                        kind: vibex_core::AutomationNodeKind::FileCheck,
+                        title: "Check marker".to_string(),
+                        config: vibex_core::AutomationNodeConfig::FileCheck(
+                            vibex_core::AutomationFileCheckConfig {
+                                path_pattern: "marker.txt".to_string(),
+                                condition: "exists".to_string(),
+                            },
+                        ),
+                        position: None,
+                    },
+                ],
+                edges: vec![vibex_core::AutomationEdgeCreateRequest {
+                    source_node_id: gate_id.clone(),
+                    target_node_id: file_id,
+                    condition: vibex_core::AutomationEdgeCondition {
+                        kind: vibex_core::AutomationEdgeConditionKind::OnApproval,
+                        expression: None,
+                        max_retries: None,
+                    },
+                }],
+            })
+            .expect("create approval graph");
+
+        let seed_waiting_run = |approved: bool, now_ms: i64| {
+            let conn = migrated(&db_path).expect("open db");
+            let perm_id = vibex_core::RequestId::new();
+            vibex_db::PermissionRepository::insert_request(
+                &conn,
+                &vibex_core::PermissionRequest {
+                    id: perm_id.clone(),
+                    session_id: session_id.clone(),
+                    project_id: Some(project.id.clone()),
+                    workspace_id: Some(workspace.id.clone()),
+                    provider_request_id: Some(format!("automation:{now_ms}")),
+                    risk_category: vibex_core::PermissionRiskCategory::Command,
+                    title: "Approve step".to_string(),
+                    details: Vec::new(),
+                    allowed_responses: vec![
+                        vibex_core::PermissionResponseKind::Approve,
+                        vibex_core::PermissionResponseKind::Deny,
+                    ],
+                    response_options: Vec::new(),
+                    status: vibex_core::PermissionRequestStatus::Pending,
+                    requested_at_ms: now_ms,
+                    expires_at_ms: None,
+                },
+            )
+            .expect("insert permission request");
+            if approved {
+                vibex_db::PermissionRepository::resolve(
+                    &conn,
+                    &vibex_core::PermissionResolution {
+                        request_id: perm_id.clone(),
+                        session_id: session_id.clone(),
+                        response: vibex_core::PermissionResponseKind::Approve,
+                        responder_device_id: None,
+                        provider_resolution_id: None,
+                        note: None,
+                        resolved_at_ms: now_ms + 10,
+                        responder: Some(vibex_core::ApprovalResponder::Human),
+                    },
+                )
+                .expect("resolve permission request");
+            }
+            let run = AutomationGraphRepository::create_run(
+                &conn,
+                vibex_core::AutomationRunCreateRequest {
+                    graph_id: approval_graph.id.clone(),
+                    status: vibex_core::AutomationRunStatus::WaitingForApproval,
+                    trigger: vibex_core::AutomationRunTrigger::Manual,
+                    scheduled_task_id: None,
+                    session_id: Some(session_id.clone()),
+                    input: None,
+                    started_at_ms: Some(now_ms),
+                    ended_at_ms: None,
+                    error_code: None,
+                    error_message: None,
+                    redacted_diagnostics: Vec::new(),
+                },
+            )
+            .expect("create waiting run");
+            AutomationGraphRepository::create_run_step(
+                &conn,
+                vibex_core::AutomationRunStepCreateRequest {
+                    run_id: run.id.clone(),
+                    node_id: gate_id.clone(),
+                    status: vibex_core::AutomationRunStepStatus::WaitingForApproval,
+                    session_id: Some(session_id.clone()),
+                    permission_request_id: Some(perm_id.clone()),
+                    attempt: 1,
+                    output_summary: None,
+                    started_at_ms: Some(now_ms),
+                    ended_at_ms: None,
+                    error_code: None,
+                    error_message: None,
+                    redacted_diagnostics: Vec::new(),
+                },
+            )
+            .expect("create waiting step");
+            (run.id, perm_id)
+        };
+
+        let (resume_run_id, _) = seed_waiting_run(true, 2_000);
+        let (auto_resume_run_id, auto_resume_perm_id) = seed_waiting_run(true, 3_000);
+        let (cancel_run_id, _) = seed_waiting_run(false, 4_000);
+
+        // Run start_run, resume_run, auto_resume_for_permission, and cancel_run
+        // from a plain thread with no ambient Tokio runtime context.
+        let handle_for_thread = handle.clone();
+        let check_graph_id = check_graph.id.clone();
+        let approval_graph_id = approval_graph.id.clone();
+        std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "test thread must have no ambient Tokio runtime"
+            );
+
+            // 1. start_run off-Tokio executes background task to completion.
+            let started = poll_immediate(handle_for_thread.start_run(AutomationRunStartRequest {
+                graph_id: check_graph_id.clone(),
+                trigger: vibex_core::AutomationRunTrigger::Manual,
+                scheduled_task_id: None,
+                input: None,
+                retry_from_run_id: None,
+                from_node_id: None,
+                now_ms: Some(1_000),
+            }))
+            .expect("start_run should not require an ambient Tokio reactor");
+            wait_for_run_status(
+                &handle_for_thread,
+                &check_graph_id,
+                &started.id,
+                vibex_core::AutomationRunStatus::Succeeded,
+            );
+
+            // 2. resume_run off-Tokio executes remaining graph to completion.
+            poll_immediate(handle_for_thread.resume_run(AutomationRunResumeRequest {
+                run_id: resume_run_id.clone(),
+                note: None,
+                now_ms: Some(2_200),
+            }))
+            .expect("resume_run should not require an ambient Tokio reactor");
+            wait_for_run_status(
+                &handle_for_thread,
+                &approval_graph_id,
+                &resume_run_id,
+                vibex_core::AutomationRunStatus::Succeeded,
+            );
+
+            // 3. auto_resume_for_permission off-Tokio resumes via runtime handle.
+            handle_for_thread
+                .auto_resume_for_permission(&auto_resume_perm_id, Some("auto resume".to_string()));
+            wait_for_run_status(
+                &handle_for_thread,
+                &approval_graph_id,
+                &auto_resume_run_id,
+                vibex_core::AutomationRunStatus::Succeeded,
+            );
+
+            // 4. cancel_run off-Tokio marks run canceled and schedules interrupt.
+            let canceled = handle_for_thread
+                .cancel_run(AutomationRunCancelRequest {
+                    run_id: cancel_run_id,
+                    now_ms: Some(4_100),
+                    reason: Some("canceled off-tokio".to_string()),
+                })
+                .expect("cancel_run off-tokio");
+            assert_eq!(canceled.status, vibex_core::AutomationRunStatus::Canceled);
+        })
+        .join()
+        .expect("off-tokio workflow test thread should not panic");
+
+        runtime.shutdown_timeout(Duration::from_secs(2));
     }
 }
