@@ -33,17 +33,197 @@ use vibex_ui::{
 
 use crate::{glide_fill, locale};
 
-/// Stateful per-surface store of spatial comment pins and last-painted card
-/// bounds used to convert click coordinates into normalized `(x_pct, y_pct)`.
+/// Active interaction mode for an opened Agent Canvas (`Preview`, `Comment`, or `Edit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CanvasViewMode {
+    #[default]
+    Preview,
+    Comment,
+    Edit,
+}
+
+/// Responsive viewport width preset for Agent Canvas previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CanvasViewportPreset {
+    #[default]
+    Fill,
+    Desktop,
+    Tablet,
+    Mobile,
+}
+
+impl CanvasViewportPreset {
+    pub(crate) const ALL: [Self; 4] = [Self::Fill, Self::Desktop, Self::Tablet, Self::Mobile];
+
+    pub(crate) const fn width_px(self) -> Option<f32> {
+        match self {
+            Self::Fill => None,
+            Self::Desktop => Some(1280.0),
+            Self::Tablet => Some(768.0),
+            Self::Mobile => Some(390.0),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Fill => locale::text("Fill", "自适应", "自適應"),
+            Self::Desktop => locale::text("Desktop", "桌面", "桌面"),
+            Self::Tablet => locale::text("Tablet", "平板", "平板"),
+            Self::Mobile => locale::text("Mobile", "手机", "手機"),
+        }
+    }
+
+    pub(crate) fn menu_label(self) -> &'static str {
+        match self {
+            Self::Fill => locale::text("Fill Width", "自适应宽度", "自適應寬度"),
+            Self::Desktop => locale::text("Desktop · 1280px", "桌面端 · 1280px", "桌面端 · 1280px"),
+            Self::Tablet => locale::text("Tablet · 768px", "平板端 · 768px", "平板端 · 768px"),
+            Self::Mobile => locale::text("Mobile · 390px", "手机端 · 390px", "手機端 · 390px"),
+        }
+    }
+
+    pub(crate) const fn icon_path(self) -> &'static str {
+        match self {
+            Self::Fill | Self::Desktop => "icons/vibex/monitor.svg",
+            Self::Tablet => "icons/vibex/laptop.svg",
+            Self::Mobile => "icons/vibex/smartphone.svg",
+        }
+    }
+}
+
+/// User-controlled height setting for an inline Agent Canvas viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) enum CanvasHeightPreset {
+    #[default]
+    Auto,
+    Compact,
+    Balanced,
+    Tall,
+    Custom(f32),
+}
+
+impl CanvasHeightPreset {
+    pub(crate) const MIN_PX: f32 = 240.0;
+    pub(crate) const MAX_PX: f32 = 960.0;
+    pub(crate) const STEP_PX: f32 = 80.0;
+
+    pub(crate) fn resolve(self, auto_height_px: f32) -> f32 {
+        match self {
+            Self::Auto => auto_height_px.clamp(Self::MIN_PX, Self::MAX_PX),
+            Self::Compact => 340.0,
+            Self::Balanced => 520.0,
+            Self::Tall => 720.0,
+            Self::Custom(h) => h.clamp(Self::MIN_PX, Self::MAX_PX),
+        }
+    }
+
+    pub(crate) fn step_up(current_px: f32) -> Self {
+        Self::Custom((current_px + Self::STEP_PX).clamp(Self::MIN_PX, Self::MAX_PX))
+    }
+
+    pub(crate) fn step_down(current_px: f32) -> Self {
+        Self::Custom((current_px - Self::STEP_PX).clamp(Self::MIN_PX, Self::MAX_PX))
+    }
+
+    pub(crate) fn label(self, resolved_px: f32) -> String {
+        match self {
+            Self::Auto => locale::text("Auto", "自动", "自動").to_string(),
+            _ => format!("{}px", resolved_px.round() as u32),
+        }
+    }
+}
+
+/// Preview color-scheme override for inspecting Agent Canvas light/dark adaptation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CanvasThemeOverride {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+impl CanvasThemeOverride {
+    pub(crate) const fn resolve_is_dark(self, host_is_dark: bool) -> bool {
+        match self {
+            Self::Auto => host_is_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+
+    pub(crate) const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::Auto,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Auto => locale::text("Theme: Auto", "主题：跟随", "主題：跟隨"),
+            Self::Light => locale::text("Theme: Light", "主题：浅色", "主題：淺色"),
+            Self::Dark => locale::text("Theme: Dark", "主题：深色", "主題：深色"),
+        }
+    }
+}
+
+/// Per-surface live HTML edit session state.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CanvasEditSession {
+    pub revision: u32,
+    pub original_html: String,
+    pub applied_html: Option<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// Per-surface Agent Canvas studio controls (mode, viewport sizing, theme
+/// preview override, and live HTML editing state).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CanvasStudioState {
+    pub mode: CanvasViewMode,
+    pub viewport: CanvasViewportPreset,
+    pub height: CanvasHeightPreset,
+    pub theme_override: CanvasThemeOverride,
+    pub edit: Option<CanvasEditSession>,
+}
+
+/// Stateful per-surface store of spatial comment pins, last-painted card
+/// bounds used to convert click coordinates into normalized `(x_pct, y_pct)`,
+/// and per-surface Agent Canvas studio controls.
 #[derive(Debug, Default)]
 pub(crate) struct ArtifactPinStore {
     pins_by_surface: BTreeMap<String, Vec<ArtifactCommentPin>>,
     next_number_by_surface: BTreeMap<String, u32>,
     next_id_seq: u64,
     surface_bounds: Rc<RefCell<BTreeMap<String, Bounds<Pixels>>>>,
+    studio_by_surface: BTreeMap<String, CanvasStudioState>,
 }
 
 impl ArtifactPinStore {
+    pub(crate) fn studio(&self, surface_id: &str) -> CanvasStudioState {
+        self.studio_by_surface
+            .get(surface_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn studio_mut(&mut self, surface_id: &str) -> &mut CanvasStudioState {
+        self.studio_by_surface
+            .entry(surface_id.to_string())
+            .or_default()
+    }
+
+    pub(crate) fn applied_html_override(&self, surface_id: &str, revision: u32) -> Option<&str> {
+        let edit = self.studio_by_surface.get(surface_id)?.edit.as_ref()?;
+        if edit.revision == revision {
+            edit.applied_html.as_deref()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn pins(&self, surface_id: &str) -> &[ArtifactCommentPin] {
         self.pins_by_surface
             .get(surface_id)
@@ -937,6 +1117,106 @@ pub(crate) fn normalized_pin_position(
     ArtifactCommentPin::clamped_coords(rel_x, rel_y)
 }
 
+/// Strips Vibex's injected sandbox envelope (`<meta http-equiv="Content-Security-Policy">`,
+/// `<style id="vibex-theme-tokens">...</style>`, and `<script id="vibex-bridge">...</script>`)
+/// so users edit clean, readable HTML/CSS/JS while re-application wraps it back
+/// through the strict sandbox builder.
+pub(crate) fn extract_editable_canvas_html(sandboxed_html: &str) -> String {
+    let mut cleaned = strip_tagged_block(
+        sandboxed_html,
+        "<style id=\"vibex-theme-tokens\"",
+        "</style>",
+    );
+    cleaned = strip_tagged_block(&cleaned, "<script id=\"vibex-bridge\"", "</script>");
+
+    // Remove the injected CSP/viewport/charset boilerplate inside `<head>` if present,
+    // keeping any author-written `<style>`, `<script>`, or body markup intact.
+    let mut filtered_lines = Vec::new();
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("<meta http-equiv=\"content-security-policy\"")
+            || lower == "<meta charset=\"utf-8\">"
+            || lower == "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        {
+            continue;
+        }
+        filtered_lines.push(line);
+    }
+    let joined = filtered_lines.join("\n");
+    let trimmed = joined.trim();
+
+    // Collapse an empty `<head>\n</head>` block when the author only wrote body markup.
+    let lower = trimmed.to_ascii_lowercase();
+    if let (Some(h_start), Some(h_end)) = (lower.find("<head>"), lower.find("</head>")) {
+        let inner = trimmed[h_start + "<head>".len()..h_end].trim();
+        let only_title = inner.to_ascii_lowercase().starts_with("<title>")
+            && inner.to_ascii_lowercase().ends_with("</title>")
+            && !inner["<title>".len()..inner.len() - "</title>".len()].contains('<');
+        if (inner.is_empty() || only_title)
+            && let (Some(b_start), Some(b_end)) = (lower.find("<body>"), lower.rfind("</body>"))
+        {
+            let body_inner = trimmed[b_start + "<body>".len()..b_end].trim();
+            if !body_inner.is_empty() {
+                return body_inner.to_string();
+            }
+        }
+    }
+
+    trimmed.to_string()
+}
+
+fn strip_tagged_block(input: &str, open_prefix: &str, close_tag: &str) -> String {
+    let mut out = input.to_string();
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(start) = lower.find(&open_prefix.to_ascii_lowercase()) else {
+            break;
+        };
+        let Some(end_rel) = lower[start..].find(&close_tag.to_ascii_lowercase()) else {
+            break;
+        };
+        let mut remove_end = start + end_rel + close_tag.len();
+        if out[remove_end..].starts_with('\n') {
+            remove_end += 1;
+        }
+        out.replace_range(start..remove_end, "");
+    }
+    out
+}
+
+/// Formats a concise unified diff prompt when the user manually edits an Agent
+/// Canvas HTML source and asks the Agent to adopt or refine those changes.
+pub(crate) fn format_canvas_html_edit_prompt(
+    title: &str,
+    surface_id: &str,
+    revision: u32,
+    original_html: &str,
+    edited_html: &str,
+) -> Option<String> {
+    if original_html.trim() == edited_html.trim() || edited_html.trim().is_empty() {
+        return None;
+    }
+    let diff = similar::TextDiff::from_lines(original_html, edited_html);
+    let mut unified = diff
+        .unified_diff()
+        .context_radius(2)
+        .header(
+            &format!("{surface_id} (v{revision})"),
+            &format!("{surface_id} (user-edited)"),
+        )
+        .to_string();
+    const MAX_DIFF_CHARS: usize = 6_000;
+    if unified.chars().count() > MAX_DIFF_CHARS {
+        let truncated: String = unified.chars().take(MAX_DIFF_CHARS).collect();
+        unified = format!("{truncated}\n... [diff truncated]");
+    }
+    Some(format!(
+        "I manually edited the Agent Canvas \"{title}\" (`vibex://ui/{surface_id}`, v{revision}). Please update the canvas with `vibex_update_ui` to persist these changes and keep everything consistent:\n\n```diff\n{}\n```",
+        unified.trim_end()
+    ))
+}
+
 /// Current unix timestamp helper re-exported for call-sites.
 pub(crate) fn now_pin_timestamp_ms() -> i64 {
     unix_timestamp_ms()
@@ -946,6 +1226,71 @@ pub(crate) fn now_pin_timestamp_ms() -> i64 {
 mod tests {
     use super::*;
     use gpui::{point, size};
+
+    #[test]
+    fn canvas_studio_presets_and_editable_html_extraction_round_trip() {
+        assert_eq!(CanvasViewportPreset::Fill.width_px(), None);
+        assert_eq!(CanvasViewportPreset::Desktop.width_px(), Some(1280.0));
+        assert_eq!(CanvasViewportPreset::Tablet.width_px(), Some(768.0));
+        assert_eq!(CanvasViewportPreset::Mobile.width_px(), Some(390.0));
+
+        assert_eq!(CanvasHeightPreset::Auto.resolve(480.0), 480.0);
+        assert_eq!(CanvasHeightPreset::Compact.resolve(480.0), 340.0);
+        assert_eq!(CanvasHeightPreset::Balanced.resolve(480.0), 520.0);
+        assert_eq!(CanvasHeightPreset::Tall.resolve(480.0), 720.0);
+        assert_eq!(CanvasHeightPreset::step_up(520.0).resolve(480.0), 600.0);
+        assert_eq!(CanvasHeightPreset::step_down(280.0).resolve(480.0), 240.0);
+
+        assert!(CanvasThemeOverride::Auto.resolve_is_dark(true));
+        assert!(!CanvasThemeOverride::Light.resolve_is_dark(true));
+        assert!(CanvasThemeOverride::Dark.resolve_is_dark(false));
+        assert_eq!(CanvasThemeOverride::Auto.next(), CanvasThemeOverride::Light);
+        assert_eq!(CanvasThemeOverride::Light.next(), CanvasThemeOverride::Dark);
+        assert_eq!(CanvasThemeOverride::Dark.next(), CanvasThemeOverride::Auto);
+
+        let wrapped = concat!(
+            "<!DOCTYPE html>\n<html lang=\"en\" data-vibex-theme=\"dark\">\n<head>\n",
+            "<meta charset=\"utf-8\">\n",
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\">\n",
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+            "<title>Demo</title>\n",
+            "<style id=\"vibex-theme-tokens\">\n:root { --primary: #fff; }\n</style>\n",
+            "<script id=\"vibex-bridge\">\nwindow.vibex = {};\n</script>\n",
+            "</head>\n<body>\n<main><h1>Hello</h1></main>\n</body>\n</html>\n"
+        );
+        let extracted = extract_editable_canvas_html(wrapped);
+        assert_eq!(extracted, "<main><h1>Hello</h1></main>");
+
+        let with_custom_style = concat!(
+            "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n",
+            "<meta charset=\"utf-8\">\n",
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\">\n",
+            "<style id=\"vibex-theme-tokens\">\n:root {}\n</style>\n",
+            "<script id=\"vibex-bridge\">\nwindow.vibex = {};\n</script>\n",
+            "<style>.hero { color: red; }</style>\n",
+            "</head>\n<body>\n<div class=\"hero\">Hi</div>\n</body>\n</html>\n"
+        );
+        let extracted_styled = extract_editable_canvas_html(with_custom_style);
+        assert!(extracted_styled.contains("<style>.hero { color: red; }</style>"));
+        assert!(extracted_styled.contains("<div class=\"hero\">Hi</div>"));
+        assert!(!extracted_styled.contains("vibex-bridge"));
+        assert!(!extracted_styled.contains("vibex-theme-tokens"));
+
+        assert!(
+            format_canvas_html_edit_prompt("Demo", "uisurf_1", 1, "<p>A</p>", "<p>A</p>").is_none()
+        );
+        let prompt = format_canvas_html_edit_prompt(
+            "Demo",
+            "uisurf_1",
+            2,
+            "<h1>Old</h1>\n",
+            "<h1>New</h1>\n",
+        )
+        .expect("diff prompt");
+        assert!(prompt.contains("vibex_update_ui"));
+        assert!(prompt.contains("-<h1>Old</h1>"));
+        assert!(prompt.contains("+<h1>New</h1>"));
+    }
 
     #[test]
     fn pin_store_drop_edit_dispatch_reconcile_and_undo_round_trip() {

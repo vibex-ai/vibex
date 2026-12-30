@@ -204,55 +204,6 @@ pub fn settings_search_candidates_with_visibility(
         },
         SettingsSearchCandidate {
             section: SettingsSection::Appearance,
-            title: t("Sidebar frosted glass", "侧栏毛玻璃", "側欄毛玻璃"),
-            description: t(
-                "Translucent frosted-glass / acrylic left sidebar surface",
-                "为左侧栏启用半透明毛玻璃 / 亚克力材质",
-                "為左側欄啟用半透明毛玻璃 / 壓克力材質",
-            ),
-            keywords: &[
-                "sidebar",
-                "frosted",
-                "glass",
-                "acrylic",
-                "vibrancy",
-                "blur",
-                "translucent",
-                "侧栏",
-                "毛玻璃",
-                "亚克力",
-                "半透明",
-            ],
-        },
-        SettingsSearchCandidate {
-            section: SettingsSection::Appearance,
-            title: t(
-                "Sidebar frosted glass opacity",
-                "侧栏毛玻璃不透明度",
-                "側欄毛玻璃不透明度",
-            ),
-            description: t(
-                "Adjust left sidebar frosted-glass tint opacity",
-                "调节左侧栏毛玻璃底色的不透明度",
-                "調節左側欄毛玻璃底色的不透明度",
-            ),
-            keywords: &[
-                "sidebar",
-                "frosted",
-                "glass",
-                "acrylic",
-                "opacity",
-                "alpha",
-                "transparency",
-                "translucent",
-                "侧栏",
-                "毛玻璃",
-                "不透明度",
-                "透明度",
-            ],
-        },
-        SettingsSearchCandidate {
-            section: SettingsSection::Appearance,
             title: t("Reduced motion", "减弱动态效果", "減少動態效果"),
             description: t(
                 "Minimize UI animations and transitions",
@@ -375,6 +326,266 @@ pub fn settings_search_candidates_with_visibility(
                 "快捷键",
             ],
         },
+        // Layout
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t(
+                "Workspace visual style",
+                "主工作区视觉层次",
+                "主工作區視覺層次",
+            ),
+            description: t(
+                "Switch between floating rounded sheets and tiled panes",
+                "切换悬浮圆角纸张或平铺分栏空间层次",
+                "切換懸浮圓角紙張或平鋪分欄空間層次",
+            ),
+            keywords: &[
+                "layout", "surface", "tiled", "floating", "card", "布局", "纸张", "悬浮", "平铺",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t(
+                "Frosted glass backdrop",
+                "侧栏与底板毛玻璃效果",
+                "側欄與底板毛玻璃效果",
+            ),
+            description: t(
+                "Continuous translucent frosted glass across navigation and window backdrop",
+                "使左侧导航区、顶栏与悬浮面板底层背景呈现连续毛玻璃效果",
+                "使左側導覽區、頂欄與懸浮面板底層背景呈現連續毛玻璃效果",
+            ),
+            keywords: &[
+                "frosted",
+                "glass",
+                "acrylic",
+                "vibrancy",
+                "blur",
+                "毛玻璃",
+                "磨砂玻璃",
+                "通透",
+                "亚克力",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t("Frosted tint opacity", "毛玻璃底色浓度", "毛玻璃底色濃度"),
+            description: t(
+                "Adjust backdrop tint coverage and translucency",
+                "调节毛玻璃底层着色比例与通透度",
+                "調節毛玻璃底層著色比例與通透度",
+            ),
+            keywords: &[
+                "frosted",
+                "opacity",
+                "alpha",
+                "transparency",
+                "毛玻璃",
+                "不透明度",
+                "浓度",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t("Left navigation layout", "左侧导航架构", "左側導覽架構"),
+            description: t(
+                "Classic list, side icon bar, or compact top dock",
+                "经典列表、侧翼图标栏或紧凑顶部坞",
+                "經典清單、側翼圖示欄或緊湊頂部塢",
+            ),
+            keywords: &[
+                "sidebar",
+                "rail",
+                "compact",
+                "dock",
+                "classic",
+                "侧边栏",
+                "导航",
+                "紧凑",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t(
+                "Projects & Bots switcher order",
+                "项目与 Bots 切换顺序",
+                "專案與 Bots 切換順序",
+            ),
+            description: t(
+                "Specify whether Projects or Bots leads the switcher and opens by default",
+                "指定启用 Bot 后项目与 Bots 切换栏的先后次序及默认视图",
+                "指定啟用 Bot 後專案與 Bots 切換列的先後次序及預設視圖",
+            ),
+            keywords: &[
+                "sidebar", "projects", "bots", "tab", "order", "switcher", "项目", "切换", "顺序",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t("Multi-instance view", "多实例视图", "多實例視圖"),
+            description: t(
+                "Horizontal instance tabs or grouped instance sections",
+                "横向实例标签栏或按实例分组树",
+                "橫向實例分頁列或依實例分組樹",
+            ),
+            keywords: &[
+                "instance",
+                "multi",
+                "grouped",
+                "tabs",
+                "hosts",
+                "多实例",
+                "分组",
+                "标签栏",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t(
+                "Edge-hover quick peek",
+                "折叠状态下边缘悬停速览",
+                "摺疊狀態下邊緣懸停速覽",
+            ),
+            description: t(
+                "Open a temporary floating directory drawer on pointer hover while collapsed",
+                "左侧栏折叠后指针移至展开按钮或侧翼图标栏时弹出浮动预览面板",
+                "左側欄摺疊後指標移至展開按鈕或側翼圖示列時彈出浮動預覽面板",
+            ),
+            keywords: &["hover", "peek", "float", "sidebar", "悬停", "速览"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t(
+                "Sync directory scroll to focused session",
+                "切换焦点会话时同步定位目录",
+                "切換焦點工作階段時同步定位目錄",
+            ),
+            description: t(
+                "Expand parent folders and scroll the active session into view",
+                "激活不同会话时自动展开所属项目并滚动定位至对应条目",
+                "啟用不同工作階段時自動展開所屬專案並捲動定位至對應項目",
+            ),
+            keywords: &["follow", "locate", "reveal", "session", "同步", "定位"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t("Sidebar hierarchy", "侧栏层级样式", "側邊欄層級樣式"),
+            description: t(
+                "Session view or Workspace view with Git worktree rows",
+                "会话视图或带 Git Worktree 层级的工作区视图",
+                "會話視圖或帶 Git Worktree 層級的工作區視圖",
+            ),
+            keywords: &[
+                "sidebar",
+                "hierarchy",
+                "compact",
+                "detailed",
+                "侧栏",
+                "层级",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t(
+                "Show Git change count",
+                "显示 Git 变更计数",
+                "顯示 Git 變更計數",
+            ),
+            description: t(
+                "Display uncommitted file counts alongside projects and Git triggers",
+                "在项目条目与 Git 入口旁标注未提交改动文件数量",
+                "於專案項目與 Git 入口旁標註未提交變更檔案數量",
+            ),
+            keywords: &["git", "diff", "badge", "sidebar", "变更"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t(
+                "Global navigation entries & order",
+                "全局功能入口与顺序",
+                "全域功能入口與順序",
+            ),
+            description: t(
+                "Show, hide, or reorder Config Center, Usage, Repo Hub, and Workflows",
+                "开启、隐藏或调整配置中心、用量统计、仓库中心与工作流的顺序",
+                "開啟、隱藏或調整設定中心、用量統計、倉庫中心與工作流的順序",
+            ),
+            keywords: &[
+                "sidebar",
+                "navigation",
+                "order",
+                "repo",
+                "hub",
+                "usage",
+                "入口",
+                "排序",
+                "仓库中心",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t(
+                "Right workbench & integrated panel",
+                "右侧工作台与集成面板",
+                "右側工作台與整合面板",
+            ),
+            description: t(
+                "Docked right icon rail or integrated multi-tab workbench panel with pinned file tree",
+                "固定右侧图标栏或一体化多标签集成面板（支持并排固定文件树）",
+                "固定右側圖示欄或一體化多分頁整合面板（支援並排固定檔案樹）",
+            ),
+            keywords: &[
+                "right",
+                "rail",
+                "integrated",
+                "panel",
+                "launcher",
+                "pin",
+                "右侧栏",
+                "集成面板",
+                "文件树",
+                "启动台",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t(
+                "Bottom terminal span",
+                "底部终端停靠跨度",
+                "底部終端機停靠跨度",
+            ),
+            description: t(
+                "Span bottom terminal across the full workspace or only under the conversation",
+                "设置底部终端面板横跨主工作区或仅停靠于对话列下方",
+                "設定底部終端機面板橫跨主工作區或僅停靠於對話欄下方",
+            ),
+            keywords: &["terminal", "bottom", "span", "dock", "底部终端", "停靠"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t(
+                "Session content width",
+                "会话内容阅读宽度",
+                "工作階段內容閱讀寬度",
+            ),
+            description: t(
+                "Narrow, Standard, or Full conversation reading column",
+                "窄幅、标准或全宽对话阅读版心",
+                "窄幅、標準或全寬對話閱讀版心",
+            ),
+            keywords: &["width", "layout", "column", "宽度", "会话"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Layout,
+            title: t("Turn preview rail", "轮次预览导轨", "輪次預覽導軌"),
+            description: t(
+                "Display a compact turn index along the conversation edge",
+                "在对话侧边展示轮次快速跳转索引导轨",
+                "於對話側邊顯示輪次快速跳轉索引導軌",
+            ),
+            keywords: &["rail", "preview", "turns", "timeline", "导轨"],
+        },
+        // Shortcuts
         SettingsSearchCandidate {
             section: SettingsSection::Shortcuts,
             title: t("Keyboard shortcuts", "键盘快捷键", "鍵盤快捷鍵"),
@@ -393,72 +604,6 @@ pub fn settings_search_candidates_with_visibility(
             ],
         },
         // Workbench
-        SettingsSearchCandidate {
-            section: SettingsSection::Workbench,
-            title: t("Sidebar hierarchy", "侧栏层级样式", "側邊欄層級樣式"),
-            description: t(
-                "Compact or Detailed project/session tree",
-                "紧凑或详细的项目会话树",
-                "緊湊或詳細的專案工作階段樹",
-            ),
-            keywords: &[
-                "sidebar",
-                "hierarchy",
-                "compact",
-                "detailed",
-                "侧栏",
-                "层级",
-            ],
-        },
-        SettingsSearchCandidate {
-            section: SettingsSection::Workbench,
-            title: t("Top navigation order", "顶部功能区排序", "頂部功能區排序"),
-            description: t(
-                "Reset left sidebar top navigation order",
-                "恢复左侧栏顶部功能区的默认排列顺序",
-                "還原左側邊欄頂部功能區的預設排列順序",
-            ),
-            keywords: &[
-                "sidebar",
-                "navigation",
-                "order",
-                "reorder",
-                "drag",
-                "顶部",
-                "排序",
-            ],
-        },
-        SettingsSearchCandidate {
-            section: SettingsSection::Workbench,
-            title: t(
-                "Projects & Bots tab order",
-                "项目与 Bots 切换栏顺序",
-                "專案與 Bots 切換列順序",
-            ),
-            description: t(
-                "Choose whether Projects or Bots appears first and is shown by default in the sidebar switcher",
-                "调整开启 Bot 时左侧栏「项目」与「Bots」切换栏的顺序及默认显示页面",
-                "調整啟用 Bot 時左側邊欄「專案」與「Bots」切換列的順序及預設顯示頁面",
-            ),
-            keywords: &[
-                "sidebar", "projects", "bots", "tab", "order", "switcher", "项目", "切换", "顺序",
-                "排序",
-            ],
-        },
-        SettingsSearchCandidate {
-            section: SettingsSection::Workbench,
-            title: t(
-                "Show Git change count",
-                "显示 Git 变更计数",
-                "顯示 Git 變更計數",
-            ),
-            description: t(
-                "Display modified file counts in sidebar",
-                "在侧栏中显示已修改文件数量",
-                "在側邊欄顯示已修改檔案數量",
-            ),
-            keywords: &["git", "diff", "badge", "sidebar", "变更"],
-        },
         SettingsSearchCandidate {
             section: SettingsSection::Workbench,
             title: t(
@@ -508,26 +653,6 @@ pub fn settings_search_candidates_with_visibility(
             keywords: &["autosave", "save", "delay", "editor", "自动保存"],
         },
         // Session
-        SettingsSearchCandidate {
-            section: SettingsSection::Session,
-            title: t("Turn preview rail", "轮次预览导轨", "輪次預覽導軌"),
-            description: t(
-                "Show quick-jump rail along session turns",
-                "在会话旁显示轮次快速跳转导轨",
-                "在工作階段旁顯示輪次快速跳轉導軌",
-            ),
-            keywords: &["rail", "preview", "turns", "timeline", "导轨"],
-        },
-        SettingsSearchCandidate {
-            section: SettingsSection::Session,
-            title: t("Session content width", "会话内容宽度", "工作階段內容寬度"),
-            description: t(
-                "Narrow, Standard, or Full conversation column",
-                "窄幅、标准或全宽对话区域",
-                "窄幅、標準或全寬對話區域",
-            ),
-            keywords: &["width", "layout", "column", "宽度", "会话"],
-        },
         SettingsSearchCandidate {
             section: SettingsSection::Session,
             title: t("Reasoning display", "思考过程显示", "思考過程顯示"),
@@ -1145,28 +1270,6 @@ pub fn settings_search_candidates_with_visibility(
         keywords: &["bot", "inspector", "drawer", "width", "详情", "宽度"],
     });
 
-    out.push(SettingsSearchCandidate {
-        section: SettingsSection::RepoHub,
-        title: t(
-            "Show Repo Hub in sidebar",
-            "在侧栏显示仓库中心",
-            "在側邊欄顯示倉庫中心",
-        ),
-        description: t(
-            "Show or hide Repo Hub in the left sidebar top navigation",
-            "控制左侧栏顶部功能区是否显示仓库中心",
-            "控制左側邊欄頂部功能區是否顯示倉庫中心",
-        ),
-        keywords: &[
-            "repo",
-            "hub",
-            "forge",
-            "sidebar",
-            "github",
-            "仓库中心",
-            "禁用",
-        ],
-    });
     out.push(SettingsSearchCandidate {
         section: SettingsSection::RepoHub,
         title: t(

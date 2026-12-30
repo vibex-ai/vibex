@@ -39,11 +39,12 @@ use crate::{
         BotRuntimeSectionSnapshot, BotSidebarMultiInstanceMode, BotSpaceBridge, BotSpaceCommand,
         BotSpaceLocale, BotSpaceSnapshot, OverlayDismissScope,
     },
-    controls::pill_button,
+    controls::{direct_topic_display_title, pill_button},
     icons,
     theme::{SpaceTheme, scale_alpha, with_alpha},
 };
 
+pub use crate::bridge::{BotSidebarSort, BotTopicSort};
 pub use bot_row::{BotSecondLineTone, resolve_bot_second_line_summary};
 pub use hover_card::clamp_hover_card_top;
 pub(crate) use hover_card::render_sidebar_hover_overlay;
@@ -53,17 +54,7 @@ pub use topics::split_recent_and_older_subtopics;
 const DRAG_ACTIVATION_PX: f32 = 6.0;
 const AUTO_SHOW_SEARCH_THRESHOLD: usize = 6;
 
-/// Sort mode for the Bot left sidebar (defaults to Smart: `Needs you` first,
-/// then latest activity descending).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BotSidebarSort {
-    #[default]
-    Smart,
-    Updated,
-    Name,
-}
-
-/// Active pointer drag payload for moving one or more Bots between groups.
+/// Active pointer drag payload for moving or reordering one or more Bots.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BotDragPayload {
     pub bot_ids: Vec<BotId>,
@@ -71,6 +62,7 @@ pub struct BotDragPayload {
     pub start_x: f32,
     pub start_y: f32,
     pub has_grouped_bot: bool,
+    pub is_cloud_assistant: bool,
 }
 
 /// Drop zone targeted during a Bot sidebar drag operation.
@@ -78,6 +70,14 @@ pub struct BotDragPayload {
 pub enum SidebarDropTarget {
     Group(String),
     Ungrouped,
+    /// Reorder before (`after == false`) or after (`after == true`) another Bot row.
+    /// `assign_group == Some(Some(gid))` assigns dragged Bots to group `gid`;
+    /// `Some(None)` removes them from any group; `None` preserves existing groups.
+    BotRow {
+        target_bot_id: BotId,
+        after: bool,
+        assign_group: Option<Option<String>>,
+    },
 }
 
 /// Active pointer drag payload for reordering multi-instance runtime sections
@@ -167,7 +167,6 @@ pub struct BotSidebarSignals {
     pub filter_tab: Signal<usize>,
     pub hide_paused: Signal<bool>,
     pub active_only: Signal<bool>,
-    pub sort_mode: Signal<BotSidebarSort>,
     pub filter_menu_open: Signal<bool>,
     pub create_menu_open: Signal<bool>,
     pub new_group_open: Signal<bool>,
@@ -223,7 +222,6 @@ impl BotSidebarSignals {
             filter_tab: signal(0usize),
             hide_paused: signal(false),
             active_only: signal(false),
-            sort_mode: signal(BotSidebarSort::Smart),
             filter_menu_open: signal(false),
             create_menu_open: signal(false),
             new_group_open: signal(false),
@@ -278,7 +276,6 @@ impl BotSidebarSignals {
         self.filter_tab.set(0);
         self.hide_paused.set(false);
         self.active_only.set(false);
-        self.sort_mode.set(BotSidebarSort::Smart);
     }
 
     pub(crate) fn close_menus(&self) {
@@ -567,38 +564,97 @@ pub fn aggregate_group_attention(members: &[&BotStatusSnapshot]) -> (usize, Opti
     (needs_you_count, first_needs_you_bot, unread_count)
 }
 
-/// Sorts Bot rows according to the active sidebar sort mode.
-pub fn sort_bots(bots: &mut [&BotStatusSnapshot], snap: &BotSpaceSnapshot, sort: BotSidebarSort) {
+/// Compares two Bot direct topics according to `sort`, keeping the main home
+/// topic pinned first and archived subtopics grouped after active subtopics.
+pub fn compare_bot_topics(
+    a: &BotHomeSessionSummary,
+    b: &BotHomeSessionSummary,
+    bot_name: &str,
+    locale: BotSpaceLocale,
+    sort: BotTopicSort,
+) -> std::cmp::Ordering {
+    b.is_home
+        .cmp(&a.is_home)
+        .then_with(|| a.archived_at_ms.is_some().cmp(&b.archived_at_ms.is_some()))
+        .then_with(|| match sort {
+            BotTopicSort::Created => b
+                .created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str())),
+            BotTopicSort::Updated => b
+                .updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str())),
+            BotTopicSort::Name => {
+                let title_a = direct_topic_display_title(a, bot_name, locale).to_lowercase();
+                let title_b = direct_topic_display_title(b, bot_name, locale).to_lowercase();
+                title_a
+                    .cmp(&title_b)
+                    .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                    .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str()))
+            }
+        })
+}
+
+/// Sorts direct topics in place according to `sort`, keeping the main home
+/// topic pinned first and archived subtopics grouped after active subtopics.
+pub fn sort_bot_topics(
+    topics: &mut [BotHomeSessionSummary],
+    bot_name: &str,
+    locale: BotSpaceLocale,
+    sort: BotTopicSort,
+) {
+    topics.sort_by(|a, b| compare_bot_topics(a, b, bot_name, locale, sort));
+}
+
+/// Sorts borrowed direct topic references in place according to `sort`.
+pub fn sort_bot_topic_refs(
+    topics: &mut [&BotHomeSessionSummary],
+    bot_name: &str,
+    locale: BotSpaceLocale,
+    sort: BotTopicSort,
+) {
+    topics.sort_by(|a, b| compare_bot_topics(a, b, bot_name, locale, sort));
+}
+
+fn compare_bots_by_created(a: &BotStatusSnapshot, b: &BotStatusSnapshot) -> std::cmp::Ordering {
+    a.bot
+        .created_at_ms
+        .cmp(&b.bot.created_at_ms)
+        .then_with(|| {
+            a.bot
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.bot.name.to_ascii_lowercase())
+        })
+        .then_with(|| a.bot.id.as_str().cmp(b.bot.id.as_str()))
+}
+
+fn sort_bots_with_order_and_activity(
+    bots: &mut [&BotStatusSnapshot],
+    bot_order: &[BotId],
+    sort: BotSidebarSort,
+    activity_ms: impl Fn(&BotStatusSnapshot) -> i64,
+) {
     match sort {
-        BotSidebarSort::Smart => {
-            bots.sort_by(|a, b| {
-                a.needs_you
-                    .is_empty()
-                    .cmp(&b.needs_you.is_empty())
-                    .then_with(|| {
-                        bot_activity_timestamp_ms(b, snap).cmp(&bot_activity_timestamp_ms(a, snap))
-                    })
-                    .then_with(|| {
-                        a.bot
-                            .name
-                            .to_ascii_lowercase()
-                            .cmp(&b.bot.name.to_ascii_lowercase())
-                    })
-                    .then_with(|| a.bot.id.as_str().cmp(b.bot.id.as_str()))
-            });
+        BotSidebarSort::Created => {
+            bots.sort_by(|a, b| compare_bots_by_created(a, b));
         }
-        BotSidebarSort::Updated => {
-            bots.sort_by(|a, b| {
-                bot_activity_timestamp_ms(b, snap)
-                    .cmp(&bot_activity_timestamp_ms(a, snap))
-                    .then_with(|| {
-                        a.bot
-                            .name
-                            .to_ascii_lowercase()
-                            .cmp(&b.bot.name.to_ascii_lowercase())
-                    })
-                    .then_with(|| a.bot.id.as_str().cmp(b.bot.id.as_str()))
-            });
+        BotSidebarSort::Manual => {
+            let order_index: HashMap<&BotId, usize> = bot_order
+                .iter()
+                .enumerate()
+                .map(|(idx, id)| (id, idx))
+                .collect();
+            bots.sort_by(
+                |a, b| match (order_index.get(&a.bot.id), order_index.get(&b.bot.id)) {
+                    (Some(ia), Some(ib)) => ia.cmp(ib),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => compare_bots_by_created(a, b),
+                },
+            );
         }
         BotSidebarSort::Name => {
             bots.sort_by(|a, b| {
@@ -606,8 +662,19 @@ pub fn sort_bots(bots: &mut [&BotStatusSnapshot], snap: &BotSpaceSnapshot, sort:
                     .name
                     .to_ascii_lowercase()
                     .cmp(&b.bot.name.to_ascii_lowercase())
+                    .then_with(|| a.bot.created_at_ms.cmp(&b.bot.created_at_ms))
+                    .then_with(|| a.bot.id.as_str().cmp(b.bot.id.as_str()))
+            });
+        }
+        BotSidebarSort::Updated => {
+            bots.sort_by(|a, b| {
+                activity_ms(b)
+                    .cmp(&activity_ms(a))
                     .then_with(|| {
-                        bot_activity_timestamp_ms(b, snap).cmp(&bot_activity_timestamp_ms(a, snap))
+                        a.bot
+                            .name
+                            .to_ascii_lowercase()
+                            .cmp(&b.bot.name.to_ascii_lowercase())
                     })
                     .then_with(|| a.bot.id.as_str().cmp(b.bot.id.as_str()))
             });
@@ -615,13 +682,20 @@ pub fn sort_bots(bots: &mut [&BotStatusSnapshot], snap: &BotSpaceSnapshot, sort:
     }
 }
 
+/// Sorts Bot rows according to the active sidebar sort mode.
+pub fn sort_bots(bots: &mut [&BotStatusSnapshot], snap: &BotSpaceSnapshot, sort: BotSidebarSort) {
+    sort_bots_with_order_and_activity(bots, &snap.bot_order, sort, |s| {
+        bot_activity_timestamp_ms(s, snap)
+    });
+}
+
 /// Sorts Group Rooms according to the active sidebar sort mode.
 pub fn sort_rooms(rooms: &mut [&BotRoomRecord], sort: BotSidebarSort) {
     match sort {
-        BotSidebarSort::Smart | BotSidebarSort::Updated => {
+        BotSidebarSort::Created | BotSidebarSort::Manual => {
             rooms.sort_by(|a, b| {
-                b.updated_at_ms
-                    .cmp(&a.updated_at_ms)
+                a.created_at_ms
+                    .cmp(&b.created_at_ms)
                     .then_with(|| {
                         a.title
                             .to_ascii_lowercase()
@@ -635,7 +709,19 @@ pub fn sort_rooms(rooms: &mut [&BotRoomRecord], sort: BotSidebarSort) {
                 a.title
                     .to_ascii_lowercase()
                     .cmp(&b.title.to_ascii_lowercase())
-                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                    .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        BotSidebarSort::Updated => {
+            rooms.sort_by(|a, b| {
+                b.updated_at_ms
+                    .cmp(&a.updated_at_ms)
+                    .then_with(|| {
+                        a.title
+                            .to_ascii_lowercase()
+                            .cmp(&b.title.to_ascii_lowercase())
+                    })
                     .then_with(|| a.id.cmp(&b.id))
             });
         }
@@ -659,52 +745,191 @@ pub(crate) fn sort_section_bots(
     section: &BotRuntimeSectionSnapshot,
     sort: BotSidebarSort,
 ) {
-    match sort {
-        BotSidebarSort::Smart => {
-            bots.sort_by(|a, b| {
-                a.needs_you
-                    .is_empty()
-                    .cmp(&b.needs_you.is_empty())
-                    .then_with(|| {
-                        section_bot_activity_timestamp_ms(b, section)
-                            .cmp(&section_bot_activity_timestamp_ms(a, section))
-                    })
-                    .then_with(|| {
-                        a.bot
-                            .name
-                            .to_ascii_lowercase()
-                            .cmp(&b.bot.name.to_ascii_lowercase())
-                    })
-                    .then_with(|| a.bot.id.as_str().cmp(b.bot.id.as_str()))
-            });
+    sort_bots_with_order_and_activity(bots, &section.bot_order, sort, |s| {
+        section_bot_activity_timestamp_ms(s, section)
+    });
+}
+
+/// Returns true when the sidebar is rendering multi-instance `Grouped` mode,
+/// where focal Bots appear in a single flat list without custom-group or Cloud
+/// Assistant partitioning.
+pub(crate) fn is_flat_grouped_multi_instance(snap: &BotSpaceSnapshot) -> bool {
+    !snap.runtime_sections.is_empty()
+        && snap.multi_instance_mode == BotSidebarMultiInstanceMode::Grouped
+}
+
+/// Computes the full rendered Bot ID order so manual drag-and-drop anchors
+/// every Bot in its current visual position rather than letting unlisted Bots
+/// jump.
+///
+/// In multi-instance `Grouped` mode, focal Bots are rendered as a flat list
+/// sorted by `snap.sort_mode`; in single-instance and `Tabs` modes, Bots are
+/// partitioned into `custom_groups -> ungrouped -> cloud_assistants`.
+pub(crate) fn compute_full_rendered_bot_order(snap: &BotSpaceSnapshot) -> Vec<BotId> {
+    let mut all_bots: Vec<&BotStatusSnapshot> = snap.statuses.iter().collect();
+    sort_bots(&mut all_bots, snap, snap.sort_mode);
+
+    if is_flat_grouped_multi_instance(snap) {
+        return all_bots.into_iter().map(|s| s.bot.id.clone()).collect();
+    }
+
+    let valid_group_ids: HashSet<&str> = snap.custom_groups.iter().map(|g| g.id.as_str()).collect();
+    let mut bots_by_group: HashMap<&str, Vec<&BotStatusSnapshot>> = HashMap::new();
+    let mut ungrouped_bots: Vec<&BotStatusSnapshot> = Vec::new();
+    let mut cloud_bots: Vec<&BotStatusSnapshot> = Vec::new();
+
+    for s in all_bots {
+        if s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant {
+            cloud_bots.push(s);
+        } else if let Some(gid) = snap
+            .bot_group_assignments
+            .get(&s.bot.id)
+            .map(String::as_str)
+            .filter(|gid| valid_group_ids.contains(gid))
+        {
+            bots_by_group.entry(gid).or_default().push(s);
+        } else {
+            ungrouped_bots.push(s);
         }
-        BotSidebarSort::Updated => {
-            bots.sort_by(|a, b| {
-                section_bot_activity_timestamp_ms(b, section)
-                    .cmp(&section_bot_activity_timestamp_ms(a, section))
-                    .then_with(|| {
-                        a.bot
-                            .name
-                            .to_ascii_lowercase()
-                            .cmp(&b.bot.name.to_ascii_lowercase())
-                    })
-                    .then_with(|| a.bot.id.as_str().cmp(b.bot.id.as_str()))
-            });
+    }
+
+    let mut out = Vec::with_capacity(snap.statuses.len());
+    for group in &snap.custom_groups {
+        if let Some(members) = bots_by_group.get(group.id.as_str()) {
+            for s in members {
+                out.push(s.bot.id.clone());
+            }
         }
-        BotSidebarSort::Name => {
-            bots.sort_by(|a, b| {
-                a.bot
-                    .name
-                    .to_ascii_lowercase()
-                    .cmp(&b.bot.name.to_ascii_lowercase())
-                    .then_with(|| {
-                        section_bot_activity_timestamp_ms(b, section)
-                            .cmp(&section_bot_activity_timestamp_ms(a, section))
-                    })
-                    .then_with(|| a.bot.id.as_str().cmp(b.bot.id.as_str()))
+    }
+    for s in ungrouped_bots {
+        out.push(s.bot.id.clone());
+    }
+    for s in cloud_bots {
+        out.push(s.bot.id.clone());
+    }
+    out
+}
+
+/// Computes the next persisted `bot_order` after dragging `dragged_ids` before
+/// (`after == false`) or after (`after == true`) `target_bot_id`.
+///
+/// Starts from `rendered_order` so Bots not previously listed in
+/// `existing_bot_order` stay visually anchored in place, preserves any remaining
+/// IDs from `existing_bot_order` at the tail, removes `dragged_ids` while
+/// preserving their visual order, and inserts them relative to `target_bot_id`.
+pub fn compute_reordered_bot_ids(
+    rendered_order: &[BotId],
+    existing_bot_order: &[BotId],
+    dragged_ids: &[BotId],
+    target_bot_id: &BotId,
+    after: bool,
+) -> Vec<BotId> {
+    let mut base: Vec<BotId> = Vec::with_capacity(rendered_order.len() + existing_bot_order.len());
+    let mut seen: HashSet<BotId> = HashSet::new();
+    for id in rendered_order.iter().chain(existing_bot_order.iter()) {
+        if seen.insert(id.clone()) {
+            base.push(id.clone());
+        }
+    }
+    let dragged_set: HashSet<&BotId> = dragged_ids.iter().collect();
+    if dragged_set.is_empty() || dragged_set.contains(target_bot_id) {
+        return base;
+    }
+
+    // Preserve the dragged items' visual order from `base`, plus any dragged ID
+    // not present in `base` (defensive fallback).
+    let mut ordered_dragged: Vec<BotId> = base
+        .iter()
+        .filter(|id| dragged_set.contains(id))
+        .cloned()
+        .collect();
+    let mut dragged_seen: HashSet<BotId> = ordered_dragged.iter().cloned().collect();
+    for id in dragged_ids {
+        if dragged_seen.insert(id.clone()) {
+            ordered_dragged.push(id.clone());
+        }
+    }
+
+    let mut remaining: Vec<BotId> = base
+        .into_iter()
+        .filter(|id| !dragged_set.contains(id))
+        .collect();
+
+    if let Some(target_idx) = remaining.iter().position(|id| id == target_bot_id) {
+        let insert_at = if after { target_idx + 1 } else { target_idx };
+        remaining.splice(insert_at..insert_at, ordered_dragged);
+    } else {
+        remaining.extend(ordered_dragged);
+    }
+    remaining
+}
+
+/// Resolves the drop target when dragging `dragged_ids` over `target_bot_id`.
+///
+/// Rejects self-drops (`target_bot_id` in `dragged_ids`). When all dragged Bots
+/// already belong to the target's group, suppresses no-op slots and flips to the
+/// opposite edge of an adjacent row when `allow_flip` is true; cross-group drops
+/// are always accepted because they also reassign the dragged Bots' group.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_bot_row_drop_target(
+    rendered_order: &[BotId],
+    existing_bot_order: &[BotId],
+    dragged_ids: &[BotId],
+    target_bot_id: &BotId,
+    assign_group: Option<Option<String>>,
+    dragged_same_group_as_target: bool,
+    prefer_after: bool,
+    allow_flip: bool,
+) -> Option<SidebarDropTarget> {
+    if dragged_ids.is_empty() || dragged_ids.iter().any(|id| id == target_bot_id) {
+        return None;
+    }
+    if !dragged_same_group_as_target {
+        return Some(SidebarDropTarget::BotRow {
+            target_bot_id: target_bot_id.clone(),
+            after: prefer_after,
+            assign_group,
+        });
+    }
+
+    let baseline = compute_reordered_bot_ids(
+        rendered_order,
+        existing_bot_order,
+        &[],
+        target_bot_id,
+        false,
+    );
+    let candidate_pref = compute_reordered_bot_ids(
+        rendered_order,
+        existing_bot_order,
+        dragged_ids,
+        target_bot_id,
+        prefer_after,
+    );
+    if candidate_pref != baseline {
+        return Some(SidebarDropTarget::BotRow {
+            target_bot_id: target_bot_id.clone(),
+            after: prefer_after,
+            assign_group,
+        });
+    }
+    if allow_flip {
+        let candidate_flip = compute_reordered_bot_ids(
+            rendered_order,
+            existing_bot_order,
+            dragged_ids,
+            target_bot_id,
+            !prefer_after,
+        );
+        if candidate_flip != baseline {
+            return Some(SidebarDropTarget::BotRow {
+                target_bot_id: target_bot_id.clone(),
+                after: !prefer_after,
+                assign_group,
             });
         }
     }
+    None
 }
 
 /// Maps a drop zone target to the `group_id` payload for [`BotSpaceCommand::AssignBotGroup`].
@@ -712,6 +937,7 @@ pub fn resolve_drop_group_id(target: &SidebarDropTarget) -> Option<String> {
     match target {
         SidebarDropTarget::Group(gid) => Some(gid.clone()),
         SidebarDropTarget::Ungrouped => None,
+        SidebarDropTarget::BotRow { assign_group, .. } => assign_group.clone().flatten(),
     }
 }
 
@@ -748,6 +974,32 @@ pub fn drag_payload_bot_ids(bot_id: &BotId, multi_select: bool, selected: &[BotI
         selected.to_vec()
     } else {
         vec![bot_id.clone()]
+    }
+}
+
+/// Resolves which Bot IDs are carried when starting a drag on `bot_id`, keeping
+/// only Bots in the same `CloudAssistant` vs regular partition when the sidebar
+/// renders them in separate sections (`partition_by_backing_kind == true`).
+pub fn drag_payload_bot_ids_for_partition(
+    bot_id: &BotId,
+    multi_select: bool,
+    selected: &[BotId],
+    cloud_bot_ids: &HashSet<BotId>,
+    partition_by_backing_kind: bool,
+) -> Vec<BotId> {
+    let raw = drag_payload_bot_ids(bot_id, multi_select, selected);
+    if !partition_by_backing_kind {
+        return raw;
+    }
+    let target_is_cloud = cloud_bot_ids.contains(bot_id);
+    let filtered: Vec<BotId> = raw
+        .into_iter()
+        .filter(|id| cloud_bot_ids.contains(id) == target_is_cloud)
+        .collect();
+    if filtered.is_empty() {
+        vec![bot_id.clone()]
+    } else {
+        filtered
     }
 }
 
@@ -1104,7 +1356,7 @@ fn active_search_highlight_target(
         signals.filter_tab.get().min(2),
         signals.hide_paused.get(),
         signals.active_only.get(),
-        signals.sort_mode.get(),
+        snap.sort_mode,
     );
     if hits.is_empty() {
         return None;
@@ -1170,7 +1422,36 @@ pub fn render_sidebar_root(
                         "→ {}",
                         snap.locale.tr("Ungroup", "移出分组", "移出分組")
                     )),
-                    None => None,
+                    Some(SidebarDropTarget::BotRow {
+                        assign_group: Some(target_gid),
+                        ..
+                    }) => {
+                        let valid_groups: HashSet<&str> =
+                            snap.custom_groups.iter().map(|g| g.id.as_str()).collect();
+                        let same_group = payload.bot_ids.iter().all(|bid| {
+                            snap.bot_group_assignments
+                                .get(bid)
+                                .filter(|gid| valid_groups.contains(gid.as_str()))
+                                == target_gid.as_ref()
+                        });
+                        if same_group {
+                            None
+                        } else if let Some(gid) = target_gid {
+                            snap.custom_groups
+                                .iter()
+                                .find(|g| &g.id == gid)
+                                .map(|g| format!("→ {}", g.name))
+                        } else {
+                            Some(format!(
+                                "→ {}",
+                                snap.locale.tr("Ungroup", "移出分组", "移出分組")
+                            ))
+                        }
+                    }
+                    Some(SidebarDropTarget::BotRow {
+                        assign_group: None, ..
+                    })
+                    | None => None,
                 });
                 let mut ghost = view()
                     .absolute()
@@ -1339,12 +1620,37 @@ pub fn render_sidebar_root(
                 let target = signals.drop_target.get_untracked();
                 signals.cancel_drag();
                 if was_active && let Some(drop_t) = target {
-                    let group_id = resolve_drop_group_id(&drop_t);
-                    for bot_id in payload.bot_ids {
-                        b_drop.send(BotSpaceCommand::AssignBotGroup {
-                            bot_id,
-                            group_id: group_id.clone(),
-                        });
+                    match drop_t {
+                        SidebarDropTarget::Group(_) | SidebarDropTarget::Ungrouped => {
+                            let group_id = resolve_drop_group_id(&drop_t);
+                            for bot_id in payload.bot_ids {
+                                b_drop.send(BotSpaceCommand::AssignBotGroup {
+                                    bot_id,
+                                    group_id: group_id.clone(),
+                                });
+                            }
+                        }
+                        SidebarDropTarget::BotRow {
+                            target_bot_id,
+                            after,
+                            assign_group,
+                        } => {
+                            let new_order = snapshot.with_untracked(|snap| {
+                                let rendered = compute_full_rendered_bot_order(snap);
+                                compute_reordered_bot_ids(
+                                    &rendered,
+                                    &snap.bot_order,
+                                    &payload.bot_ids,
+                                    &target_bot_id,
+                                    after,
+                                )
+                            });
+                            b_drop.send(BotSpaceCommand::ReorderBots {
+                                bot_order: new_order,
+                                moved_bot_ids: payload.bot_ids,
+                                target_group_id: assign_group,
+                            });
+                        }
                     }
                 }
                 return;
@@ -1552,7 +1858,7 @@ fn render_single_instance_body(
     let hide_paused = signals.hide_paused.get();
     let active_only = signals.active_only.get();
     let has_extra_filters = hide_paused || active_only;
-    let active_sort = signals.sort_mode.get();
+    let active_sort = snap.sort_mode;
     let multi_select_active = signals.multi_select_mode.get();
     let drag_active = signals.drag_active.get();
     let current_drop_target = signals.drop_target.get();
@@ -1641,6 +1947,7 @@ fn render_single_instance_body(
         visible_order_vec.push(s.bot.id.clone());
     }
     let visible_bot_order = Arc::new(visible_order_vec);
+    let full_bot_order = Arc::new(compute_full_rendered_bot_order(snap));
 
     let mut list_col = view().w_full().px(px(8.0)).pb(px(16.0)).gap(px(1.5));
     let has_any_visible = !matching_bots.is_empty()
@@ -1771,6 +2078,7 @@ fn render_single_instance_body(
                     aggregate_group_attention(members);
 
                 let gid_enter = group.id.clone();
+                let gid_header_move = group.id.clone();
                 let gid_leave = group.id.clone();
                 let mut group_zone = view()
                     .w_full()
@@ -1778,16 +2086,27 @@ fn render_single_instance_body(
                     .pb(px(2.0))
                     .gap(px(1.5))
                     .on_mouse_enter(move |_ev: &MouseEvent| {
-                        if signals.drag_active.get_untracked() {
+                        if signals.drag_active.get_untracked()
+                            && signals
+                                .drag_payload
+                                .get_untracked()
+                                .is_some_and(|p| !p.is_cloud_assistant)
+                        {
                             signals
                                 .drop_target
                                 .set(Some(SidebarDropTarget::Group(gid_enter.clone())));
                         }
                     })
                     .on_mouse_leave(move |_ev: &MouseEvent| {
-                        if signals.drop_target.get_untracked().as_ref()
-                            == Some(&SidebarDropTarget::Group(gid_leave.clone()))
-                        {
+                        let should_clear = match signals.drop_target.get_untracked() {
+                            Some(SidebarDropTarget::Group(ref gid)) => gid == &gid_leave,
+                            Some(SidebarDropTarget::BotRow {
+                                assign_group: Some(Some(ref gid)),
+                                ..
+                            }) => gid == &gid_leave,
+                            _ => false,
+                        };
+                        if should_clear {
                             signals.drop_target.set(None);
                         }
                     });
@@ -1798,36 +2117,74 @@ fn render_single_instance_body(
                     ));
                 }
 
-                group_zone = group_zone.child(groups::render_custom_group_header(
-                    group,
-                    members.len(),
-                    needs_you_count,
-                    first_needs_you_bot,
-                    unread_count,
-                    is_expanded,
-                    is_drop_hovered,
-                    locale,
-                    theme,
-                    bridge.clone(),
-                    signals,
-                ));
+                group_zone = group_zone.child(
+                    view()
+                        .w_full()
+                        .on_mouse_move(move |_ev: &MouseEvent| {
+                            if signals.drag_active.get_untracked()
+                                && signals
+                                    .drag_payload
+                                    .get_untracked()
+                                    .is_some_and(|p| !p.is_cloud_assistant)
+                            {
+                                let next = Some(SidebarDropTarget::Group(gid_header_move.clone()));
+                                if signals.drop_target.get_untracked() != next {
+                                    signals.drop_target.set(next);
+                                }
+                            }
+                        })
+                        .child(groups::render_custom_group_header(
+                            group,
+                            members.len(),
+                            needs_you_count,
+                            first_needs_you_bot,
+                            unread_count,
+                            is_expanded,
+                            is_drop_hovered,
+                            locale,
+                            theme,
+                            bridge.clone(),
+                            signals,
+                        )),
+                );
 
                 if is_expanded {
                     if members.is_empty() {
+                        let gid_empty_move = group.id.clone();
                         group_zone = group_zone.child(
-                            view().w_full().px(px(12.0)).py(px(6.0)).child(
-                                text(locale.tr(
-                                    "Drag Bots here to group",
-                                    "拖动 Bot 到此处加入分组",
-                                    "拖動 Bot 到此處加入分組",
-                                ))
-                                .text_size(px(11.0))
-                                .text_color(if is_drop_hovered {
-                                    theme.primary
-                                } else {
-                                    theme.fg_muted
-                                }),
-                            ),
+                            view()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .on_mouse_move(move |_ev: &MouseEvent| {
+                                    if signals.drag_active.get_untracked()
+                                        && signals
+                                            .drag_payload
+                                            .get_untracked()
+                                            .is_some_and(|p| !p.is_cloud_assistant)
+                                    {
+                                        let next =
+                                            Some(SidebarDropTarget::Group(gid_empty_move.clone()));
+                                        if signals.drop_target.get_untracked() != next {
+                                            signals.drop_target.set(next);
+                                        }
+                                    }
+                                })
+                                .child(
+                                    text(locale.tr(
+                                        "Drag Bots here to group",
+                                        "拖动 Bot 到此处加入分组",
+                                        "拖動 Bot 到此處加入分組",
+                                    ))
+                                    .text_size(px(11.0))
+                                    .text_color(
+                                        if is_drop_hovered {
+                                            theme.primary
+                                        } else {
+                                            theme.fg_muted
+                                        },
+                                    ),
+                                ),
                         );
                     } else {
                         for s in members {
@@ -1843,6 +2200,8 @@ fn render_single_instance_body(
                                 snap,
                                 now_ms,
                                 visible_bot_order.clone(),
+                                full_bot_order.clone(),
+                                Some(Some(group.id.clone())),
                                 &valid_group_ids,
                                 multi_select_active,
                                 &selected_set,
@@ -1877,13 +2236,25 @@ fn render_single_instance_body(
                     .pb(px(4.0))
                     .gap(px(1.5))
                     .on_mouse_enter(move |_ev: &MouseEvent| {
-                        if signals.drag_active.get_untracked() {
+                        if signals.drag_active.get_untracked()
+                            && signals
+                                .drag_payload
+                                .get_untracked()
+                                .is_some_and(|p| !p.is_cloud_assistant && p.has_grouped_bot)
+                        {
                             signals.drop_target.set(Some(SidebarDropTarget::Ungrouped));
                         }
                     })
                     .on_mouse_leave(move |_ev: &MouseEvent| {
-                        if signals.drop_target.get_untracked() == Some(SidebarDropTarget::Ungrouped)
-                        {
+                        let should_clear = matches!(
+                            signals.drop_target.get_untracked(),
+                            Some(SidebarDropTarget::Ungrouped)
+                                | Some(SidebarDropTarget::BotRow {
+                                    assign_group: Some(None),
+                                    ..
+                                })
+                        );
+                        if should_clear {
                             signals.drop_target.set(None);
                         }
                     });
@@ -1900,6 +2271,19 @@ fn render_single_instance_body(
                         .px(px(8.0))
                         .pt(px(6.0))
                         .pb(px(2.0))
+                        .on_mouse_move(move |_ev: &MouseEvent| {
+                            if signals.drag_active.get_untracked()
+                                && signals
+                                    .drag_payload
+                                    .get_untracked()
+                                    .is_some_and(|p| !p.is_cloud_assistant && p.has_grouped_bot)
+                            {
+                                let next = Some(SidebarDropTarget::Ungrouped);
+                                if signals.drop_target.get_untracked() != next {
+                                    signals.drop_target.set(next);
+                                }
+                            }
+                        })
                         .flex_row()
                         .items_center()
                         .justify_between()
@@ -1948,6 +2332,19 @@ fn render_single_instance_body(
                             .py(px(10.0))
                             .rounded(px(9.0))
                             .bg(theme.sidebar_subtle_surface())
+                            .on_mouse_move(move |_ev: &MouseEvent| {
+                                if signals.drag_active.get_untracked()
+                                    && signals
+                                        .drag_payload
+                                        .get_untracked()
+                                        .is_some_and(|p| !p.is_cloud_assistant && p.has_grouped_bot)
+                                {
+                                    let next = Some(SidebarDropTarget::Ungrouped);
+                                    if signals.drop_target.get_untracked() != next {
+                                        signals.drop_target.set(next);
+                                    }
+                                }
+                            })
                             .items_center()
                             .child(
                                 text(locale.tr(
@@ -1980,6 +2377,8 @@ fn render_single_instance_body(
                             snap,
                             now_ms,
                             visible_bot_order.clone(),
+                            full_bot_order.clone(),
+                            Some(None),
                             &valid_group_ids,
                             multi_select_active,
                             &selected_set,
@@ -2004,6 +2403,7 @@ fn render_single_instance_body(
         snap,
         now_ms,
         visible_bot_order.clone(),
+        full_bot_order,
         &valid_group_ids,
         multi_select_active,
         &selected_set,
@@ -2033,6 +2433,7 @@ fn render_cloud_assistants_section(
     snap: &BotSpaceSnapshot,
     now_ms: i64,
     visible_bot_order: Arc<Vec<BotId>>,
+    full_bot_order: Arc<Vec<BotId>>,
     valid_group_ids: &HashSet<&str>,
     multi_select_active: bool,
     selected_set: &HashSet<&BotId>,
@@ -2133,6 +2534,8 @@ fn render_cloud_assistants_section(
                 snap,
                 now_ms,
                 visible_bot_order.clone(),
+                full_bot_order.clone(),
+                None,
                 valid_group_ids,
                 multi_select_active,
                 selected_set,
@@ -2585,7 +2988,7 @@ fn render_non_focal_tab_body(
     let hide_paused = signals.hide_paused.get();
     let active_only = signals.active_only.get();
     let has_extra_filters = hide_paused || active_only;
-    let active_sort = signals.sort_mode.get();
+    let active_sort = snap.sort_mode;
     let highlighted_hit = active_search_highlight_target(snap, signals);
 
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
@@ -2803,6 +3206,7 @@ fn render_non_focal_tab_body(
                             &section.runtime_id,
                             s,
                             section,
+                            snap.topic_sort_mode,
                             now_ms,
                             is_search_hl,
                             false,
@@ -2841,6 +3245,7 @@ fn render_non_focal_tab_body(
                         &section.runtime_id,
                         s,
                         section,
+                        snap.topic_sort_mode,
                         now_ms,
                         is_search_hl,
                         false,
@@ -2872,7 +3277,7 @@ fn render_grouped_multi_instance_body(
     let active_filter = signals.filter_tab.get().min(2);
     let hide_paused = signals.hide_paused.get();
     let active_only = signals.active_only.get();
-    let active_sort = signals.sort_mode.get();
+    let active_sort = snap.sort_mode;
     let highlighted_hit = active_search_highlight_target(snap, signals);
 
     let focal_status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
@@ -3111,6 +3516,7 @@ fn render_grouped_multi_instance_body(
                         .map(|s| s.bot.id.clone())
                         .collect::<Vec<_>>(),
                 );
+                let full_bot_order = Arc::new(compute_full_rendered_bot_order(snap));
                 if !matching_rooms.is_empty() {
                     body = body.child(render_section_label(
                         locale.tr("Groups", "群聊", "群聊"),
@@ -3166,6 +3572,8 @@ fn render_grouped_multi_instance_body(
                             snap,
                             now_ms,
                             visible_order.clone(),
+                            full_bot_order.clone(),
+                            None,
                             &valid_group_ids,
                             false,
                             &empty_selected,
@@ -3237,6 +3645,7 @@ fn render_grouped_multi_instance_body(
                             &section.runtime_id,
                             s,
                             section,
+                            snap.topic_sort_mode,
                             now_ms,
                             is_search_hl,
                             is_pinned,
@@ -3367,32 +3776,391 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sort_bots_defaults_to_latest_activity_timestamp_descending() {
-        let b1 = make_bot_status("b1", "Alpha", 1_000);
-        let b2 = make_bot_status("b2", "Beta", 5_000);
-        let b3 = make_bot_status("b3", "Gamma", 2_000);
+    fn make_bot_status_with_times(
+        id: &str,
+        name: &str,
+        created_at_ms: i64,
+        updated_at_ms: i64,
+    ) -> BotStatusSnapshot {
+        let mut status = make_bot_status(id, name, updated_at_ms);
+        status.bot.created_at_ms = created_at_ms;
+        status
+    }
 
-        let mut snap = BotSpaceSnapshot::default();
-        snap.bot_last_activity_ms.insert(bid("b3"), 9_000);
-
-        let mut list = vec![&b1, &b2, &b3];
-        sort_bots(&mut list, &snap, BotSidebarSort::default());
-        let ids: Vec<&str> = list.iter().map(|s| s.bot.id.as_str()).collect();
-        assert_eq!(ids, vec!["bot_b3", "bot_b2", "bot_b1"]);
+    fn make_room(id: &str, title: &str, created_at_ms: i64, updated_at_ms: i64) -> BotRoomRecord {
+        BotRoomRecord {
+            id: id.to_string(),
+            group_id: None,
+            title: title.to_string(),
+            member_bot_ids: vec![bid("b1"), bid("b2")],
+            member_refs: Vec::new(),
+            lead_bot_id: bid("b1"),
+            reply_mode: vibex_core::BotRoomReplyMode::DefaultBot,
+            last_addressed_bot_id: None,
+            created_at_ms,
+            updated_at_ms,
+        }
     }
 
     #[test]
-    fn sort_bots_by_name_orders_case_insensitively() {
-        let b1 = make_bot_status("b1", "zeta", 9_000);
-        let b2 = make_bot_status("b2", "Alpha", 1_000);
-        let b3 = make_bot_status("b3", "beta", 5_000);
-        let snap = BotSpaceSnapshot::default();
+    fn sort_bots_defaults_to_created_ascending_and_ignores_activity_jumps() {
+        let b1 = make_bot_status_with_times("b1", "Alpha", 1_000, 1_000);
+        let b2 = make_bot_status_with_times("b2", "Beta", 2_000, 9_000);
+        let b3 = make_bot_status_with_times("b3", "Gamma", 3_000, 5_000);
 
-        let mut list = vec![&b1, &b2, &b3];
-        sort_bots(&mut list, &snap, BotSidebarSort::Name);
+        let mut snap = BotSpaceSnapshot::default();
+        snap.bot_last_activity_ms.insert(bid("b3"), 50_000);
+
+        let mut list = vec![&b3, &b1, &b2];
+        sort_bots(&mut list, &snap, BotSidebarSort::default());
         let ids: Vec<&str> = list.iter().map(|s| s.bot.id.as_str()).collect();
-        assert_eq!(ids, vec!["bot_b2", "bot_b3", "bot_b1"]);
+        assert_eq!(ids, vec!["bot_b1", "bot_b2", "bot_b3"]);
+    }
+
+    #[test]
+    fn sort_bots_supports_manual_name_and_updated_modes() {
+        let b1 = make_bot_status_with_times("b1", "zeta", 1_000, 1_000);
+        let b2 = make_bot_status_with_times("b2", "Alpha", 2_000, 8_000);
+        let b3 = make_bot_status_with_times("b3", "beta", 3_000, 3_000);
+        let b4 = make_bot_status_with_times("b4", "Delta", 4_000, 2_000);
+
+        let mut snap = BotSpaceSnapshot::default();
+        snap.bot_last_activity_ms.insert(bid("b3"), 20_000);
+        snap.bot_order = vec![bid("b4"), bid("b2")];
+
+        // Manual: listed bots first in persisted order, unknown/new bots follow by created ASC.
+        let mut manual = vec![&b1, &b2, &b3, &b4];
+        sort_bots(&mut manual, &snap, BotSidebarSort::Manual);
+        assert_eq!(
+            manual.iter().map(|s| s.bot.id.as_str()).collect::<Vec<_>>(),
+            vec!["bot_b4", "bot_b2", "bot_b1", "bot_b3"]
+        );
+
+        // Name: case-insensitive ASC -> created_at_ms ASC -> id ASC.
+        let mut by_name = vec![&b1, &b2, &b3, &b4];
+        sort_bots(&mut by_name, &snap, BotSidebarSort::Name);
+        assert_eq!(
+            by_name
+                .iter()
+                .map(|s| s.bot.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bot_b2", "bot_b3", "bot_b4", "bot_b1"]
+        );
+
+        // Updated: latest activity timestamp DESC -> name ASC -> id ASC.
+        let mut by_updated = vec![&b1, &b2, &b3, &b4];
+        sort_bots(&mut by_updated, &snap, BotSidebarSort::Updated);
+        assert_eq!(
+            by_updated
+                .iter()
+                .map(|s| s.bot.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bot_b3", "bot_b2", "bot_b4", "bot_b1"]
+        );
+    }
+
+    #[test]
+    fn sort_rooms_supports_created_manual_fallback_name_and_updated() {
+        let r1 = make_room("r1", "zeta room", 1_000, 2_000);
+        let r2 = make_room("r2", "Alpha room", 2_000, 9_000);
+        let r3 = make_room("r3", "beta room", 3_000, 5_000);
+
+        let mut created = vec![&r3, &r1, &r2];
+        sort_rooms(&mut created, BotSidebarSort::Created);
+        assert_eq!(
+            created.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r1", "r2", "r3"]
+        );
+
+        // Manual falls back cleanly to Created ASC.
+        let mut manual = vec![&r3, &r1, &r2];
+        sort_rooms(&mut manual, BotSidebarSort::Manual);
+        assert_eq!(
+            manual.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r1", "r2", "r3"]
+        );
+
+        let mut by_name = vec![&r1, &r2, &r3];
+        sort_rooms(&mut by_name, BotSidebarSort::Name);
+        assert_eq!(
+            by_name.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r2", "r3", "r1"]
+        );
+
+        let mut by_updated = vec![&r1, &r2, &r3];
+        sort_rooms(&mut by_updated, BotSidebarSort::Updated);
+        assert_eq!(
+            by_updated.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r2", "r3", "r1"]
+        );
+    }
+
+    #[test]
+    fn sort_bot_topics_pins_home_folds_archived_and_supports_all_modes() {
+        let mut main = make_topic("session_main", "Alpha Home", true, None);
+        main.created_at_ms = 100;
+        main.updated_at_ms = 100;
+
+        let mut active_old = make_topic("session_a", "Zebra task", false, None);
+        active_old.created_at_ms = 200;
+        active_old.updated_at_ms = 9_000;
+
+        let mut active_new = make_topic("session_b", "alpha task", false, None);
+        active_new.created_at_ms = 500;
+        active_new.updated_at_ms = 500;
+
+        let mut arch_old = make_topic("session_c", "Old archive", false, Some(800));
+        arch_old.created_at_ms = 150;
+        arch_old.updated_at_ms = 9_500;
+
+        let mut arch_new = make_topic("session_d", "Beta archive", false, Some(900));
+        arch_new.created_at_ms = 400;
+        arch_new.updated_at_ms = 400;
+
+        let base = vec![arch_old, active_old, main, arch_new, active_new];
+
+        // Default Created DESC: main pinned first, newest active subtopic first
+        // (immune to older topic receiving a newer reply), archived sorted at bottom.
+        let mut created = base.clone();
+        sort_bot_topics(
+            &mut created,
+            "Alpha",
+            BotSpaceLocale::En,
+            BotTopicSort::Created,
+        );
+        assert_eq!(
+            created
+                .iter()
+                .map(|t| t.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "session_main",
+                "session_b",
+                "session_a",
+                "session_d",
+                "session_c"
+            ]
+        );
+
+        // Updated DESC: main still first, active sorted by updated_at_ms DESC, archived at bottom.
+        let mut updated = base.clone();
+        sort_bot_topics(
+            &mut updated,
+            "Alpha",
+            BotSpaceLocale::En,
+            BotTopicSort::Updated,
+        );
+        assert_eq!(
+            updated
+                .iter()
+                .map(|t| t.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "session_main",
+                "session_a",
+                "session_b",
+                "session_c",
+                "session_d"
+            ]
+        );
+
+        // Name ASC: main still first, active & archived sorted by resolved display title.
+        let mut by_name = base.clone();
+        sort_bot_topics(
+            &mut by_name,
+            "Alpha",
+            BotSpaceLocale::En,
+            BotTopicSort::Name,
+        );
+        assert_eq!(
+            by_name
+                .iter()
+                .map(|t| t.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "session_main",
+                "session_b",
+                "session_a",
+                "session_d",
+                "session_c"
+            ]
+        );
+
+        // BotSpaceSnapshot::sorted_topics_for_bot (used by collapsed-sidebar Topics popover)
+        // matches sort_bot_topics across all modes.
+        let bot_id = bid("alpha");
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::En,
+            topic_sort_mode: BotTopicSort::Created,
+            ..Default::default()
+        };
+        snap.bot_topics.insert(bot_id.clone(), base);
+        assert_eq!(
+            snap.sorted_topics_for_bot(&bot_id, "Alpha")
+                .iter()
+                .map(|t| t.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "session_main",
+                "session_b",
+                "session_a",
+                "session_d",
+                "session_c"
+            ]
+        );
+        snap.topic_sort_mode = BotTopicSort::Updated;
+        assert_eq!(
+            snap.sorted_topics_for_bot(&bot_id, "Alpha")
+                .iter()
+                .map(|t| t.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "session_main",
+                "session_a",
+                "session_b",
+                "session_c",
+                "session_d"
+            ]
+        );
+    }
+
+    #[test]
+    fn compute_reordered_bot_ids_and_drop_target_handle_single_multi_and_cross_group() {
+        let rendered = vec![bid("b1"), bid("b2"), bid("b3"), bid("b4")];
+        let existing = vec![bid("b1"), bid("b_hidden")];
+
+        // Move b4 before b2: anchors b1, b2, b3 in place and preserves b_hidden at tail.
+        let moved =
+            compute_reordered_bot_ids(&rendered, &existing, &[bid("b4")], &bid("b2"), false);
+        assert_eq!(
+            moved,
+            vec![bid("b1"), bid("b4"), bid("b2"), bid("b3"), bid("b_hidden")]
+        );
+
+        // Multi-select drag [b4, b2] after b1 preserves visual order [b2, b4].
+        let moved_multi =
+            compute_reordered_bot_ids(&rendered, &[], &[bid("b4"), bid("b2")], &bid("b1"), true);
+        assert_eq!(
+            moved_multi,
+            vec![bid("b1"), bid("b2"), bid("b4"), bid("b3")]
+        );
+
+        // Self-drop is rejected.
+        assert_eq!(
+            resolve_bot_row_drop_target(
+                &rendered,
+                &[],
+                &[bid("b2")],
+                &bid("b2"),
+                Some(None),
+                true,
+                false,
+                true,
+            ),
+            None
+        );
+
+        // Same-group adjacent no-op edge flips to the active edge when allow_flip is true.
+        assert_eq!(
+            resolve_bot_row_drop_target(
+                &rendered,
+                &[],
+                &[bid("b1")],
+                &bid("b2"),
+                Some(Some("grp-1".to_string())),
+                true,
+                false,
+                true,
+            ),
+            Some(SidebarDropTarget::BotRow {
+                target_bot_id: bid("b2"),
+                after: true,
+                assign_group: Some(Some("grp-1".to_string())),
+            })
+        );
+
+        // Cross-group drop onto adjacent row keeps prefer_after because it reassigns group.
+        assert_eq!(
+            resolve_bot_row_drop_target(
+                &rendered,
+                &[],
+                &[bid("b1")],
+                &bid("b2"),
+                Some(Some("grp-2".to_string())),
+                false,
+                false,
+                true,
+            ),
+            Some(SidebarDropTarget::BotRow {
+                target_bot_id: bid("b2"),
+                after: false,
+                assign_group: Some(Some("grp-2".to_string())),
+            })
+        );
+    }
+
+    #[test]
+    fn compute_full_rendered_bot_order_uses_flat_order_in_grouped_multi_instance_mode() {
+        let b_ungrouped = make_bot_status_with_times("u1", "EarlyUngrouped", 1_000, 1_000);
+        let mut b_cloud = make_bot_status_with_times("c1", "MidCloud", 2_000, 2_000);
+        b_cloud.bot.backing_kind = vibex_core::BotBackingKind::CloudAssistant;
+        let b_grouped = make_bot_status_with_times("g1", "LateGrouped", 3_000, 3_000);
+
+        let mut snap = BotSpaceSnapshot {
+            statuses: vec![b_grouped.clone(), b_cloud.clone(), b_ungrouped.clone()],
+            sort_mode: BotSidebarSort::Created,
+            custom_groups: vec![crate::bridge::BotSidebarGroup {
+                id: "grp-1".to_string(),
+                name: "Team".to_string(),
+                collapsed: false,
+            }],
+            bot_group_assignments: HashMap::from([(b_grouped.bot.id.clone(), "grp-1".to_string())]),
+            ..Default::default()
+        };
+
+        // Single-instance mode partitions: custom_groups -> ungrouped -> cloud.
+        assert_eq!(
+            compute_full_rendered_bot_order(&snap),
+            vec![bid("g1"), bid("u1"), bid("c1")]
+        );
+
+        // Multi-instance Grouped mode renders focal Bots as one flat sorted list.
+        snap.multi_instance_mode = BotSidebarMultiInstanceMode::Grouped;
+        snap.runtime_sections = vec![BotRuntimeSectionSnapshot {
+            runtime_id: "local".to_string(),
+            display_name: "Local".to_string(),
+            is_local: true,
+            is_focal: true,
+            is_online: true,
+            statuses: snap.statuses.clone(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            compute_full_rendered_bot_order(&snap),
+            vec![bid("u1"), bid("c1"), bid("g1")]
+        );
+    }
+
+    #[test]
+    fn drag_payload_bot_ids_for_partition_splits_mixed_regular_and_cloud_selection() {
+        let selected = vec![bid("r1"), bid("c1"), bid("r2"), bid("c2")];
+        let cloud_ids: HashSet<BotId> = [bid("c1"), bid("c2")].into_iter().collect();
+
+        // Partitioned layout: dragging a regular Bot excludes Cloud Assistants.
+        assert_eq!(
+            drag_payload_bot_ids_for_partition(&bid("r1"), true, &selected, &cloud_ids, true),
+            vec![bid("r1"), bid("r2")]
+        );
+        // Partitioned layout: dragging a Cloud Assistant excludes regular Bots.
+        assert_eq!(
+            drag_payload_bot_ids_for_partition(&bid("c1"), true, &selected, &cloud_ids, true),
+            vec![bid("c1"), bid("c2")]
+        );
+        // Flat grouped layout: mixed selection is preserved together.
+        assert_eq!(
+            drag_payload_bot_ids_for_partition(&bid("r1"), true, &selected, &cloud_ids, false),
+            selected
+        );
     }
 
     #[test]
@@ -3444,6 +4212,22 @@ mod tests {
             Some("grp-1".to_string())
         );
         assert_eq!(resolve_drop_group_id(&SidebarDropTarget::Ungrouped), None);
+        assert_eq!(
+            resolve_drop_group_id(&SidebarDropTarget::BotRow {
+                target_bot_id: bid("b1"),
+                after: true,
+                assign_group: Some(Some("grp-2".to_string())),
+            }),
+            Some("grp-2".to_string())
+        );
+        assert_eq!(
+            resolve_drop_group_id(&SidebarDropTarget::BotRow {
+                target_bot_id: bid("b1"),
+                after: false,
+                assign_group: Some(None),
+            }),
+            None
+        );
     }
 
     #[test]
@@ -3834,47 +4618,6 @@ mod tests {
                 },
             ]
         );
-    }
-
-    #[test]
-    fn smart_sort_pins_needs_you_bots_above_recent_idle_bots() {
-        let mut b1 = make_bot_status("b1", "OlderNeedsYou", 1_000);
-        b1.needs_you.push(BotNeedsYouEntry {
-            id: "ny-1".to_string(),
-            bot_id: b1.bot.id.clone(),
-            bot_name: b1.bot.name.clone(),
-            item_id: None,
-            item_number: None,
-            session_id: VibexSessionId::parse("session_main").unwrap(),
-            worker_session_id: None,
-            title: "Approve deploy".to_string(),
-            detail: String::new(),
-            question_detail: None,
-            linked_pr_url: None,
-            options: Vec::new(),
-            approval_request_id: None,
-            source_instance_id: None,
-            source_instance_label: None,
-            peer_collaboration_id: None,
-            peer_action_kind: None,
-            peer_recipient_label: None,
-            peer_reply_draft: None,
-            peer_redaction_warning: None,
-            cloud_action: None,
-            unread: true,
-            created_at_ms: 1_000,
-        });
-        let b2 = make_bot_status("b2", "RecentIdle", 9_000);
-        let snap = BotSpaceSnapshot::default();
-
-        let mut list = vec![&b2, &b1];
-        sort_bots(&mut list, &snap, BotSidebarSort::Smart);
-        assert_eq!(list[0].bot.id, bid("b1"));
-        assert_eq!(list[1].bot.id, bid("b2"));
-
-        // Updated mode still strictly sorts by timestamp
-        sort_bots(&mut list, &snap, BotSidebarSort::Updated);
-        assert_eq!(list[0].bot.id, bid("b2"));
     }
 
     #[test]
@@ -4361,7 +5104,7 @@ mod tests {
             ..Default::default()
         };
         let grouped_hits =
-            collect_visible_search_hits(&snap, "release", 0, false, false, BotSidebarSort::Smart);
+            collect_visible_search_hits(&snap, "release", 0, false, false, BotSidebarSort::Created);
         assert_eq!(
             grouped_hits,
             vec![SidebarSearchHit::Bot {
@@ -4371,8 +5114,14 @@ mod tests {
         );
 
         // Searching the focal Bot's tag must not leak onto non-focal Bots.
-        let focal_only_hits =
-            collect_visible_search_hits(&snap, "localonly", 0, false, false, BotSidebarSort::Smart);
+        let focal_only_hits = collect_visible_search_hits(
+            &snap,
+            "localonly",
+            0,
+            false,
+            false,
+            BotSidebarSort::Created,
+        );
         assert_eq!(
             focal_only_hits,
             vec![SidebarSearchHit::Bot {
@@ -4385,7 +5134,7 @@ mod tests {
         snap.multi_instance_mode = BotSidebarMultiInstanceMode::Tabs;
         snap.selected_runtime_id = Some("remote-a".to_string());
         let tab_empty_hits =
-            collect_visible_search_hits(&snap, "", 0, false, false, BotSidebarSort::Smart);
+            collect_visible_search_hits(&snap, "", 0, false, false, BotSidebarSort::Created);
         assert_eq!(
             tab_empty_hits,
             vec![
@@ -4402,7 +5151,7 @@ mod tests {
 
         // Searching by tag inside a collapsed mirrored custom group reveals it.
         let tab_tag_hits =
-            collect_visible_search_hits(&snap, "oncall", 0, false, false, BotSidebarSort::Smart);
+            collect_visible_search_hits(&snap, "oncall", 0, false, false, BotSidebarSort::Created);
         assert_eq!(
             tab_tag_hits,
             vec![SidebarSearchHit::Bot {

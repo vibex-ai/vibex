@@ -13,6 +13,7 @@ pub mod search;
 mod sections_compute;
 mod sections_connections;
 mod sections_general;
+mod sections_layout;
 mod sections_system;
 mod sections_tools;
 mod sections_workspace;
@@ -43,16 +44,17 @@ pub use bridge::{
     ConnectionsProbeSnapshot, ConnectionsSnapshot, HelperAiAgentItem, HelperAiCatalogSnapshot,
     HelperAiGatewayModelItem, HelperAiProviderItem, HelperAiTestSnapshot, ImChannelRow,
     ImChannelsSnapshot, ImPairedIdentityRow, ImRecentSessionOption, ImReplyLanguage,
-    ImSessionBindingRow, LocalClientsStatusSnapshot, NAV_GROUPS, OperatorAccessSnapshot,
-    OperatorApprovalDefault, OperatorAuditRow, OperatorIssuedSecretBanner, OperatorListenerState,
-    OperatorPrincipalRow, PairedPhoneDeviceRow, PendingSshSetupItem, PhoneDeviceTone,
-    PhoneDevicesSnapshot, PhoneDevicesStatus, PluginImChannelOption, ProvisioningPhase,
-    SettingsBridge, SettingsCommand, SettingsInstanceOption, SettingsInstanceSwitcherSnapshot,
-    SettingsLocale, SettingsSection, SettingsSnapshot, SettingsUiAppearance, ShortcutCategory,
-    ShortcutRowSnapshot, ShortcutsSnapshot, SpeechDownloadSnapshot, SpeechModelRowSnapshot,
-    SpeechRuntimeMetaSnapshot, SshDiscoveredHost, SshLogSnapshot, SshProvisioningDialogSnapshot,
-    StorageUsageBreakdown, StorageUsageSnapshot, ThemePaletteCardSnapshot, ThemeSwatchColors,
-    ThemeVariantSnapshot, WslProvisioningDialogSnapshot,
+    ImSessionBindingRow, LayoutSettingsSnapshot, LocalClientsStatusSnapshot, NAV_GROUPS,
+    OperatorAccessSnapshot, OperatorApprovalDefault, OperatorAuditRow, OperatorIssuedSecretBanner,
+    OperatorListenerState, OperatorPrincipalRow, PairedPhoneDeviceRow, PendingSshSetupItem,
+    PhoneDeviceTone, PhoneDevicesSnapshot, PhoneDevicesStatus, PluginImChannelOption,
+    ProvisioningPhase, RightWorkbenchToolRowSnapshot, SettingsBridge, SettingsCommand,
+    SettingsInstanceOption, SettingsInstanceSwitcherSnapshot, SettingsLocale, SettingsSection,
+    SettingsSnapshot, SettingsUiAppearance, ShortcutCategory, ShortcutRowSnapshot,
+    ShortcutsSnapshot, SpeechDownloadSnapshot, SpeechModelRowSnapshot, SpeechRuntimeMetaSnapshot,
+    SshDiscoveredHost, SshLogSnapshot, SshProvisioningDialogSnapshot, StorageUsageBreakdown,
+    StorageUsageSnapshot, ThemePaletteCardSnapshot, ThemeSwatchColors, ThemeVariantSnapshot,
+    WslProvisioningDialogSnapshot,
 };
 pub use search::{
     SETTINGS_SEARCH_MAX_RESULTS, SettingsSearchCandidate, SettingsSearchVisibility,
@@ -92,6 +94,7 @@ fn section_icon(section: SettingsSection) -> ImageSrc {
     match section {
         SettingsSection::General => icons::settings_2(),
         SettingsSection::Appearance => icons::palette(),
+        SettingsSection::Layout => icons::panel_left(),
         SettingsSection::Shortcuts => icons::keyboard(),
         SettingsSection::Workbench => icons::layout_dashboard(),
         SettingsSection::Session => icons::bot(),
@@ -981,6 +984,14 @@ pub fn SettingsRoot() -> impl IntoElement {
                                         b_inner.clone(),
                                     )
                                 }
+                                SettingsSection::Layout => sections_layout::render_layout_page(
+                                    &snap,
+                                    page_width,
+                                    stacked_rows,
+                                    signals,
+                                    theme,
+                                    b_inner.clone(),
+                                ),
                                 SettingsSection::Shortcuts => {
                                     sections_general::render_shortcuts_page(
                                         &snap,
@@ -2057,7 +2068,7 @@ mod tests {
             count += group.sections.len();
         }
         assert_eq!(count, SettingsSection::ALL.len());
-        assert_eq!(SettingsSection::ALL.len(), 21);
+        assert_eq!(SettingsSection::ALL.len(), 22);
     }
 
     #[test]
@@ -2763,6 +2774,7 @@ mod tests {
     fn search_candidate_titles_align_with_section_highlights() {
         let all_sections_src = [
             include_str!("sections_general.rs"),
+            include_str!("sections_layout.rs"),
             include_str!("sections_workspace.rs"),
             include_str!("sections_tools.rs"),
             include_str!("sections_connections.rs"),

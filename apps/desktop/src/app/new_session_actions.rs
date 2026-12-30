@@ -4911,6 +4911,7 @@ impl VibexWorkbench {
                         .sidebar
                         .organization
                         .detach_archived_session(session_id);
+                    self.remove_saved_prompt_drafts_for_session(session_id);
                 }
             }
             SidebarSessionRemoval::Archive => self

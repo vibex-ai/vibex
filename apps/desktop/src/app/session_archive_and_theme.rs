@@ -2074,10 +2074,26 @@ impl VibexWorkbench {
         &self,
         visibility: WorkbenchVisibility,
     ) -> f32 {
-        if visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible {
+        let rail = if self.left_activity_rail_docked(visibility) {
+            LEFT_ACTIVITY_RAIL_WIDTH
+        } else {
+            0.0
+        };
+        let tree = if visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible {
             self.sidebar_panel_width(visibility)
         } else {
             0.0
+        };
+        rail + tree
+    }
+
+    pub(in crate::app) fn right_activity_bar_outer_width(&self) -> f32 {
+        if self.is_unified_right_panel_style() {
+            0.0
+        } else if self.is_floating_sheets_style() {
+            RIGHT_ACTIVITY_BAR_WIDTH + FLOATING_SHEET_GAP + FLOATING_SHEET_OUTER_MARGIN
+        } else {
+            RIGHT_ACTIVITY_BAR_WIDTH
         }
     }
 
@@ -2086,10 +2102,21 @@ impl VibexWorkbench {
         &self,
         visibility: WorkbenchVisibility,
     ) -> f32 {
-        if visibility.right_rail_docked && self.right_rail_visible_flag() {
-            self.right_rail_panel_width(visibility)
+        let extra_sheet_frame =
+            if !self.is_unified_right_panel_style() && self.is_floating_sheets_style() {
+                FLOATING_SHEET_GAP + FLOATING_SHEET_OUTER_MARGIN
+            } else {
+                0.0
+            };
+        if !self.is_unified_right_panel_style()
+            && visibility.right_rail_docked
+            && self.right_rail_visible_flag()
+        {
+            self.right_rail_panel_width(visibility) + extra_sheet_frame
+        } else if self.is_unified_right_panel_style() {
+            0.0
         } else {
-            RIGHT_ACTIVITY_BAR_WIDTH
+            RIGHT_ACTIVITY_BAR_WIDTH + extra_sheet_frame
         }
     }
 
@@ -2280,7 +2307,14 @@ impl VibexWorkbench {
         _cx: &Context<Self>,
     ) -> Option<(f32, f32)> {
         let panel_visible = match panel {
-            RightPanelKind::Preview => visibility.preview_docked && self.preview_visible_flag(),
+            RightPanelKind::Preview => {
+                visibility.preview_docked
+                    && if self.is_unified_right_panel_style() {
+                        self.unified_right_panel_open()
+                    } else {
+                        self.preview_visible_flag()
+                    }
+            }
             RightPanelKind::RightRail => {
                 (visibility.right_rail_docked && self.right_rail_visible_flag())
                     || (!visibility.right_rail_docked && self.right_rail_overlay_open)
@@ -3019,7 +3053,7 @@ impl VibexWorkbench {
 
     pub(in crate::app) fn open_sidebar_hover_preview(&mut self, cx: &mut Context<Self>) {
         self.sidebar_hover_preview_close_task = None;
-        if self.sidebar_active_visible() {
+        if !self.ui_state.sidebar.hover_peek_enabled || self.sidebar_active_visible() {
             self.sidebar_hover_preview_open = false;
             return;
         }
@@ -3090,11 +3124,17 @@ impl VibexWorkbench {
             return;
         }
         let viewport_width = self.last_visibility.layout.viewport_width;
+        let rail_extra = if self.left_activity_rail_docked(self.last_visibility) {
+            LEFT_ACTIVITY_RAIL_WIDTH + 8.0
+        } else {
+            0.0
+        };
         let position = window.mouse_position();
-        let over_trigger = position.x <= px(TITLE_BAR_COLLAPSED_SIDEBAR_WIDTH)
-            && position.y <= px(TITLE_BAR_HEIGHT);
+        let over_trigger = (position.x <= px(TITLE_BAR_COLLAPSED_SIDEBAR_WIDTH)
+            && position.y <= px(TITLE_BAR_HEIGHT))
+            || (rail_extra > 0.0 && position.x <= px(LEFT_ACTIVITY_RAIL_WIDTH));
         let over_panel = position.y >= px(TITLE_BAR_HEIGHT)
-            && position.x <= px(sidebar_floating_width(viewport_width));
+            && position.x <= px(sidebar_floating_width(viewport_width) + rail_extra);
         if !over_trigger && !over_panel {
             self.schedule_sidebar_hover_preview_close(cx);
         }
@@ -3279,9 +3319,16 @@ impl VibexWorkbench {
     }
 
     pub(in crate::app) fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        if self.is_unified_right_panel_style() {
+            self.toggle_unified_right_panel(cx);
+            return;
+        }
         if self.preview_panel_open() {
             self.collapse_code_preview(cx);
             return;
+        }
+        if self.ui_state.right_rail.split_policy.is_single_column() {
+            self.close_right_rail(cx);
         }
         if self.last_visibility.preview_docked {
             if self.set_preview_visible_flag(true) {
@@ -3318,6 +3365,11 @@ impl VibexWorkbench {
     /// decided where the panel lives, and re-reading the preference there would
     /// undo the move they are in the middle of.
     pub(in crate::app) fn show_code_preview_inline(&mut self, cx: &mut Context<Self>) {
+        if !self.is_unified_right_panel_style()
+            && self.ui_state.right_rail.split_policy.is_single_column()
+        {
+            self.close_right_rail(cx);
+        }
         let visibility_changed = self.set_preview_visible_flag(true);
         if !self.last_visibility.preview_docked {
             self.preview_overlay_open = true;
@@ -3425,10 +3477,18 @@ impl VibexWorkbench {
             self.child_agent_active_tab = Some(child_session_id.clone());
             self.ensure_child_agent_timeline(child_session_id, false, cx);
         }
+        if self.is_unified_right_panel_style() {
+            self.child_agent_panel_active = true;
+            self.open_unified_right_rail_tool_tab("child-agents".to_string(), None, None, cx);
+            return;
+        }
         self.child_agent_panel_active = true;
         self.computer_panel_active = false;
         self.plugin_slots.deactivate_right_rail(cx);
         self.drop_embedded_phone_panel(true);
+        if self.ui_state.right_rail.split_policy.is_single_column() {
+            self.collapse_code_preview(cx);
+        }
         let visibility_changed = !self.ui_state.workbench.right_rail_visible;
         self.ui_state.workbench.right_rail_visible = true;
         if !self.right_rail_docks_when_open(cx) {
@@ -3508,6 +3568,19 @@ impl VibexWorkbench {
         if mode == RightRailMode::Git && !self.selected_session_supports_git() {
             return;
         }
+        if self.is_unified_right_panel_style() {
+            let tool_id = match mode {
+                RightRailMode::Files => "files",
+                RightRailMode::Git => "git",
+            };
+            if mode == RightRailMode::Files {
+                self.code_right_rail.update(cx, |right_rail, cx| {
+                    right_rail.set_mode(RightRailMode::Files, cx)
+                });
+            }
+            self.open_unified_right_rail_tool_tab(tool_id.to_string(), None, None, cx);
+            return;
+        }
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
         self.plugin_slots.deactivate_right_rail(cx);
@@ -3524,6 +3597,9 @@ impl VibexWorkbench {
             .update(cx, |right_rail, cx| right_rail.set_mode(mode, cx));
         if !self.new_session_open {
             self.ui_state.right_rail.selected_activity_id = Some(activity_id);
+        }
+        if self.ui_state.right_rail.split_policy.is_single_column() {
+            self.collapse_code_preview(cx);
         }
         let visibility_changed = self.set_right_rail_visible_flag(true);
         if !self.right_rail_docks_when_open(cx) {
@@ -3564,6 +3640,10 @@ impl VibexWorkbench {
     }
 
     pub(in crate::app) fn toggle_right_rail(&mut self, cx: &mut Context<Self>) {
+        if self.is_unified_right_panel_style() {
+            self.toggle_unified_right_panel(cx);
+            return;
+        }
         let panel_open = if self.last_visibility.right_rail_docked {
             self.right_rail_visible_flag()
         } else {
@@ -3734,6 +3814,7 @@ impl VibexWorkbench {
 
     pub(in crate::app) fn render_right_rail_activity_bar(
         &mut self,
+        bottom_pad: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let git_available = self.selected_session_supports_git();
@@ -3779,6 +3860,14 @@ impl VibexWorkbench {
         let ordered_items = self.right_rail_activity_order();
         let mut activities = Vec::with_capacity(ordered_items.len());
         for item in ordered_items {
+            if self
+                .ui_state
+                .right_rail
+                .activity_hidden
+                .contains(&item.id())
+            {
+                continue;
+            }
             let (slot_id, button, drag_plugin_icon): (
                 SharedString,
                 AnyElement,
@@ -4055,6 +4144,21 @@ impl VibexWorkbench {
             );
         }
 
+        let floating_sheets = self.is_floating_sheets_style();
+        let is_dark = cx.theme().is_dark();
+        let frame_width = if floating_sheets {
+            RIGHT_ACTIVITY_BAR_WIDTH + FLOATING_SHEET_GAP + FLOATING_SHEET_OUTER_MARGIN
+        } else {
+            RIGHT_ACTIVITY_BAR_WIDTH
+        };
+        let bar_bg = if floating_sheets {
+            theme::sheet_surface(is_dark)
+        } else {
+            cx.theme().background
+        };
+        let sheet_border = floating_sheets
+            .then(|| theme::sheet_border_color(&self.ui_state.appearance, false, is_dark));
+
         // The bar starts below the floating chrome rather than painting behind
         // it. Its column reaches the window's top edge, and a surface there
         // would be a second layer under the title bar's own right-hand cluster:
@@ -4062,10 +4166,15 @@ impl VibexWorkbench {
         // this is exactly the strip that showed it.
         v_flex()
             .id("right-rail-activity-bar-frame")
-            .w(px(RIGHT_ACTIVITY_BAR_WIDTH))
+            .w(px(frame_width))
             .h_full()
             .flex_none()
             .pt(px(TITLE_BAR_HEIGHT))
+            .when(floating_sheets, |this| {
+                this.pl(px(FLOATING_SHEET_GAP))
+                    .pr(px(FLOATING_SHEET_OUTER_MARGIN))
+                    .pb(px(bottom_pad))
+            })
             .child(
                 v_flex()
                     .id("right-rail-activity-bar")
@@ -4074,9 +4183,18 @@ impl VibexWorkbench {
                     .min_h_0()
                     .items_center()
                     .gap(px(RIGHT_ACTIVITY_ITEM_GAP))
-                    // Inset right panels float as borderless rounded cards, so
-                    // the activity bar draws no vertical divider seam beside them.
-                    .bg(cx.theme().background)
+                    // Inset right panels float as borderless rounded cards in
+                    // Tiled mode, while FloatingSheets frames the fixed rail
+                    // itself as a rounded top-and-bottom Sheet card matching
+                    // sibling Sheet height and corner radius.
+                    .bg(bar_bg)
+                    .when_some(sheet_border, |this, border| {
+                        this.rounded(px(FLOATING_SHEET_RADIUS))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(border)
+                            .when(!is_dark, |card| card.shadow_xs())
+                    })
                     .pt(px(RIGHT_ACTIVITY_BAR_VERTICAL_PADDING))
                     .pb(px(RIGHT_ACTIVITY_BAR_VERTICAL_PADDING))
                     .children(activities)
@@ -6534,6 +6652,9 @@ impl VibexWorkbench {
             .update(cx, |workbench, cx| workbench.sync_locale(window, cx));
         self.code_right_rail
             .update(cx, |right_rail, cx| right_rail.sync_locale(window, cx));
+        if let Some(git_rail) = self.code_git_rail.as_ref() {
+            git_rail.update(cx, |right_rail, cx| right_rail.sync_locale(window, cx));
+        }
         self.management_view
             .update(cx, |management, cx| management.sync_locale(window, cx));
         // `sync_locale_dependents` can run while `FoundationSettings` is on the
@@ -11089,7 +11210,9 @@ impl VibexWorkbench {
         // does not re-register tools.
         let title_session_capabilities = selected_session
             .as_ref()
-            .filter(|_| show_session_context)
+            .filter(|_| {
+                show_session_context && self.ui_state.workbench.topbar_show_capability_pills
+            })
             .and_then(|session| self.render_session_capability_pill(session, cx));
         // The ad-hoc split's own controls ride beside the focused session's
         // heading: merging returns the plain view, and closing drops the
@@ -11150,6 +11273,9 @@ impl VibexWorkbench {
                 )
                 .into_any_element()
         });
+        let floating_sheets = self.is_floating_sheets_style();
+        let unified_right_style = self.is_unified_right_panel_style();
+        let activity_rail_docked = self.left_activity_rail_docked(self.last_visibility);
         let sidebar_selected = if self.last_visibility.sidebar_docked {
             self.ui_state.workbench.sidebar_visible
         } else {
@@ -11157,7 +11283,15 @@ impl VibexWorkbench {
         };
         let sidebar_inline_open =
             self.last_visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible;
-        let sidebar_width = if sidebar_inline_open {
+        let sidebar_width = if activity_rail_docked {
+            (LEFT_ACTIVITY_RAIL_WIDTH
+                + if sidebar_inline_open {
+                    self.sidebar_panel_width(self.last_visibility)
+                } else {
+                    0.0
+                })
+            .max(TITLE_BAR_COLLAPSED_SIDEBAR_WIDTH)
+        } else if sidebar_inline_open {
             self.sidebar_panel_width(self.last_visibility)
         } else {
             TITLE_BAR_COLLAPSED_SIDEBAR_WIDTH
@@ -11186,12 +11320,29 @@ impl VibexWorkbench {
         let window_controls_maximized = window.is_maximized();
         let window_radii = gpui_component::window_corner_radii(window, cx);
         let left_controls_over_frosted_sidebar =
-            sidebar_inline_open && self.ui_state.appearance.sidebar_frosted_glass;
+            (sidebar_inline_open || activity_rail_docked || floating_sheets)
+                && self.ui_state.appearance.sidebar_frosted_glass;
         let titlebar_sidebar_button_variant = if left_controls_over_frosted_sidebar {
             sidebar_ghost_variant(cx)
         } else {
             gpui_component::button::ButtonVariant::Ghost
         };
+        let titlebar_right_button_variant =
+            if floating_sheets && self.ui_state.appearance.sidebar_frosted_glass {
+                sidebar_ghost_variant(cx)
+            } else {
+                gpui_component::button::ButtonVariant::Ghost
+            };
+        let show_history_buttons = self.ui_state.workbench.topbar_show_history_buttons;
+        let agent_tab_open = !bot_mode && self.ui_state.workbench.active_tab == "agent";
+        let unified_panel_open = unified_right_style && self.unified_right_panel_open();
+        let unified_panel_has_signal = (self.ui_state.workbench.show_git_change_count
+            && self.git_pending_commit_count > 0)
+            || (!self.new_session_open
+                && (has_managed_child_agent_delegations(&self.timeline.items)
+                    || !self.child_agent_tabs.is_empty()
+                    || self.selected_session_has_computer()
+                    || self.selected_session_phone_device_id().is_some()));
         let show_app_update_entry =
             self.update_surfaces_enabled() && self.update_snapshot.state.should_show_update_entry();
         let show_agent_update_entry = self.agent_update_entry_visible();
@@ -11298,12 +11449,15 @@ impl VibexWorkbench {
                             // hole in the chrome. The collapsed segment
                             // therefore takes the same page the rest of the
                             // strip paints.
-                            .when(!sidebar_inline_open, |this| {
-                                this.bg(cx.theme().background)
-                                    .when(window_controls.left.is_empty(), |this| {
-                                        this.rounded_tl(window_radii.top_left)
-                                    })
-                            })
+                            .when(
+                                !sidebar_inline_open && !activity_rail_docked && !floating_sheets,
+                                |this| {
+                                    this.bg(cx.theme().background)
+                                        .when(window_controls.left.is_empty(), |this| {
+                                            this.rounded_tl(window_radii.top_left)
+                                        })
+                                },
+                            )
                             .px(px(TITLE_BAR_CLUSTER_PAD))
                             .when(cfg!(target_os = "macos"), |this| this.pl(px(80.0)))
                             .child(
@@ -11336,52 +11490,58 @@ impl VibexWorkbench {
                                                     })),
                                             ),
                                     )
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(TITLE_BAR_CONTROL_GAP))
-                                            .ml(px(TITLE_BAR_GROUP_GAP))
-                                            .child(
-                                                Button::new("navigate-back")
-                                                    .small()
-                                                    .with_variant(titlebar_sidebar_button_variant)
-                                                    .compact()
-                                                    .size(px(TITLE_BAR_CONTROL_SIZE))
-                                                    .px_0()
-                                                    .tooltip(strings.go_back)
-                                                    .disabled(!can_go_back)
-                                                    .child(
-                                                        Icon::new(IconName::ArrowLeft).size(px(
-                                                            TITLE_BAR_CONTROL_ICON_SIZE,
+                                    .when(show_history_buttons, |this| {
+                                        this.child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(TITLE_BAR_CONTROL_GAP))
+                                                .ml(px(TITLE_BAR_GROUP_GAP))
+                                                .child(
+                                                    Button::new("navigate-back")
+                                                        .small()
+                                                        .with_variant(
+                                                            titlebar_sidebar_button_variant,
+                                                        )
+                                                        .compact()
+                                                        .size(px(TITLE_BAR_CONTROL_SIZE))
+                                                        .px_0()
+                                                        .tooltip(strings.go_back)
+                                                        .disabled(!can_go_back)
+                                                        .child(
+                                                            Icon::new(IconName::ArrowLeft).size(px(
+                                                                TITLE_BAR_CONTROL_ICON_SIZE,
+                                                            )),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.navigate_back(window, cx);
+                                                            },
                                                         )),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.navigate_back(window, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("navigate-forward")
-                                                    .small()
-                                                    .with_variant(titlebar_sidebar_button_variant)
-                                                    .compact()
-                                                    .size(px(TITLE_BAR_CONTROL_SIZE))
-                                                    .px_0()
-                                                    .tooltip(strings.go_forward)
-                                                    .disabled(!can_go_forward)
-                                                    .child(
-                                                        Icon::new(IconName::ArrowRight).size(px(
-                                                            TITLE_BAR_CONTROL_ICON_SIZE,
+                                                )
+                                                .child(
+                                                    Button::new("navigate-forward")
+                                                        .small()
+                                                        .with_variant(
+                                                            titlebar_sidebar_button_variant,
+                                                        )
+                                                        .compact()
+                                                        .size(px(TITLE_BAR_CONTROL_SIZE))
+                                                        .px_0()
+                                                        .tooltip(strings.go_forward)
+                                                        .disabled(!can_go_forward)
+                                                        .child(
+                                                            Icon::new(IconName::ArrowRight).size(
+                                                                px(TITLE_BAR_CONTROL_ICON_SIZE),
+                                                            ),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.navigate_forward(window, cx);
+                                                            },
                                                         )),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.navigate_forward(window, cx);
-                                                        },
-                                                    )),
-                                            ),
-                                    ),
+                                                ),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -11394,11 +11554,13 @@ impl VibexWorkbench {
                             .gap_0()
                             .py_1()
                             .px_3()
-                            // The workbench end of the strip owns its surface,
-                            // so panels below never show through the chrome.
-                            .bg(cx.theme().background)
-                            .when(window_controls.right.is_empty(), |this| {
-                                this.rounded_tr(window_radii.top_right)
+                            // The workbench end of the strip owns its surface in
+                            // Tiled mode, while FloatingSheets lets the Desk shine through.
+                            .when(!floating_sheets, |this| {
+                                this.bg(cx.theme().background)
+                                    .when(window_controls.right.is_empty(), |inner| {
+                                        inner.rounded_tr(window_radii.top_right)
+                                    })
                             })
                             .text_color(cx.theme().foreground)
                             .when(management_open, |this| {
@@ -11417,7 +11579,8 @@ impl VibexWorkbench {
                                                 .rounded(px(6.0))
                                                 .bg(cx.theme().primary.opacity(0.08))
                                                 .child(
-                                                    Icon::new(IconName::Settings2)
+                                                    Icon::default()
+                                                        .path("icons/vibex/extensions.svg")
                                                         .size(px(14.0))
                                                         .text_color(cx.theme().primary),
                                                 ),
@@ -11463,7 +11626,7 @@ impl VibexWorkbench {
                                                         .bg(cx.theme().primary.opacity(0.08))
                                                         .child(
                                                             Icon::default()
-                                                                .path("icons/vibex/activity.svg")
+                                                                .path("icons/vibex/speedometer.svg")
                                                                 .size(px(15.0))
                                                                 .text_color(cx.theme().primary),
                                                         ),
@@ -11753,16 +11916,16 @@ impl VibexWorkbench {
                             .items_center()
                             .gap_2()
                             .px_2()
-                            // Carries the strip's surface to the window edge so
-                            // the rail beneath cannot bleed into the band.
-                            .bg(cx.theme().background)
+                            // Carries the strip's surface to the window edge in
+                            // Tiled mode; FloatingSheets sits transparently on the Desk.
+                            .when(!floating_sheets, |this| this.bg(cx.theme().background))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .when_some(update_entry, |this, entry| this.child(entry))
                             .when(show_surface_refresh, |this| {
                                 this.child(
                                     Button::new("title-surface-refresh")
                                         .small()
-                                        .ghost()
+                                        .with_variant(titlebar_right_button_variant)
                                         .compact()
                                         .size(px(32.0))
                                         .px_0()
@@ -11796,7 +11959,7 @@ impl VibexWorkbench {
                             .child(
                                 Button::new("open-command-palette")
                                     .small()
-                                    .ghost()
+                                    .with_variant(titlebar_right_button_variant)
                                     .compact()
                                     .size(px(32.0))
                                     .px_0()
@@ -11818,7 +11981,7 @@ impl VibexWorkbench {
                                     .child(
                                         Button::new("pair-mobile")
                                             .small()
-                                            .ghost()
+                                            .with_variant(titlebar_right_button_variant)
                                             .compact()
                                             .size(px(32.0))
                                             .px_0()
@@ -11829,19 +11992,68 @@ impl VibexWorkbench {
                                             })),
                                     ),
                             )
-                            .child(
-                                Button::new("open-settings")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .size(px(32.0))
-                                    .px_0()
-                                    .tooltip(strings.open_settings)
-                                    .child(Icon::new(IconName::Settings).size(px(18.0)))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_settings(window, cx)
-                                    })),
-                            ),
+                            .when(agent_tab_open && unified_right_style, |this| {
+                                this.child(
+                                    div()
+                                        .relative()
+                                        .child(
+                                            Button::new("title-toggle-right-workbench")
+                                                .small()
+                                                .with_variant(titlebar_right_button_variant)
+                                                .compact()
+                                                .size(px(32.0))
+                                                .px_0()
+                                                .selected(unified_panel_open)
+                                                .tooltip(if unified_panel_open {
+                                                    locale::text(
+                                                        "Collapse workbench panel",
+                                                        "收起右侧集成面板",
+                                                        "收起右側整合面板",
+                                                    )
+                                                } else {
+                                                    locale::text(
+                                                        "Open workbench panel",
+                                                        "打开右侧集成面板",
+                                                        "開啟右側整合面板",
+                                                    )
+                                                })
+                                                .child(
+                                                    Icon::default()
+                                                        .path("icons/vibex/sidebar-right.svg")
+                                                        .size(px(17.0)),
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_unified_right_panel(cx)
+                                                })),
+                                        )
+                                        .when(unified_panel_has_signal && !unified_panel_open, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(5.0))
+                                                    .right(px(5.0))
+                                                    .size(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(cx.theme().primary),
+                                            )
+                                        }),
+                                )
+                            })
+                            .when(!activity_rail_docked, |this| {
+                                this.child(
+                                    Button::new("open-settings")
+                                        .small()
+                                        .with_variant(titlebar_right_button_variant)
+                                        .compact()
+                                        .size(px(32.0))
+                                        .px_0()
+                                        .tooltip(strings.open_settings)
+                                        .child(Icon::new(IconName::Settings).size(px(18.0)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_settings(window, cx)
+                                        })),
+                                )
+                            }),
                     ),
             )
             .when(!window_controls.right.is_empty(), |this| {
@@ -12436,7 +12648,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> SidebarShellSnapshot {
         let bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
-        let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
+        let frosted_glass = self.sidebar_uses_transparent_desk_plate();
         let header_view = self.ensure_sidebar_header_view(cx);
         let hover_backdrop_view = self.ensure_sidebar_hover_backdrop_view(cx);
         let list_view = self.ensure_sidebar_list_view(cx);
@@ -12456,7 +12668,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
-        let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
+        let frosted_glass = self.sidebar_uses_transparent_desk_plate();
         if bot_mode {
             return v_flex()
                 .id("agent-sidebar")
@@ -12512,10 +12724,9 @@ impl VibexWorkbench {
     }
 
     pub(in crate::app) fn visible_sidebar_top_nav_items(&self) -> Vec<SidebarTopNavItem> {
-        let repo_hub_visible = !self.ui_state.sidebar.repo_hub_sidebar_disabled;
         SidebarTopNavItem::normalize_order(&self.ui_state.sidebar.top_nav_order)
             .into_iter()
-            .filter(|&item| item != SidebarTopNavItem::RepoHub || repo_hub_visible)
+            .filter(|&item| !self.ui_state.sidebar.is_top_nav_item_hidden(item))
             .collect()
     }
 

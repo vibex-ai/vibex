@@ -2910,7 +2910,7 @@ fn render_launchpad_showcase(
         queued = queued.child(queued_action_pill(
             match snap.launch_target {
                 OnboardingLaunchTarget::BotSpace => icons::bot(),
-                OnboardingLaunchTarget::ConfigCenter => icons::extension_puzzle(),
+                OnboardingLaunchTarget::ConfigCenter => icons::codicon_extensions(),
                 OnboardingLaunchTarget::Workbench => icons::monitor(),
             },
             snap.launch_target.label(locale).to_string(),

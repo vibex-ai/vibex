@@ -67,6 +67,7 @@ struct CachedBlockingClient {
 
 struct ProxyState {
     snapshot: RwLock<(NetworkProxyUiState, u64)>,
+    revision_tx: tokio::sync::watch::Sender<u64>,
     async_client: RwLock<Option<CachedAsyncClient>>,
     blocking_client: RwLock<Option<CachedBlockingClient>>,
     /// Proxy variables as the process inherited them, captured before the first
@@ -76,11 +77,15 @@ struct ProxyState {
 
 fn state() -> &'static ProxyState {
     static STATE: OnceLock<ProxyState> = OnceLock::new();
-    STATE.get_or_init(|| ProxyState {
-        snapshot: RwLock::new((NetworkProxyUiState::default(), 0)),
-        async_client: RwLock::new(None),
-        blocking_client: RwLock::new(None),
-        ambient_env: OnceLock::new(),
+    STATE.get_or_init(|| {
+        let (revision_tx, _) = tokio::sync::watch::channel(0);
+        ProxyState {
+            snapshot: RwLock::new((NetworkProxyUiState::default(), 0)),
+            revision_tx,
+            async_client: RwLock::new(None),
+            blocking_client: RwLock::new(None),
+            ambient_env: OnceLock::new(),
+        }
     })
 }
 
@@ -453,21 +458,29 @@ fn write_private_file_atomic(path: &Path, payload: &[u8]) -> std::io::Result<()>
 }
 
 fn set_snapshot(settings: NetworkProxyUiState) {
-    let mut snapshot = state()
-        .snapshot
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if snapshot.0 != settings {
-        snapshot.1 = snapshot.1.wrapping_add(1);
-        snapshot.0 = settings;
-        *state()
-            .async_client
+    let new_revision = {
+        let mut snapshot = state()
+            .snapshot
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *state()
-            .blocking_client
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if snapshot.0 != settings {
+            snapshot.1 = snapshot.1.wrapping_add(1);
+            snapshot.0 = settings;
+            *state()
+                .async_client
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *state()
+                .blocking_client
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            Some(snapshot.1)
+        } else {
+            None
+        }
+    };
+    if let Some(revision) = new_revision {
+        let _ = state().revision_tx.send(revision);
     }
 }
 
@@ -485,6 +498,19 @@ pub fn current_settings() -> NetworkProxyUiState {
 
 pub fn revision() -> u64 {
     current_snapshot().1
+}
+
+/// Subscribes to network proxy revision changes so long-lived background loops
+/// (such as the Relay WebSocket client) can wake from reconnect backoff as soon
+/// as proxy settings change.
+pub(crate) fn subscribe_revision() -> tokio::sync::watch::Receiver<u64> {
+    state().revision_tx.subscribe()
+}
+
+#[cfg(test)]
+pub(crate) fn test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 /// The proxy variables a child process should be spawned with, given a mode.

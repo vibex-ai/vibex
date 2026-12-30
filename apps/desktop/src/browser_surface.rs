@@ -1589,6 +1589,11 @@ impl BrowserSurface {
             .detach();
     }
 
+    /// Hard-reloads the current browser tab from its backing URL or local file.
+    pub(crate) fn reload_page(&mut self, cx: &mut Context<Self>) {
+        self.reload(cx);
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) {
         let (Some(transport), Some(tab_id)) = (self.transport.clone(), self.tab_id.clone()) else {
             return;

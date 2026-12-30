@@ -920,6 +920,22 @@ static VIBEX_ASSETS: &[(&str, &[u8])] = &[
             "/assets/icons/device-desktop.svg"
         )),
     ),
+    // Iconify `codicon:extensions` mark for Config Center surfaces.
+    (
+        "icons/vibex/extensions.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/extensions.svg"
+        )),
+    ),
+    // Iconify `mdi:speedometer` mark for Usage Statistics surfaces.
+    (
+        "icons/vibex/speedometer.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/speedometer.svg"
+        )),
+    ),
 ];
 
 macro_rules! bundled_icon_asset {
@@ -3053,6 +3069,8 @@ mod tests {
             "icons/vibex/message-lines-fill.svg",
             "icons/vibex/bot-circle-fill.svg",
             "icons/vibex/device-desktop.svg",
+            "icons/vibex/extensions.svg",
+            "icons/vibex/speedometer.svg",
         ] {
             let bytes = assets
                 .load(path)

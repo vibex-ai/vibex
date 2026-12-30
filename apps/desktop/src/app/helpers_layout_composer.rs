@@ -10443,6 +10443,7 @@ impl SettingsSectionScopeExt for SettingsSection {
         match self {
             Self::General
             | Self::Appearance
+            | Self::Layout
             | Self::Workbench
             | Self::Bot
             | Self::RepoHub
@@ -10696,6 +10697,7 @@ pub(in crate::app) const FOUNDATION_SHORTCUTS: &[(&str, &str)] = &[
     ("toggle_right_rail", "cmd-shift-r"),
     ("toggle_composer_mode", "cmd-shift-t"),
     ("rephrase_composer_draft", "cmd-shift-i"),
+    ("save_or_open_composer_draft", "cmd-shift-s"),
     ("open_settings", "cmd-,"),
     ("open_runtime_manager", "cmd-shift-o"),
     ("open_conversation_find", "cmd-f"),
@@ -10775,6 +10777,12 @@ pub(in crate::app) fn shortcut_action_label(
             // letters, so these name the action without the "AI" acronym.
             "改写输入框草稿",
             "改寫輸入框草稿",
+        ),
+        "save_or_open_composer_draft" => locale::text_for(
+            locale,
+            "Save or open drafts",
+            "保存或打开草稿",
+            "儲存或開啟草稿",
         ),
         "open_settings" => locale::text_for(locale, "Open settings", "打开设置", "開啟設定"),
         "open_runtime_manager" => {
@@ -10900,7 +10908,7 @@ pub(in crate::app) fn shortcut_action_group(
         | "focus_next_session_pane"
         | "focus_prev_session_pane"
         | "close_session_pane" => locale::text_for(locale, "Workbench", "工作台", "工作台"),
-        "toggle_composer_mode" | "rephrase_composer_draft" => {
+        "toggle_composer_mode" | "rephrase_composer_draft" | "save_or_open_composer_draft" => {
             locale::text_for(locale, "Composer", "输入框", "輸入框")
         }
         "new_session"
@@ -11299,6 +11307,7 @@ pub(in crate::app) fn settings_section_label(section: SettingsSection) -> &'stat
     match section {
         SettingsSection::General => locale::text("General", "常规", "一般"),
         SettingsSection::Appearance => locale::text("Appearance", "外观", "外觀"),
+        SettingsSection::Layout => locale::text("Layout", "布局", "佈局"),
         SettingsSection::Workbench => locale::text("Workbench", "工作台", "工作台"),
         SettingsSection::Connections => {
             locale::text("Remote instances", "远程实例", "遠端執行個體")
@@ -11778,7 +11787,9 @@ pub(in crate::app) fn shortcut_action_category(action: &str) -> ShortcutCategory
         | "focus_next_session_pane"
         | "focus_prev_session_pane"
         | "close_session_pane" => ShortcutCategory::Workbench,
-        "toggle_composer_mode" | "rephrase_composer_draft" => ShortcutCategory::Composer,
+        "toggle_composer_mode" | "rephrase_composer_draft" | "save_or_open_composer_draft" => {
+            ShortcutCategory::Composer
+        }
         "retry_runtime" => ShortcutCategory::Runtime,
         "save_active_file"
         | "goto_line_in_editor"

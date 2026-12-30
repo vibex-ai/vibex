@@ -1209,6 +1209,19 @@ impl AgentBackend for NativeBackend {
         })
     }
 
+    fn session_turn_token_usage(
+        &self,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, Vec<vibex_core::AgentSessionTurnTokenUsage>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .agent_session_turn_token_usage(&session_id)
+                .map_err(Into::into)
+        })
+    }
+
     fn execute_agent_command(
         &self,
         request: MutationRequest<AgentCommandExecuteRequest>,

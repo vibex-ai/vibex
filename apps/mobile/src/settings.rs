@@ -185,6 +185,10 @@ struct StoredSettings {
     show_whats_new_after_update: bool,
     #[serde(default)]
     whats_new_dismissed_tips: Vec<String>,
+    #[serde(default)]
+    notification_setup_dismissed: bool,
+    #[serde(default)]
+    notification_banner_dismissed: bool,
 }
 
 impl Default for StoredSettings {
@@ -213,6 +217,8 @@ impl Default for StoredSettings {
             whats_new_seen_version: None,
             show_whats_new_after_update: true,
             whats_new_dismissed_tips: Vec::new(),
+            notification_setup_dismissed: false,
+            notification_banner_dismissed: false,
         }
     }
 }
@@ -259,6 +265,10 @@ pub struct SettingsState {
     pub show_whats_new_after_update: Signal<bool>,
     /// Dismissed individual What's New tip IDs.
     pub whats_new_dismissed_tips: Signal<Vec<String>>,
+    /// Whether the post-pairing notification & Fluid Cloud setup sheet has been completed or skipped.
+    pub notification_setup_dismissed: Signal<bool>,
+    /// Whether the contextual missing-permission session banner has been explicitly dismissed.
+    pub notification_banner_dismissed: Signal<bool>,
     /// Whether this device already held persisted settings (current or legacy)
     /// prior to this launch — used to distinguish fresh installs from upgrades.
     had_persisted_state_before_boot: bool,
@@ -314,6 +324,8 @@ impl SettingsState {
             whats_new_seen_version: signal(stored.whats_new_seen_version),
             show_whats_new_after_update: signal(stored.show_whats_new_after_update),
             whats_new_dismissed_tips: signal(stored.whats_new_dismissed_tips),
+            notification_setup_dismissed: signal(stored.notification_setup_dismissed),
+            notification_banner_dismissed: signal(stored.notification_banner_dismissed),
             had_persisted_state_before_boot,
             revision: signal(0),
         };
@@ -540,6 +552,22 @@ impl SettingsState {
         self.persist();
     }
 
+    pub fn set_notification_setup_dismissed(&self, dismissed: bool) {
+        if self.notification_setup_dismissed.get_untracked() == dismissed {
+            return;
+        }
+        self.notification_setup_dismissed.set(dismissed);
+        self.persist();
+    }
+
+    pub fn set_notification_banner_dismissed(&self, dismissed: bool) {
+        if self.notification_banner_dismissed.get_untracked() == dismissed {
+            return;
+        }
+        self.notification_banner_dismissed.set(dismissed);
+        self.persist();
+    }
+
     pub fn set_update_channel(&self, channel: vibex_mobile_ui::update::UpdateChannel) {
         if self.update_channel.get_untracked() == channel {
             return;
@@ -587,6 +615,8 @@ impl SettingsState {
             whats_new_seen_version: self.whats_new_seen_version.get_untracked(),
             show_whats_new_after_update: self.show_whats_new_after_update.get_untracked(),
             whats_new_dismissed_tips: self.whats_new_dismissed_tips.get_untracked(),
+            notification_setup_dismissed: self.notification_setup_dismissed.get_untracked(),
+            notification_banner_dismissed: self.notification_banner_dismissed.get_untracked(),
         };
         if let Ok(text) = serde_json::to_string(&stored) {
             let _ = Storage::set_item(SETTINGS_KEY, text);
@@ -622,6 +652,8 @@ impl From<crate::migration::ImportedSettings> for StoredSettings {
             whats_new_seen_version: None,
             show_whats_new_after_update: true,
             whats_new_dismissed_tips: Vec::new(),
+            notification_setup_dismissed: false,
+            notification_banner_dismissed: false,
         }
     }
 }
@@ -683,5 +715,23 @@ mod tests {
         assert_eq!(decoded.whats_new_seen_version, None);
         assert!(decoded.show_whats_new_after_update);
         assert!(decoded.whats_new_dismissed_tips.is_empty());
+        assert!(decoded.notifications);
+        assert!(decoded.live_updates);
+        assert!(decoded.lock_screen_details);
+        assert!(!decoded.notification_setup_dismissed);
+        assert!(!decoded.notification_banner_dismissed);
+    }
+
+    #[test]
+    fn fresh_install_defaults_keep_live_status_and_lock_screen_details_enabled() {
+        let defaults = StoredSettings::default();
+        assert!(defaults.notifications);
+        assert!(defaults.notify_completed);
+        assert!(defaults.notify_needs_input);
+        assert!(defaults.notify_failed);
+        assert!(defaults.live_updates);
+        assert!(defaults.lock_screen_details);
+        assert!(!defaults.notification_setup_dismissed);
+        assert!(!defaults.notification_banner_dismissed);
     }
 }

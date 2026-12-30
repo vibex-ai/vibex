@@ -9,76 +9,63 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.PorterDuffXfermode
-import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.Icon
 import androidx.core.content.ContextCompat
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
  * Renders and caches monochrome status-bar/capsule icons (`smallIcon`) and
- * high-craft circular large-badge bitmaps (`largeIcon`) for Android Live
- * Updates and native Agent/Bot notifications.
+ * borderless full-color icon clusters (`largeIcon`) for Android Live Updates
+ * and native Agent/Bot notifications.
  *
  * Visual policy:
- * - Single Agent: follows the Agent's monochrome logo (`smallIcon`) and
- *   semantic ambient-glow badge (`largeIcon`) with corner status/count pill.
+ * - Single Agent: renders the Agent's crisp monochrome silhouette (`smallIcon`)
+ *   and full-color brand mark (`largeIcon`) floating directly on the card
+ *   surface without a circular disc or border ring.
  * - Single Bot: renders the Bot's state-driven static volumetric 3D avatar
  *   (full-color shaded 3D expression pose in `largeIcon`, white 3D eye-cutout
  *   silhouette in `smallIcon`) that switches cleanly across states
  *   (working / needs_you / waiting / celebration / paused).
- * - Multiple distinct Agents/Bots (2 or 3): composites up to 3 actual logos /
- *   3D Bot avatars in BOTH `smallIcon` (with clean knockout separation) and
- *   `largeIcon` (stacked cluster with transparent cutouts) instead of collapsing
- *   back to the generic Vibex `V`. Falls back to Vibex `V` only when zero
+ * - Multiple distinct Agents/Bots (2 or 3): composites up to 3 optical-size
+ *   normalized logos / 3D Bot avatars in BOTH `smallIcon` and `largeIcon` with
+ *   shape-hugging transparent contour knockouts instead of circular discs or
+ *   round bite-mark cutouts. Falls back to the clean Vibex mark only when zero
  *   participant marks can be resolved.
  */
 internal class LiveActivityIconProvider(private val context: Context) {
 
     private companion object {
         const val SMALL_ICON_PX = 72
-        const val SMALL_SINGLE_GLYPH_PX = 54
-        const val SMALL_PAIR_GLYPH_PX = 38
-        const val SMALL_TRIPLE_GLYPH_PX = 34
+        const val SMALL_SINGLE_GLYPH_PX = 58f
+        const val SMALL_PAIR_BACK_PX = 40f
+        const val SMALL_PAIR_LEAD_PX = 42f
+        const val SMALL_TRIPLE_SIDE_PX = 34f
+        const val SMALL_TRIPLE_LEAD_PX = 36f
 
         const val LARGE_ICON_PX = 192
         const val MAX_CACHE_ENTRIES = 160
-
-        // Dark semantic badge bases + ambient top-left glow tints
-        const val DARK_BG_RUNNING_BASE = 0xFF151923.toInt()
-        const val DARK_BG_RUNNING_GLOW = 0xFF284172.toInt()
-        const val DARK_BG_WAITING_BASE = 0xFF1D1812.toInt()
-        const val DARK_BG_WAITING_GLOW = 0xFF5A3B12.toInt()
-        const val DARK_BG_COMPLETED_BASE = 0xFF131D17.toInt()
-        const val DARK_BG_COMPLETED_GLOW = 0xFF1A4E31.toInt()
-        const val DARK_BG_FAILED_BASE = 0xFF201417.toInt()
-        const val DARK_BG_FAILED_GLOW = 0xFF5D2027.toInt()
-
-        // Light semantic badge bases + subtle tints
-        const val LIGHT_BG_RUNNING_BASE = 0xFFEEF2F8.toInt()
-        const val LIGHT_BG_RUNNING_GLOW = 0xFFDCE8FF.toInt()
-        const val LIGHT_BG_WAITING_BASE = 0xFFFAF3E6.toInt()
-        const val LIGHT_BG_WAITING_GLOW = 0xFFFDE5B4.toInt()
-        const val LIGHT_BG_COMPLETED_BASE = 0xFFECF8F0.toInt()
-        const val LIGHT_BG_COMPLETED_GLOW = 0xFFCDEFD9.toInt()
-        const val LIGHT_BG_FAILED_BASE = 0xFFFBEEEE.toInt()
-        const val LIGHT_BG_FAILED_GLOW = 0xFFFBD1D4.toInt()
-
-        const val RING_DARK_SUBTLE = 0x26FFFFFF
-        const val RING_LIGHT_SUBTLE = 0x1A000000
-        const val RING_WAITING = 0xFFF59E0B.toInt()
-        const val RING_COMPLETED = 0x774ADE80
-        const val RING_FAILED = 0x99F87171.toInt()
 
         const val BADGE_BLUE = 0xFF2563EB.toInt()
         const val BADGE_AMBER = 0xFFD97706.toInt()
         const val BADGE_GREEN = 0xFF16A34A.toInt()
         const val BADGE_RED = 0xFFDC2626.toInt()
-        const val BRAND_FALLBACK_BG = 0xFF14161A.toInt()
+
+        const val FALLBACK_INK_DARK = 0xFFF4F4F5.toInt()
+        const val FALLBACK_INK_LIGHT = 0xFF18181B.toInt()
+
+        // Slight optical lift for Bots whose translucent orbiting ribbons widen
+        // their trimmed bounding box relative to solid Agent marks.
+        const val BOT_LARGE_OPTICAL_SCALE = 1.07f
+        const val TRIM_ALPHA_COLOR = 12
+        const val TRIM_ALPHA_MONO = 18
+        const val TRIM_PADDING_PX = 2
     }
 
     private val glyphCache = ConcurrentHashMap<String, Bitmap>()
@@ -87,9 +74,9 @@ internal class LiveActivityIconProvider(private val context: Context) {
     private val largeBadgeCache = ConcurrentHashMap<String, Bitmap>()
 
     /**
-     * Monochrome status-bar / Dynamic Island capsule icon (`smallIcon`):
+     * Monochrome status-bar / capsule icon (`smallIcon`):
      * - 1 Agent / Bot -> that participant's crisp monochrome silhouette
-     * - 2..3 Agents / Bots -> multi-logo composite (up to 3) with knockout gaps
+     * - 2..3 Agents / Bots -> multi-logo composite (up to 3) with contour gaps
      * - 0 resolvable -> Vibex monochrome vector mark
      */
     fun smallIcon(participants: List<LiveParticipant>, botFrameIndex: Int = 0): Icon {
@@ -111,15 +98,17 @@ internal class LiveActivityIconProvider(private val context: Context) {
         }
         smallClusterCache[cacheKey]?.let { return Icon.createWithBitmap(it) }
 
-        val targetGlyphPx = when (capped.size) {
-            1 -> SMALL_SINGLE_GLYPH_PX
-            2 -> SMALL_PAIR_GLYPH_PX
-            else -> SMALL_TRIPLE_GLYPH_PX
+        // Request slightly higher source resolution so trimming transparent
+        // margins always downsamples cleanly without soft upscaling.
+        val sourceGlyphPx = when (capped.size) {
+            1 -> 68
+            2 -> 58
+            else -> 50
         }
         val glyphs = capped.mapNotNull { p ->
             decodeParticipantGlyph(
                 participant = p,
-                sizePx = targetGlyphPx,
+                sizePx = sourceGlyphPx,
                 monoWhite = true,
                 isDark = true,
                 botFrameIndex = botFrameIndex,
@@ -139,8 +128,8 @@ internal class LiveActivityIconProvider(private val context: Context) {
     }
 
     /**
-     * Full-color circular `largeIcon` for expanded Fluid Cloud cards, lock-screen
-     * status cards, and notification shade items.
+     * Borderless full-color `largeIcon` for expanded Fluid Cloud cards,
+     * lock-screen status cards, and notification shade items.
      */
     fun largeIcon(
         participants: List<LiveParticipant>,
@@ -169,9 +158,9 @@ internal class LiveActivityIconProvider(private val context: Context) {
         largeBadgeCache[cacheKey]?.let { return it }
 
         val glyphPx = when (capped.size) {
-            0, 1 -> 132
-            2 -> 96
-            else -> 82
+            0, 1 -> 176
+            2 -> 144
+            else -> 120
         }
         val resolved = capped.mapNotNull { p ->
             val bmp = decodeParticipantGlyph(
@@ -186,9 +175,9 @@ internal class LiveActivityIconProvider(private val context: Context) {
 
         val out = when (resolved.size) {
             0 -> renderBrandFallbackBadge(phase, badgeCount, isDark)
-            1 -> renderSingleLargeBadge(resolved[0].first, resolved[0].second, phase, badgeCount, isDark)
-            2 -> renderPairLargeBadge(resolved[0], resolved[1], phase, badgeCount, isDark)
-            else -> renderTripleLargeBadge(resolved[0], resolved[1], resolved[2], phase, badgeCount, isDark)
+            1 -> renderSingleLargeBadge(resolved[0].first, resolved[0].second, phase, badgeCount)
+            2 -> renderPairLargeBadge(resolved[0], resolved[1], phase, badgeCount)
+            else -> renderTripleLargeBadge(resolved[0], resolved[1], resolved[2], phase, badgeCount)
         }
         putBounded(largeBadgeCache, cacheKey, out)
         return out
@@ -201,69 +190,63 @@ internal class LiveActivityIconProvider(private val context: Context) {
     private fun renderSingleSmallBitmap(glyph: Bitmap): Bitmap {
         val out = Bitmap.createBitmap(SMALL_ICON_PX, SMALL_ICON_PX, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        drawFittedBitmap(canvas, glyph, SMALL_ICON_PX / 2f, SMALL_ICON_PX / 2f, SMALL_SINGLE_GLYPH_PX.toFloat())
+        drawFittedBitmap(canvas, glyph, SMALL_ICON_PX / 2f, SMALL_ICON_PX / 2f, SMALL_SINGLE_GLYPH_PX)
         return out
     }
 
     private fun renderPairSmallBitmap(frontLead: Bitmap, backSecond: Bitmap): Bitmap {
         val out = Bitmap.createBitmap(SMALL_ICON_PX, SMALL_ICON_PX, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
-        }
 
         // Back-left logo
-        drawFittedBitmap(canvas, backSecond, 21f, 21f, SMALL_PAIR_GLYPH_PX.toFloat())
-        // Clean knockout halo behind front-right lead logo so both silhouettes stay sharp
-        canvas.drawCircle(49f, 49f, 21.5f, clearPaint)
+        drawFittedBitmap(canvas, backSecond, 23f, 23f, SMALL_PAIR_BACK_PX)
+        // Shape-hugging contour knockout behind front-right lead logo
+        drawSilhouetteKnockout(canvas, frontLead, 48f, 48f, SMALL_PAIR_LEAD_PX, knockoutPx = 3.2f)
         // Front-right lead logo
-        drawFittedBitmap(canvas, frontLead, 49f, 49f, SMALL_PAIR_GLYPH_PX.toFloat())
+        drawFittedBitmap(canvas, frontLead, 48f, 48f, SMALL_PAIR_LEAD_PX)
         return out
     }
 
     private fun renderTripleSmallBitmap(lead: Bitmap, second: Bitmap, third: Bitmap): Bitmap {
         val out = Bitmap.createBitmap(SMALL_ICON_PX, SMALL_ICON_PX, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
-        }
 
         // Bottom-left (third)
-        drawFittedBitmap(canvas, third, 20f, 50f, SMALL_TRIPLE_GLYPH_PX.toFloat())
-        // Bottom-right (second) with knockout halo
-        canvas.drawCircle(52f, 50f, 19f, clearPaint)
-        drawFittedBitmap(canvas, second, 52f, 50f, SMALL_TRIPLE_GLYPH_PX.toFloat())
-        // Top-center (lead) with knockout halo
-        canvas.drawCircle(36f, 21f, 19.5f, clearPaint)
-        drawFittedBitmap(canvas, lead, 36f, 21f, SMALL_TRIPLE_GLYPH_PX.toFloat())
+        drawFittedBitmap(canvas, third, 20f, 50f, SMALL_TRIPLE_SIDE_PX)
+        // Bottom-right (second) with contour knockout
+        drawSilhouetteKnockout(canvas, second, 52f, 50f, SMALL_TRIPLE_SIDE_PX, knockoutPx = 2.8f)
+        drawFittedBitmap(canvas, second, 52f, 50f, SMALL_TRIPLE_SIDE_PX)
+        // Top-center (lead) with contour knockout
+        drawSilhouetteKnockout(canvas, lead, 36f, 21f, SMALL_TRIPLE_LEAD_PX, knockoutPx = 3.0f)
+        drawFittedBitmap(canvas, lead, 36f, 21f, SMALL_TRIPLE_LEAD_PX)
         return out
     }
 
     // -------------------------------------------------------------------------
-    // Full-color largeIcon compositing (1, 2, or 3 tokens + status/count badge)
+    // Borderless full-color largeIcon compositing (1, 2, or 3 marks + corner pill)
     // -------------------------------------------------------------------------
+
+    private fun hasCornerOverlay(phase: LiveActivityPhase, badgeCount: Int): Boolean =
+        phase == LiveActivityPhase.WAITING ||
+            phase == LiveActivityPhase.FAILED ||
+            phase == LiveActivityPhase.COMPLETED ||
+            badgeCount >= 2
+
+    private fun largeBoxFor(baseBox: Float, isBot: Boolean): Float =
+        if (isBot) baseBox * BOT_LARGE_OPTICAL_SCALE else baseBox
 
     private fun renderSingleLargeBadge(
         participant: LiveParticipant,
         glyph: Bitmap,
         phase: LiveActivityPhase,
         badgeCount: Int,
-        isDark: Boolean,
     ): Bitmap {
         val out = Bitmap.createBitmap(LARGE_ICON_PX, LARGE_ICON_PX, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        drawSemanticToken(
-            canvas = canvas,
-            cx = LARGE_ICON_PX / 2f,
-            cy = LARGE_ICON_PX / 2f,
-            radius = 89f,
-            glyph = glyph,
-            isBot = participant.isBot,
-            phase = phase,
-            isDark = isDark,
-            punchCutout = false,
-            emphasizeRing = true,
-        )
+        val withOverlay = hasCornerOverlay(phase, badgeCount)
+        val center = if (withOverlay) 92f else LARGE_ICON_PX / 2f
+        val box = largeBoxFor(if (withOverlay) 142f else 148f, participant.isBot)
+        drawFittedBitmap(canvas, glyph, center, center, box)
         drawCornerOverlay(canvas, phase, badgeCount)
         return out
     }
@@ -273,36 +256,18 @@ internal class LiveActivityIconProvider(private val context: Context) {
         second: Pair<LiveParticipant, Bitmap>,
         phase: LiveActivityPhase,
         badgeCount: Int,
-        isDark: Boolean,
     ): Bitmap {
         val out = Bitmap.createBitmap(LARGE_ICON_PX, LARGE_ICON_PX, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        // Back top-left token
-        drawSemanticToken(
-            canvas = canvas,
-            cx = 64f,
-            cy = 64f,
-            radius = 58f,
-            glyph = second.second,
-            isBot = second.first.isBot,
-            phase = LiveActivityPhase.RUNNING,
-            isDark = isDark,
-            punchCutout = false,
-            emphasizeRing = false,
-        )
-        // Front bottom-right lead token with transparent cutout gap
-        drawSemanticToken(
-            canvas = canvas,
-            cx = 122f,
-            cy = 122f,
-            radius = 62f,
-            glyph = lead.second,
-            isBot = lead.first.isBot,
-            phase = phase,
-            isDark = isDark,
-            punchCutout = true,
-            emphasizeRing = true,
-        )
+        val backBox = largeBoxFor(98f, second.first.isBot)
+        val leadBox = largeBoxFor(108f, lead.first.isBot)
+
+        // Back top-left participant
+        drawFittedBitmap(canvas, second.second, 62f, 62f, backBox)
+        // Shape-hugging transparent contour gap behind front lead participant
+        drawSilhouetteKnockout(canvas, lead.second, 124f, 118f, leadBox, knockoutPx = 6f)
+        // Front bottom-right lead participant (offset slightly up from corner pill)
+        drawFittedBitmap(canvas, lead.second, 124f, 118f, leadBox)
         drawCornerOverlay(canvas, phase, badgeCount)
         return out
     }
@@ -313,118 +278,32 @@ internal class LiveActivityIconProvider(private val context: Context) {
         third: Pair<LiveParticipant, Bitmap>,
         phase: LiveActivityPhase,
         badgeCount: Int,
-        isDark: Boolean,
     ): Bitmap {
         val out = Bitmap.createBitmap(LARGE_ICON_PX, LARGE_ICON_PX, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
+        val thirdBox = largeBoxFor(84f, third.first.isBot)
+        val secondBox = largeBoxFor(84f, second.first.isBot)
+        val leadBox = largeBoxFor(92f, lead.first.isBot)
+
         // Bottom-left
-        drawSemanticToken(
-            canvas = canvas,
-            cx = 56f,
-            cy = 126f,
-            radius = 52f,
-            glyph = third.second,
-            isBot = third.first.isBot,
-            phase = LiveActivityPhase.RUNNING,
-            isDark = isDark,
-            punchCutout = false,
-            emphasizeRing = false,
-        )
+        drawFittedBitmap(canvas, third.second, 54f, 130f, thirdBox)
         // Bottom-right
-        drawSemanticToken(
-            canvas = canvas,
-            cx = 136f,
-            cy = 126f,
-            radius = 52f,
-            glyph = second.second,
-            isBot = second.first.isBot,
-            phase = LiveActivityPhase.RUNNING,
-            isDark = isDark,
-            punchCutout = true,
-            emphasizeRing = false,
-        )
+        drawSilhouetteKnockout(canvas, second.second, 136f, 128f, secondBox, knockoutPx = 5f)
+        drawFittedBitmap(canvas, second.second, 136f, 128f, secondBox)
         // Top-center (lead)
-        drawSemanticToken(
-            canvas = canvas,
-            cx = 96f,
-            cy = 60f,
-            radius = 54f,
-            glyph = lead.second,
-            isBot = lead.first.isBot,
-            phase = phase,
-            isDark = isDark,
-            punchCutout = true,
-            emphasizeRing = true,
-        )
-        drawCornerOverlay(canvas, phase, badgeCount)
+        drawSilhouetteKnockout(canvas, lead.second, 96f, 58f, leadBox, knockoutPx = 5.5f)
+        drawFittedBitmap(canvas, lead.second, 96f, 58f, leadBox)
+        drawCornerOverlay(canvas, phase, badgeCount, cx = 162f, cy = 162f, radius = 20f)
         return out
-    }
-
-    private fun drawSemanticToken(
-        canvas: Canvas,
-        cx: Float,
-        cy: Float,
-        radius: Float,
-        glyph: Bitmap,
-        isBot: Boolean,
-        phase: LiveActivityPhase,
-        isDark: Boolean,
-        punchCutout: Boolean,
-        emphasizeRing: Boolean,
-    ) {
-        if (punchCutout) {
-            val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
-            }
-            canvas.drawCircle(cx, cy, radius + 6f, clearPaint)
-        }
-
-        val (glowColor, baseColor) = when (phase) {
-            LiveActivityPhase.WAITING -> if (isDark) DARK_BG_WAITING_GLOW to DARK_BG_WAITING_BASE else LIGHT_BG_WAITING_GLOW to LIGHT_BG_WAITING_BASE
-            LiveActivityPhase.COMPLETED -> if (isDark) DARK_BG_COMPLETED_GLOW to DARK_BG_COMPLETED_BASE else LIGHT_BG_COMPLETED_GLOW to LIGHT_BG_COMPLETED_BASE
-            LiveActivityPhase.FAILED -> if (isDark) DARK_BG_FAILED_GLOW to DARK_BG_FAILED_BASE else LIGHT_BG_FAILED_GLOW to LIGHT_BG_FAILED_BASE
-            LiveActivityPhase.RUNNING, LiveActivityPhase.IDLE -> if (isDark) DARK_BG_RUNNING_GLOW to DARK_BG_RUNNING_BASE else LIGHT_BG_RUNNING_GLOW to LIGHT_BG_RUNNING_BASE
-        }
-
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            shader = RadialGradient(
-                cx - radius * 0.32f,
-                cy - radius * 0.34f,
-                radius * 1.55f,
-                glowColor,
-                baseColor,
-                Shader.TileMode.CLAMP,
-            )
-        }
-        canvas.drawCircle(cx, cy, radius, bgPaint)
-
-        // Bots get generous scale so their 3D silhouette + orbiting ribbons shine clearly.
-        val glyphBox = if (isBot) radius * 1.66f else radius * 1.18f
-        canvas.save()
-        val clipPath = Path().apply { addCircle(cx, cy, radius - 1.5f, Path.Direction.CW) }
-        canvas.clipPath(clipPath)
-        drawFittedBitmap(canvas, glyph, cx, cy, glyphBox)
-        canvas.restore()
-
-        val (ringColor, ringWidth) = when {
-            emphasizeRing && phase == LiveActivityPhase.WAITING -> RING_WAITING to 5f
-            emphasizeRing && phase == LiveActivityPhase.FAILED -> RING_FAILED to 3.5f
-            emphasizeRing && phase == LiveActivityPhase.COMPLETED -> RING_COMPLETED to 3f
-            else -> (if (isDark) RING_DARK_SUBTLE else RING_LIGHT_SUBTLE) to 2.2f
-        }
-        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = ringWidth
-            color = ringColor
-        }
-        canvas.drawCircle(cx, cy, radius - ringWidth / 2f, ringPaint)
     }
 
     private fun drawCornerOverlay(
         canvas: Canvas,
         phase: LiveActivityPhase,
         badgeCount: Int,
+        cx: Float = 160f,
+        cy: Float = 160f,
+        radius: Float = 22f,
     ) {
         val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
@@ -432,29 +311,17 @@ internal class LiveActivityIconProvider(private val context: Context) {
 
         when {
             phase == LiveActivityPhase.WAITING -> {
-                drawCornerCircleBadge(canvas, clearPaint, BADGE_AMBER, "!")
+                drawCornerCircleBadge(canvas, clearPaint, BADGE_AMBER, "!", cx, cy, radius)
             }
             phase == LiveActivityPhase.FAILED -> {
-                drawCornerCircleBadge(canvas, clearPaint, BADGE_RED, "!")
+                drawCornerCircleBadge(canvas, clearPaint, BADGE_RED, "!", cx, cy, radius)
             }
             phase == LiveActivityPhase.COMPLETED -> {
-                drawCornerCheckBadge(canvas, clearPaint, BADGE_GREEN)
+                drawCornerCheckBadge(canvas, clearPaint, BADGE_GREEN, cx, cy, radius)
             }
             badgeCount >= 2 -> {
                 val label = if (badgeCount > 9) "9+" else badgeCount.toString()
-                drawCornerCircleBadge(canvas, clearPaint, BADGE_BLUE, label)
-            }
-            phase == LiveActivityPhase.RUNNING -> {
-                // Subtle crisp active indicator dot for single running session
-                val cx = 160f
-                val cy = 160f
-                val r = 16f
-                canvas.drawCircle(cx, cy, r + 6f, clearPaint)
-                val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    style = Paint.Style.FILL
-                    color = BADGE_BLUE
-                }
-                canvas.drawCircle(cx, cy, r, dotPaint)
+                drawCornerCircleBadge(canvas, clearPaint, BADGE_BLUE, label, cx, cy, radius)
             }
         }
     }
@@ -464,11 +331,11 @@ internal class LiveActivityIconProvider(private val context: Context) {
         clearPaint: Paint,
         bgColor: Int,
         label: String,
+        cx: Float,
+        cy: Float,
+        r: Float,
     ) {
-        val cx = 158f
-        val cy = 158f
-        val r = 24f
-        canvas.drawCircle(cx, cy, r + 6f, clearPaint)
+        canvas.drawCircle(cx, cy, r + 5f, clearPaint)
 
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -480,7 +347,7 @@ internal class LiveActivityIconProvider(private val context: Context) {
             color = 0xFFFFFFFF.toInt()
             textAlign = Paint.Align.CENTER
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            textSize = if (label.length > 1) 24f else 28f
+            textSize = if (label.length > 1) r * 1.0f else r * 1.18f
         }
         val fm = textPaint.fontMetrics
         val baseline = cy - (fm.ascent + fm.descent) / 2f
@@ -491,11 +358,11 @@ internal class LiveActivityIconProvider(private val context: Context) {
         canvas: Canvas,
         clearPaint: Paint,
         bgColor: Int,
+        cx: Float,
+        cy: Float,
+        r: Float,
     ) {
-        val cx = 158f
-        val cy = 158f
-        val r = 24f
-        canvas.drawCircle(cx, cy, r + 6f, clearPaint)
+        canvas.drawCircle(cx, cy, r + 5f, clearPaint)
 
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -503,15 +370,16 @@ internal class LiveActivityIconProvider(private val context: Context) {
         }
         canvas.drawCircle(cx, cy, r, fillPaint)
 
+        val scale = r / 24f
         val checkPath = Path().apply {
-            moveTo(cx - 10f, cy + 1f)
-            lineTo(cx - 3f, cy + 8.5f)
-            lineTo(cx + 11f, cy - 7.5f)
+            moveTo(cx - 10f * scale, cy + 1f * scale)
+            lineTo(cx - 3f * scale, cy + 8.5f * scale)
+            lineTo(cx + 11f * scale, cy - 7.5f * scale)
         }
         val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             color = 0xFFFFFFFF.toInt()
-            strokeWidth = 5.2f
+            strokeWidth = 5.2f * scale
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
@@ -525,36 +393,20 @@ internal class LiveActivityIconProvider(private val context: Context) {
     ): Bitmap {
         val out = Bitmap.createBitmap(LARGE_ICON_PX, LARGE_ICON_PX, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        val radius = 89f
-        val cx = LARGE_ICON_PX / 2f
-        val cy = LARGE_ICON_PX / 2f
-        val clipPath = Path().apply {
-            addCircle(cx, cy, radius, Path.Direction.CW)
-        }
-        canvas.save()
-        canvas.clipPath(clipPath)
-        val drawable = ContextCompat.getDrawable(context, R.mipmap.ic_launcher)
+        val drawable = ContextCompat.getDrawable(context, R.drawable.ic_vibex_notification)?.mutate()
         if (drawable != null) {
-            drawable.bounds = Rect(0, 0, LARGE_ICON_PX, LARGE_ICON_PX)
+            val ink = if (isDark) FALLBACK_INK_DARK else FALLBACK_INK_LIGHT
+            drawable.colorFilter = PorterDuffColorFilter(ink, PorterDuff.Mode.SRC_IN)
+            val pad = 26
+            drawable.setBounds(pad, pad, LARGE_ICON_PX - pad, LARGE_ICON_PX - pad)
             drawable.draw(canvas)
-        } else {
-            val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = BRAND_FALLBACK_BG }
-            canvas.drawCircle(cx, cy, radius, fillPaint)
         }
-        canvas.restore()
-
-        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 2.5f
-            color = if (isDark) RING_DARK_SUBTLE else RING_LIGHT_SUBTLE
-        }
-        canvas.drawCircle(cx, cy, radius - 1.25f, ringPaint)
         drawCornerOverlay(canvas, phase, badgeCount)
         return out
     }
 
     // -------------------------------------------------------------------------
-    // JNI raster decoding & bounded caches
+    // JNI raster decoding, transparent-margin trimming & bounded caches
     // -------------------------------------------------------------------------
 
     private fun decodeParticipantGlyph(
@@ -600,13 +452,113 @@ internal class LiveActivityIconProvider(private val context: Context) {
         }
 
         if (decoded != null) {
-            putBounded(glyphCache, key, decoded)
-            return decoded
+            val alphaThreshold = if (monoWhite) TRIM_ALPHA_MONO else TRIM_ALPHA_COLOR
+            val trimmed = trimTransparentPadding(decoded, alphaThreshold)
+            putBounded(glyphCache, key, trimmed)
+            return trimmed
         }
         if (!participant.isBot) {
             glyphMissCache[key] = true
         }
         return null
+    }
+
+    /**
+     * Crops excess transparent margins from a rasterized glyph while preserving
+     * a 2px transparent border for clean bilinear filtering. Keeps visual size
+     * consistent across Agent SVGs and 3D Bot avatars.
+     */
+    private fun trimTransparentPadding(source: Bitmap, alphaThreshold: Int): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w <= 4 || h <= 4) return source
+
+        val pixels = IntArray(w * h)
+        source.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        var minX = w
+        var minY = h
+        var maxX = -1
+        var maxY = -1
+        for (y in 0 until h) {
+            val rowOffset = y * w
+            for (x in 0 until w) {
+                val alpha = (pixels[rowOffset + x] ushr 24) and 0xFF
+                if (alpha >= alphaThreshold) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) return source
+
+        val cropW = maxX - minX + 1
+        val cropH = maxY - minY + 1
+        // Skip copying when the glyph already fills virtually the whole bitmap.
+        if (cropW >= w - TRIM_PADDING_PX * 2 && cropH >= h - TRIM_PADDING_PX * 2) {
+            return source
+        }
+
+        val outW = cropW + TRIM_PADDING_PX * 2
+        val outH = cropH + TRIM_PADDING_PX * 2
+        val trimmed = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(trimmed)
+        canvas.drawBitmap(
+            source,
+            Rect(minX, minY, maxX + 1, maxY + 1),
+            Rect(TRIM_PADDING_PX, TRIM_PADDING_PX, TRIM_PADDING_PX + cropW, TRIM_PADDING_PX + cropH),
+            null,
+        )
+        return trimmed
+    }
+
+    private fun fittedRect(bitmap: Bitmap, cx: Float, cy: Float, boxPx: Float): RectF {
+        val scale = minOf(
+            boxPx / bitmap.width.coerceAtLeast(1),
+            boxPx / bitmap.height.coerceAtLeast(1),
+        )
+        val drawW = bitmap.width * scale
+        val drawH = bitmap.height * scale
+        return RectF(
+            cx - drawW / 2f,
+            cy - drawH / 2f,
+            cx + drawW / 2f,
+            cy + drawH / 2f,
+        )
+    }
+
+    private fun drawSilhouetteKnockout(
+        canvas: Canvas,
+        bitmap: Bitmap,
+        cx: Float,
+        cy: Float,
+        boxPx: Float,
+        knockoutPx: Float,
+    ) {
+        if (knockoutPx <= 0f) return
+        val dst = fittedRect(bitmap, cx, cy, boxPx)
+        val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+        }
+        val shifted = RectF()
+        val rings = if (knockoutPx >= 4.5f) {
+            arrayOf(knockoutPx * 0.5f to 8, knockoutPx to 12)
+        } else {
+            arrayOf(knockoutPx to 8)
+        }
+        for ((radius, steps) in rings) {
+            for (i in 0 until steps) {
+                val angle = (2.0 * Math.PI * i) / steps
+                val dx = (cos(angle) * radius).toFloat()
+                val dy = (sin(angle) * radius).toFloat()
+                shifted.set(dst)
+                shifted.offset(dx, dy)
+                canvas.drawBitmap(bitmap, null, shifted, clearPaint)
+            }
+        }
+        canvas.drawBitmap(bitmap, null, dst, clearPaint)
     }
 
     private fun drawFittedBitmap(
@@ -616,18 +568,7 @@ internal class LiveActivityIconProvider(private val context: Context) {
         cy: Float,
         boxPx: Float,
     ) {
-        val scale = minOf(
-            boxPx / bitmap.width.coerceAtLeast(1),
-            boxPx / bitmap.height.coerceAtLeast(1),
-        )
-        val drawW = bitmap.width * scale
-        val drawH = bitmap.height * scale
-        val dst = RectF(
-            cx - drawW / 2f,
-            cy - drawH / 2f,
-            cx + drawW / 2f,
-            cy + drawH / 2f,
-        )
+        val dst = fittedRect(bitmap, cx, cy, boxPx)
         canvas.drawBitmap(
             bitmap,
             null,

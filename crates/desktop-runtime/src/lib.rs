@@ -93,7 +93,8 @@ use vibex_core::{
     AgentAuthContextMutationResult, AgentAuthContextRefreshModelsRequest,
     AgentAuthContextVerifyRequest, AgentAuthenticateRequest, AgentAuthenticateResult,
     AgentAuthenticationCancelRequest, AgentId, AgentLogoutRequest, AgentRuntimeKind, AgentSession,
-    AgentTimelineDisplaySettings, AgentTokenUsage, FetchTimelineRequest, McpAppBridgeRequest,
+    AgentSessionTurnTokenUsage, AgentTimelineDisplaySettings, AgentTokenUsage,
+    FetchTimelineRequest, McpAppBridgeRequest,
     McpAppBridgeResponse, OpenWorkspaceRequest, ProjectId, ProjectRecord, ProviderProfileId,
     TerminalCreateRequest, TerminalId, TerminalSession, TerminalSwitchShellRequest, TimelinePage,
     TimelinePayload, VibexError, VibexResult, VibexSessionId, WorkspaceId, WorkspaceMode,
@@ -9400,6 +9401,13 @@ impl DesktopRuntime {
         ))
     }
 
+    pub fn agent_session_turn_token_usage(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Vec<AgentSessionTurnTokenUsage>> {
+        self.usage.session_turn_token_usage(session_id)
+    }
+
     pub fn workspace(&self) -> WorkspaceHandle {
         self.workspace.clone()
     }
@@ -10100,6 +10108,7 @@ pub(crate) fn merge_token_usage_snapshots(
     if live.context_window_size_tokens.is_some() {
         usage.context_window_size_tokens = live.context_window_size_tokens;
     }
+    usage.active_turn = live.active_turn;
     Some(usage)
 }
 
@@ -10130,6 +10139,22 @@ impl RemoteAgentUsageSource for AgentUsageSource {
             persisted,
             attachment.and_then(|attachment| attachment.usage),
         ))
+    }
+
+    async fn session_turn_token_usage(
+        &self,
+        session_id: &vibex_core::VibexSessionId,
+    ) -> VibexResult<Vec<AgentSessionTurnTokenUsage>> {
+        let usage = self.usage.clone();
+        let session_id = session_id.clone();
+        tokio::task::spawn_blocking(move || usage.session_turn_token_usage(&session_id))
+            .await
+            .map_err(|_| {
+                VibexError::process(
+                    "agent_turn_usage_query_task_failed",
+                    "Agent turn usage query task did not complete",
+                )
+            })?
     }
 
     async fn usage_statistics(

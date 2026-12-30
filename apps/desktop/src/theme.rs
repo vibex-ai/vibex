@@ -1639,6 +1639,56 @@ pub fn inline_sidebar_surface(
     authored.alpha(alpha)
 }
 
+/// Window baseplate (`Desk`) fill used behind floating `Sheet` cards and
+/// borderless chrome in `WorkspaceSurfaceStyle::FloatingSheets` mode.
+///
+/// When frosted glass is enabled, returns the same calibrated translucent glass
+/// tint as [`inline_sidebar_surface`] so the left rail, left sidebar, top title
+/// bar, and inter-sheet gutters share one continuous, seamless frosted glass
+/// plane without double-compositing seams. When frosted glass is off, returns a
+/// subtly recessed tonal plate derived from the theme's `sidebar` role so
+/// elevated `Sheet` cards stand out cleanly in every light and dark palette.
+pub fn desk_surface(appearance: &AppearanceUiState, has_wallpaper: bool, is_dark: bool) -> Hsla {
+    if appearance.sidebar_frosted_glass {
+        return inline_sidebar_surface(appearance, has_wallpaper, is_dark);
+    }
+    let sidebar = semantic_color("sidebar", is_dark);
+    let page = semantic_color("background", is_dark);
+    if (sidebar.l - page.l).abs() < 0.015 {
+        let mut recessed = sidebar;
+        recessed.l = if is_dark {
+            (recessed.l - 0.022).max(0.02)
+        } else {
+            (recessed.l - 0.028).max(0.0)
+        };
+        recessed
+    } else {
+        sidebar
+    }
+}
+
+/// Elevated `Sheet` paper fill placed over the `Desk` baseplate in
+/// `WorkspaceSurfaceStyle::FloatingSheets` mode.
+pub fn sheet_surface(is_dark: bool) -> Hsla {
+    semantic_color("background", is_dark)
+}
+
+/// Specular 1 px hairline border framing a floating `Sheet` card over the
+/// `Desk` baseplate, brightening subtly when `focused` in a split workspace.
+pub fn sheet_border_color(appearance: &AppearanceUiState, focused: bool, is_dark: bool) -> Hsla {
+    let fg = semantic_color_for(&active_theme(model_mode(is_dark)), "foreground");
+    if appearance.high_contrast {
+        return fg.alpha(if focused { 0.62 } else { 0.34 });
+    }
+    let base = fg.alpha(if is_dark { 0.095 } else { 0.085 });
+    if focused {
+        let primary = semantic_color("primary", is_dark);
+        mix(base, primary.alpha(if is_dark { 0.56 } else { 0.46 }), 0.62)
+    } else {
+        base
+    }
+}
+
 pub fn scaled_font_size(size: u16, window_scale_percent: u16) -> gpui::Pixels {
     px(f32::from(size) * f32::from(window_scale_percent) / 100.0)
 }

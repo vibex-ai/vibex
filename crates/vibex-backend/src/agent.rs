@@ -9,11 +9,12 @@ use vibex_core::{
     AgentCommandDiscoverRequest, AgentCommandDiscovery, AgentCommandExecuteRequest,
     AgentCommandExecuteResult, AgentId, AgentLogoutRequest, AgentNotificationIntent,
     AgentRuntimeOptionProbeRequest, AgentRuntimeOptionProbeResult, AgentSession,
-    AgentSessionRuntimeSelectionEvent, AgentSessionRuntimeSelectionState, AgentSubscriptionQuota,
-    AgentSubscriptionQuotaList, AgentTimelineDisplaySettings, AgentTokenUsage,
-    AgentUsageStatistics, AgentUsageStatisticsRequest, CancelAgentSessionRuntimeSwitchRequest,
-    ContinueAgentTurnRequest, CreateAgentSessionRequest, DismissUiSurfaceRequest,
-    FetchTimelineItemRequest, FetchTimelineRequest, FetchTurnIndexRequest, ForkAgentSessionRequest,
+    AgentSessionRuntimeSelectionEvent, AgentSessionRuntimeSelectionState,
+    AgentSessionTurnTokenUsage, AgentSubscriptionQuota, AgentSubscriptionQuotaList,
+    AgentTimelineDisplaySettings, AgentTokenUsage, AgentUsageStatistics,
+    AgentUsageStatisticsRequest, CancelAgentSessionRuntimeSwitchRequest, ContinueAgentTurnRequest,
+    CreateAgentSessionRequest, DismissUiSurfaceRequest, FetchTimelineItemRequest,
+    FetchTimelineRequest, FetchTurnIndexRequest, ForkAgentSessionRequest,
     GetMessageSubmissionRequest, McpAppBridgeRequest, McpAppBridgeResponse,
     MessageSubmissionLiveEvent, MessageSubmissionState, ProviderConfiguredModel, ProviderProfile,
     ReadUiSurfaceHtmlRequest, ReadUiSurfaceHtmlResponse, ReadUiSurfaceSnapshotRequest,
@@ -895,6 +896,14 @@ pub trait AgentBackend: BackendBound {
                 "live session token usage is unavailable on this backend",
             ))
         })
+    }
+
+    /// Reads per-turn token usage summaries for one session.
+    fn session_turn_token_usage(
+        &self,
+        _session_id: VibexSessionId,
+    ) -> BackendFuture<'_, Vec<AgentSessionTurnTokenUsage>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     /// Executes one composer command against the authority's catalogue.

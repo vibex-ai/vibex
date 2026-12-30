@@ -852,14 +852,18 @@ fn session_settings_own_session_layout_and_card_display_controls() {
     assert!(!appearance.contains("turn_preview_rail"));
     assert!(!appearance.contains("content_width"));
 
+    let layout_ui = include_str!("../../../../../crates/vibex-settings-ui/src/sections_layout.rs");
+    assert!(layout_ui.contains("sess.turn_preview_rail"));
+    assert!(layout_ui.contains("sess.content_width"));
+
     let session = include_str!("../../../../../crates/vibex-settings-ui/src/sections_workspace.rs")
         .split_once("pub fn render_session_page(")
         .and_then(|(_, tail)| tail.split_once("fn render_archived_session_row("))
         .map(|(body, _)| body)
         .expect("NSH session settings should remain inspectable");
-    assert!(session.contains("sess.turn_preview_rail"));
+    assert!(!session.contains("sess.turn_preview_rail"));
     assert!(session.contains("sess.show_agent_generation_status"));
-    assert!(session.contains("sess.content_width"));
+    assert!(!session.contains("sess.content_width"));
     assert!(session.contains("sess.enhanced_command_execution_display"));
     assert!(session.contains("sess.enhanced_file_operation_display"));
     assert!(session.contains("sess.auto_collapse_tool_calls"));
@@ -3179,6 +3183,10 @@ fn every_settings_navigation_icon_is_bundled() {
         (SettingsSection::General, IconName::Settings2.path()),
         (SettingsSection::Appearance, IconName::Palette.path()),
         (
+            SettingsSection::Layout,
+            "icons/vibex/sidebar-left.svg".into(),
+        ),
+        (
             SettingsSection::Shortcuts,
             "icons/vibex/keyboard.svg".into(),
         ),
@@ -3599,6 +3607,7 @@ fn phase4_three_tier_config_scope_picker_and_cross_instance_search() {
     let client_local = [
         SettingsSection::General,
         SettingsSection::Appearance,
+        SettingsSection::Layout,
         SettingsSection::Workbench,
         SettingsSection::Bot,
         SettingsSection::RepoHub,
@@ -4584,13 +4593,12 @@ fn worktree_session_ui_keeps_project_location_and_hierarchy_controls_separate() 
     assert!(sidebar.contains("SidebarHierarchyMode::Detailed"));
     assert!(sidebar.contains("NewSessionOpenTarget::Workspace"));
     assert!(sidebar.contains("icons/vibex/git-branch.svg"));
-    let workbench_ui =
-        include_str!("../../../../../crates/vibex-settings-ui/src/sections_general.rs");
-    assert!(workbench_ui.contains("SidebarHierarchyMode::Compact"));
-    assert!(workbench_ui.contains("SidebarHierarchyMode::Detailed"));
-    assert!(workbench_ui.contains("SettingsCommand::SetSidebarHierarchy(mode)"));
-    assert!(workbench_ui.contains(r#"locale.tr("Session view", "会话视图", "會話視圖")"#));
-    assert!(workbench_ui.contains(r#"locale.tr("Workspace view", "工作区视图", "工作區視圖")"#));
+    let layout_ui = include_str!("../../../../../crates/vibex-settings-ui/src/sections_layout.rs");
+    assert!(layout_ui.contains("SidebarHierarchyMode::Compact"));
+    assert!(layout_ui.contains("SidebarHierarchyMode::Detailed"));
+    assert!(layout_ui.contains("SettingsCommand::SetSidebarHierarchy(mode)"));
+    assert!(layout_ui.contains(r#"locale.tr("Session view", "会话视图", "會話視圖")"#));
+    assert!(layout_ui.contains(r#"locale.tr("Workspace view", "工作区视图", "工作區視圖")"#));
 }
 
 #[test]

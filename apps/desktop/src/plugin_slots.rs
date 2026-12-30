@@ -1717,6 +1717,105 @@ impl PluginSlotManager {
         )
     }
 
+    /// Renders a mounted `RightRail` plugin view inside an on-demand workbench
+    /// tab (`RightWorkbenchStyle::UnifiedPanel`), omitting the outer rail's
+    /// close button because the folder tab owns closing.
+    pub fn render_right_rail_plugin_tab(
+        &self,
+        key: &PluginSlotKey,
+        cx: &mut Context<VibexWorkbench>,
+    ) -> Option<AnyElement> {
+        let mount = self.mounts.get(key)?.clone();
+        let title = mount.read(cx).view_title.clone();
+        let plugin_name = mount.read(cx).plugin_name.clone();
+        let reload_key = key.clone();
+        let header_menus: Vec<PluginMenuActionItem> = self
+            .menus_for_location("rightRail/header")
+            .into_iter()
+            .filter(|m| m.plugin_id == key.plugin_id)
+            .take(3)
+            .collect();
+        let theme = cx.theme();
+
+        let mut header_actions = h_flex().items_center().gap(px(4.0));
+        for (idx, item) in header_menus.into_iter().enumerate() {
+            let pid = item.plugin_id.clone();
+            let cid = item.command_id.clone();
+            header_actions = header_actions.child(
+                Button::new(("plugin-tab-menu-action", idx))
+                    .ghost()
+                    .xsmall()
+                    .label(item.title)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.dispatch_plugin_command(
+                            &pid,
+                            &cid,
+                            json!({ "source": "rightRail/header" }),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
+        header_actions = header_actions.child(
+            Button::new("plugin-tab-reload")
+                .ghost()
+                .xsmall()
+                .label(locale::text("Reload", "重载", "重載"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.reload_plugin_slot(&reload_key, cx);
+                })),
+        );
+
+        let header_icon = render_slot_icon_or_puzzle(
+            self.icon_for_slot(key, theme.mode.is_dark()),
+            15.0,
+            3.5,
+            theme,
+        );
+
+        Some(
+            v_flex()
+                .size_full()
+                .bg(theme.background)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(34.0))
+                        .px(px(12.0))
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .child(header_icon)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(plugin_name),
+                                ),
+                        )
+                        .child(header_actions),
+                )
+                .child(div().flex_1().size_full().child(mount))
+                .into_any_element(),
+        )
+    }
+
     /// Renders compact status-bar plugin pills (`PluginSlotKind::StatusBar`
     /// views + live `vibex.ui.setStatusBadge` chips) and a quiet Safe Mode
     /// indicator when `--safe-mode` is active.
@@ -2912,10 +3011,45 @@ impl VibexWorkbench {
                     m.set_visible(true, cx);
                 }
             });
-            self.open_right_rail_for_plugin(cx);
+            let view_title = mount.read(cx).view_title.clone();
+            if self.is_unified_right_panel_style() {
+                self.open_unified_right_rail_tool_tab(
+                    key.persisted_id(),
+                    Some(view_title),
+                    None,
+                    cx,
+                );
+            } else {
+                self.open_right_rail_for_plugin(cx);
+            }
             self.leave_management_for_plugin_slot(cx);
             cx.notify();
         }
+    }
+
+    pub(crate) fn ensure_right_rail_plugin_mounted(
+        &mut self,
+        key: &PluginSlotKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.sync_plugin_shared_runtime_state(cx);
+        self.touch_plugin_last_used_async(key.plugin_id.clone(), cx);
+        let backend = self.plugin_backend();
+        let tokio_handle = self.plugin_tokio_handle(cx);
+        let reduced_motion = self.plugin_reduced_motion();
+        let mount = self.plugin_slots.ensure_mount(
+            key,
+            backend,
+            tokio_handle,
+            reduced_motion,
+            window,
+            cx,
+        )?;
+        mount.update(cx, |m, cx| {
+            m.reveal(cx);
+        });
+        Some(mount.read(cx).view_title.clone())
     }
 
     /// Opens a plugin `CustomEditor` bound to a specific workspace file path,
@@ -4390,7 +4524,18 @@ pub fn render_colored_plugin_slot_icon(
     }
 }
 
-fn render_slot_icon_or_puzzle(
+pub(crate) fn plugin_slot_icon_fingerprint(icon: &Option<PluginSlotIcon>) -> u64 {
+    match icon {
+        None => 0,
+        Some(PluginSlotIcon::MonochromeSvg(bytes)) => {
+            Arc::as_ptr(bytes) as *const () as usize as u64
+        }
+        Some(PluginSlotIcon::PolychromeSvg { fingerprint, .. })
+        | Some(PluginSlotIcon::Raster { fingerprint, .. }) => *fingerprint,
+    }
+}
+
+pub(crate) fn render_slot_icon_or_puzzle(
     custom_icon: Option<PluginSlotIcon>,
     size_px: f32,
     radius_px: f32,

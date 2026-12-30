@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 use vibex_core::IntelligentUiMode;
 use vibex_desktop_model::{
     ComposerQueueSendMode, HelperAiSource, MessageSendKey, ReasoningDisplayMode,
-    ReasoningExpansionMode, RepoHubDefaultTab, SessionContentWidthMode,
+    ReasoningExpansionMode, RepoHubDefaultTab,
 };
 
 use crate::{
@@ -51,29 +51,7 @@ pub fn render_session_page(
     let sess = &snap.session;
     let behavior = &snap.desktop_behavior;
 
-    // -- Layout & Cards --
-    let turn_rail = sess.turn_preview_rail;
-    let b_rail = bridge.clone();
-    let rail_title = locale.tr("Turn preview rail", "轮次预览导轨", "輪次預覽導軌");
-    let rail_row = setting_row(
-        rail_title,
-        Some(
-            locale
-                .tr(
-                    "Show a quick-jump navigation rail alongside session turns.",
-                    "在会话侧边显示轮次快速跳转导轨。",
-                    "在工作階段側邊顯示輪次快速跳轉導軌。",
-                )
-                .to_string(),
-        ),
-        toggle_switch(turn_rail, false, theme, move || {
-            b_rail.send(SettingsCommand::SetTurnPreviewRail(!turn_rail));
-        }),
-        stacked,
-        is_highlighted(signals, rail_title),
-        theme,
-    );
-
+    // -- Timeline & Cards --
     let gen_status = sess.show_agent_generation_status;
     let b_gen = bridge.clone();
     let gen_row = setting_row(
@@ -96,49 +74,6 @@ pub fn render_session_page(
         }),
         stacked,
         false,
-        theme,
-    );
-
-    let width_idx = match sess.content_width {
-        SessionContentWidthMode::Narrow => 0,
-        SessionContentWidthMode::Standard => 1,
-        SessionContentWidthMode::Full => 2,
-    };
-    let b_width = bridge.clone();
-    let width_title = locale.tr("Session content width", "会话内容宽度", "工作階段內容寬度");
-    let width_row = setting_row(
-        width_title,
-        Some(
-            locale
-                .tr(
-                    "Maximum reading width of the conversation column.",
-                    "对话内容区域的最大阅读宽度。",
-                    "對話內容區域的最大閱讀寬度。",
-                )
-                .to_string(),
-        ),
-        segmented_control(
-            vec![
-                SegmentItem::text(locale.tr("Narrow", "窄幅", "窄幅")),
-                SegmentItem::text(locale.tr("Standard", "标准", "標準")),
-                SegmentItem::text(locale.tr("Full", "全宽", "全寬")),
-            ],
-            width_idx,
-            true,
-            30.0,
-            false,
-            theme,
-            move |idx| {
-                let mode = match idx {
-                    0 => SessionContentWidthMode::Narrow,
-                    2 => SessionContentWidthMode::Full,
-                    _ => SessionContentWidthMode::Standard,
-                };
-                b_width.send(SettingsCommand::SetSessionContentWidth(mode));
-            },
-        ),
-        stacked,
-        is_highlighted(signals, width_title),
         theme,
     );
 
@@ -323,13 +258,11 @@ pub fn render_session_page(
     );
 
     let display_card = settings_card(
-        Some(locale.tr("Display & cards", "布局与卡片展示", "版面與卡片顯示")),
+        Some(locale.tr("Timeline & cards", "时间线与卡片展示", "時間軸與卡片顯示")),
         None,
         None,
         vec![
-            rail_row,
             gen_row,
-            width_row,
             reason_row,
             rexp_row,
             rexp_mode_row,
@@ -3308,32 +3241,6 @@ pub fn render_repo_hub_page(
     let locale = snap.locale;
     let wb = &snap.workbench;
 
-    let show_in_sidebar = !snap.repo_hub_sidebar_disabled;
-    let b_show_repo = bridge.clone();
-    let show_repo_title = locale.tr(
-        "Show Repo Hub in sidebar",
-        "在侧栏显示仓库中心",
-        "在側邊欄顯示倉庫中心",
-    );
-    let show_repo_row = setting_row(
-        show_repo_title,
-        Some(
-            locale
-                .tr(
-                    "Display Repo Hub in the left sidebar top navigation. Re-enable here after hiding it from the context menu.",
-                    "在左侧栏顶部功能区显示仓库中心入口；通过右键菜单禁用后可在此重新开启。",
-                    "在左側邊欄頂部功能區顯示倉庫中心入口；透過右鍵選單停用後可於此重新開啟。",
-                )
-                .to_string(),
-        ),
-        toggle_switch(show_in_sidebar, false, theme, move || {
-            b_show_repo.send(SettingsCommand::SetRepoHubSidebarDisabled(show_in_sidebar));
-        }),
-        stacked,
-        is_highlighted(signals, show_repo_title),
-        theme,
-    );
-
     let default_tab_opts = [
         (
             RepoHubDefaultTab::ChangeRequests,
@@ -3422,14 +3329,14 @@ pub fn render_repo_hub_page(
     );
 
     let entry_card = settings_card(
-        Some(locale.tr("Sidebar & navigation", "侧栏与入口", "側邊欄與入口")),
+        Some(locale.tr("Navigation", "默认视图", "預設視圖")),
         Some(locale.tr(
-            "Control Repo Hub visibility in the sidebar and its default landing view.",
-            "管理仓库中心在侧栏中的显示与默认进入页面。",
-            "管理倉庫中心在側邊欄中的顯示與預設進入頁面。",
+            "Choose the default landing view when opening Repo Hub.",
+            "设置打开仓库中心时的默认落地视图。",
+            "設定開啟倉庫中心時的預設落地視圖。",
         )),
         None,
-        vec![show_repo_row, default_tab_row],
+        vec![default_tab_row],
         theme,
     );
 

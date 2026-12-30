@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use gpui::{
-    AnyElement, ClipboardItem, Context, ElementId, Entity, Image, ImageFormat, ObjectFit,
-    SharedString, Subscription, WeakEntity, Window, div, img, prelude::*, px, relative,
+    Anchor, AnyElement, ClipboardItem, Context, ElementId, Entity, Image, ImageFormat, ObjectFit,
+    SharedString, Subscription, WeakEntity, Window, div, img, linear_color_stop, linear_gradient,
+    prelude::*, px, relative,
 };
 use gpui_base::{SelectableText, TextSelection, TextSelectionHandle};
 use gpui_component::{
@@ -16,7 +17,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
-    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     tab::{Tab, TabBar},
     v_flex,
 };
@@ -39,16 +40,90 @@ use super::{
     InlineComposerAttachment, SelectionMenuContext, VibexWorkbench, format_timeline_hover_time,
     inline_composer_attachment_insertion, inline_composer_attachment_marker,
 };
-use crate::artifact_pins;
+use crate::artifact_pins::{
+    self, CanvasEditSession, CanvasHeightPreset, CanvasThemeOverride, CanvasViewMode,
+    CanvasViewportPreset,
+};
 use crate::code_workbench::UiSurfacePreviewMeta;
 use crate::locale;
 use crate::undo_toast;
+
+#[derive(Clone)]
+pub(super) struct CanvasStudioTarget {
+    pub surface: UiSurfacePayload,
+    pub session_id: Option<vibex_core::VibexSessionId>,
+    pub bot_id: Option<vibex_core::BotId>,
+    pub for_bot: bool,
+    pub viewing_history: bool,
+    pub can_export_png: bool,
+    pub allow_height_controls: bool,
+    pub resolved_height_px: Option<f32>,
+}
 
 struct ArtifactPinUndoNotification;
 
 const MAX_UI_SURFACE_SELECTION_SURFACES: usize = 32;
 static UI_SURFACE_FILE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_UI_SURFACE_TEMP_ATTEMPTS: usize = 64;
+const HTML_CANVAS_PREVIEW_MIN_HEIGHT_PX: f32 = 160.0;
+const HTML_CANVAS_PREVIEW_MAX_HEIGHT_PX: f32 = 304.0;
+
+fn format_canvas_card_time(
+    timestamp_ms: i64,
+    now_ms: i64,
+    resolved_locale: locale::ResolvedLocale,
+) -> String {
+    let delta_secs = now_ms.saturating_sub(timestamp_ms).max(0) / 1000;
+    if delta_secs < 60 {
+        return locale::text_for(resolved_locale, "Just now", "刚刚", "剛剛").to_string();
+    }
+    let minutes = delta_secs / 60;
+    if minutes < 60 {
+        return match resolved_locale {
+            locale::ResolvedLocale::ZhCn => format!("{minutes} 分钟前"),
+            locale::ResolvedLocale::ZhTw => format!("{minutes} 分鐘前"),
+            _ => format!("{minutes}m ago"),
+        };
+    }
+    let hours = minutes / 60;
+    if hours < 24 {
+        return match resolved_locale {
+            locale::ResolvedLocale::ZhCn => format!("{hours} 小时前"),
+            locale::ResolvedLocale::ZhTw => format!("{hours} 小時前"),
+            _ => format!("{hours}h ago"),
+        };
+    }
+    let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(timestamp_ms)
+        .map(|dt| dt.with_timezone(&chrono::Local))
+    else {
+        return String::new();
+    };
+    match resolved_locale {
+        locale::ResolvedLocale::ZhCn | locale::ResolvedLocale::ZhTw => {
+            dt.format("%-m月%-d日").to_string()
+        }
+        _ => dt.format("%b %-d").to_string(),
+    }
+}
+
+fn html_canvas_preview_aspect_ratio(
+    width: Option<u32>,
+    height: Option<u32>,
+    preferred_height_px: Option<u32>,
+) -> f32 {
+    if let (Some(w), Some(h)) = (width, height)
+        && w > 0
+        && h > 0
+    {
+        return (w as f32 / h as f32).clamp(0.75, 3.6);
+    }
+    if let Some(pref_h) = preferred_height_px
+        && pref_h > 0
+    {
+        return (900.0 / pref_h as f32).clamp(1.0, 2.8);
+    }
+    16.0 / 10.0
+}
 
 #[derive(Debug)]
 enum UiSurfaceWriteStage {
@@ -502,65 +577,18 @@ impl VibexWorkbench {
             .separator();
 
         if matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp) {
-            if !full_markdown.trim().is_empty() {
-                let copy_summary = full_markdown;
-                menu = menu.item(
-                    PopupMenuItem::new(locale::text("Copy Summary", "复制摘要", "複製摘要"))
-                        .icon(IconName::Copy)
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_summary.clone()));
-                        }),
-                );
-            }
             if context.row_is_live_view {
-                let copy_html_entity = entity.clone();
-                let copy_html_surface = surface.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(locale::text(
-                        "Copy HTML",
-                        "复制 HTML 源码",
-                        "複製 HTML 原始碼",
-                    ))
-                    .icon(IconName::Copy)
-                    .on_click(move |_, _, cx| {
-                        let surface = copy_html_surface.clone();
-                        let _ = copy_html_entity.update(cx, |this, cx| {
-                            this.copy_ui_surface_html_source(surface, cx);
-                        });
-                    }),
-                );
-
-                let quote_entity = entity.clone();
-                let quote_surface = surface.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(locale::text(
-                        "Quote in Composer",
-                        "引用到输入框",
-                        "引用到輸入框",
-                    ))
-                    .on_click(move |_, window, cx| {
-                        let surface = quote_surface.clone();
-                        let _ = quote_entity.update(cx, |this, cx| {
-                            this.quote_ui_surface(&surface, window, cx);
-                        });
-                    }),
-                );
-
                 let preview_entity = entity.clone();
                 let preview_surface = surface.clone();
-                menu = menu.separator().item(
-                    PopupMenuItem::new(locale::text(
-                        "Open in Preview",
-                        "在预览中打开",
-                        "在預覽中開啟",
-                    ))
-                    .icon(IconName::ExternalLink)
-                    .on_click(move |_, window, cx| {
-                        let surface = preview_surface.clone();
-                        let _ = preview_entity.update(cx, |this, cx| {
-                            this.open_ui_surface_in_preview(surface, window, cx);
-                        });
-                    }),
+                menu = menu.item(
+                    PopupMenuItem::new(locale::text("Side Preview", "右侧预览", "右側預覽"))
+                        .icon(Icon::default().path("icons/vibex/sidebar-right.svg"))
+                        .on_click(move |_, window, cx| {
+                            let surface = preview_surface.clone();
+                            let _ = preview_entity.update(cx, |this, cx| {
+                                this.open_ui_surface_in_preview(surface, window, cx);
+                            });
+                        }),
                 );
 
                 let ext_entity = entity.clone();
@@ -576,20 +604,22 @@ impl VibexWorkbench {
                         }),
                 );
 
-                if context.can_export_png {
-                    let png_entity = entity.clone();
-                    let png_surface = surface.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(locale::text("Export PNG", "导出 PNG", "匯出 PNG"))
-                            .icon(IconName::File)
-                            .on_click(move |_, _, cx| {
-                                let surface = png_surface.clone();
-                                let _ = png_entity.update(cx, |this, cx| {
-                                    this.export_ui_surface_png(surface, cx);
-                                });
-                            }),
-                    );
-                }
+                let quote_entity = entity.clone();
+                let quote_surface = surface.clone();
+                menu = menu.separator().item(
+                    PopupMenuItem::new(locale::text(
+                        "Quote in Composer",
+                        "引用到输入框",
+                        "引用到輸入框",
+                    ))
+                    .icon(Icon::default().path("icons/vibex/corner-down-right.svg"))
+                    .on_click(move |_, window, cx| {
+                        let surface = quote_surface.clone();
+                        let _ = quote_entity.update(cx, |this, cx| {
+                            this.quote_ui_surface(&surface, window, cx);
+                        });
+                    }),
+                );
 
                 let pin_entity = entity.clone();
                 let pin_surface = surface.clone();
@@ -611,6 +641,57 @@ impl VibexWorkbench {
                             this.toggle_ui_surface_pin(surface, !is_pinned, cx);
                         });
                     }),
+                );
+
+                let copy_html_entity = entity.clone();
+                let copy_html_surface = surface.clone();
+                menu = menu.separator().item(
+                    PopupMenuItem::new(locale::text("Copy HTML", "复制源码", "複製原始碼"))
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            let surface = copy_html_surface.clone();
+                            let _ = copy_html_entity.update(cx, |this, cx| {
+                                this.copy_ui_surface_html_source(surface, cx);
+                            });
+                        }),
+                );
+
+                let export_html_entity = entity.clone();
+                let export_html_surface = surface.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale::text("Export HTML", "导出 HTML", "匯出 HTML"))
+                        .icon(Icon::default().path("icons/vibex/download.svg"))
+                        .on_click(move |_, _, cx| {
+                            let surface = export_html_surface.clone();
+                            let _ = export_html_entity.update(cx, |this, cx| {
+                                this.export_ui_surface_html(surface, cx);
+                            });
+                        }),
+                );
+
+                if context.can_export_png {
+                    let png_entity = entity.clone();
+                    let png_surface = surface.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(locale::text("Export PNG", "导出 PNG", "匯出 PNG"))
+                            .icon(IconName::File)
+                            .on_click(move |_, _, cx| {
+                                let surface = png_surface.clone();
+                                let _ = png_entity.update(cx, |this, cx| {
+                                    this.export_ui_surface_png(surface, cx);
+                                });
+                            }),
+                    );
+                }
+            }
+            if !full_markdown.trim().is_empty() {
+                let copy_summary = full_markdown;
+                menu = menu.item(
+                    PopupMenuItem::new(locale::text("Copy Summary", "复制摘要", "複製摘要"))
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_summary.clone()));
+                        }),
                 );
             }
             return menu;
@@ -869,14 +950,14 @@ impl VibexWorkbench {
                     self.ui_surface_auto_activated.contains(&auto_key),
                 );
             if will_show_inline {
-                return self.inline_html_canvas_height(surface) + 108.0;
+                return self.effective_inline_html_canvas_height(surface) + 112.0;
             }
             let has_snapshot = surface
                 .html_meta
                 .as_ref()
                 .and_then(|meta| meta.snapshot_artifact_id.as_ref())
                 .is_some();
-            return if has_snapshot { 368.0 } else { 160.0 };
+            return if has_snapshot { 364.0 } else { 156.0 };
         }
         let node_count = surface
             .spec
@@ -1741,7 +1822,22 @@ impl VibexWorkbench {
         for_bot: bool,
         cx: &mut Context<Self>,
     ) {
-        let is_dark = cx.theme().is_dark();
+        let is_dark = self.effective_canvas_is_dark(surface.surface_id.as_str(), cx);
+        if let Some(edited_html) = self.canvas_sandboxed_override_html(&surface, is_dark) {
+            cx.write_to_clipboard(ClipboardItem::new_string(edited_html));
+            if for_bot {
+                self.bot_shell.copy_notice = Some(
+                    locale::text(
+                        "Copied HTML source",
+                        "已复制 HTML 源码",
+                        "已複製 HTML 原始碼",
+                    )
+                    .to_string(),
+                );
+                cx.notify();
+            }
+            return;
+        }
         let cache_key = format!(
             "{}:{}:{}",
             surface.surface_id,
@@ -1945,7 +2041,40 @@ impl VibexWorkbench {
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
-        let is_dark = cx.theme().is_dark();
+        self.export_ui_surface_html_for(session_id, surface, false, cx);
+    }
+
+    pub(super) fn export_ui_surface_html_for(
+        &mut self,
+        session_id: vibex_core::VibexSessionId,
+        surface: UiSurfacePayload,
+        for_bot: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let is_dark = self.effective_canvas_is_dark(surface.surface_id.as_str(), cx);
+        if let Some(edited_html) = self.canvas_sandboxed_override_html(&surface, is_dark) {
+            match self.write_ui_surface_preview_html(surface.surface_id.as_str(), &edited_html) {
+                Ok(path) => {
+                    let _ = crate::platform::reveal_path_in_file_manager(&path);
+                    if for_bot {
+                        self.bot_shell.export_notice = Some(
+                            locale::text(
+                                "Exported HTML file",
+                                "已导出 HTML 文件",
+                                "已匯出 HTML 檔案",
+                            )
+                            .to_string(),
+                        );
+                        cx.notify();
+                    }
+                }
+                Err(error) => {
+                    self.record_ui_surface_error(for_bot, error);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let cache_key = format!(
             "{}:{}:{}",
             surface.surface_id,
@@ -1956,9 +2085,20 @@ impl VibexWorkbench {
             match self.write_ui_surface_preview_html(surface.surface_id.as_str(), &html) {
                 Ok(path) => {
                     let _ = crate::platform::reveal_path_in_file_manager(&path);
+                    if for_bot {
+                        self.bot_shell.export_notice = Some(
+                            locale::text(
+                                "Exported HTML file",
+                                "已导出 HTML 文件",
+                                "已匯出 HTML 檔案",
+                            )
+                            .to_string(),
+                        );
+                        cx.notify();
+                    }
                 }
                 Err(error) => {
-                    self.record_ui_surface_error(false, error);
+                    self.record_ui_surface_error(for_bot, error);
                     cx.notify();
                 }
             }
@@ -1982,27 +2122,37 @@ impl VibexWorkbench {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| match outcome {
                     Ok(Ok(response)) => {
-                        this.ui_surface_html_cache
-                            .insert(cache_key, response.html.clone());
+                        this.insert_ui_surface_html_cache(cache_key, response.html.clone());
                         match this.write_ui_surface_preview_html(&surface_id_str, &response.html) {
                             Ok(path) => {
                                 let _ = crate::platform::reveal_path_in_file_manager(&path);
+                                if for_bot {
+                                    this.bot_shell.export_notice = Some(
+                                        locale::text(
+                                            "Exported HTML file",
+                                            "已导出 HTML 文件",
+                                            "已匯出 HTML 檔案",
+                                        )
+                                        .to_string(),
+                                    );
+                                    cx.notify();
+                                }
                             }
                             Err(error) => {
-                                this.record_ui_surface_error(false, error);
+                                this.record_ui_surface_error(for_bot, error);
                                 cx.notify();
                             }
                         }
                     }
                     Ok(Err(error)) => {
                         this.record_ui_surface_error(
-                            false,
+                            for_bot,
                             format!("{}: {}", error.code, error.message),
                         );
                         cx.notify();
                     }
                     Err(error) => {
-                        this.record_ui_surface_error(false, error.to_string());
+                        this.record_ui_surface_error(for_bot, error.to_string());
                         cx.notify();
                     }
                 });
@@ -2021,8 +2171,12 @@ impl VibexWorkbench {
     }
 
     fn toggle_artifact_pin_mode(&mut self, surface_id: String, cx: &mut Context<Self>) {
-        if !self.artifact_pin_mode.remove(&surface_id) {
+        let entering = !self.artifact_pin_mode.remove(&surface_id);
+        if entering {
             self.artifact_pin_mode.insert(surface_id.clone());
+            self.artifact_pin_store.studio_mut(&surface_id).mode = CanvasViewMode::Comment;
+        } else if self.artifact_pin_store.studio(&surface_id).mode == CanvasViewMode::Comment {
+            self.artifact_pin_store.studio_mut(&surface_id).mode = CanvasViewMode::Preview;
         }
         self.invalidate_ui_surface_turn_measurement(&surface_id);
         cx.notify();
@@ -2054,7 +2208,7 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    fn drop_artifact_pin_at(
+    pub(super) fn drop_artifact_pin_at(
         &mut self,
         surface_id: String,
         revision: u32,
@@ -2081,7 +2235,7 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    fn select_artifact_pin(
+    pub(super) fn select_artifact_pin(
         &mut self,
         surface_id: String,
         pin_id: String,
@@ -2102,7 +2256,7 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    fn save_artifact_pin_comment(
+    pub(super) fn save_artifact_pin_comment(
         &mut self,
         surface_id: String,
         pin_id: String,
@@ -2124,7 +2278,7 @@ impl VibexWorkbench {
         }
     }
 
-    fn toggle_artifact_pin_resolved(
+    pub(super) fn toggle_artifact_pin_resolved(
         &mut self,
         surface_id: String,
         pin_id: String,
@@ -2140,7 +2294,7 @@ impl VibexWorkbench {
         }
     }
 
-    fn delete_artifact_pin_with_undo(
+    pub(super) fn delete_artifact_pin_with_undo(
         &mut self,
         surface_id: String,
         pin_id: String,
@@ -2181,10 +2335,23 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dispatch_artifact_pins_to_agent_for(surface, false, window, cx);
+    }
+
+    pub(super) fn dispatch_artifact_pins_to_agent_for(
+        &mut self,
+        surface: UiSurfacePayload,
+        for_bot: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let surface_id = surface.surface_id.to_string();
-        let agent_label = self
-            .selected_session()
-            .map(|session| session.agent_id.as_str().to_string());
+        let agent_label = if for_bot {
+            Some("Bot".to_string())
+        } else {
+            self.selected_session()
+                .map(|session| session.agent_id.as_str().to_string())
+        };
         let Some((_count, prompt)) = self.artifact_pin_store.dispatch_pending_pins(
             &surface_id,
             &surface.title,
@@ -2195,9 +2362,26 @@ impl VibexWorkbench {
             return;
         };
         self.artifact_pin_mode.remove(&surface_id);
+        self.artifact_pin_store.studio_mut(&surface_id).mode = CanvasViewMode::Preview;
         self.artifact_active_pin_id = None;
-        let workspace_id = self.selected_session().map(|s| s.workspace_id.clone());
-        self.send_diff_review_to_agent(workspace_id, prompt, true, window, cx);
+        if for_bot || self.bot_shell.bot_mode {
+            let reference = UiSurfaceQuoteReference {
+                surface_id: surface.surface_id.clone(),
+                revision: surface.revision,
+                title: surface.title.clone(),
+                origin_label: if surface.origin_label.trim().is_empty() {
+                    locale::text("Agent Canvas", "Agent 画布", "Agent 畫布").to_string()
+                } else {
+                    surface.origin_label.clone()
+                },
+                selected_summary: Some(prompt),
+                selected_values: BTreeMap::new(),
+            };
+            self.quote_ui_surface_reference(reference, window, cx);
+        } else {
+            let workspace_id = self.selected_session().map(|s| s.workspace_id.clone());
+            self.send_diff_review_to_agent(workspace_id, prompt, true, window, cx);
+        }
         self.invalidate_ui_surface_turn_measurement(&surface_id);
         cx.notify();
     }
@@ -2216,7 +2400,25 @@ impl VibexWorkbench {
         for_bot: bool,
         cx: &mut Context<Self>,
     ) {
-        let is_dark = cx.theme().is_dark();
+        let is_dark = self.effective_canvas_is_dark(surface.surface_id.as_str(), cx);
+        if let Some(edited_html) = self.canvas_sandboxed_override_html(&surface, is_dark) {
+            match self.write_ui_surface_preview_html(surface.surface_id.as_str(), &edited_html) {
+                Ok(path) => {
+                    if let Err(error) = crate::platform::open_path_with_default_app(&path) {
+                        self.record_ui_surface_error(
+                            for_bot,
+                            format!("{}: {}", error.code, error.message),
+                        );
+                        cx.notify();
+                    }
+                }
+                Err(error) => {
+                    self.record_ui_surface_error(for_bot, error);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let cache_key = format!(
             "{}:{}:{}",
             surface.surface_id,
@@ -2296,14 +2498,1415 @@ impl VibexWorkbench {
         .detach();
     }
 
+    fn canvas_html_editor_key(surface_id: &str) -> String {
+        format!("__canvas_html_editor:{surface_id}")
+    }
+
+    pub(super) fn effective_canvas_is_dark(&self, surface_id: &str, cx: &Context<Self>) -> bool {
+        self.artifact_pin_store
+            .studio(surface_id)
+            .theme_override
+            .resolve_is_dark(cx.theme().is_dark())
+    }
+
+    pub(super) fn effective_inline_html_canvas_height(&self, surface: &UiSurfacePayload) -> f32 {
+        self.artifact_pin_store
+            .studio(surface.surface_id.as_str())
+            .height
+            .resolve(self.inline_html_canvas_height(surface))
+    }
+
+    pub(super) fn canvas_sandboxed_override_html(
+        &self,
+        surface: &UiSurfacePayload,
+        is_dark: bool,
+    ) -> Option<String> {
+        let raw_override = self
+            .artifact_pin_store
+            .applied_html_override(surface.surface_id.as_str(), surface.revision)?;
+        let theme_mode = if is_dark { "dark" } else { "light" };
+        vibex_desktop_runtime::ui_sandbox::build_sandboxed_html_document(
+            &surface.title,
+            raw_override,
+            surface.surface_id.as_str(),
+            surface.revision,
+            Some(theme_mode),
+        )
+        .ok()
+    }
+
+    fn ensure_canvas_html_editor(
+        &mut self,
+        surface_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextareaState> {
+        let key = Self::canvas_html_editor_key(surface_id);
+        if let Some(UiSurfaceInputEntity::Multi(entity)) = self.ui_surface_inputs.get(&key) {
+            return entity.clone();
+        }
+        let placeholder = locale::text(
+            "Edit HTML, CSS, or SVG source",
+            "在此编辑 HTML / CSS / SVG 源码",
+            "在此編輯 HTML / CSS / SVG 原始碼",
+        )
+        .to_string();
+        let entity = cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder));
+        self.ui_surface_inputs
+            .insert(key, UiSurfaceInputEntity::Multi(entity.clone()));
+        entity
+    }
+
+    pub(super) fn set_canvas_view_mode(
+        &mut self,
+        target: CanvasStudioTarget,
+        mode: CanvasViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let surface_id = target.surface.surface_id.to_string();
+        if target.viewing_history && mode != CanvasViewMode::Preview {
+            return;
+        }
+        if target.surface.mode == UiSurfaceMode::McpApp && mode == CanvasViewMode::Edit {
+            return;
+        }
+        self.artifact_pin_store.studio_mut(&surface_id).mode = mode;
+        if mode == CanvasViewMode::Comment {
+            self.artifact_pin_mode.insert(surface_id.clone());
+        } else {
+            self.artifact_pin_mode.remove(&surface_id);
+        }
+        if mode == CanvasViewMode::Edit {
+            self.load_canvas_html_for_editor(target, window, cx);
+        }
+        self.invalidate_ui_surface_turn_measurement(&surface_id);
+        cx.notify();
+    }
+
+    fn load_canvas_html_for_editor(
+        &mut self,
+        target: CanvasStudioTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let surface = target.surface;
+        let surface_id = surface.surface_id.to_string();
+        let revision = surface.revision;
+        let editor = self.ensure_canvas_html_editor(&surface_id, window, cx);
+
+        if let Some(existing) = self.artifact_pin_store.studio(&surface_id).edit
+            && existing.revision == revision
+            && (!existing.original_html.is_empty() || existing.loading)
+        {
+            if !existing.loading {
+                editor.update(cx, |state, cx| state.focus(window, cx));
+            }
+            return;
+        }
+
+        let is_dark = self.effective_canvas_is_dark(&surface_id, cx);
+        let cache_key = format!(
+            "{}:{}:{}",
+            surface_id,
+            revision,
+            if is_dark { "dark" } else { "light" }
+        );
+        if let Some(cached_html) = self.ui_surface_html_cache.get(&cache_key).cloned() {
+            let editable = artifact_pins::extract_editable_canvas_html(&cached_html);
+            editor.update(cx, |state, cx| {
+                state.set_value(editable.clone(), window, cx);
+                state.focus(window, cx);
+            });
+            self.artifact_pin_store.studio_mut(&surface_id).edit = Some(CanvasEditSession {
+                revision,
+                original_html: editable,
+                applied_html: None,
+                loading: false,
+                error: None,
+            });
+            cx.notify();
+            return;
+        }
+
+        let session_id = target
+            .session_id
+            .or_else(|| self.selected_session_id.clone());
+        let (Some(backend), Some(session_id)) = (self.backend.clone(), session_id) else {
+            self.artifact_pin_store.studio_mut(&surface_id).edit = Some(CanvasEditSession {
+                revision,
+                original_html: String::new(),
+                applied_html: None,
+                loading: false,
+                error: Some(
+                    locale::text(
+                        "Canvas source is unavailable in this session.",
+                        "当前会话无法读取画布源码。",
+                        "目前會話無法讀取畫布原始碼。",
+                    )
+                    .to_string(),
+                ),
+            });
+            cx.notify();
+            return;
+        };
+
+        self.artifact_pin_store.studio_mut(&surface_id).edit = Some(CanvasEditSession {
+            revision,
+            original_html: String::new(),
+            applied_html: None,
+            loading: true,
+            error: None,
+        });
+        let request = ReadUiSurfaceHtmlRequest {
+            session_id,
+            surface_id: surface.surface_id.clone(),
+            revision: Some(revision),
+            dark_mode: Some(is_dark),
+        };
+        let sid_cb = surface_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.agent().read_ui_surface_html(request).await
+        });
+        cx.spawn_in(window, async move |entity, cx| {
+            let outcome = runner.await;
+            let _ = entity.update_in(cx, |this, window, cx| {
+                match outcome {
+                    Ok(Ok(response)) => {
+                        this.insert_ui_surface_html_cache(cache_key, response.html.clone());
+                        let editable = artifact_pins::extract_editable_canvas_html(&response.html);
+                        let editor = this.ensure_canvas_html_editor(&sid_cb, window, cx);
+                        editor.update(cx, |state, cx| {
+                            state.set_value(editable.clone(), window, cx);
+                            state.focus(window, cx);
+                        });
+                        this.artifact_pin_store.studio_mut(&sid_cb).edit =
+                            Some(CanvasEditSession {
+                                revision,
+                                original_html: editable,
+                                applied_html: None,
+                                loading: false,
+                                error: None,
+                            });
+                    }
+                    Ok(Err(error)) => {
+                        this.artifact_pin_store.studio_mut(&sid_cb).edit =
+                            Some(CanvasEditSession {
+                                revision,
+                                original_html: String::new(),
+                                applied_html: None,
+                                loading: false,
+                                error: Some(format!("{}: {}", error.code, error.message)),
+                            });
+                    }
+                    Err(error) => {
+                        this.artifact_pin_store.studio_mut(&sid_cb).edit =
+                            Some(CanvasEditSession {
+                                revision,
+                                original_html: String::new(),
+                                applied_html: None,
+                                loading: false,
+                                error: Some(error.to_string()),
+                            });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_canvas_html_edit(
+        &mut self,
+        target: CanvasStudioTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let surface = target.surface.clone();
+        let surface_id = surface.surface_id.to_string();
+        let revision = surface.revision;
+        let editor = self.ensure_canvas_html_editor(&surface_id, window, cx);
+        let edited_raw = editor.read(cx).value().to_string();
+        let is_dark = self.effective_canvas_is_dark(&surface_id, cx);
+        let theme_mode = if is_dark { "dark" } else { "light" };
+        let wrapped = match vibex_desktop_runtime::ui_sandbox::build_sandboxed_html_document(
+            &surface.title,
+            &edited_raw,
+            &surface_id,
+            revision,
+            Some(theme_mode),
+        ) {
+            Ok(doc) => doc,
+            Err(error) => {
+                if let Some(edit) = self
+                    .artifact_pin_store
+                    .studio_mut(&surface_id)
+                    .edit
+                    .as_mut()
+                {
+                    edit.error = Some(error.message);
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        {
+            let studio = self.artifact_pin_store.studio_mut(&surface_id);
+            let edit = studio.edit.get_or_insert_with(|| CanvasEditSession {
+                revision,
+                original_html: edited_raw.clone(),
+                applied_html: None,
+                loading: false,
+                error: None,
+            });
+            edit.revision = revision;
+            edit.applied_html = Some(edited_raw);
+            edit.loading = false;
+            edit.error = None;
+            studio.mode = CanvasViewMode::Preview;
+        }
+        self.artifact_pin_mode.remove(&surface_id);
+
+        if target.for_bot {
+            if let (Some(bot_id), Some(session_id)) = (target.bot_id, target.session_id) {
+                self.apply_bot_canvas_html_override(
+                    bot_id, session_id, surface, wrapped, is_dark, window, cx,
+                );
+            }
+        } else if let Ok(path) = self.write_ui_surface_preview_html(&surface_id, &wrapped) {
+            self.ui_surface_inline_activated.insert(surface_id.clone());
+            if let Some(browser) = self
+                .code_workbench
+                .read(cx)
+                .inline_ui_surface_browser(&surface_id)
+            {
+                browser.update(cx, |b, cx| b.reload_page(cx));
+            } else if let Some(session_id) = target
+                .session_id
+                .or_else(|| self.selected_session_id.clone())
+            {
+                let preview_meta = UiSurfacePreviewMeta {
+                    session_id: session_id.clone(),
+                    workspace_id: self.resolve_ui_surface_workspace_id(&session_id, None),
+                    surface_id: surface.surface_id.clone(),
+                    revision,
+                    mode: surface.mode,
+                    title: surface.title.clone(),
+                    origin_label: surface.origin_label.clone(),
+                    fallback_markdown: surface.fallback_markdown.clone(),
+                };
+                self.code_workbench.update(cx, |workbench, cx| {
+                    workbench.ensure_inline_ui_surface_browser(
+                        path,
+                        preview_meta,
+                        revision,
+                        is_dark,
+                        window,
+                        cx,
+                    );
+                });
+            }
+        }
+        self.invalidate_ui_surface_turn_measurement(&surface_id);
+        cx.notify();
+    }
+
+    fn revert_canvas_html_edit(
+        &mut self,
+        target: CanvasStudioTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let surface_id = target.surface.surface_id.to_string();
+        let Some(original_html) = self
+            .artifact_pin_store
+            .studio(&surface_id)
+            .edit
+            .map(|edit| edit.original_html)
+        else {
+            return;
+        };
+        let editor = self.ensure_canvas_html_editor(&surface_id, window, cx);
+        editor.update(cx, |state, cx| {
+            state.set_value(original_html.clone(), window, cx);
+        });
+        if let Some(edit) = self
+            .artifact_pin_store
+            .studio_mut(&surface_id)
+            .edit
+            .as_mut()
+        {
+            edit.applied_html = None;
+            edit.error = None;
+        }
+        self.reload_canvas_surface(target, window, cx);
+        cx.notify();
+    }
+
+    fn dispatch_canvas_html_edit_to_agent(
+        &mut self,
+        target: CanvasStudioTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let surface = target.surface;
+        let surface_id = surface.surface_id.to_string();
+        let original_html = self
+            .artifact_pin_store
+            .studio(&surface_id)
+            .edit
+            .map(|edit| edit.original_html)
+            .unwrap_or_default();
+        let editor = self.ensure_canvas_html_editor(&surface_id, window, cx);
+        let edited_html = editor.read(cx).value().to_string();
+        let Some(prompt) = artifact_pins::format_canvas_html_edit_prompt(
+            &surface.title,
+            &surface_id,
+            surface.revision,
+            &original_html,
+            &edited_html,
+        ) else {
+            return;
+        };
+        if target.for_bot || self.bot_shell.bot_mode {
+            let reference = UiSurfaceQuoteReference {
+                surface_id: surface.surface_id.clone(),
+                revision: surface.revision,
+                title: surface.title.clone(),
+                origin_label: if surface.origin_label.trim().is_empty() {
+                    locale::text("Agent Canvas", "Agent 画布", "Agent 畫布").to_string()
+                } else {
+                    surface.origin_label.clone()
+                },
+                selected_summary: Some(prompt),
+                selected_values: BTreeMap::new(),
+            };
+            self.quote_ui_surface_reference(reference, window, cx);
+        } else {
+            let workspace_id = self.selected_session().map(|s| s.workspace_id.clone());
+            self.send_diff_review_to_agent(workspace_id, prompt, true, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_canvas_viewport_preset(
+        &mut self,
+        surface_id: String,
+        preset: CanvasViewportPreset,
+        cx: &mut Context<Self>,
+    ) {
+        self.artifact_pin_store.studio_mut(&surface_id).viewport = preset;
+        cx.notify();
+    }
+
+    fn set_canvas_height_preset(
+        &mut self,
+        surface_id: String,
+        preset: CanvasHeightPreset,
+        cx: &mut Context<Self>,
+    ) {
+        self.artifact_pin_store.studio_mut(&surface_id).height = preset;
+        self.invalidate_ui_surface_turn_measurement(&surface_id);
+        cx.notify();
+    }
+
+    fn cycle_canvas_theme_override(
+        &mut self,
+        target: CanvasStudioTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let surface_id = target.surface.surface_id.to_string();
+        let next = self
+            .artifact_pin_store
+            .studio(&surface_id)
+            .theme_override
+            .next();
+        self.artifact_pin_store
+            .studio_mut(&surface_id)
+            .theme_override = next;
+        self.reload_canvas_surface(target, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn reload_canvas_surface(
+        &mut self,
+        target: CanvasStudioTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let surface = target.surface;
+        let surface_id = surface.surface_id.to_string();
+        let is_dark = self.effective_canvas_is_dark(&surface_id, cx);
+
+        if let Some(edited_wrapped) = self.canvas_sandboxed_override_html(&surface, is_dark) {
+            if target.for_bot {
+                if let (Some(bot_id), Some(session_id)) = (target.bot_id, target.session_id) {
+                    self.apply_bot_canvas_html_override(
+                        bot_id,
+                        session_id,
+                        surface,
+                        edited_wrapped,
+                        is_dark,
+                        window,
+                        cx,
+                    );
+                }
+            } else if self
+                .write_ui_surface_preview_html(&surface_id, &edited_wrapped)
+                .is_ok()
+                && let Some(browser) = self
+                    .code_workbench
+                    .read(cx)
+                    .inline_ui_surface_browser(&surface_id)
+            {
+                browser.update(cx, |b, cx| b.reload_page(cx));
+            }
+            cx.notify();
+            return;
+        }
+
+        if target.for_bot {
+            if let (Some(bot_id), Some(session_id)) = (target.bot_id, target.session_id) {
+                self.ensure_bot_canvas_loaded(bot_id, session_id, surface, false, true, window, cx);
+            }
+            return;
+        }
+
+        let cache_key = format!(
+            "{}:{}:{}",
+            surface_id,
+            surface.revision,
+            if is_dark { "dark" } else { "light" }
+        );
+        if let Some(cached_html) = self.ui_surface_html_cache.get(&cache_key).cloned()
+            && self
+                .write_ui_surface_preview_html(&surface_id, &cached_html)
+                .is_ok()
+            && let Some(browser) = self
+                .code_workbench
+                .read(cx)
+                .inline_ui_surface_browser(&surface_id)
+        {
+            browser.update(cx, |b, cx| b.reload_page(cx));
+            cx.notify();
+            return;
+        }
+        self.ensure_inline_ui_surface_loaded(&surface, window, cx);
+        if let Some(browser) = self
+            .code_workbench
+            .read(cx)
+            .inline_ui_surface_browser(&surface_id)
+        {
+            browser.update(cx, |b, cx| b.reload_page(cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_canvas_studio_toolbar(
+        &mut self,
+        target: CanvasStudioTarget,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let surface_id = target.surface.surface_id.to_string();
+        let studio = self.artifact_pin_store.studio(&surface_id);
+        let pin_mode = !target.viewing_history && self.artifact_pin_mode.contains(&surface_id);
+        let active_mode = if target.viewing_history {
+            CanvasViewMode::Preview
+        } else if studio.mode == CanvasViewMode::Edit {
+            CanvasViewMode::Edit
+        } else if pin_mode || studio.mode == CanvasViewMode::Comment {
+            CanvasViewMode::Comment
+        } else {
+            CanvasViewMode::Preview
+        };
+        let open_pin_count = self.artifact_pin_store.open_count(&surface_id);
+        let has_applied_edit = self
+            .artifact_pin_store
+            .applied_html_override(&surface_id, target.surface.revision)
+            .is_some();
+        let is_mcp_app = target.surface.mode == UiSurfaceMode::McpApp;
+        let resolved_height = target.resolved_height_px.unwrap_or(520.0);
+        let scope_tag = if target.for_bot { "bot" } else { "inline" };
+
+        let target_preview = target.clone();
+        let target_comment = target.clone();
+        let target_edit = target.clone();
+        let target_theme = target.clone();
+        let target_reload = target.clone();
+        let target_quote = target.clone();
+        let target_export = target.clone();
+        let sid_viewport = surface_id.clone();
+        let sid_height = surface_id.clone();
+        let sid_dec = surface_id.clone();
+        let sid_inc = surface_id.clone();
+
+        let viewport_entity = cx.weak_entity();
+        let height_entity = cx.weak_entity();
+        let export_entity = cx.weak_entity();
+
+        let active_seg_bg = cx.theme().background;
+        let active_seg_border = cx.theme().border;
+        let track_bg = cx.theme().muted.opacity(0.65);
+
+        let mode_segment = h_flex()
+            .flex_none()
+            .items_center()
+            .p(px(2.0))
+            .gap(px(2.0))
+            .rounded(px(7.0))
+            .bg(track_bg)
+            .child(
+                h_flex()
+                    .id(format!("canvas-mode-preview:{scope_tag}:{surface_id}"))
+                    .cursor_pointer()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .text_xs()
+                    .when(active_mode == CanvasViewMode::Preview, |this| {
+                        this.bg(active_seg_bg)
+                            .border_1()
+                            .border_color(active_seg_border)
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                    })
+                    .when(active_mode != CanvasViewMode::Preview, |this| {
+                        this.text_color(cx.theme().muted_foreground)
+                    })
+                    .child(Icon::new(IconName::Eye).size(px(12.0)))
+                    .child(locale::text("Preview", "预览", "預覽"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_canvas_view_mode(
+                            target_preview.clone(),
+                            CanvasViewMode::Preview,
+                            window,
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                h_flex()
+                    .id(format!("canvas-mode-comment:{scope_tag}:{surface_id}"))
+                    .when(!target.viewing_history, |this| this.cursor_pointer())
+                    .when(target.viewing_history, |this| this.opacity(0.45))
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .text_xs()
+                    .when(active_mode == CanvasViewMode::Comment, |this| {
+                        this.bg(active_seg_bg)
+                            .border_1()
+                            .border_color(active_seg_border)
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                    })
+                    .when(active_mode != CanvasViewMode::Comment, |this| {
+                        this.text_color(cx.theme().muted_foreground)
+                    })
+                    .child(
+                        Icon::default()
+                            .path(
+                                if active_mode == CanvasViewMode::Comment || open_pin_count > 0 {
+                                    "icons/vibex/pin-filled.svg"
+                                } else {
+                                    "icons/vibex/pin.svg"
+                                },
+                            )
+                            .size(px(12.0)),
+                    )
+                    .child(if open_pin_count > 0 {
+                        format!(
+                            "{} ({open_pin_count})",
+                            locale::text("Comment", "批注", "批註")
+                        )
+                    } else {
+                        locale::text("Comment", "批注", "批註").to_string()
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_canvas_view_mode(
+                            target_comment.clone(),
+                            CanvasViewMode::Comment,
+                            window,
+                            cx,
+                        );
+                    })),
+            )
+            .when(!is_mcp_app, |this| {
+                this.child(
+                    h_flex()
+                        .id(format!("canvas-mode-edit:{scope_tag}:{surface_id}"))
+                        .when(!target.viewing_history, |this| this.cursor_pointer())
+                        .when(target.viewing_history, |this| this.opacity(0.45))
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .text_xs()
+                        .when(active_mode == CanvasViewMode::Edit, |this| {
+                            this.bg(active_seg_bg)
+                                .border_1()
+                                .border_color(active_seg_border)
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                        })
+                        .when(active_mode != CanvasViewMode::Edit, |this| {
+                            this.text_color(cx.theme().muted_foreground)
+                        })
+                        .child(
+                            Icon::default()
+                                .path("icons/vibex/code-xml.svg")
+                                .size(px(12.0)),
+                        )
+                        .child(locale::text("Edit", "编辑", "編輯"))
+                        .when(has_applied_edit, |el| {
+                            el.child(
+                                div()
+                                    .w(px(5.0))
+                                    .h(px(5.0))
+                                    .rounded_full()
+                                    .bg(cx.theme().primary),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_canvas_view_mode(
+                                target_edit.clone(),
+                                CanvasViewMode::Edit,
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+            });
+
+        let theme_icon = match studio.theme_override {
+            CanvasThemeOverride::Auto => Icon::default()
+                .path("icons/vibex/palette.svg")
+                .size(px(13.0)),
+            CanvasThemeOverride::Light => Icon::new(IconName::Sun).size(px(13.0)),
+            CanvasThemeOverride::Dark => Icon::new(IconName::Moon).size(px(13.0)),
+        };
+
+        h_flex()
+            .id(format!("canvas-studio-bar:{scope_tag}:{surface_id}"))
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(cx.theme().border.opacity(0.6))
+            .bg(cx.theme().muted.opacity(0.36))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(mode_segment)
+                    .when(active_mode != CanvasViewMode::Edit, |this| {
+                        let current_viewport = studio.viewport;
+                        let current_height_preset = studio.height;
+                        let height_label = current_height_preset.label(resolved_height);
+                        let can_dec = resolved_height > CanvasHeightPreset::MIN_PX + 1.0;
+                        let can_inc = resolved_height < CanvasHeightPreset::MAX_PX - 1.0;
+                        this.child(
+                            Button::new(format!("canvas-viewport-menu:{scope_tag}:{surface_id}"))
+                                .xsmall()
+                                .ghost()
+                                .icon(
+                                    Icon::default()
+                                        .path(current_viewport.icon_path())
+                                        .size(px(13.0)),
+                                )
+                                .label(current_viewport.label())
+                                .tooltip(locale::text(
+                                    "Viewport width preset",
+                                    "切换预览视口宽度",
+                                    "切換預覽視口寬度",
+                                ))
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    menu = menu.min_w(px(176.0));
+                                    for preset in CanvasViewportPreset::ALL {
+                                        let entity = viewport_entity.clone();
+                                        let sid = sid_viewport.clone();
+                                        let is_active = preset == current_viewport;
+                                        let mut item = PopupMenuItem::new(preset.menu_label())
+                                            .icon(if is_active {
+                                                Icon::new(IconName::Check)
+                                            } else {
+                                                Icon::default().path(preset.icon_path())
+                                            });
+                                        item = item.on_click(move |_, _, cx| {
+                                            let sid = sid.clone();
+                                            let _ = entity.update(cx, |this, cx| {
+                                                this.set_canvas_viewport_preset(sid, preset, cx);
+                                            });
+                                        });
+                                        menu = menu.item(item);
+                                    }
+                                    menu
+                                })
+                                .anchor(Anchor::TopLeft),
+                        )
+                        .when(target.allow_height_controls, |bar| {
+                            bar.child(
+                                h_flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(1.0))
+                                    .child(
+                                        Button::new(format!(
+                                            "canvas-height-dec:{scope_tag}:{surface_id}"
+                                        ))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .disabled(!can_dec)
+                                        .icon(IconName::Minus)
+                                        .tooltip(locale::text(
+                                            "Decrease canvas height",
+                                            "减小画布高度",
+                                            "減小畫布高度",
+                                        ))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_canvas_height_preset(
+                                                    sid_dec.clone(),
+                                                    CanvasHeightPreset::step_down(resolved_height),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(format!(
+                                            "canvas-height-menu:{scope_tag}:{surface_id}"
+                                        ))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(height_label)
+                                        .tooltip(locale::text(
+                                            "Canvas height preset",
+                                            "画布高度预设",
+                                            "畫布高度預設",
+                                        ))
+                                        .dropdown_menu(move |menu, _, _| {
+                                            let presets = [
+                                                (
+                                                    CanvasHeightPreset::Auto,
+                                                    locale::text(
+                                                        "Auto Height",
+                                                        "自动高度",
+                                                        "自動高度",
+                                                    ),
+                                                ),
+                                                (
+                                                    CanvasHeightPreset::Compact,
+                                                    locale::text(
+                                                        "Compact · 340px",
+                                                        "紧凑 · 340px",
+                                                        "緊湊 · 340px",
+                                                    ),
+                                                ),
+                                                (
+                                                    CanvasHeightPreset::Balanced,
+                                                    locale::text(
+                                                        "Balanced · 520px",
+                                                        "标准 · 520px",
+                                                        "標準 · 520px",
+                                                    ),
+                                                ),
+                                                (
+                                                    CanvasHeightPreset::Tall,
+                                                    locale::text(
+                                                        "Tall · 720px",
+                                                        "展开 · 720px",
+                                                        "展開 · 720px",
+                                                    ),
+                                                ),
+                                            ];
+                                            let mut menu = menu.min_w(px(156.0));
+                                            for (preset, label) in presets {
+                                                let entity = height_entity.clone();
+                                                let sid = sid_height.clone();
+                                                let selected = preset == current_height_preset;
+                                                let mut item = PopupMenuItem::new(label);
+                                                if selected {
+                                                    item = item.icon(IconName::Check);
+                                                }
+                                                item = item.on_click(move |_, _, cx| {
+                                                    let sid = sid.clone();
+                                                    let _ = entity.update(cx, |this, cx| {
+                                                        this.set_canvas_height_preset(
+                                                            sid, preset, cx,
+                                                        );
+                                                    });
+                                                });
+                                                menu = menu.item(item);
+                                            }
+                                            menu
+                                        })
+                                        .anchor(Anchor::TopLeft),
+                                    )
+                                    .child(
+                                        Button::new(format!(
+                                            "canvas-height-inc:{scope_tag}:{surface_id}"
+                                        ))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .disabled(!can_inc)
+                                        .icon(IconName::Plus)
+                                        .tooltip(locale::text(
+                                            "Increase canvas height",
+                                            "增大画布高度",
+                                            "增大畫布高度",
+                                        ))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_canvas_height_preset(
+                                                    sid_inc.clone(),
+                                                    CanvasHeightPreset::step_up(resolved_height),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        })
+                        .child(
+                            Button::new(format!("canvas-theme-toggle:{scope_tag}:{surface_id}"))
+                                .xsmall()
+                                .ghost()
+                                .compact()
+                                .icon(theme_icon)
+                                .tooltip(studio.theme_override.label())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.cycle_canvas_theme_override(
+                                        target_theme.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(format!("canvas-reload:{scope_tag}:{surface_id}"))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Redo)
+                            .tooltip(locale::text("Reload canvas", "刷新画布", "重新整理畫布"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.reload_canvas_surface(target_reload.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("canvas-quote:{scope_tag}:{surface_id}"))
+                            .xsmall()
+                            .ghost()
+                            .icon(
+                                Icon::default()
+                                    .path("icons/vibex/corner-down-right.svg")
+                                    .size(px(12.5)),
+                            )
+                            .label(locale::text("Quote", "引用", "引用"))
+                            .tooltip(locale::text(
+                                "Quote in composer",
+                                "引用到输入框",
+                                "引用到輸入框",
+                            ))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.quote_ui_surface(&target_quote.surface, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("canvas-export-menu:{scope_tag}:{surface_id}"))
+                            .xsmall()
+                            .ghost()
+                            .icon(
+                                Icon::default()
+                                    .path("icons/vibex/download.svg")
+                                    .size(px(12.5)),
+                            )
+                            .label(locale::text("Export", "导出", "匯出"))
+                            .tooltip(locale::text("Export options", "导出与源码", "匯出與原始碼"))
+                            .dropdown_menu(move |menu, _, _| {
+                                let surf = target_export.surface.clone();
+                                let for_bot = target_export.for_bot;
+                                let session_id = target_export.session_id.clone();
+                                let can_export_png = target_export.can_export_png;
+                                let summary = ui_surface_copy_markdown(&surf);
+
+                                let mut menu = menu.min_w(px(196.0));
+                                {
+                                    let entity = export_entity.clone();
+                                    let surf = surf.clone();
+                                    let sid = session_id.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Export HTML",
+                                                "导出 HTML",
+                                                "匯出 HTML",
+                                            ))
+                                            .icon(Icon::default().path("icons/vibex/download.svg"))
+                                            .on_click(move |_, _, cx| {
+                                                let surf = surf.clone();
+                                                let sid = sid.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    let Some(session_id) = sid.or_else(|| {
+                                                        this.selected_session_id.clone()
+                                                    }) else {
+                                                        return;
+                                                    };
+                                                    this.export_ui_surface_html_for(
+                                                        session_id, surf, for_bot, cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
+                                }
+                                if can_export_png {
+                                    let entity = export_entity.clone();
+                                    let surf = surf.clone();
+                                    let sid = session_id.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Export PNG",
+                                                "导出 PNG",
+                                                "匯出 PNG",
+                                            ))
+                                            .icon(IconName::File)
+                                            .on_click(move |_, _, cx| {
+                                                let surf = surf.clone();
+                                                let sid = sid.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    let Some(session_id) = sid.or_else(|| {
+                                                        this.selected_session_id.clone()
+                                                    }) else {
+                                                        return;
+                                                    };
+                                                    this.export_ui_surface_png_for(
+                                                        session_id, surf, for_bot, cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
+                                }
+                                menu = menu.separator();
+                                {
+                                    let entity = export_entity.clone();
+                                    let surf = surf.clone();
+                                    let sid = session_id.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Copy HTML",
+                                                "复制源码",
+                                                "複製原始碼",
+                                            ))
+                                            .icon(IconName::Copy)
+                                            .on_click(move |_, _, cx| {
+                                                let surf = surf.clone();
+                                                let sid = sid.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    let Some(session_id) = sid.or_else(|| {
+                                                        this.selected_session_id.clone()
+                                                    }) else {
+                                                        return;
+                                                    };
+                                                    this.copy_ui_surface_html_source_for(
+                                                        session_id, surf, for_bot, cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
+                                }
+                                if !summary.trim().is_empty() {
+                                    let copy_summary = summary;
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Copy Summary",
+                                                "复制摘要",
+                                                "複製摘要",
+                                            ))
+                                            .icon(IconName::Copy)
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_summary.clone(),
+                                                ));
+                                            }),
+                                        );
+                                }
+                                {
+                                    let entity = export_entity.clone();
+                                    menu =
+                                        menu.separator().item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Open External",
+                                                "外部打开",
+                                                "外部開啟",
+                                            ))
+                                            .icon(IconName::Globe)
+                                            .on_click(move |_, _, cx| {
+                                                let surf = surf.clone();
+                                                let sid = session_id.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    let Some(session_id) = sid.or_else(|| {
+                                                        this.selected_session_id.clone()
+                                                    }) else {
+                                                        return;
+                                                    };
+                                                    this.open_ui_surface_external_for(
+                                                        session_id, surf, for_bot, cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
+                                }
+                                menu
+                            })
+                            .anchor(Anchor::TopRight),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_canvas_responsive_stage(
+        &self,
+        surface_id: &str,
+        viewport: CanvasViewportPreset,
+        height_px: Option<f32>,
+        content: AnyElement,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let is_dark = cx.theme().is_dark();
+        let stage_border = cx.theme().border.opacity(if is_dark { 0.72 } else { 0.85 });
+        let stage_bg = if is_dark {
+            cx.theme().background.opacity(0.72)
+        } else {
+            cx.theme().muted.opacity(0.48)
+        };
+        let mut frame = div()
+            .id(format!("ui-html-live-canvas:{surface_id}"))
+            .w_full()
+            .overflow_hidden()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(stage_border);
+        if let Some(h) = height_px {
+            frame = frame.h(px(h));
+        } else {
+            frame = frame.flex_1().min_h_0();
+        }
+        let Some(target_width) = viewport.width_px() else {
+            return frame
+                .bg(cx.theme().background)
+                .child(content)
+                .into_any_element();
+        };
+        let dim_label = match height_px {
+            Some(h) => format!("{} × {}", target_width as u32, h.round() as u32),
+            None => format!("{}px", target_width as u32),
+        };
+        frame
+            .relative()
+            .flex()
+            .justify_center()
+            .px_3()
+            .py_2()
+            .bg(stage_bg)
+            .child(
+                div()
+                    .h_full()
+                    .w(px(target_width))
+                    .max_w_full()
+                    .overflow_hidden()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .shadow_xs()
+                    .child(content),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_1p5()
+                    .right_2()
+                    .px_1p5()
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.75))
+                    .bg(cx.theme().popover.opacity(0.88))
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(px(10.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(dim_label),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_canvas_html_editor(
+        &mut self,
+        target: CanvasStudioTarget,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let surface_id = target.surface.surface_id.to_string();
+        let editor = match self
+            .ui_surface_inputs
+            .get(&Self::canvas_html_editor_key(&surface_id))
+        {
+            Some(UiSurfaceInputEntity::Multi(entity)) => Some(entity.clone()),
+            _ => None,
+        };
+        let edit_state = self
+            .artifact_pin_store
+            .studio(&surface_id)
+            .edit
+            .unwrap_or_default();
+        let current_text = editor
+            .as_ref()
+            .map(|entity| entity.read(cx).value().to_string())
+            .unwrap_or_else(|| edit_state.original_html.clone());
+        let line_count = current_text.lines().count().max(1);
+        let has_changes = !edit_state.original_html.is_empty()
+            && current_text.trim() != edit_state.original_html.trim();
+        let has_applied = edit_state.applied_html.is_some();
+        let is_dark = cx.theme().is_dark();
+        let scope_tag = if target.for_bot { "bot" } else { "inline" };
+
+        let target_revert = target.clone();
+        let target_send = target.clone();
+        let target_apply = target.clone();
+
+        let mut container = v_flex()
+            .id(format!("canvas-html-editor:{scope_tag}:{surface_id}"))
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(cx.theme().border.opacity(if is_dark { 0.78 } else { 0.9 }))
+            .bg(cx.theme().background);
+        if let Some(h) = target.resolved_height_px {
+            container = container.h(px(h.max(380.0)));
+        } else {
+            container = container.flex_1().min_h_0();
+        }
+
+        container
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.65))
+                    .bg(cx.theme().muted.opacity(0.32))
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                Icon::default()
+                                    .path("icons/vibex/code-xml.svg")
+                                    .size(px(12.5))
+                                    .text_color(cx.theme().primary),
+                            )
+                            .child(
+                                div()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(locale::text("HTML Source", "HTML 源码", "HTML 原始碼")),
+                            )
+                            .child(div().opacity(0.55).child("·"))
+                            .child(format!(
+                                "{line_count} {}",
+                                locale::text("lines", "行", "行")
+                            ))
+                            .when(has_changes, |this| {
+                                this.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(cx.theme().warning.opacity(0.14))
+                                        .text_color(cx.theme().warning)
+                                        .text_size(px(10.5))
+                                        .font_medium()
+                                        .child(locale::text("Modified", "已修改", "已修改")),
+                                )
+                            })
+                            .when(!has_changes && has_applied, |this| {
+                                this.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(cx.theme().success.opacity(0.14))
+                                        .text_color(cx.theme().success)
+                                        .text_size(px(10.5))
+                                        .font_medium()
+                                        .child(locale::text("Applied", "已应用", "已套用")),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new(format!(
+                                    "canvas-editor-revert:{scope_tag}:{surface_id}"
+                                ))
+                                .xsmall()
+                                .ghost()
+                                .disabled((!has_changes && !has_applied) || edit_state.loading)
+                                .icon(
+                                    Icon::default()
+                                        .path("icons/vibex/rotate-ccw.svg")
+                                        .size(px(12.0)),
+                                )
+                                .label(locale::text("Revert", "还原", "還原"))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.revert_canvas_html_edit(
+                                            target_revert.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                Button::new(format!("canvas-editor-send:{scope_tag}:{surface_id}"))
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(!has_changes || edit_state.loading)
+                                    .icon(
+                                        Icon::default().path("icons/vibex/send.svg").size(px(12.0)),
+                                    )
+                                    .label(if target.for_bot {
+                                        locale::text("Send to Bot", "发给 Bot", "傳送給 Bot")
+                                    } else {
+                                        locale::text("Send Edits", "发给 Agent", "傳送修改")
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.dispatch_canvas_html_edit_to_agent(
+                                            target_send.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!(
+                                    "canvas-editor-apply:{scope_tag}:{surface_id}"
+                                ))
+                                .xsmall()
+                                .primary()
+                                .disabled(edit_state.loading)
+                                .icon(IconName::Check)
+                                .label(locale::text("Apply Preview", "应用预览", "套用預覽"))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.apply_canvas_html_edit(
+                                            target_apply.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .when_some(edit_state.error, |this, err| {
+                this.child(
+                    div()
+                        .w_full()
+                        .px_2p5()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(cx.theme().danger.opacity(0.25))
+                        .bg(cx.theme().danger.opacity(0.08))
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(err),
+                )
+            })
+            .child(if edit_state.loading || editor.is_none() {
+                v_flex()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(locale::text(
+                        "Loading HTML source…",
+                        "正在读取 HTML 源码…",
+                        "正在讀取 HTML 原始碼…",
+                    ))
+                    .into_any_element()
+            } else if let Some(editor) = editor {
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .p_1p5()
+                    .child(
+                        Textarea::new(&editor)
+                            .small()
+                            .w_full()
+                            .h_full()
+                            .font_family(cx.theme().mono_font_family.clone()),
+                    )
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            })
+            .into_any_element()
+    }
+
     fn ensure_inline_ui_surface_loaded(
         &mut self,
         surface: &UiSurfacePayload,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_dark = cx.theme().is_dark();
         let surface_id_str = surface.surface_id.to_string();
+        let is_dark = self.effective_canvas_is_dark(&surface_id_str, cx);
         let workbench = self.code_workbench.read(cx);
         if workbench.inline_ui_surface_browser_matches(
             &surface_id_str,
@@ -2337,6 +3940,29 @@ impl VibexWorkbench {
             origin_label: surface.origin_label.clone(),
             fallback_markdown: surface.fallback_markdown.clone(),
         };
+        if let Some(edited_html) = self.canvas_sandboxed_override_html(surface, is_dark) {
+            match self.write_ui_surface_preview_html(&surface_id_str, &edited_html) {
+                Ok(path) => {
+                    let revision = surface.revision;
+                    self.code_workbench.update(cx, |workbench, cx| {
+                        workbench.ensure_inline_ui_surface_browser(
+                            path,
+                            preview_meta,
+                            revision,
+                            is_dark,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+                Err(_) => {
+                    self.code_workbench.update(cx, |workbench, cx| {
+                        workbench.mark_inline_ui_surface_browser_failed(surface_id_str, cx);
+                    });
+                }
+            }
+            return;
+        }
         let cache_key = format!(
             "{}:{}:{}",
             surface_id_str,
@@ -2518,8 +4144,25 @@ impl VibexWorkbench {
                 .as_ref()
                 .and_then(|meta| meta.snapshot_artifact_id.as_ref())
                 .is_some();
-        let canvas_height = self.inline_html_canvas_height(&surface);
+        let canvas_height = self.effective_inline_html_canvas_height(&surface);
+        let studio = self.artifact_pin_store.studio(&surface_id);
+        let is_edit_mode = !viewing_history
+            && surface.mode != UiSurfaceMode::McpApp
+            && studio.mode == CanvasViewMode::Edit;
+        let show_studio_bar = expect_inline_canvas || is_edit_mode || pin_mode;
+        let studio_target = CanvasStudioTarget {
+            surface: surface.clone(),
+            session_id: self.selected_session_id.clone(),
+            bot_id: None,
+            for_bot: false,
+            viewing_history,
+            can_export_png,
+            allow_height_controls: true,
+            resolved_height_px: Some(canvas_height),
+        };
+        let menu_edit_target = studio_target.clone();
 
+        let is_dark = cx.theme().is_dark();
         let is_mcp_app = surface.mode == UiSurfaceMode::McpApp;
         let origin_label = if surface.origin_label.trim().is_empty() {
             if is_mcp_app {
@@ -2535,10 +4178,14 @@ impl VibexWorkbench {
         } else {
             cx.theme().info
         };
+        let card_hover_group: SharedString = format!("ui-html-card:{surface_id}").into();
 
         let activate_surface = surface.clone();
         let preview_surface = surface.clone();
+        let menu_preview_surface = surface.clone();
         let thumb_surface = surface.clone();
+        let fallback_surface = surface.clone();
+        let loading_surface = surface.clone();
         let pin_surface = surface.clone();
         let quote_surface = surface.clone();
         let copy_html_surface = surface.clone();
@@ -2547,37 +4194,26 @@ impl VibexWorkbench {
         let external_surface = surface.clone();
         let dispatch_pins_surface = surface.clone();
         let pin_toggle_surface_id = surface_id.clone();
+        let menu_pin_toggle_surface_id = surface_id.clone();
         let is_pinned = surface.pinned;
         let show_activate_button = !expect_inline_canvas && inline_browser_capable;
+        let full_summary_markdown = ui_surface_copy_markdown(&surface);
 
         let summary_excerpt: String = surface
             .fallback_markdown
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
-            .take(4)
+            .take(3)
             .collect::<Vec<_>>()
             .join("\n");
 
-        let preview_button = {
-            let side_preview_mode = expect_inline_canvas || show_activate_button;
-            let button = Button::new(format!("ui-html-open-preview:{surface_id}"))
-                .xsmall()
-                .icon(IconName::ExternalLink)
-                .label(if side_preview_mode {
-                    locale::text("Side Preview", "右侧预览", "右側預覽")
-                } else {
-                    locale::text("Open in Preview", "在预览中打开", "在預覽中開啟")
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_ui_surface_in_preview(preview_surface.clone(), window, cx);
-                }));
-            if side_preview_mode {
-                button.ghost()
-            } else {
-                button.primary()
-            }
-        };
+        let timestamp_ms = latest_timestamp_ms.or_else(|| self.timeline_row_timestamp(row));
+        let relative_time = timestamp_ms
+            .map(|ts| {
+                format_canvas_card_time(ts, vibex_core::unix_timestamp_ms(), self.resolved_locale())
+            })
+            .filter(|label| !label.is_empty());
 
         let title_el = self.ui_surface_selectable_text(
             &surface_id,
@@ -2587,18 +4223,23 @@ impl VibexWorkbench {
             window,
             cx,
         );
-        let subtitle_el = surface.subtitle.clone().map(|subtitle| {
-            self.ui_surface_selectable_text(
-                &surface_id,
-                revision,
-                "html-subtitle",
-                subtitle,
-                window,
-                cx,
-            )
-        });
-        let summary_excerpt_el =
-            (!expect_inline_canvas && !summary_excerpt.is_empty()).then(|| {
+        let subtitle_el = surface
+            .subtitle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|subtitle| {
+                self.ui_surface_selectable_text(
+                    &surface_id,
+                    revision,
+                    "html-subtitle",
+                    subtitle.to_string(),
+                    window,
+                    cx,
+                )
+            });
+        let fallback_summary_el =
+            (!expect_inline_canvas && !has_ready_png && !summary_excerpt.is_empty()).then(|| {
                 self.ui_surface_selectable_text(
                     &surface_id,
                     revision,
@@ -2608,43 +4249,52 @@ impl VibexWorkbench {
                     cx,
                 )
             });
+
         let menu_entity = cx.weak_entity();
+        let more_menu_entity = cx.weak_entity();
         let menu_context = UiSurfaceMenuContext {
-            resolved,
+            resolved: resolved.clone(),
             timestamp_ms: self.timeline_row_timestamp(row),
             row_is_live_view: self.timeline.session_id.as_ref() == self.view_session_id.as_ref(),
             can_export_png,
         };
+        let sandbox_policy_label = if is_mcp_app {
+            locale::text(
+                "MCP App · Sandboxed Bridge",
+                "MCP App · 沙箱桥接",
+                "MCP App · 沙箱橋接",
+            )
+        } else {
+            locale::text(
+                "Sandboxed HTML · Offline CSP",
+                "沙箱 HTML · 离线安全策略",
+                "沙箱 HTML · 離線安全策略",
+            )
+        };
 
+        let show_inline_pin_control = !show_studio_bar && open_pin_count > 0;
+        let show_pin_label = open_pin_count > 0;
         let header = h_flex()
+            .id(format!("ui-html-header:{surface_id}"))
             .w_full()
             .min_w_0()
-            .items_center()
+            .items_start()
             .justify_between()
-            .gap_2()
+            .gap_3()
+            .px_2p5()
+            .pt_1p5()
+            .pb_1p5()
             .child(
                 v_flex()
                     .min_w_0()
                     .flex_1()
-                    .gap(px(2.0))
+                    .gap(px(3.0))
                     .child(
                         h_flex()
                             .w_full()
                             .min_w_0()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(origin_color.opacity(0.14))
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(origin_color)
-                                    .child(origin_label),
-                            )
+                            .gap_1p5()
                             .child(
                                 div()
                                     .min_w_0()
@@ -2655,57 +4305,125 @@ impl VibexWorkbench {
                                     .cursor_text()
                                     .child(title_el),
                             )
-                            .when(surface.revision > 1, |this| {
+                            .when(is_pinned, |this| {
                                 this.child(
-                                    div()
+                                    Icon::new(IconName::StarFill)
+                                        .size(px(12.0))
                                         .flex_none()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!("v{}", surface.revision)),
+                                        .text_color(cx.theme().warning),
                                 )
                             }),
                     )
-                    .when_some(subtitle_el, |this, subtitle| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .cursor_text()
-                                .child(subtitle),
-                        )
-                    }),
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                Icon::default()
+                                    .path(if is_mcp_app {
+                                        "icons/vibex/puzzle.svg"
+                                    } else {
+                                        "icons/vibex/layers.svg"
+                                    })
+                                    .size(px(12.0))
+                                    .flex_none()
+                                    .text_color(origin_color.opacity(0.85)),
+                            )
+                            .child(div().flex_none().child(origin_label))
+                            .child(div().flex_none().opacity(0.55).child("·"))
+                            .child(div().flex_none().child(format!("v{revision}")))
+                            .when(has_inline_browser, |this| {
+                                this.child(div().flex_none().opacity(0.55).child("·"))
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_color(cx.theme().success)
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(cx.theme().success),
+                                            )
+                                            .child(locale::text("Live", "实时交互", "即時互動")),
+                                    )
+                            })
+                            .when(!has_inline_browser && expect_inline_canvas, |this| {
+                                this.child(div().flex_none().opacity(0.55).child("·"))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(origin_color)
+                                            .child(locale::text("Loading", "加载中", "載入中")),
+                                    )
+                            })
+                            .when(
+                                resolved.effective_status == UiSurfaceStatus::Streaming,
+                                |this| {
+                                    this.child(div().flex_none().opacity(0.55).child("·"))
+                                        .child(
+                                            div().flex_none().text_color(cx.theme().info).child(
+                                                locale::text("Updating", "更新中", "更新中"),
+                                            ),
+                                        )
+                                },
+                            )
+                            .when(
+                                resolved.effective_status == UiSurfaceStatus::Error,
+                                |this| {
+                                    this.child(div().flex_none().opacity(0.55).child("·"))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(cx.theme().danger)
+                                                .child(locale::text("Error", "出错", "出錯")),
+                                        )
+                                },
+                            )
+                            .when(viewing_history, |this| {
+                                this.child(div().flex_none().opacity(0.55).child("·"))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(cx.theme().warning)
+                                            .child(locale::text("History", "历史版本", "歷史版本")),
+                                    )
+                            })
+                            .when_some(relative_time, |this, time_label| {
+                                this.child(div().flex_none().opacity(0.55).child("·"))
+                                    .child(div().flex_none().child(time_label))
+                            })
+                            .when_some(subtitle_el, |this, subtitle| {
+                                this.child(div().flex_none().opacity(0.55).child("·"))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_color(cx.theme().muted_foreground.opacity(0.88))
+                                            .cursor_text()
+                                            .child(subtitle),
+                                    )
+                            }),
+                    ),
             )
             .child(
                 h_flex()
                     .flex_none()
                     .items_center()
                     .gap_1()
-                    .child(
-                        Button::new(format!("ui-html-pin:{surface_id}"))
-                            .xsmall()
-                            .ghost()
-                            .icon(if is_pinned {
-                                IconName::StarFill
-                            } else {
-                                IconName::Star
-                            })
-                            .tooltip(if is_pinned {
-                                locale::text("Unpin view", "取消置顶视图", "取消釘選檢視")
-                            } else {
-                                locale::text("Pin to top", "置顶到会话顶部", "釘選到會話頂部")
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_ui_surface_pin(pin_surface.clone(), !is_pinned, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("ui-html-annotate:{surface_id}"))
+                    .when(show_inline_pin_control, |this| {
+                        let pin_btn = Button::new(format!("ui-html-annotate:{surface_id}"))
                             .xsmall()
                             .when(pin_mode, Button::primary)
                             .when(!pin_mode, Button::ghost)
+                            .when(!show_pin_label, Button::compact)
                             .disabled(viewing_history)
                             .icon(
                                 Icon::default()
@@ -2716,14 +4434,6 @@ impl VibexWorkbench {
                                     })
                                     .size(px(13.0)),
                             )
-                            .label(if open_pin_count > 0 {
-                                format!(
-                                    "{} ({open_pin_count})",
-                                    locale::text("Pin", "批注", "批註")
-                                )
-                            } else {
-                                locale::text("Pin", "批注", "批註").to_string()
-                            })
                             .tooltip(locale::text(
                                 "Drop spatial comment pins on this canvas",
                                 "在画面上插图钉批注改稿",
@@ -2731,60 +4441,350 @@ impl VibexWorkbench {
                             ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_artifact_pin_mode(pin_toggle_surface_id.clone(), cx);
+                            }));
+                        let pin_btn = if open_pin_count > 0 {
+                            pin_btn.label(format!(
+                                "{} ({open_pin_count})",
+                                locale::text("Pin", "批注", "批註")
+                            ))
+                        } else if pin_mode {
+                            pin_btn.label(locale::text("Pin", "批注", "批註"))
+                        } else {
+                            pin_btn
+                        };
+                        this.child(pin_btn)
+                    })
+                    .child(
+                        Button::new(format!("ui-html-open-preview:{surface_id}"))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .icon(
+                                Icon::default()
+                                    .path("icons/vibex/sidebar-right.svg")
+                                    .size(px(14.0)),
+                            )
+                            .tooltip(locale::text("Side Preview", "右侧预览", "右側預覽"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_ui_surface_in_preview(
+                                    preview_surface.clone(),
+                                    window,
+                                    cx,
+                                );
                             })),
                     )
                     .child(
-                        Button::new(format!("ui-html-quote:{surface_id}"))
+                        Button::new(format!("ui-html-more:{surface_id}"))
                             .xsmall()
                             .ghost()
-                            .label(locale::text("Quote", "引用", "引用"))
-                            .tooltip(locale::text(
-                                "Quote in follow-up message",
-                                "引用并追问",
-                                "引用並追問",
-                            ))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.quote_ui_surface(&quote_surface, window, cx);
-                            })),
-                    )
-                    .when(show_activate_button, |this| {
-                        this.child(
-                            Button::new(format!("ui-html-activate-inline:{surface_id}"))
-                                .xsmall()
-                                .primary()
-                                .icon(IconName::Play)
-                                .label(locale::text("Interactive", "加载交互", "載入互動"))
-                                .tooltip(locale::text(
-                                    "Load interactive live canvas",
-                                    "加载可交互实时画布",
-                                    "載入可互動即時畫布",
-                                ))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.activate_inline_ui_surface(
-                                        activate_surface.clone(),
-                                        window,
-                                        cx,
+                            .compact()
+                            .icon(IconName::Ellipsis)
+                            .tooltip(locale::text("More actions", "更多操作", "更多操作"))
+                            .dropdown_menu(move |menu, _, _| {
+                                let mut menu = menu
+                                    .min_w(px(216.0))
+                                    .max_w(px(300.0))
+                                    .item(PopupMenuItem::label(sandbox_policy_label))
+                                    .separator();
+
+                                if show_activate_button {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = activate_surface.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Load Interactive",
+                                                "加载交互画布",
+                                                "載入互動畫布",
+                                            ))
+                                            .icon(IconName::Play)
+                                            .on_click(move |_, window, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.activate_inline_ui_surface(
+                                                        surf, window, cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = menu_preview_surface.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(locale::text(
+                                            "Side Preview",
+                                            "右侧预览",
+                                            "右側預覽",
+                                        ))
+                                        .icon(Icon::default().path("icons/vibex/sidebar-right.svg"))
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.open_ui_surface_in_preview(
+                                                        surf, window, cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
                                     );
-                                })),
-                        )
-                    })
-                    .child(preview_button),
+                                }
+
+                                {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = external_surface.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Open External",
+                                                "外部打开",
+                                                "外部開啟",
+                                            ))
+                                            .icon(IconName::Globe)
+                                            .on_click(move |_, _, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.open_ui_surface_external(surf, cx);
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                menu = menu.separator();
+
+                                {
+                                    let entity = more_menu_entity.clone();
+                                    let sid = menu_pin_toggle_surface_id.clone();
+                                    let annotate_label = if open_pin_count > 0 {
+                                        format!(
+                                            "{} ({open_pin_count})",
+                                            locale::text("Annotate", "插针批注", "插針批註")
+                                        )
+                                    } else {
+                                        locale::text("Annotate", "插针批注", "插針批註").to_string()
+                                    };
+                                    menu = menu.item(
+                                        PopupMenuItem::new(annotate_label)
+                                            .icon(Icon::default().path(
+                                                if pin_mode || open_pin_count > 0 {
+                                                    "icons/vibex/pin-filled.svg"
+                                                } else {
+                                                    "icons/vibex/pin.svg"
+                                                },
+                                            ))
+                                            .disabled(viewing_history)
+                                            .on_click(move |_, _, cx| {
+                                                let sid = sid.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.toggle_artifact_pin_mode(sid, cx);
+                                                });
+                                            }),
+                                    );
+                                }
+
+                                if !is_mcp_app {
+                                    let entity = more_menu_entity.clone();
+                                    let edit_target = menu_edit_target.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Edit HTML",
+                                                "编辑源码",
+                                                "編輯原始碼",
+                                            ))
+                                            .icon(Icon::default().path("icons/vibex/code-xml.svg"))
+                                            .disabled(viewing_history)
+                                            .on_click(move |_, window, cx| {
+                                                let edit_target = edit_target.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.set_canvas_view_mode(
+                                                        edit_target,
+                                                        CanvasViewMode::Edit,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = quote_surface.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Quote in Composer",
+                                                "引用到输入框",
+                                                "引用到輸入框",
+                                            ))
+                                            .icon(
+                                                Icon::default()
+                                                    .path("icons/vibex/corner-down-right.svg"),
+                                            )
+                                            .on_click(move |_, window, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.quote_ui_surface(&surf, window, cx);
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = pin_surface.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(if is_pinned {
+                                                locale::text("Unpin", "取消置顶", "取消釘選")
+                                            } else {
+                                                locale::text(
+                                                    "Pin to Top",
+                                                    "置顶到会话顶部",
+                                                    "釘選到會話頂部",
+                                                )
+                                            })
+                                            .icon(if is_pinned {
+                                                IconName::StarFill
+                                            } else {
+                                                IconName::Star
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.toggle_ui_surface_pin(
+                                                        surf, !is_pinned, cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                menu = menu.separator();
+
+                                {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = copy_html_surface.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Copy HTML",
+                                                "复制源码",
+                                                "複製原始碼",
+                                            ))
+                                            .icon(IconName::Copy)
+                                            .on_click(move |_, _, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.copy_ui_surface_html_source(surf, cx);
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = export_html_surface.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Export HTML",
+                                                "导出 HTML",
+                                                "匯出 HTML",
+                                            ))
+                                            .icon(Icon::default().path("icons/vibex/download.svg"))
+                                            .on_click(move |_, _, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.export_ui_surface_html(surf, cx);
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                if can_export_png {
+                                    let entity = more_menu_entity.clone();
+                                    let surf = export_png_surface.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Export PNG",
+                                                "导出 PNG",
+                                                "匯出 PNG",
+                                            ))
+                                            .icon(IconName::File)
+                                            .on_click(move |_, _, cx| {
+                                                let surf = surf.clone();
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.export_ui_surface_png(surf, cx);
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                if !full_summary_markdown.trim().is_empty() {
+                                    let copy_summary = full_summary_markdown.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Copy Summary",
+                                                "复制摘要",
+                                                "複製摘要",
+                                            ))
+                                            .icon(IconName::Copy)
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_summary.clone(),
+                                                ));
+                                            }),
+                                        );
+                                }
+
+                                menu
+                            })
+                            .anchor(Anchor::TopRight),
+                    ),
             );
 
-        let canvas_block: Option<AnyElement> = if let Some(browser) = inline_browser {
-            Some(
-                div()
-                    .id(format!("ui-html-live-canvas:{surface_id}"))
-                    .w_full()
-                    .h(px(canvas_height))
-                    .overflow_hidden()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-                    .child(browser)
-                    .into_any_element(),
-            )
+        let stage_bg = if is_dark {
+            cx.theme().background.opacity(0.72)
+        } else {
+            cx.theme().muted.opacity(0.48)
+        };
+        let stage_border = cx.theme().border.opacity(if is_dark { 0.72 } else { 0.85 });
+        let stage_hover_border = cx.theme().primary.opacity(0.48);
+        let scrim_base = cx.theme().background;
+        let cue_hover_border = cx.theme().primary.opacity(0.65);
+        let cue_hover_bg = cx.theme().popover;
+        let pref_h = surface
+            .html_meta
+            .as_ref()
+            .and_then(|meta| meta.preferred_height_px);
+        let meta_w = surface
+            .html_meta
+            .as_ref()
+            .and_then(|meta| meta.snapshot_width);
+        let meta_h = surface
+            .html_meta
+            .as_ref()
+            .and_then(|meta| meta.snapshot_height);
+
+        let studio_bar =
+            show_studio_bar.then(|| self.render_canvas_studio_toolbar(studio_target.clone(), cx));
+
+        let canvas_block: Option<AnyElement> = if is_edit_mode {
+            Some(self.render_canvas_html_editor(studio_target, cx))
+        } else if let Some(browser) = inline_browser {
+            Some(self.render_canvas_responsive_stage(
+                &surface_id,
+                studio.viewport,
+                Some(canvas_height),
+                browser.into_any_element(),
+                cx,
+            ))
         } else if expect_inline_canvas {
             Some(
                 v_flex()
@@ -2793,13 +4793,24 @@ impl VibexWorkbench {
                     .h(px(canvas_height))
                     .items_center()
                     .justify_center()
+                    .gap_2()
                     .overflow_hidden()
-                    .rounded_md()
+                    .rounded(px(8.0))
                     .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
+                    .border_color(stage_border)
+                    .bg(stage_bg)
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
+                    .child(
+                        Icon::default()
+                            .path(if is_mcp_app {
+                                "icons/vibex/puzzle.svg"
+                            } else {
+                                "icons/vibex/layers.svg"
+                            })
+                            .size(px(16.0))
+                            .text_color(origin_color.opacity(0.7)),
+                    )
                     .child(locale::text(
                         "Loading live canvas…",
                         "正在加载交互画布…",
@@ -2809,137 +4820,291 @@ impl VibexWorkbench {
             )
         } else {
             match snapshot_state {
-                Some(UiSurfaceSnapshotEntry::Ready { image, .. }) => Some(
-                    div()
-                        .id(format!("ui-html-thumb:{surface_id}"))
+                Some(UiSurfaceSnapshotEntry::Ready {
+                    image,
+                    width,
+                    height,
+                    ..
+                }) => {
+                    let preview_aspect = html_canvas_preview_aspect_ratio(
+                        width.or(meta_w),
+                        height.or(meta_h),
+                        pref_h,
+                    );
+                    let cue_mid_alpha = if is_dark { 0.16 } else { 0.10 };
+                    let cue_end_alpha = if is_dark { 0.62 } else { 0.42 };
+                    let thumb_debug_id = format!("ui-html-thumb:{surface_id}");
+                    let frame_debug_id = format!("ui-html-thumb-frame:{surface_id}");
+                    let cue_debug_id = format!("ui-html-thumb-cue:{surface_id}");
+                    Some(
+                        v_flex()
+                            .id(thumb_debug_id.clone())
+                            .debug_selector(move || thumb_debug_id.clone())
+                            .relative()
+                            .w_full()
+                            .min_h(px(HTML_CANVAS_PREVIEW_MIN_HEIGHT_PX))
+                            .max_h(px(HTML_CANVAS_PREVIEW_MAX_HEIGHT_PX))
+                            .overflow_hidden()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(stage_border)
+                            .group_hover(card_hover_group.clone(), move |style| {
+                                style.border_color(stage_hover_border)
+                            })
+                            .bg(stage_bg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if inline_browser_capable {
+                                    this.activate_inline_ui_surface(
+                                        thumb_surface.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.open_ui_surface_in_preview(
+                                        thumb_surface.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .id(frame_debug_id.clone())
+                                    .debug_selector(move || frame_debug_id.clone())
+                                    .w_full()
+                                    .flex_none()
+                                    .aspect_ratio(preview_aspect)
+                                    .child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                            )
+                            .child(
+                                v_flex()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .overflow_hidden()
+                                    .child(div().w_full().h(px(28.0)).flex_none().bg(
+                                        linear_gradient(
+                                            180.0,
+                                            linear_color_stop(scrim_base.opacity(0.0), 0.0),
+                                            linear_color_stop(
+                                                scrim_base.opacity(cue_mid_alpha),
+                                                1.0,
+                                            ),
+                                        ),
+                                    ))
+                                    .child(div().w_full().h(px(28.0)).flex_none().bg(
+                                        linear_gradient(
+                                            180.0,
+                                            linear_color_stop(
+                                                scrim_base.opacity(cue_mid_alpha),
+                                                0.0,
+                                            ),
+                                            linear_color_stop(
+                                                scrim_base.opacity(cue_end_alpha),
+                                                1.0,
+                                            ),
+                                        ),
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .id(cue_debug_id.clone())
+                                    .debug_selector(move || cue_debug_id.clone())
+                                    .absolute()
+                                    .right_2p5()
+                                    .bottom_2p5()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(cx.theme().border.opacity(0.9))
+                                    .bg(cx.theme().popover.opacity(if is_dark {
+                                        0.90
+                                    } else {
+                                        0.95
+                                    }))
+                                    .shadow_xs()
+                                    .group_hover(card_hover_group.clone(), move |style| {
+                                        style.border_color(cue_hover_border).bg(cue_hover_bg)
+                                    })
+                                    .child(
+                                        Icon::new(if inline_browser_capable {
+                                            IconName::Play
+                                        } else {
+                                            IconName::ExternalLink
+                                        })
+                                        .size(px(11.0))
+                                        .text_color(cx.theme().primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child(if inline_browser_capable {
+                                                locale::text("Interact", "交互预览", "互動預覽")
+                                            } else {
+                                                locale::text("Open Preview", "打开预览", "開啟預覽")
+                                            }),
+                                    ),
+                            )
+                            .into_any_element(),
+                    )
+                }
+                Some(UiSurfaceSnapshotEntry::Loading) => Some(
+                    v_flex()
+                        .id(format!("ui-html-thumb-loading:{surface_id}"))
                         .w_full()
-                        .max_h(px(260.0))
-                        .overflow_hidden()
-                        .rounded_md()
+                        .h(px(184.0))
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .rounded(px(8.0))
                         .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().background)
+                        .border_color(stage_border)
+                        .bg(stage_bg)
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if inline_browser_capable {
-                                this.activate_inline_ui_surface(thumb_surface.clone(), window, cx);
+                                this.activate_inline_ui_surface(
+                                    loading_surface.clone(),
+                                    window,
+                                    cx,
+                                );
                             } else {
-                                this.open_ui_surface_in_preview(thumb_surface.clone(), window, cx);
+                                this.open_ui_surface_in_preview(
+                                    loading_surface.clone(),
+                                    window,
+                                    cx,
+                                );
                             }
                         }))
                         .child(
-                            img(image)
-                                .w_full()
-                                .max_h(px(260.0))
-                                .object_fit(ObjectFit::Contain),
+                            Icon::default()
+                                .path(if is_mcp_app {
+                                    "icons/vibex/puzzle.svg"
+                                } else {
+                                    "icons/vibex/layers.svg"
+                                })
+                                .size(px(16.0))
+                                .text_color(origin_color.opacity(0.65)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(locale::text(
+                                    "Preparing canvas preview…",
+                                    "正在生成画布预览…",
+                                    "正在產生畫布預覽…",
+                                )),
                         )
                         .into_any_element(),
                 ),
-                Some(UiSurfaceSnapshotEntry::Loading) => Some(
-                    div()
+                _ => Some(
+                    v_flex()
+                        .id(format!("ui-html-fallback:{surface_id}"))
                         .w_full()
-                        .rounded_md()
+                        .min_w_0()
+                        .rounded(px(8.0))
                         .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().secondary.opacity(0.45))
+                        .border_color(stage_border)
+                        .group_hover(card_hover_group.clone(), move |style| {
+                            style.border_color(stage_hover_border)
+                        })
+                        .bg(stage_bg)
                         .px_3()
-                        .py_4()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(locale::text(
-                            "Loading preview…",
-                            "正在加载预览…",
-                            "正在載入預覽…",
-                        ))
+                        .py_2p5()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if inline_browser_capable {
+                                this.activate_inline_ui_surface(
+                                    fallback_surface.clone(),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                this.open_ui_surface_in_preview(
+                                    fallback_surface.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
+                        .when_some(fallback_summary_el, |this, summary| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .overflow_hidden()
+                                    .text_xs()
+                                    .line_height(relative(1.45))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .cursor_text()
+                                    .child(summary),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Icon::new(if inline_browser_capable {
+                                                IconName::Play
+                                            } else {
+                                                IconName::ExternalLink
+                                            })
+                                            .size(px(12.0))
+                                            .flex_none()
+                                            .text_color(cx.theme().primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(cx.theme().foreground)
+                                                .child(if inline_browser_capable {
+                                                    locale::text(
+                                                        "Launch interactive canvas",
+                                                        "点击加载实时交互画布",
+                                                        "點擊載入即時互動畫布",
+                                                    )
+                                                } else {
+                                                    locale::text(
+                                                        "Open in side preview",
+                                                        "点击在右侧预览打开",
+                                                        "點擊在右側預覽開啟",
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    Icon::new(IconName::ChevronRight)
+                                        .size(px(12.0))
+                                        .flex_none()
+                                        .text_color(cx.theme().muted_foreground),
+                                ),
+                        )
                         .into_any_element(),
                 ),
-                _ => None,
             }
         };
-
-        let footer = h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(cx.theme().border.opacity(0.6))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if is_mcp_app {
-                        locale::text(
-                            "MCP App · Sandboxed Bridge",
-                            "MCP App · 沙箱桥接",
-                            "MCP App · 沙箱橋接",
-                        )
-                    } else {
-                        locale::text(
-                            "Sandboxed HTML · Offline CSP",
-                            "沙箱 HTML · 离线安全策略",
-                            "沙箱 HTML · 離線安全策略",
-                        )
-                    }),
-            )
-            .child(
-                h_flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new(format!("ui-html-copy-src:{surface_id}"))
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Copy)
-                            .label(locale::text("Copy HTML", "复制源码", "複製原始碼"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.copy_ui_surface_html_source(copy_html_surface.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("ui-html-export-html:{surface_id}"))
-                            .xsmall()
-                            .ghost()
-                            .icon(
-                                Icon::default()
-                                    .path("icons/vibex/download.svg")
-                                    .size(px(13.0)),
-                            )
-                            .label(locale::text("Export HTML", "导出 HTML", "匯出 HTML"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.export_ui_surface_html(export_html_surface.clone(), cx);
-                            })),
-                    )
-                    .when(can_export_png, |this| {
-                        this.child(
-                            Button::new(format!("ui-html-export-png:{surface_id}"))
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::File)
-                                .label(locale::text("Export PNG", "导出 PNG", "匯出 PNG"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.export_ui_surface_png(export_png_surface.clone(), cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new(format!("ui-html-open-ext:{surface_id}"))
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Globe)
-                            .label(locale::text("Open External", "外部打开", "外部開啟"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_ui_surface_external(external_surface.clone(), cx);
-                            })),
-                    ),
-            );
 
         let version_bar = {
             let sid_rev = surface_id.clone();
@@ -3021,37 +5186,37 @@ impl VibexWorkbench {
                 .into_any_element()
         });
 
+        let card_border = if pin_mode {
+            cx.theme().primary.opacity(0.55)
+        } else {
+            cx.theme().border.opacity(if is_dark { 0.85 } else { 0.92 })
+        };
+        let card_hover_border = if pin_mode {
+            cx.theme().primary.opacity(0.75)
+        } else {
+            cx.theme()
+                .foreground
+                .opacity(if is_dark { 0.22 } else { 0.18 })
+        };
+
         v_flex()
             .id(row.id.clone())
+            .group(card_hover_group)
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .rounded_lg()
+            .rounded(px(14.0))
             .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary.opacity(0.32))
-            .px_3()
-            .py_2p5()
-            .gap_2p5()
+            .border_color(card_border)
+            .hover(move |style| style.border_color(card_hover_border))
+            .bg(cx.theme().group_box)
+            .p(px(6.0))
+            .gap(px(4.0))
             .child(header)
             .when_some(version_bar, |this, bar| this.child(bar))
+            .when_some(studio_bar, |this, bar| this.child(bar))
             .when_some(wrapped_canvas, |this, block| this.child(block))
-            .when_some(summary_excerpt_el, |this, summary| {
-                this.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .overflow_hidden()
-                        .text_xs()
-                        .line_height(relative(1.45))
-                        .text_color(cx.theme().muted_foreground)
-                        .cursor_text()
-                        .child(summary),
-                )
-            })
             .when_some(pin_tray, |this, tray| this.child(tray))
-            .child(footer)
             .context_menu(move |menu, window, cx| {
                 let Some(entity) = menu_entity.upgrade() else {
                     return menu;
@@ -7645,6 +9810,197 @@ mod tests {
         assert!(
             ui_surface_tmp_entries(&rename_fail_dir).is_empty(),
             "failed rename must clean up sibling .tmp. files"
+        );
+    }
+
+    #[test]
+    fn html_canvas_preview_aspect_ratio_and_relative_time_are_well_bounded() {
+        assert!((html_canvas_preview_aspect_ratio(Some(900), Some(600), None) - 1.5).abs() < 0.01);
+        assert!(
+            (html_canvas_preview_aspect_ratio(Some(900), Some(100), None) - 3.6).abs() < 0.01,
+            "ultra-wide banners should clamp aspect ratio"
+        );
+        assert!(
+            (html_canvas_preview_aspect_ratio(Some(200), Some(1200), None) - 0.75).abs() < 0.01,
+            "tall portrait images should clamp aspect ratio"
+        );
+        assert!(
+            (html_canvas_preview_aspect_ratio(None, None, Some(450)) - 2.0).abs() < 0.01,
+            "preferred height should derive fallback aspect ratio against 900px capture width"
+        );
+        assert!((html_canvas_preview_aspect_ratio(None, None, None) - 1.6).abs() < 0.01);
+
+        let now = 1_750_000_000_000;
+        assert_eq!(
+            format_canvas_card_time(now - 20_000, now, locale::ResolvedLocale::ZhCn),
+            "刚刚"
+        );
+        assert_eq!(
+            format_canvas_card_time(now - 20_000, now, locale::ResolvedLocale::En),
+            "Just now"
+        );
+        assert_eq!(
+            format_canvas_card_time(now - 12 * 60_000, now, locale::ResolvedLocale::ZhCn),
+            "12 分钟前"
+        );
+        assert_eq!(
+            format_canvas_card_time(now - 3 * 3_600_000, now, locale::ResolvedLocale::En),
+            "3h ago"
+        );
+    }
+
+    #[gpui::test]
+    fn html_canvas_snapshot_preview_fills_full_width_top_aligned_with_visible_launch_cue(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        use gpui_base::Root;
+        use std::io::Cursor;
+        use vibex_core::{
+            TimelineItem, TimelineItemId, TimelineItemKind, TimelinePayloadDepth,
+            TimelineRedactionState, TimelineSource, UiHtmlSurfaceMeta, UiSurfaceId, VibexSessionId,
+        };
+        use vibex_desktop_model::{DesktopUiStateV1, LocaleMode, timeline_rows};
+
+        struct HtmlCanvasCardHost {
+            workbench: Entity<VibexWorkbench>,
+            row: TimelineRow,
+        }
+
+        impl gpui::Render for HtmlCanvasCardHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let card = self.workbench.update(cx, |this, cx| {
+                    this.render_ui_surface_card(&self.row, window, cx)
+                });
+                v_flex().w(px(720.0)).p_4().child(card)
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let session_id = VibexSessionId::parse("session_html_canvas_layout_test").unwrap();
+        let surface_id = UiSurfaceId::parse("uisurf_html_canvas_layout_test").unwrap();
+        let surface_id_str = surface_id.to_string();
+
+        // Encode a valid 3:2 (180x120) PNG representing a 900x600 HTML canvas snapshot.
+        let mut png_bytes = Vec::new();
+        let rgb_img = image::RgbImage::from_pixel(180, 120, image::Rgb([30, 34, 46]));
+        image::DynamicImage::ImageRgb8(rgb_img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode test png");
+
+        let payload = UiSurfacePayload {
+            surface_id: surface_id.clone(),
+            revision: 1,
+            mode: UiSurfaceMode::Html,
+            interaction: UiInteractionMode::Passive,
+            status: UiSurfaceStatus::Active,
+            title: "Architecture Prototype".to_string(),
+            subtitle: Some("Interactive layout and optical surface explorer".to_string()),
+            origin_label: "Agent Canvas".to_string(),
+            fallback_markdown: "Prototype summary.".to_string(),
+            spec: None,
+            html_meta: Some(UiHtmlSurfaceMeta {
+                artifact_id: Some("art_html_layout".to_string()),
+                snapshot_artifact_id: Some("art_png_layout".to_string()),
+                preferred_height_px: Some(600),
+                snapshot_width: Some(900),
+                snapshot_height: Some(600),
+                ..Default::default()
+            }),
+            pinned: false,
+        };
+
+        // Historical timestamp so the card stays in its unopened snapshot silhouette.
+        let historical_ts = 1_700_000_001_000;
+        let items = vec![TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence: 1,
+            timestamp_ms: historical_ts,
+            kind: TimelineItemKind::UiSurface,
+            source: TimelineSource::Agent,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::UiSurface(payload),
+        }];
+        let row = timeline_rows(&items)
+            .into_iter()
+            .find(|r| r.id == format!("ui-surface:{surface_id}"))
+            .expect("html ui surface row");
+
+        let init_items = items;
+        let init_session = session_id;
+        let init_sid = surface_id_str;
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let workbench = cx.new(|cx| {
+                let mut wb = VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+                wb.selected_session_id = Some(init_session.clone());
+                wb.view_session_id = Some(init_session.clone());
+                wb.timeline.session_id = Some(init_session);
+                wb.timeline.items = init_items;
+                wb.timeline.revision = 1;
+                let image = Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes.clone()));
+                wb.ui_surface_snapshots.insert(
+                    format!("{init_sid}:1"),
+                    UiSurfaceSnapshotEntry::Ready {
+                        image,
+                        png_bytes,
+                        cache_path: None,
+                        width: Some(900),
+                        height: Some(600),
+                    },
+                );
+                wb
+            });
+            let host = cx.new(|_| HtmlCanvasCardHost { workbench, row });
+            Root::new(host, window, cx)
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let viewport = cx
+            .debug_bounds("ui-html-thumb:uisurf_html_canvas_layout_test")
+            .expect("optical viewport bounds");
+        let frame = cx
+            .debug_bounds("ui-html-thumb-frame:uisurf_html_canvas_layout_test")
+            .expect("snapshot frame bounds");
+        let cue = cx
+            .debug_bounds("ui-html-thumb-cue:uisurf_html_canvas_layout_test")
+            .expect("floating launch cue bounds");
+
+        assert!(
+            viewport.size.width >= px(640.0),
+            "viewport should span the card width, got {:?}",
+            viewport.size.width
+        );
+        assert!(
+            (frame.size.width - viewport.size.width).abs() <= px(3.0),
+            "snapshot frame must span 100% of viewport width without dead side letterboxing: frame={:?}, viewport={:?}",
+            frame,
+            viewport
+        );
+        assert!(
+            (frame.top() - viewport.top()).abs() <= px(2.0),
+            "tall snapshot must anchor to the top of the viewport so headers stay visible: frame={:?}, viewport={:?}",
+            frame,
+            viewport
+        );
+        assert!(
+            viewport.size.height <= px(HTML_CANVAS_PREVIEW_MAX_HEIGHT_PX + 2.0),
+            "viewport height must stay bounded, got {:?}",
+            viewport.size.height
+        );
+        assert!(
+            cue.right() <= viewport.right() && cue.bottom() <= viewport.bottom(),
+            "floating launch cue must stay inside visible viewport bounds: cue={:?}, viewport={:?}",
+            cue,
+            viewport
         );
     }
 }

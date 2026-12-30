@@ -323,6 +323,9 @@ impl VibexWorkbench {
         let code_git_status_snapshot = code_workbench.read(cx).git_status_snapshot();
         let code_active_side_chat_session_ids =
             code_workbench.read(cx).active_side_chat_session_ids();
+        let code_active_right_rail_tool_ids = code_workbench.read(cx).active_right_rail_tool_ids();
+        let unified_right_workbench_snapshot =
+            code_workbench.read(cx).unified_right_workbench_snapshot();
         let code_right_rail = cx.new(|cx| CodeRightRail::new(code_workbench.clone(), window, cx));
         let management_view = cx.new(|cx| {
             let mut center = ManagementCenter::new(window, cx);
@@ -767,6 +770,10 @@ impl VibexWorkbench {
             ),
             code_git_status_snapshot,
             code_active_side_chat_session_ids,
+            code_active_right_rail_tool_ids,
+            unified_right_workbench_snapshot,
+            code_git_rail: None,
+            sidebar_auto_collapsed_for_stage: false,
             title_bar_drag_move: Rc::new(Cell::new(false)),
             new_session_worktree_name_input,
             new_session_worktree_path_input,
@@ -974,6 +981,9 @@ impl VibexWorkbench {
             runtime_preference_write_fence: RuntimePreferenceWriteFence::default(),
             remote_token_usage_in_flight: None,
             token_usage_reads_in_flight: BTreeSet::new(),
+            token_usage_reads_dirty: BTreeSet::new(),
+            session_turn_usage_reads_in_flight: BTreeSet::new(),
+            session_turn_usage_reads_dirty: BTreeSet::new(),
             remote_token_usage_task: None,
             composer_runtime_menu_open: false,
             composer_runtime_menu_session_id: None,
@@ -1002,6 +1012,10 @@ impl VibexWorkbench {
             message_schedule_editor: None,
             message_schedule_open: None,
             message_schedule_task: None,
+            prompt_drafts_open: None,
+            prompt_drafts_popover: None,
+            prompt_draft_preview: None,
+            prompt_draft_undo: None,
             composer_queue: Vec::new(),
             composer_queue_serial: 0,
             composer_queue_restore_pending: false,
@@ -1561,6 +1575,22 @@ impl VibexWorkbench {
                 }
                 CodeWorkbenchEvent::OpenRemoteLocalhostUrl { url } => {
                     this.open_remote_localhost_forwarded_url(url.clone(), window, cx);
+                }
+                CodeWorkbenchEvent::OpenUnifiedRightRailToolRequested {
+                    tool_id,
+                    label,
+                    pane_id,
+                } => {
+                    this.activate_unified_right_rail_tool_from_menu(
+                        tool_id.clone(),
+                        label.clone(),
+                        pane_id.clone(),
+                        window,
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::ToggleUnifiedPinnedFileTreeRequested => {
+                    this.toggle_unified_pinned_file_tree(cx);
                 }
             },
         ));
@@ -2753,6 +2783,11 @@ impl VibexWorkbench {
             self.computer_panel_embedded = Some(surface);
         }
 
+        if self.is_unified_right_panel_style() {
+            self.computer_panel_active = true;
+            self.open_unified_right_rail_tool_tab("computer".to_string(), None, None, cx);
+            return;
+        }
         self.child_agent_panel_active = false;
         self.plugin_slots.deactivate_right_rail(cx);
         self.drop_embedded_phone_panel(true);
@@ -3272,6 +3307,11 @@ impl VibexWorkbench {
             self.phone_panel.embedded_device_id = Some(device_id);
         }
 
+        if self.is_unified_right_panel_style() {
+            self.phone_panel.active = true;
+            self.open_unified_right_rail_tool_tab("phone".to_string(), None, None, cx);
+            return;
+        }
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
         self.plugin_slots.deactivate_right_rail(cx);
@@ -4856,6 +4896,7 @@ impl VibexWorkbench {
             self.message_schedule_open = None;
             self.message_schedule_editor = None;
         }
+        self.clear_prompt_drafts_popover_without_window();
     }
 
     pub(in crate::app) fn restore_parked_composer_queue(&mut self, authority: &str) {

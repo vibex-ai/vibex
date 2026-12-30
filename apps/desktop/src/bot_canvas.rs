@@ -23,7 +23,7 @@ use gpui::{
     Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, ElementExt as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
@@ -31,10 +31,12 @@ use nsh_platform_gpui::{ComponentContext, ComponentFactory, NativeComponent};
 use vibex_bot_ui::BotUiSurfaceInlineState;
 use vibex_core::{
     BotId, BrowserCaptureQuality, BrowserTabId, ReadUiSurfaceHtmlRequest, UiSurfaceMode,
-    UiSurfacePayload, UiSurfaceQuoteReference, VibexSessionId, WorkspaceId,
+    UiSurfacePayload, VibexSessionId, WorkspaceId,
 };
 
 use super::VibexWorkbench;
+use super::ui_surface_card::CanvasStudioTarget;
+use crate::artifact_pins::{self, CanvasViewMode};
 use crate::browser_surface::BrowserSurface;
 use crate::browser_transport::{BrowserTransport as _, LocalBrowserTransport};
 use crate::local_preview::LocalPreviews;
@@ -773,6 +775,31 @@ impl VibexWorkbench {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_bot_canvas_html_override(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        surface: UiSurfacePayload,
+        wrapped_html: String,
+        is_dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace_id) = self.resolve_ui_surface_workspace_id(&session_id, Some(&bot_id))
+        else {
+            return;
+        };
+        let meta = BotCanvasMeta {
+            bot_id,
+            session_id,
+            workspace_id,
+            origin_label: bot_canvas_origin_label(&surface),
+            surface,
+        };
+        self.mount_bot_canvas_from_html(meta, wrapped_html, is_dark, true, window, cx);
+    }
+
     /// Ensures a live interactive `BrowserSurface` is created (or refreshed for
     /// updated revision/theme) for `surface`, rendering inline inside the Bot
     /// chat card unless `open_in_side_panel` is `true`.
@@ -807,7 +834,7 @@ impl VibexWorkbench {
 
         let surface_id_str = surface.surface_id.to_string();
         let revision = surface.revision;
-        let is_dark = cx.theme().is_dark();
+        let is_dark = self.effective_canvas_is_dark(&surface_id_str, cx);
         let meta = BotCanvasMeta {
             bot_id: bot_id.clone(),
             session_id: session_id.clone(),
@@ -880,6 +907,11 @@ impl VibexWorkbench {
             .canvas_manager
             .loading
             .insert(surface_id_str.clone(), preferred_h);
+
+        if let Some(edited_html) = self.canvas_sandboxed_override_html(&surface, is_dark) {
+            self.mount_bot_canvas_from_html(meta, edited_html, is_dark, true, window, cx);
+            return;
+        }
 
         if !force_reload && let Some(html) = self.ui_surface_html_cache.get(&cache_key).cloned() {
             self.mount_bot_canvas_from_html(meta, html, is_dark, force_reload, window, cx);
@@ -1349,6 +1381,22 @@ impl VibexWorkbench {
         } else {
             cx.theme().info
         };
+        let revision = meta.surface.revision;
+
+        self.artifact_pin_store.reconcile_revision(
+            &surface_id,
+            revision,
+            artifact_pins::now_pin_timestamp_ms(),
+        );
+        let studio = self.artifact_pin_store.studio(&surface_id);
+        let pin_mode = self.artifact_pin_mode.contains(&surface_id);
+        let is_edit_mode = !is_mcp_app && studio.mode == CanvasViewMode::Edit;
+        let surface_pins = self.artifact_pin_store.pins(&surface_id).to_vec();
+        let active_pin_id = self
+            .artifact_active_pin_id
+            .as_ref()
+            .filter(|(sid, _)| sid == &surface_id)
+            .map(|(_, pid)| pid.clone());
 
         let slot_browser = self
             .bot_shell
@@ -1362,71 +1410,59 @@ impl VibexWorkbench {
             .errors
             .get(&surface_id)
             .cloned();
-
-        let quote_ref = UiSurfaceQuoteReference {
-            surface_id: meta.surface.surface_id.clone(),
-            revision: meta.surface.revision,
-            title: meta.surface.title.clone(),
-            origin_label: meta.origin_label.clone(),
-            selected_summary: Some(
-                meta.surface
-                    .fallback_markdown
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
-            .filter(|s| !s.is_empty()),
-            selected_values: BTreeMap::new(),
-        };
-
-        let refresh_bot_id = meta.bot_id.clone();
-        let refresh_session_id = meta.session_id.clone();
-        let refresh_surface = meta.surface.clone();
-
-        let copy_session_id = meta.session_id.clone();
-        let copy_surface = meta.surface.clone();
-
-        let ext_session_id = meta.session_id.clone();
-        let ext_surface = meta.surface.clone();
+        let can_export_png = meta
+            .surface
+            .html_meta
+            .as_ref()
+            .and_then(|m| m.snapshot_artifact_id.as_ref())
+            .is_some();
 
         let retry_bot_id = meta.bot_id.clone();
         let retry_session_id = meta.session_id.clone();
         let retry_surface = meta.surface.clone();
         let err_ext_session_id = meta.session_id.clone();
         let err_ext_surface = meta.surface.clone();
+        let dispatch_pins_surface = meta.surface.clone();
+
+        let studio_target = CanvasStudioTarget {
+            surface: meta.surface.clone(),
+            session_id: Some(meta.session_id.clone()),
+            bot_id: Some(meta.bot_id.clone()),
+            for_bot: true,
+            viewing_history: false,
+            can_export_png,
+            allow_height_controls: false,
+            resolved_height_px: None,
+        };
 
         let header = h_flex()
             .id("bot-canvas-side-header")
             .w_full()
-            .h(px(40.0))
+            .h(px(38.0))
             .flex_none()
             .px_3()
             .gap_2()
             .items_center()
             .justify_between()
-            .bg(cx.theme().secondary.opacity(0.45))
+            .bg(cx.theme().group_box)
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(cx.theme().border.opacity(0.75))
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
-                        div()
+                        Icon::default()
+                            .path(if is_mcp_app {
+                                "icons/vibex/puzzle.svg"
+                            } else {
+                                "icons/vibex/layers.svg"
+                            })
+                            .size(px(13.0))
                             .flex_none()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(px(5.0))
-                            .bg(origin_color.opacity(0.14))
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(origin_color)
-                            .child(meta.origin_label.clone()),
+                            .text_color(origin_color.opacity(0.85)),
                     )
                     .child(
                         div()
@@ -1437,83 +1473,25 @@ impl VibexWorkbench {
                             .text_color(cx.theme().foreground)
                             .child(meta.surface.title.clone()),
                     )
-                    .when(meta.surface.revision > 1, |this| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("v{}", meta.surface.revision)),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{} · v{revision}", meta.origin_label)),
+                    ),
             )
             .child(
                 h_flex()
                     .flex_none()
                     .items_center()
                     .gap_1()
-                    .child(
-                        Button::new("bot-canvas-side-quote")
-                            .xsmall()
-                            .ghost()
-                            .label(locale::text("Quote", "引用", "引用"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.quote_ui_surface_reference(quote_ref.clone(), window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("bot-canvas-side-refresh")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Redo)
-                            .tooltip(locale::text("Reload canvas", "刷新画布", "重新整理畫布"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.ensure_bot_canvas_loaded(
-                                    refresh_bot_id.clone(),
-                                    refresh_session_id.clone(),
-                                    refresh_surface.clone(),
-                                    true,
-                                    true,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new("bot-canvas-side-copy")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Copy)
-                            .tooltip(locale::text("Copy HTML", "复制源码", "複製原始碼"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.copy_ui_surface_html_source_for(
-                                    copy_session_id.clone(),
-                                    copy_surface.clone(),
-                                    true,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new("bot-canvas-side-external")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Globe)
-                            .tooltip(locale::text("Open external", "外部打开", "外部開啟"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_ui_surface_external_for(
-                                    ext_session_id.clone(),
-                                    ext_surface.clone(),
-                                    true,
-                                    cx,
-                                );
-                            })),
-                    )
                     .when(!embedded, |bar| {
                         bar.child(
                             Button::new("bot-canvas-side-fullscreen")
                                 .xsmall()
                                 .ghost()
+                                .compact()
                                 .icon(if is_fullscreen {
                                     IconName::Minimize
                                 } else {
@@ -1537,6 +1515,7 @@ impl VibexWorkbench {
                             Button::new("bot-canvas-side-close")
                                 .xsmall()
                                 .ghost()
+                                .compact()
                                 .icon(IconName::Close)
                                 .tooltip(locale::text(
                                     "Close side canvas",
@@ -1550,14 +1529,101 @@ impl VibexWorkbench {
                     }),
             );
 
-        let body: AnyElement = if let Some(browser) = slot_browser {
+        let studio_bar = div()
+            .w_full()
+            .flex_none()
+            .px_2p5()
+            .py_1p5()
+            .border_b_1()
+            .border_color(cx.theme().border.opacity(0.65))
+            .bg(cx.theme().group_box)
+            .child(self.render_canvas_studio_toolbar(studio_target.clone(), cx));
+
+        let pin_overlay = (!is_edit_mode)
+            .then(|| {
+                let sid_drop = surface_id.clone();
+                let sid_select = surface_id.clone();
+                artifact_pins::render_pin_overlay(
+                    &surface_id,
+                    &surface_pins,
+                    pin_mode,
+                    active_pin_id.as_deref(),
+                    move |pos, this, window, cx| {
+                        this.drop_artifact_pin_at(sid_drop.clone(), revision, pos, window, cx);
+                    },
+                    move |pid, this, window, cx| {
+                        this.select_artifact_pin(sid_select.clone(), pid, window, cx);
+                    },
+                    cx,
+                )
+            })
+            .flatten();
+
+        let pin_tray = {
+            let sid_select = surface_id.clone();
+            let sid_save = surface_id.clone();
+            let sid_resolve = surface_id.clone();
+            let sid_delete = surface_id.clone();
+            let pin_input = self.artifact_pin_input.clone();
+            artifact_pins::render_pin_comments_tray(
+                &meta.surface,
+                &surface_pins,
+                active_pin_id.as_deref(),
+                &pin_input,
+                move |pid, this, window, cx| {
+                    this.select_artifact_pin(sid_select.clone(), pid, window, cx);
+                },
+                move |pid, this, window, cx| {
+                    this.save_artifact_pin_comment(sid_save.clone(), pid, window, cx);
+                },
+                move |pid, this, cx| {
+                    this.toggle_artifact_pin_resolved(sid_resolve.clone(), pid, cx);
+                },
+                move |pid, this, window, cx| {
+                    this.delete_artifact_pin_with_undo(sid_delete.clone(), pid, window, cx);
+                },
+                move |this, window, cx| {
+                    this.dispatch_artifact_pins_to_agent_for(
+                        dispatch_pins_surface.clone(),
+                        true,
+                        window,
+                        cx,
+                    );
+                },
+                cx,
+            )
+        };
+
+        let bounds_cell = self.artifact_pin_store.bounds_cell();
+        let bounds_sid = surface_id.clone();
+
+        let body: AnyElement = if is_edit_mode {
             div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_hidden()
-                .bg(cx.theme().background)
-                .child(browser)
+                .p_2()
+                .child(self.render_canvas_html_editor(studio_target, cx))
+                .into_any_element()
+        } else if let Some(browser) = slot_browser {
+            let stage = self.render_canvas_responsive_stage(
+                &surface_id,
+                studio.viewport,
+                None,
+                browser.into_any_element(),
+                cx,
+            );
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p_2()
+                .on_prepaint(move |bounds, _, _| {
+                    bounds_cell.borrow_mut().insert(bounds_sid.clone(), bounds);
+                })
+                .child(stage)
+                .when_some(pin_overlay, |this, overlay| this.child(overlay))
                 .into_any_element()
         } else if let Some(message) = error_msg {
             v_flex()
@@ -1664,6 +1730,16 @@ impl VibexWorkbench {
                 .into_any_element()
         };
 
+        let pin_tray_panel = pin_tray.map(|tray| {
+            div()
+                .w_full()
+                .flex_none()
+                .px_3()
+                .pb_2p5()
+                .bg(cx.theme().group_box)
+                .child(tray)
+        });
+
         if embedded {
             return Some(
                 v_flex()
@@ -1675,7 +1751,9 @@ impl VibexWorkbench {
                     .overflow_hidden()
                     .bg(cx.theme().background)
                     .child(header)
+                    .child(studio_bar)
                     .child(body)
+                    .when_some(pin_tray_panel, |el, tray| el.child(tray))
                     .into_any_element(),
             );
         }
@@ -1691,7 +1769,9 @@ impl VibexWorkbench {
                 el.border_l_1().border_color(cx.theme().border)
             })
             .child(header)
-            .child(body);
+            .child(studio_bar)
+            .child(body)
+            .when_some(pin_tray_panel, |el, tray| el.child(tray));
 
         if is_fullscreen {
             container = container.flex_1().w_full();

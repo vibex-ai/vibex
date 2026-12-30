@@ -1763,6 +1763,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         on_refresh_git: Rc::new(|| {}),
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         phone_control: None,
+        notification_setup: None,
         voice: None,
         bot: vibex_mobile_ui::screens::session::BotSessionHost::inert(),
         forge: vibex_mobile_ui::screens::forge::ForgeHost::empty(),

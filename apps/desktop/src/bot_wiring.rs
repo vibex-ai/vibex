@@ -2246,12 +2246,47 @@ impl BotShellState {
             b.is_home
                 .cmp(&a.is_home)
                 .then_with(|| a.archived_at_ms.is_some().cmp(&b.archived_at_ms.is_some()))
-                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
                 .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
                 .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str()))
         });
         out
     }
+}
+
+/// Applies optional custom-group reassignment for a manual Bot drag-and-drop
+/// reorder while defensively skipping Cloud Assistant Bots (which live in their
+/// own dedicated section and must never accumulate orphaned group assignments).
+/// Returns `(bot_id, resolved_group_id)` mutations that actually changed.
+pub(super) fn apply_bot_reorder_group_assignments(
+    bot_sidebar: &mut vibex_desktop_model::BotSidebarUiState,
+    moved_bot_ids: &[BotId],
+    target_group_id: Option<Option<String>>,
+    cloud_assistant_ids: &HashSet<BotId>,
+) -> Vec<(String, Option<String>)> {
+    let mut remote_group_mutations: Vec<(String, Option<String>)> = Vec::new();
+    let Some(group_id) = target_group_id else {
+        return remote_group_mutations;
+    };
+    let resolved_group_id = group_id.filter(|gid| bot_sidebar.groups.iter().any(|g| g.id == *gid));
+    for bot_id in moved_bot_ids {
+        if cloud_assistant_ids.contains(bot_id) {
+            continue;
+        }
+        let key = bot_id.as_str().to_string();
+        let prev = bot_sidebar.bot_group_assignments.get(&key).cloned();
+        if prev != resolved_group_id {
+            match resolved_group_id.clone() {
+                Some(gid) => {
+                    bot_sidebar.bot_group_assignments.insert(key.clone(), gid);
+                }
+                None => {
+                    bot_sidebar.bot_group_assignments.remove(&key);
+                }
+            }
+            remote_group_mutations.push((key, resolved_group_id.clone()));
+        }
+    }
+    remote_group_mutations
 }
 
 impl VibexWorkbench {
@@ -5194,11 +5229,23 @@ impl VibexWorkbench {
                 status.unread_count = status.unread_count.max(unread);
             }
         }
+        let locale = bot_locale();
+        let topic_sort = match self.ui_state.bot_sidebar.topic_sort_mode {
+            vibex_desktop_model::BotTopicSortMode::Created => vibex_bot_ui::BotTopicSort::Created,
+            vibex_desktop_model::BotTopicSortMode::Updated => vibex_bot_ui::BotTopicSort::Updated,
+            vibex_desktop_model::BotTopicSortMode::Name => vibex_bot_ui::BotTopicSort::Name,
+        };
         let mut bot_topics = HashMap::new();
         for status in &statuses {
-            let topics = self
+            let mut topics = self
                 .bot_shell
                 .projected_home_sessions_for(&status.bot.id, status.bot.home_session_id.as_ref());
+            vibex_bot_ui::sidebar::sort_bot_topics(
+                &mut topics,
+                &status.bot.name,
+                locale,
+                topic_sort,
+            );
             if !topics.is_empty() {
                 bot_topics.insert(status.bot.id.clone(), topics);
             }
@@ -5859,6 +5906,88 @@ impl VibexWorkbench {
                 cx,
             );
         } else {
+            self.publish_sidebar_invalidation();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_bot_sidebar_sort_mode(
+        &mut self,
+        sort_mode: vibex_desktop_model::BotSidebarSortMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_state.bot_sidebar.sort_mode == sort_mode {
+            return;
+        }
+        self.ui_state.bot_sidebar.sort_mode = sort_mode;
+        self.ui_state.bot_sidebar.normalize();
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    pub(super) fn set_bot_topic_sort_mode(
+        &mut self,
+        topic_sort_mode: vibex_desktop_model::BotTopicSortMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_state.bot_sidebar.topic_sort_mode == topic_sort_mode {
+            return;
+        }
+        self.ui_state.bot_sidebar.topic_sort_mode = topic_sort_mode;
+        self.ui_state.bot_sidebar.normalize();
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    pub(super) fn reorder_bot_sidebar_bots(
+        &mut self,
+        bot_order: Vec<BotId>,
+        moved_bot_ids: Vec<BotId>,
+        target_group_id: Option<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        self.ui_state.bot_sidebar.switch_authority(&authority);
+        self.ui_state.bot_sidebar.bot_order = bot_order
+            .into_iter()
+            .map(|id| id.as_str().to_string())
+            .collect();
+        self.ui_state.bot_sidebar.sort_mode = vibex_desktop_model::BotSidebarSortMode::Manual;
+
+        let cloud_assistant_ids: HashSet<BotId> = self
+            .bot_shell
+            .bots
+            .iter()
+            .filter(|b| b.backing_kind == vibex_core::BotBackingKind::CloudAssistant)
+            .map(|b| b.id.clone())
+            .chain(
+                self.bot_shell
+                    .statuses
+                    .iter()
+                    .filter(|s| s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant)
+                    .map(|s| s.bot.id.clone()),
+            )
+            .collect();
+        let remote_group_mutations = apply_bot_reorder_group_assignments(
+            &mut self.ui_state.bot_sidebar,
+            &moved_bot_ids,
+            target_group_id,
+            &cloud_assistant_ids,
+        );
+
+        self.ui_state.bot_sidebar.normalize();
+        self.queue_ui_state();
+        if self.remote_client.is_some() {
+            for (bot_id, group_id) in remote_group_mutations {
+                self.enqueue_remote_sidebar_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::AssignBotGroup {
+                        bot_id,
+                        group_id,
+                    },
+                    cx,
+                );
+            }
+        } else if !remote_group_mutations.is_empty() {
             self.publish_sidebar_invalidation();
         }
         cx.notify();
@@ -9381,5 +9510,40 @@ mod tests {
         // Hitting the 1000-row backend cap also marks older history exhausted.
         shell.record_room_messages_window("room-2", BOT_ROOM_MESSAGE_MAX_LIMIT, 1000);
         assert!(!shell.room_messages_has_older_for("room-2"));
+    }
+
+    #[test]
+    fn bot_reorder_group_assignments_skips_cloud_assistants() {
+        let regular_bot = BotId::parse("bot_regular_1").unwrap();
+        let cloud_bot = BotId::parse("bot_cloud_1").unwrap();
+        let cloud_ids: HashSet<BotId> = [cloud_bot.clone()].into_iter().collect();
+
+        let mut sb = vibex_desktop_model::BotSidebarUiState::default();
+        sb.groups.push(vibex_desktop_model::BotCustomGroupState {
+            id: "grp-1".to_string(),
+            name: "Core".to_string(),
+            collapsed: false,
+        });
+
+        let mutations = apply_bot_reorder_group_assignments(
+            &mut sb,
+            &[regular_bot.clone(), cloud_bot.clone()],
+            Some(Some("grp-1".to_string())),
+            &cloud_ids,
+        );
+        assert_eq!(
+            sb.bot_group_assignments
+                .get(regular_bot.as_str())
+                .map(String::as_str),
+            Some("grp-1")
+        );
+        assert!(
+            !sb.bot_group_assignments.contains_key(cloud_bot.as_str()),
+            "Cloud Assistant Bots must never receive custom group assignments"
+        );
+        assert_eq!(
+            mutations,
+            vec![(regular_bot.as_str().to_string(), Some("grp-1".to_string()))]
+        );
     }
 }

@@ -4046,6 +4046,23 @@ fn remote_error_label(code: &str) -> &'static str {
             "中继因触及其限制而拒绝了连接",
             "中繼因觸及其限制而拒絕了連線",
         ),
+        "relay_connection_timeout" => locale::text(
+            "The Relay connection timed out. Check your network or proxy settings and try again",
+            "连接中继服务超时，请检查当前网络或代理设置后重试",
+            "連線中繼服務逾時，請檢查目前網路或代理設定後重試",
+        ),
+        "relay_connection_failed" => locale::text(
+            "Could not connect to the Relay. Check your network or proxy settings and try again",
+            "无法连接到中继服务，请检查当前网络或代理设置后重试",
+            "無法連線到中繼服務，請檢查目前網路或代理設定後重試",
+        ),
+        "relay_publication_probe_failed"
+        | "relay_publication_probe_invalid"
+        | "relay_publication_probe_response_too_large" => locale::text(
+            "Could not reach the Relay. Check your network or proxy settings and try again",
+            "无法访问中继服务，请检查当前网络或代理设置后重试",
+            "無法存取中繼服務，請檢查目前網路或代理設定後重試",
+        ),
         "tailscale_not_found" | "tailscale_daemon_offline" | "tailscale_dns_unavailable" => {
             locale::text(
                 "Tailscale is unavailable on this device",
@@ -4271,6 +4288,36 @@ mod tests {
                 "無法直連私人遠端入口，請檢查 Tailscale Serve 或本機防火牆",
             )
         );
+        assert_eq!(
+            remote_error_label("relay_connection_timeout"),
+            locale::text(
+                "The Relay connection timed out. Check your network or proxy settings and try again",
+                "连接中继服务超时，请检查当前网络或代理设置后重试",
+                "連線中繼服務逾時，請檢查目前網路或代理設定後重試",
+            )
+        );
+        assert_eq!(
+            remote_error_label("relay_connection_failed"),
+            locale::text(
+                "Could not connect to the Relay. Check your network or proxy settings and try again",
+                "无法连接到中继服务，请检查当前网络或代理设置后重试",
+                "無法連線到中繼服務，請檢查目前網路或代理設定後重試",
+            )
+        );
+        for code in [
+            "relay_publication_probe_failed",
+            "relay_publication_probe_invalid",
+            "relay_publication_probe_response_too_large",
+        ] {
+            assert_eq!(
+                remote_error_label(code),
+                locale::text(
+                    "Could not reach the Relay. Check your network or proxy settings and try again",
+                    "无法访问中继服务，请检查当前网络或代理设置后重试",
+                    "無法存取中繼服務，請檢查目前網路或代理設定後重試",
+                )
+            );
+        }
     }
 
     fn offer_response() -> RemoteCreatePairingOfferResponse {

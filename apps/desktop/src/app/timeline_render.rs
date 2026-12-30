@@ -10599,6 +10599,13 @@ impl VibexWorkbench {
             let open_stats_session_id = session_id.clone();
             let hover_card_id = format!("composer-usage-hover-card:{}", session_id.as_str());
             trailing = trailing
+                .child(self.render_prompt_drafts_button_sized(
+                    PromptDraftTarget::Session(session_id.clone()),
+                    controls_enabled,
+                    COMPOSER_FOOTER_CONTROL_SIZE,
+                    COMPOSER_FOOTER_GLYPH_SIZE,
+                    cx,
+                ))
                 .child(self.render_message_schedule_button_sized(
                     MessageScheduleTarget::Session(session_id),
                     controls_enabled,
@@ -11044,8 +11051,42 @@ impl VibexWorkbench {
             self.composer_expanded,
         );
         let composer_is_slim = composer_density == ComposerDensity::Slim;
+        let active_draft_preview = if composer_draft_is_empty {
+            self.view_session_id
+                .as_ref()
+                .and_then(|sid| {
+                    self.active_prompt_draft_preview(&PromptDraftTarget::Session(sid.clone()))
+                })
+                .map(ToString::to_string)
+        } else {
+            None
+        };
         let (desired_placeholder, placeholder_rows, predicted_tab_hint_pos) =
-            if let Some(prediction) = active_predicted_input.as_ref() {
+            if let Some(preview_text) = active_draft_preview {
+                // Keep the Composer's current density stable while hovering draft
+                // rows so the surface never bounces under the anchored popover.
+                let display = if composer_is_slim {
+                    preview_text
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    let composer_full_width = composer_full_input_width(
+                        composer_surface_width,
+                        self.composer_geometry.full_input_width,
+                    );
+                    layout_predicted_input_placeholder(
+                        &preview_text,
+                        (composer_full_width - COMPOSER_INPUT_TEXT_INSET).max(120.0),
+                        &composer_probe_font,
+                        composer_probe_font_size,
+                        window,
+                        cx,
+                    )
+                    .wrapped_text
+                };
+                (SharedString::from(display), 1, None)
+            } else if let Some(prediction) = active_predicted_input.as_ref() {
                 let layout = if composer_is_slim {
                     predicted_placeholder_slim.unwrap_or_else(|| {
                         layout_predicted_input_placeholder(

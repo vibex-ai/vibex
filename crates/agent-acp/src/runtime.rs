@@ -82,10 +82,11 @@ use vibex_core::{
     AgentProviderProjectionRegistry, AgentReasoningEffort, AgentRuntimeProbeStatus,
     AgentRuntimeRouteKey, AgentSessionConfigProbe, AgentSessionRestoreCompatibility,
     AgentSessionRestoreCompatibilityKey, AgentSessionRestoreMethod, AgentSessionRestoreOutcome,
-    AgentSessionState, AgentSubscriptionQuota, AgentTokenUsage, AgentUsageCounterOrigin,
-    AgentUsageCounterScope, AgentUsageExecution, AgentUsageExecutionContext,
-    AgentUsageExecutionStatus, AgentUsageExecutionStatusUpdate, AgentUsageObservation,
-    AgentUsageObservationSource, AgentUsageTokenValues, BindingState, ElicitationAnswerValue,
+    AgentSessionState, AgentSubscriptionQuota, AgentActiveTurnTokenUsage, AgentTokenUsage,
+    AgentUsageCounterOrigin, AgentUsageCounterScope, AgentUsageExecution,
+    AgentUsageExecutionContext, AgentUsageExecutionStatus, AgentUsageExecutionStatusUpdate,
+    AgentUsageObservation, AgentUsageObservationSource, AgentUsageReportingContract,
+    AgentUsageTokenValues, BindingState, ElicitationAnswerValue,
     ElicitationField, ElicitationFieldKind, ElicitationOption, ElicitationRequest,
     ElicitationRequestStatus, ElicitationResolutionAction, ElicitationStringFormat,
     MAX_AGENT_USAGE_TOKEN_VALUE, NativeStateHomeId, PermissionActionDetail, PermissionRequest,
@@ -2017,6 +2018,15 @@ struct PendingAntigravityErrorChunk {
     error: VibexError,
 }
 
+struct AntigravityLiveUsageState {
+    gemini_home: PathBuf,
+    native_session_id: String,
+    baseline_max_gen_idx: i64,
+    in_flight: bool,
+    pending_rerun: bool,
+    last_observed: Option<AgentUsageTokenValues>,
+}
+
 struct ActiveTurn {
     sink: TurnSink,
     history_replay: bool,
@@ -2027,6 +2037,10 @@ struct ActiveTurn {
     // separate pipes, so a later progress message is not evidence of recovery.
     retry_exhausted: BTreeMap<RetryKind, AcpRetrySignal>,
     usage: Option<ActiveUsageTurn>,
+    live_usage: AgentActiveTurnTokenUsage,
+    usage_session_baseline: Option<AgentUsageTokenValues>,
+    usage_prompt_dispatched_before_turn: bool,
+    antigravity_live_usage: Option<AntigravityLiveUsageState>,
     chunk_index: u32,
     codex_reconnect: Option<CodexReconnectState>,
     codex_terminal_error: Option<VibexError>,
@@ -2084,6 +2098,10 @@ impl ActiveTurn {
             retry_progress: BTreeMap::new(),
             retry_exhausted: BTreeMap::new(),
             usage,
+            live_usage: AgentActiveTurnTokenUsage::default(),
+            usage_session_baseline: None,
+            usage_prompt_dispatched_before_turn: false,
+            antigravity_live_usage: None,
             chunk_index: 0,
             codex_reconnect: None,
             codex_terminal_error: None,
@@ -2207,6 +2225,7 @@ impl DecodedAcpUsage {
             total_tokens: self.cumulative.total_tokens,
             context_window_used_tokens: self.context_window_used_tokens,
             context_window_size_tokens: self.context_window_size_tokens,
+            active_turn: None,
         }
     }
 }
@@ -5564,7 +5583,29 @@ impl AcpSessionAttachment {
         } else {
             usage_counter_origin
         };
-        state.active_turn = Some(ActiveTurn::new(
+        let usage_prompt_dispatched_before_turn = state.usage_prompt_dispatched;
+        let context_start_used_tokens = state
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.context_window_used_tokens)
+            .or_else(|| (!usage_prompt_dispatched_before_turn).then_some(0));
+        let context_size_tokens = state
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.context_window_size_tokens);
+        let usage_session_baseline = state
+            .usage
+            .as_ref()
+            .map(|usage| AgentUsageTokenValues {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                thought_tokens: usage.thought_tokens,
+                cached_read_tokens: usage.cached_read_tokens,
+                cached_write_tokens: usage.cached_write_tokens,
+                total_tokens: usage.total_tokens,
+            })
+            .filter(AgentUsageTokenValues::any_reported);
+        let mut active_turn = ActiveTurn::new(
             sink,
             false,
             retry_scope,
@@ -5577,7 +5618,15 @@ impl AcpSessionAttachment {
                     event_sender,
                 }),
             None,
-        ));
+        );
+        active_turn.live_usage = AgentActiveTurnTokenUsage {
+            context_start_used_tokens,
+            context_size_tokens,
+            ..AgentActiveTurnTokenUsage::default()
+        };
+        active_turn.usage_session_baseline = usage_session_baseline;
+        active_turn.usage_prompt_dispatched_before_turn = usage_prompt_dispatched_before_turn;
+        state.active_turn = Some(active_turn);
         Ok(())
     }
 
@@ -5756,7 +5805,15 @@ impl AcpSessionAttachment {
             // (see `merge_and_publish_usage`), so `recent_usage_turn` stays.
             state.next_retry_scope = state.next_retry_scope.wrapping_add(1);
             let retry_scope = state.next_retry_scope;
-            state.active_turn = Some(ActiveTurn::new(
+            let context_start_used_tokens = state
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.context_window_used_tokens);
+            let context_size_tokens = state
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.context_window_size_tokens);
+            let mut active_turn = ActiveTurn::new(
                 TurnSink::Session {
                     sender,
                     session_id: self.logical_session_id.clone(),
@@ -5769,7 +5826,14 @@ impl AcpSessionAttachment {
                     open_tool_calls: BTreeSet::new(),
                     result_reported: false,
                 }),
-            ));
+            );
+            active_turn.live_usage = AgentActiveTurnTokenUsage {
+                context_start_used_tokens,
+                context_size_tokens,
+                ..AgentActiveTurnTokenUsage::default()
+            };
+            active_turn.usage_prompt_dispatched_before_turn = state.usage_prompt_dispatched;
+            state.active_turn = Some(active_turn);
             turn_id
         };
         self.process()
@@ -5939,18 +6003,24 @@ impl AcpSessionAttachment {
             &mut decoded.cumulative,
         );
         let observed_at_ms = unix_timestamp_ms();
+        let contract = agent_usage_reporting_contract(&self.process().agent_id);
         let (changed, event) = {
             let Ok(mut state) = self.state.lock() else {
                 return false;
             };
             let live_usage = decoded.live_usage();
-            let changed = match state.usage.as_mut() {
+            let state_changed = match state.usage.as_mut() {
                 Some(current) => merge_agent_token_usage(current, live_usage),
                 None => {
                     state.usage = Some(live_usage);
                     true
                 }
             };
+            let active_turn_changed = state
+                .active_turn
+                .as_mut()
+                .is_some_and(|turn| update_active_turn_live_usage(turn, &decoded, contract));
+            let changed = state_changed || active_turn_changed;
             let correlation = state
                 .active_turn
                 .as_ref()
@@ -7305,9 +7375,220 @@ impl AcpSessionAttachment {
     fn merge_context_window_usage(&self, update: &Value) -> bool {
         let decoded = decode_context_window_usage(update);
         emit_usage_decode_diagnostics(&decoded.diagnostics);
-        decoded
+        let changed = decoded
             .usage
-            .is_some_and(|usage| self.merge_and_publish_usage(usage, true))
+            .is_some_and(|usage| self.merge_and_publish_usage(usage, true));
+        self.maybe_refresh_antigravity_live_usage();
+        changed
+    }
+
+    fn set_antigravity_live_usage_source(
+        &self,
+        gemini_home: PathBuf,
+        native_session_id: String,
+        baseline_max_gen_idx: i64,
+    ) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(turn) = state.active_turn.as_mut()
+        {
+            turn.antigravity_live_usage = Some(AntigravityLiveUsageState {
+                gemini_home,
+                native_session_id,
+                baseline_max_gen_idx,
+                in_flight: false,
+                pending_rerun: false,
+                last_observed: None,
+            });
+        }
+    }
+
+    fn matches_active_turn_scope(&self, retry_scope: u64) -> bool {
+        self.state.lock().ok().is_some_and(|state| {
+            state
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.retry_scope == retry_scope && !turn.history_replay)
+        })
+    }
+
+    fn apply_antigravity_live_turn_usage(
+        &self,
+        retry_scope: u64,
+        values: AgentUsageTokenValues,
+    ) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let Some(turn) = state.active_turn.as_mut() else {
+            return false;
+        };
+        if turn.retry_scope != retry_scope || turn.history_replay {
+            return false;
+        }
+        let previous_live = turn.live_usage.clone();
+        set_monotonic_optional_u64(&mut turn.live_usage.input_tokens, values.input_tokens);
+        set_monotonic_optional_u64(&mut turn.live_usage.output_tokens, values.output_tokens);
+        set_monotonic_optional_u64(&mut turn.live_usage.thought_tokens, values.thought_tokens);
+        set_monotonic_optional_u64(
+            &mut turn.live_usage.cached_read_tokens,
+            values.cached_read_tokens,
+        );
+        set_monotonic_optional_u64(
+            &mut turn.live_usage.cached_write_tokens,
+            values.cached_write_tokens,
+        );
+        set_monotonic_optional_u64(&mut turn.live_usage.total_tokens, values.total_tokens);
+        if let Some(live_state) = turn.antigravity_live_usage.as_mut() {
+            live_state.last_observed = Some(values.clone());
+        }
+        let active_changed = turn.live_usage != previous_live;
+        let incoming = AgentTokenUsage {
+            input_tokens: values.input_tokens,
+            output_tokens: values.output_tokens,
+            thought_tokens: values.thought_tokens,
+            cached_read_tokens: values.cached_read_tokens,
+            cached_write_tokens: values.cached_write_tokens,
+            total_tokens: values.total_tokens,
+            context_window_used_tokens: None,
+            context_window_size_tokens: None,
+            active_turn: None,
+        };
+        let state_changed = match state.usage.as_mut() {
+            Some(current) => merge_agent_token_usage(current, incoming),
+            None => {
+                state.usage = Some(incoming);
+                true
+            }
+        };
+        active_changed || state_changed
+    }
+
+    fn finish_or_continue_antigravity_live_usage(
+        &self,
+        retry_scope: u64,
+    ) -> Option<Option<AgentUsageTokenValues>> {
+        let Ok(mut state) = self.state.lock() else {
+            return None;
+        };
+        let turn = state.active_turn.as_mut()?;
+        if turn.retry_scope != retry_scope || turn.history_replay {
+            return None;
+        }
+        let live_state = turn.antigravity_live_usage.as_mut()?;
+        if live_state.pending_rerun {
+            live_state.pending_rerun = false;
+            Some(live_state.last_observed.clone())
+        } else {
+            live_state.in_flight = false;
+            None
+        }
+    }
+
+    fn maybe_refresh_antigravity_live_usage(&self) {
+        let Some(handle) = tokio::runtime::Handle::try_current().ok() else {
+            return;
+        };
+        let Some((
+            gemini_home,
+            native_session_id,
+            baseline_max_gen_idx,
+            retry_scope,
+            mut last_observed,
+        )) = ({
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let Some(turn) = state.active_turn.as_mut() else {
+                return;
+            };
+            if turn.history_replay {
+                return;
+            }
+            let retry_scope = turn.retry_scope;
+            let Some(live_state) = turn.antigravity_live_usage.as_mut() else {
+                return;
+            };
+            if live_state.in_flight {
+                live_state.pending_rerun = true;
+                return;
+            }
+            live_state.in_flight = true;
+            live_state.pending_rerun = false;
+            Some((
+                live_state.gemini_home.clone(),
+                live_state.native_session_id.clone(),
+                live_state.baseline_max_gen_idx,
+                retry_scope,
+                live_state.last_observed.clone(),
+            ))
+        }) else {
+            return;
+        };
+        let process = self.process();
+        let Some(router) = process.attachment_router.upgrade() else {
+            let _ = self.finish_or_continue_antigravity_live_usage(retry_scope);
+            return;
+        };
+        let binding_id = self.binding_id.clone();
+        let expected_process_id = process.process_instance_id.clone();
+        let expected_activation_generation = self.activation_generation();
+        // `maybe_refresh_antigravity_live_usage` runs inside
+        // `SessionAttachmentRegistry::apply_current`, which holds the
+        // non-reentrant registry state mutex. Defer the registry lookup into
+        // the spawned task so it acquires `lock_state()` only after
+        // `apply_current` returns and releases the guard.
+        handle.spawn(async move {
+            let Ok(Some(attachment_handle)) = router.registry.attachment(&binding_id) else {
+                return;
+            };
+            let attachment = attachment_handle.payload();
+            if attachment.process().process_instance_id != expected_process_id
+                || attachment.activation_generation() != expected_activation_generation
+            {
+                return;
+            }
+            loop {
+                if !attachment.matches_active_turn_scope(retry_scope) {
+                    break;
+                }
+                let home = gemini_home.clone();
+                let native_id = native_session_id.clone();
+                let first = tokio::task::spawn_blocking(move || {
+                    read_antigravity_turn_usage_since(&home, &native_id, baseline_max_gen_idx)
+                })
+                .await
+                .ok()
+                .flatten();
+                let reading = if first.is_some() && first != last_observed {
+                    first
+                } else {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    if !attachment.matches_active_turn_scope(retry_scope) {
+                        break;
+                    }
+                    let home = gemini_home.clone();
+                    let native_id = native_session_id.clone();
+                    let second = tokio::task::spawn_blocking(move || {
+                        read_antigravity_turn_usage_since(&home, &native_id, baseline_max_gen_idx)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    second.or(first)
+                };
+                if let Some(values) = reading
+                    && attachment.apply_antigravity_live_turn_usage(retry_scope, values)
+                {
+                    attachment.process().publish_attachment_payload(&attachment);
+                }
+                match attachment.finish_or_continue_antigravity_live_usage(retry_scope) {
+                    Some(next_last) => {
+                        last_observed = next_last;
+                    }
+                    None => break,
+                }
+            }
+        });
     }
 
     fn merge_token_usage_update(&self, update: &Value) -> bool {
@@ -7594,6 +7875,22 @@ impl AcpSessionAttachment {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let active_turn_usage = state
+            .active_turn
+            .as_ref()
+            .filter(|turn| !turn.history_replay)
+            .map(|turn| Box::new(turn.live_usage.clone()));
+        let usage = match (state.usage.clone(), active_turn_usage) {
+            (Some(mut usage), active_turn) => {
+                usage.active_turn = active_turn;
+                Some(usage)
+            }
+            (None, Some(active_turn)) if active_turn.any_reported() => Some(AgentTokenUsage {
+                active_turn: Some(active_turn),
+                ..AgentTokenUsage::default()
+            }),
+            (None, _) => None,
+        };
         Ok(RuntimeAttachmentSnapshot {
             binding_id: self.binding_id.clone(),
             process_id,
@@ -7622,7 +7919,7 @@ impl AcpSessionAttachment {
                 .saturating_add(state.claude_sdk_holds.task_count(Instant::now()))
                 .min(u32::MAX as usize) as u32,
             lease_counts: RuntimeLeaseRoleCounts::default(),
-            usage: state.usage.clone(),
+            usage,
         })
     }
 
@@ -27476,6 +27773,15 @@ impl AcpClient for AcpRuntimeClient {
             },
         )??;
         drop(operation_guard);
+        if let Some((gemini_home, native_session_id, baseline_max_gen_idx)) =
+            antigravity_usage_fallback.as_ref()
+        {
+            payload.set_antigravity_live_usage_source(
+                gemini_home.clone(),
+                native_session_id.clone(),
+                *baseline_max_gen_idx,
+            );
+        }
         let started_request_id = started.id;
         let turn_guard = AcpAttachmentTurnGuard::new(
             payload.clone(),
@@ -30280,6 +30586,159 @@ fn usage_status_for_error(error: &VibexError) -> AgentUsageExecutionStatus {
     } else {
         AgentUsageExecutionStatus::Failed
     }
+}
+
+fn accumulate_optional_u64(slot: &mut Option<u64>, incoming: Option<u64>) {
+    if let Some(value) = incoming {
+        *slot = Some(slot.unwrap_or(0).saturating_add(value));
+    }
+}
+
+fn set_monotonic_optional_u64(slot: &mut Option<u64>, incoming: Option<u64>) {
+    if let Some(value) = incoming {
+        *slot = Some(slot.map_or(value, |prev| prev.max(value)));
+    }
+}
+
+fn apply_session_delta_u64(
+    slot: &mut Option<u64>,
+    incoming: Option<u64>,
+    baseline: Option<u64>,
+    allow_zero_baseline: bool,
+) {
+    let Some(current) = incoming else {
+        return;
+    };
+    let delta = match baseline {
+        Some(base) if current >= base => Some(current - base),
+        Some(_) => Some(current),
+        None if allow_zero_baseline => Some(current),
+        None => None,
+    };
+    if let Some(delta) = delta {
+        set_monotonic_optional_u64(slot, Some(delta));
+    }
+}
+
+fn update_active_turn_live_usage(
+    turn: &mut ActiveTurn,
+    decoded: &DecodedAcpUsage,
+    contract: AgentUsageReportingContract,
+) -> bool {
+    if turn.history_replay {
+        return false;
+    }
+    let previous = turn.live_usage.clone();
+    if let Some(used) = decoded.context_window_used_tokens {
+        turn.live_usage.context_used_tokens = Some(used);
+    }
+    if let Some(size) = decoded.context_window_size_tokens {
+        turn.live_usage.context_size_tokens = Some(size);
+    }
+    let counter_scope = decoded.declared_scope.unwrap_or(contract.counter_scope);
+    let request_sample_from_context = decoded.source
+        == AgentUsageObservationSource::SessionUsageUpdate
+        && contract.usage_update_is_request_total
+        && decoded.context_window_used_tokens.is_some()
+        && !decoded.cumulative.any_reported();
+    if request_sample_from_context {
+        accumulate_optional_u64(
+            &mut turn.live_usage.total_tokens,
+            decoded.context_window_used_tokens,
+        );
+    } else if decoded.source == AgentUsageObservationSource::RequestSample {
+        accumulate_optional_u64(
+            &mut turn.live_usage.input_tokens,
+            decoded.cumulative.input_tokens,
+        );
+        accumulate_optional_u64(
+            &mut turn.live_usage.output_tokens,
+            decoded.cumulative.output_tokens,
+        );
+        accumulate_optional_u64(
+            &mut turn.live_usage.thought_tokens,
+            decoded.cumulative.thought_tokens,
+        );
+        accumulate_optional_u64(
+            &mut turn.live_usage.cached_read_tokens,
+            decoded.cumulative.cached_read_tokens,
+        );
+        accumulate_optional_u64(
+            &mut turn.live_usage.cached_write_tokens,
+            decoded.cumulative.cached_write_tokens,
+        );
+        accumulate_optional_u64(
+            &mut turn.live_usage.total_tokens,
+            decoded.cumulative.total_tokens,
+        );
+    } else if decoded.cumulative.any_reported() {
+        if !counter_scope.is_cumulative() {
+            set_monotonic_optional_u64(
+                &mut turn.live_usage.input_tokens,
+                decoded.cumulative.input_tokens,
+            );
+            set_monotonic_optional_u64(
+                &mut turn.live_usage.output_tokens,
+                decoded.cumulative.output_tokens,
+            );
+            set_monotonic_optional_u64(
+                &mut turn.live_usage.thought_tokens,
+                decoded.cumulative.thought_tokens,
+            );
+            set_monotonic_optional_u64(
+                &mut turn.live_usage.cached_read_tokens,
+                decoded.cumulative.cached_read_tokens,
+            );
+            set_monotonic_optional_u64(
+                &mut turn.live_usage.cached_write_tokens,
+                decoded.cumulative.cached_write_tokens,
+            );
+            set_monotonic_optional_u64(
+                &mut turn.live_usage.total_tokens,
+                decoded.cumulative.total_tokens,
+            );
+        } else {
+            let base = turn.usage_session_baseline.as_ref();
+            let allow_zero = !turn.usage_prompt_dispatched_before_turn;
+            apply_session_delta_u64(
+                &mut turn.live_usage.input_tokens,
+                decoded.cumulative.input_tokens,
+                base.and_then(|b| b.input_tokens),
+                allow_zero,
+            );
+            apply_session_delta_u64(
+                &mut turn.live_usage.output_tokens,
+                decoded.cumulative.output_tokens,
+                base.and_then(|b| b.output_tokens),
+                allow_zero,
+            );
+            apply_session_delta_u64(
+                &mut turn.live_usage.thought_tokens,
+                decoded.cumulative.thought_tokens,
+                base.and_then(|b| b.thought_tokens),
+                allow_zero,
+            );
+            apply_session_delta_u64(
+                &mut turn.live_usage.cached_read_tokens,
+                decoded.cumulative.cached_read_tokens,
+                base.and_then(|b| b.cached_read_tokens),
+                allow_zero,
+            );
+            apply_session_delta_u64(
+                &mut turn.live_usage.cached_write_tokens,
+                decoded.cumulative.cached_write_tokens,
+                base.and_then(|b| b.cached_write_tokens),
+                allow_zero,
+            );
+            apply_session_delta_u64(
+                &mut turn.live_usage.total_tokens,
+                decoded.cumulative.total_tokens,
+                base.and_then(|b| b.total_tokens),
+                allow_zero,
+            );
+        }
+    }
+    turn.live_usage != previous
 }
 
 fn merge_agent_token_usage(current: &mut AgentTokenUsage, incoming: AgentTokenUsage) -> bool {
@@ -58615,6 +59074,246 @@ for line in sys.stdin:
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_usage_update_live_refresh_does_not_reenter_attachment_registry_lock() {
+        fn encode_varint(buf: &mut Vec<u8>, mut value: u64) {
+            loop {
+                let mut byte = (value & 0x7f) as u8;
+                value >>= 7;
+                if value != 0 {
+                    byte |= 0x80;
+                }
+                buf.push(byte);
+                if value == 0 {
+                    break;
+                }
+            }
+        }
+        fn encode_bytes_field(buf: &mut Vec<u8>, field_number: u64, bytes: &[u8]) {
+            encode_varint(buf, (field_number << 3) | 2);
+            encode_varint(buf, bytes.len() as u64);
+            buf.extend_from_slice(bytes);
+        }
+        fn encode_varint_field(buf: &mut Vec<u8>, field_number: u64, value: u64) {
+            encode_varint(buf, field_number << 3);
+            encode_varint(buf, value);
+        }
+        fn encode_gen_metadata_blob(
+            input_tokens: u64,
+            output_tokens: u64,
+            cached_read_tokens: u64,
+            thought_tokens: u64,
+        ) -> Vec<u8> {
+            let mut usage = Vec::new();
+            if input_tokens > 0 {
+                encode_varint_field(&mut usage, 2, input_tokens);
+            }
+            if output_tokens > 0 {
+                encode_varint_field(&mut usage, 3, output_tokens);
+            }
+            if cached_read_tokens > 0 {
+                encode_varint_field(&mut usage, 5, cached_read_tokens);
+            }
+            if thought_tokens > 0 {
+                encode_varint_field(&mut usage, 10, thought_tokens);
+            }
+            let mut inner = Vec::new();
+            encode_bytes_field(&mut inner, 1, b"gemini-test");
+            encode_bytes_field(&mut inner, 4, &usage);
+            let mut outer = Vec::new();
+            encode_bytes_field(&mut outer, 1, &inner);
+            outer
+        }
+
+        let Some(fixture) = MockAcpFixture::create("antigravity-usage-update-no-deadlock") else {
+            return;
+        };
+        let client = Arc::new(fixture.client());
+        let manager = Arc::new(AgentManager::new(&fixture.db_path).unwrap());
+        let bridge = Arc::new(
+            AcpRuntimeSwitchBridge::new(&fixture.db_path, client.clone(), manager).unwrap(),
+        );
+        let lifecycle = RuntimeLifecycleService::new(
+            Arc::new(AcpRuntimeLifecycleBackend::new(bridge.clone())),
+            vibex_agent::RuntimeLifecycleConfig::default(),
+        )
+        .unwrap();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let attachment = client.current_attachment(&session_id).unwrap();
+        let payload = attachment.payload();
+        let mut runtime_events = lifecycle.subscribe();
+
+        let gemini_dir = tempfile::TempDir::new().unwrap();
+        let (db_path, _, _) = init_antigravity_test_trajectory(
+            gemini_dir.path(),
+            &payload.native_session_id,
+            &[(0, 14, 3)],
+            &[],
+        );
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER)",
+            [],
+        )
+        .unwrap();
+        let call_1 = encode_gen_metadata_blob(12_000, 1_500, 80_000, 400);
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data, size) VALUES (1, ?1, ?2)",
+            rusqlite::params![call_1, call_1.len() as i64],
+        )
+        .unwrap();
+
+        payload
+            .begin_turn_with_usage(
+                TurnSink::Buffer(Vec::new()),
+                None,
+                AgentUsageCounterOrigin::KnownZero,
+                None,
+            )
+            .unwrap();
+        payload.set_antigravity_live_usage_source(
+            gemini_dir.path().to_path_buf(),
+            payload.native_session_id.clone(),
+            0,
+        );
+
+        // Routed through `SessionAttachmentRegistry::apply_current`, which holds
+        // the non-reentrant registry state mutex; this used to self-deadlock.
+        let update_process = payload.process();
+        let update_native_id = payload.native_session_id.clone();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::spawn(async move {
+                update_process.handle_session_update(&json!({
+                    "sessionId": update_native_id,
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 47_500,
+                        "size": 200_000
+                    }
+                }));
+            }),
+        )
+        .await
+        .expect("usage_update with Antigravity live usage armed must not deadlock")
+        .unwrap();
+
+        // Registry remains unlocked and the deferred task populates live turn usage.
+        assert!(client.current_attachment(&session_id).is_some());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snapshot = payload
+                .runtime_attachment_snapshot(&session_id, RuntimeAttachmentStatus::Ready)
+                .unwrap();
+            let active = snapshot
+                .usage
+                .as_ref()
+                .and_then(|u| u.active_turn.as_deref());
+            if active.and_then(|t| t.input_tokens) == Some(12_000) {
+                let active = active.unwrap();
+                assert_eq!(active.output_tokens, Some(1_500));
+                assert_eq!(active.cached_read_tokens, Some(80_000));
+                assert_eq!(active.thought_tokens, Some(400));
+                assert_eq!(active.total_tokens, Some(93_500));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "deferred Antigravity live usage refresh did not populate snapshot in time: {snapshot:?}"
+            );
+            let event = tokio::time::timeout(Duration::from_millis(500), runtime_events.recv())
+                .await
+                .expect("usage refresh should publish AttachmentUpdated runtime event")
+                .unwrap();
+            assert_eq!(event.session_id, session_id);
+            assert_eq!(event.kind, vibex_core::RuntimeEventKind::AttachmentUpdated);
+        }
+
+        // Wait briefly for `in_flight` to clear, then ensure a second usage_update
+        // triggers another non-deadlocking refresh that picks up row 2.
+        let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while tokio::time::Instant::now() < clear_deadline {
+            let in_flight = payload
+                .state
+                .lock()
+                .unwrap()
+                .active_turn
+                .as_ref()
+                .and_then(|t| t.antigravity_live_usage.as_ref())
+                .is_some_and(|s| s.in_flight);
+            if !in_flight {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let call_2 = encode_gen_metadata_blob(3_000, 500, 10_000, 100);
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data, size) VALUES (2, ?1, ?2)",
+            rusqlite::params![call_2, call_2.len() as i64],
+        )
+        .unwrap();
+        let update_process_2 = payload.process();
+        let update_native_id_2 = payload.native_session_id.clone();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::spawn(async move {
+                update_process_2.handle_session_update(&json!({
+                    "sessionId": update_native_id_2,
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 51_000,
+                        "size": 200_000
+                    }
+                }));
+            }),
+        )
+        .await
+        .expect("subsequent usage_update must not deadlock")
+        .unwrap();
+
+        let deadline_2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snapshot = payload
+                .runtime_attachment_snapshot(&session_id, RuntimeAttachmentStatus::Ready)
+                .unwrap();
+            let active = snapshot
+                .usage
+                .as_ref()
+                .and_then(|u| u.active_turn.as_deref());
+            if active.and_then(|t| t.input_tokens) == Some(15_000) {
+                let active = active.unwrap();
+                assert_eq!(active.output_tokens, Some(2_000));
+                assert_eq!(active.cached_read_tokens, Some(90_000));
+                assert_eq!(active.thought_tokens, Some(500));
+                assert_eq!(active.total_tokens, Some(107_000));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_2,
+                "second Antigravity live usage refresh did not advance snapshot: {snapshot:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        payload.finish_turn(false).unwrap();
+        client.close_session(&binding).await.unwrap();
+        drop(lifecycle);
+        drop(bridge);
+        drop(client);
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn usage_telemetry_preserves_execution_fence_and_separates_context_gauge() {
         let Some(fixture) = MockAcpFixture::create("usage-telemetry-fence") else {
             return;
@@ -62386,5 +63085,124 @@ for line in sys.stdin:
                 "FIFO codex config.toml must be ignored without blocking"
             );
         }
+    }
+
+    #[test]
+    fn active_turn_live_usage_tracks_request_samples_context_growth_and_session_deltas() {
+        // 1. ACP 1.26 per-request `token_usage` samples accumulate across steps of one turn.
+        let mut turn = ActiveTurn::new(TurnSink::Buffer(Vec::new()), false, 1, None, None);
+        turn.live_usage.context_start_used_tokens = Some(10_000);
+        let claude_contract =
+            agent_usage_reporting_contract(&AgentId::parse(CLAUDE_AGENT_ID).unwrap());
+
+        let step_1 = DecodedAcpUsage {
+            cumulative: AgentUsageTokenValues {
+                input_tokens: Some(600),
+                output_tokens: Some(250),
+                cached_read_tokens: Some(9_000),
+                total_tokens: Some(9_850),
+                ..AgentUsageTokenValues::default()
+            },
+            context_window_used_tokens: None,
+            context_window_size_tokens: None,
+            declared_scope: Some(AgentUsageCounterScope::Request),
+            source: AgentUsageObservationSource::RequestSample,
+        };
+        let step_2 = DecodedAcpUsage {
+            cumulative: AgentUsageTokenValues {
+                input_tokens: Some(400),
+                output_tokens: Some(350),
+                cached_read_tokens: Some(11_000),
+                total_tokens: Some(11_750),
+                ..AgentUsageTokenValues::default()
+            },
+            context_window_used_tokens: None,
+            context_window_size_tokens: None,
+            declared_scope: Some(AgentUsageCounterScope::Request),
+            source: AgentUsageObservationSource::RequestSample,
+        };
+        assert!(update_active_turn_live_usage(&mut turn, &step_1, claude_contract));
+        assert!(update_active_turn_live_usage(&mut turn, &step_2, claude_contract));
+        assert_eq!(turn.live_usage.input_tokens, Some(1_000));
+        assert_eq!(turn.live_usage.output_tokens, Some(600));
+        assert_eq!(turn.live_usage.cached_read_tokens, Some(20_000));
+        assert_eq!(turn.live_usage.total_tokens, Some(21_600));
+
+        // 2. Context-only `usage_update` updates live context growth (`used - start`).
+        let ctx_update = DecodedAcpUsage {
+            cumulative: AgentUsageTokenValues::default(),
+            context_window_used_tokens: Some(16_400),
+            context_window_size_tokens: Some(200_000),
+            declared_scope: None,
+            source: AgentUsageObservationSource::SessionUsageUpdate,
+        };
+        assert!(update_active_turn_live_usage(
+            &mut turn,
+            &ctx_update,
+            claude_contract
+        ));
+        assert_eq!(turn.live_usage.context_delta_tokens(), Some(6_400));
+
+        // 3. Codex request-total `usage_update.used` accumulates across requests in one turn.
+        let mut codex_turn = ActiveTurn::new(TurnSink::Buffer(Vec::new()), false, 2, None, None);
+        let codex_contract =
+            agent_usage_reporting_contract(&AgentId::parse(CODEX_AGENT_ID).unwrap());
+        let req_1 = DecodedAcpUsage {
+            cumulative: AgentUsageTokenValues::default(),
+            context_window_used_tokens: Some(12_000),
+            context_window_size_tokens: Some(200_000),
+            declared_scope: None,
+            source: AgentUsageObservationSource::SessionUsageUpdate,
+        };
+        let req_2 = DecodedAcpUsage {
+            cumulative: AgentUsageTokenValues::default(),
+            context_window_used_tokens: Some(15_000),
+            context_window_size_tokens: Some(200_000),
+            declared_scope: None,
+            source: AgentUsageObservationSource::SessionUsageUpdate,
+        };
+        assert!(update_active_turn_live_usage(
+            &mut codex_turn,
+            &req_1,
+            codex_contract
+        ));
+        assert!(update_active_turn_live_usage(
+            &mut codex_turn,
+            &req_2,
+            codex_contract
+        ));
+        assert_eq!(codex_turn.live_usage.total_tokens, Some(27_000));
+
+        // 4. Session-cumulative `usage_update.cumulativeUsage` subtracts turn-start baseline.
+        let mut cum_turn = ActiveTurn::new(TurnSink::Buffer(Vec::new()), false, 3, None, None);
+        cum_turn.usage_prompt_dispatched_before_turn = true;
+        cum_turn.usage_session_baseline = Some(AgentUsageTokenValues {
+            input_tokens: Some(2_000),
+            output_tokens: Some(500),
+            total_tokens: Some(2_500),
+            ..AgentUsageTokenValues::default()
+        });
+        let generic_contract =
+            agent_usage_reporting_contract(&AgentId::parse("generic-acp").unwrap());
+        let cum_update = DecodedAcpUsage {
+            cumulative: AgentUsageTokenValues {
+                input_tokens: Some(3_200),
+                output_tokens: Some(900),
+                total_tokens: Some(4_100),
+                ..AgentUsageTokenValues::default()
+            },
+            context_window_used_tokens: Some(8_000),
+            context_window_size_tokens: Some(128_000),
+            declared_scope: Some(AgentUsageCounterScope::Session),
+            source: AgentUsageObservationSource::SessionUsageUpdate,
+        };
+        assert!(update_active_turn_live_usage(
+            &mut cum_turn,
+            &cum_update,
+            generic_contract
+        ));
+        assert_eq!(cum_turn.live_usage.input_tokens, Some(1_200));
+        assert_eq!(cum_turn.live_usage.output_tokens, Some(400));
+        assert_eq!(cum_turn.live_usage.total_tokens, Some(1_600));
     }
 }
