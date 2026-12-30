@@ -730,6 +730,11 @@ pub fn BotMainRoot() -> impl IntoElement {
         computed(move || snapshot.with(|snap| snap.colleague_link_dialog.open));
     let has_cloud_assistant_dialog =
         computed(move || snapshot.with(|snap| snap.cloud_assistant_dialog.open));
+    effect(move || {
+        if !has_cloud_assistant_dialog.get() {
+            cloud_dialog_signals.reset();
+        }
+    });
 
     let bridge_stage = bridge.clone();
     let bridge_inspector_rt = bridge.clone();
@@ -1355,6 +1360,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                             theme,
                             b_dlg.clone(),
                             cloud_dialog_signals,
+                            avatar_clock,
                         )
                         .into_element()
                     } else {

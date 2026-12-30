@@ -4,6 +4,7 @@
 //! local ACP coding Agents: they never receive local workspace paths, Git repos,
 //! terminals, local MCP servers, or Model Provider credentials.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -291,6 +292,10 @@ pub struct CloudAssistantConnectorSummary {
     pub connector_id: CloudAssistantConnectorId,
     pub display_name: String,
     pub description: String,
+    /// Localized connector descriptions keyed by BCP-47 locale tag
+    /// (inherited from the owning plugin manifest when available).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub description_locales: BTreeMap<String, String>,
     pub auth_kind: CloudAssistantAuthKind,
     pub capabilities: CloudAssistantCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,6 +312,27 @@ pub struct CloudAssistantConnectorSummary {
     /// Whether the plugin's OAuth connection is currently active (for OAuth connectors).
     #[serde(default)]
     pub oauth_connected: bool,
+    /// Optional default plugin logo encoded as a `data:` URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_data_uri: Option<String>,
+    /// Optional light-theme plugin logo encoded as a `data:` URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_light_data_uri: Option<String>,
+    /// Optional dark-theme plugin logo encoded as a `data:` URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_dark_data_uri: Option<String>,
+}
+
+impl CloudAssistantConnectorSummary {
+    /// Resolves the best plugin logo data URI for the active light/dark theme.
+    pub fn icon_for_theme(&self, dark_mode: bool) -> Option<&str> {
+        crate::resolve_themed_icon_path(
+            self.icon_data_uri.as_deref(),
+            self.icon_light_data_uri.as_deref(),
+            self.icon_dark_data_uri.as_deref(),
+            dark_mode,
+        )
+    }
 }
 
 /// Origin provenance of a message mirrored in a Cloud Assistant conversation.
@@ -756,7 +782,7 @@ pub struct CloudAssistantHandoffCardPayload {
 }
 
 /// Request to connect a new Cloud Assistant account.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudAssistantConnectRequest {
     pub connector_id: CloudAssistantConnectorId,
@@ -766,6 +792,9 @@ pub struct CloudAssistantConnectRequest {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accent_color: Option<String>,
+    /// Optional 3D Bot silhouette selected or customized in the Connect dialog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_silhouette: Option<crate::BotSilhouetteSpec>,
 }
 
 /// Result of connecting a Cloud Assistant account.

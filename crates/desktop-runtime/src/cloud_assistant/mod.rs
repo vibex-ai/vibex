@@ -1212,6 +1212,22 @@ impl CloudAssistantService {
                 ),
             ));
         }
+        let validated_silhouette = match request.custom_silhouette {
+            Some(spec) => Some(
+                vibex_core::bot::silhouette::validate_silhouette(&spec)
+                    .map_err(|issues| {
+                        VibexError::validation(
+                            "invalid_bot_silhouette",
+                            issues
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| "Invalid custom 3D Bot silhouette".to_string()),
+                        )
+                    })?
+                    .spec,
+            ),
+            None => None,
+        };
         let plugin_id = summary.plugin_id.clone();
         let plugin_version = self.resolve_plugin_version_for_connector(plugin_id.as_deref());
 
@@ -1275,10 +1291,35 @@ impl CloudAssistantService {
                 let mut bot = BotRepository::get(&conn, &account.bot_id)?.ok_or_else(|| {
                     VibexError::storage("bot_not_found", "linked Cloud Assistant Bot not found")
                 })?;
+                let mut bot_changed = false;
                 if let Some(ref name) = account.display_name
                     && bot.name != *name
                 {
                     bot.name = name.clone();
+                    bot_changed = true;
+                }
+                if let Some(color) = request
+                    .accent_color
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let parsed = parse_avatar_color(Some(color));
+                    if bot.avatar.tile_color != parsed {
+                        bot.avatar.tile_color = parsed;
+                        bot.avatar.revision = bot.avatar.revision.saturating_add(1);
+                        bot_changed = true;
+                    }
+                }
+                if let Some(spec) = validated_silhouette {
+                    let next_kind = BotAvatarKind::Silhouette { spec };
+                    if bot.avatar.kind != next_kind {
+                        bot.avatar.kind = next_kind;
+                        bot.avatar.revision = bot.avatar.revision.saturating_add(1);
+                        bot_changed = true;
+                    }
+                }
+                if bot_changed {
                     bot.updated_at_ms = account.updated_at_ms;
                     BotRepository::update(&conn, &bot)?;
                 }
@@ -1324,6 +1365,10 @@ impl CloudAssistantService {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let tile_color = parse_avatar_color(accent_color.as_deref());
+        let avatar_kind = match validated_silhouette {
+            Some(spec) => BotAvatarKind::Silhouette { spec },
+            None => BotAvatarKind::default(),
+        };
 
         let (view, bot) = {
             let mut conn = self.open()?;
@@ -1345,7 +1390,7 @@ impl CloudAssistantService {
                 cloud_assistant_account_id: Some(account_id.clone()),
                 template_id: None,
                 avatar: BotAvatar {
-                    kind: BotAvatarKind::default(),
+                    kind: avatar_kind,
                     tile_color,
                     outfit: None,
                     revision: 1,
@@ -4815,17 +4860,19 @@ fn hash_normalized_message(msg: &CloudNormalizedMessage) -> String {
 }
 
 fn parse_avatar_color(raw: Option<&str>) -> BotAvatarColor {
-    match raw.map(str::trim).unwrap_or("") {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    match trimmed.to_ascii_lowercase().as_str() {
         "slate" => BotAvatarColor::Slate,
         "indigo" => BotAvatarColor::Indigo,
         "sky" => BotAvatarColor::Sky,
+        "teal" => BotAvatarColor::Teal,
         "emerald" => BotAvatarColor::Emerald,
         "amber" => BotAvatarColor::Amber,
         "coral" => BotAvatarColor::Coral,
         "rose" => BotAvatarColor::Rose,
         "plum" => BotAvatarColor::Plum,
         "obsidian" => BotAvatarColor::Obsidian,
-        "monochrome" => BotAvatarColor::Monochrome,
-        _ => BotAvatarColor::Teal,
+        "monochrome" | "mono" | "black" | "white" | "ink" => BotAvatarColor::Monochrome,
+        _ => BotAvatarColor::from_rgb_code(trimmed).unwrap_or(BotAvatarColor::Teal),
     }
 }

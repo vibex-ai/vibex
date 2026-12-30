@@ -416,6 +416,7 @@ impl CloudAssistantConnector for ManusConnector {
             description:
                 "Connect your Manus cloud assistant via Manus Open API v2 (conversations, subtasks, and approvals)."
                     .to_string(),
+            description_locales: Default::default(),
             auth_kind: CloudAssistantAuthKind::ApiKey,
             capabilities: self.capabilities(),
             account_help_url: Some(MANUS_API_KEY_HELP_URL.to_string()),
@@ -424,6 +425,9 @@ impl CloudAssistantConnector for ManusConnector {
             plugin_id: None,
             allowed_hosts: vec!["api.manus.ai".to_string()],
             oauth_connected: false,
+            icon_data_uri: None,
+            icon_light_data_uri: None,
+            icon_dark_data_uri: None,
         }
     }
 

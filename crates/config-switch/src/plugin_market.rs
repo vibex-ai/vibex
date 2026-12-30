@@ -1187,12 +1187,27 @@ impl PluginConfigService {
         Some((mime.to_owned(), bytes))
     }
 
-    fn load_installed_plugin_icon(&self, plugin_id: &PluginId) -> Option<MarketIcon> {
+    pub fn load_installed_plugin_icon(&self, plugin_id: &PluginId) -> Option<MarketIcon> {
+        self.load_installed_plugin_icon_with_fallback(plugin_id, None)
+    }
+
+    pub fn load_installed_plugin_icon_with_fallback(
+        &self,
+        plugin_id: &PluginId,
+        fallback_icon_rel: Option<&str>,
+    ) -> Option<MarketIcon> {
         let conn = self.open_migrated_db().ok()?;
         let plugin = PluginRepository::get_plugin(&conn, plugin_id).ok()??;
         let install_dir = self.resolve_plugin_install_dir(plugin_id).ok()??;
         let default =
-            Self::load_confined_installed_icon_asset(&install_dir, plugin.manifest.icon.as_deref());
+            Self::load_confined_installed_icon_asset(&install_dir, plugin.manifest.icon.as_deref())
+                .or_else(|| {
+                    if plugin.manifest.icon_light.is_none() && plugin.manifest.icon_dark.is_none() {
+                        Self::load_confined_installed_icon_asset(&install_dir, fallback_icon_rel)
+                    } else {
+                        None
+                    }
+                });
         let light = Self::load_confined_installed_icon_asset(
             &install_dir,
             plugin.manifest.icon_light.as_deref(),

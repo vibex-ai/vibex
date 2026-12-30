@@ -9,32 +9,44 @@
 use std::sync::Arc;
 
 use nsh_base::{button, input};
-use nsh_core::prelude::*;
+use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_core::{
-    BotNeedsYouEntry, BotStatusSnapshot, CloudAssistantAccountUpdateRequest,
+    BotAvatar, BotAvatarColor, BotAvatarKind, BotExpressionState, BotNeedsYouEntry,
+    BotSilhouetteSpec, BotStatusSnapshot, CloudAssistantAccountUpdateRequest,
     CloudAssistantAccountView, CloudAssistantAuthKind, CloudAssistantConnectRequest,
-    CloudAssistantConnectionState, CloudAssistantConnectorId, CloudAssistantHandoffCardPayload,
-    CloudAssistantHandoffConsentDecision, CloudAssistantHandoffGrantRequest,
-    CloudAssistantHandoffPhase, CloudAssistantNeedsYouKind, CloudAssistantNeedsYouPayload,
-    CloudAssistantOpenConversationRequest, CloudAssistantReconnectRequest,
-    CloudAssistantResolveApprovalRequest, CloudAssistantResolveHandoffConsentRequest,
-    unix_timestamp_ms,
+    CloudAssistantConnectionState, CloudAssistantConnectorId, CloudAssistantConnectorSummary,
+    CloudAssistantHandoffCardPayload, CloudAssistantHandoffConsentDecision,
+    CloudAssistantHandoffGrantRequest, CloudAssistantHandoffPhase, CloudAssistantNeedsYouKind,
+    CloudAssistantNeedsYouPayload, CloudAssistantOpenConversationRequest,
+    CloudAssistantReconnectRequest, CloudAssistantResolveApprovalRequest,
+    CloudAssistantResolveHandoffConsentRequest, default_bot_silhouette, unix_timestamp_ms,
 };
+use vibex_ui::bot_avatar::{gallery_presets, parse_silhouette_json, to_silhouette_json};
 
+use crate::avatar::{AvatarLiveClock, bot_avatar_live};
 use crate::bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot};
+use crate::carousel::{AvatarCarouselSignals, avatar_preset_carousel, preset_label};
+use crate::color_picker::{ColorPickerSignals, rainbow_color_trigger, render_color_picker_panel};
 use crate::controls::{
     badge_pill, format_short_relative_time, icon_btn, pill_button, toggle_switch,
 };
 use crate::icons;
-use crate::inspector::primitives::{card_box, card_section_static_header, info_row};
-use crate::theme::{SpaceTheme, with_alpha};
+use crate::inspector::primitives::{card_box, card_section_static_header, info_row, styled_input};
+use crate::theme::{ALL_AVATAR_COLORS, SpaceTheme, avatar_color_label, bot_palette, with_alpha};
 
 /// Local ephemeral state for the 1-step Connect / Reconnect Cloud Assistant dialog.
 #[derive(Clone, Copy)]
 pub struct CloudAssistantDialogSignals {
     pub api_key: Signal<String>,
     pub display_name: Signal<String>,
-    pub accent_color: Signal<String>,
+    pub color: Signal<BotAvatarColor>,
+    pub color_picker_open: Signal<bool>,
+    pub color_picker: ColorPickerSignals,
+    pub custom_silhouette: Signal<Option<BotSilhouetteSpec>>,
+    pub json_open: Signal<bool>,
+    pub json_text: Signal<String>,
+    pub json_error: Signal<Option<String>>,
+    pub carousel: AvatarCarouselSignals,
 }
 
 impl Default for CloudAssistantDialogSignals {
@@ -48,15 +60,180 @@ impl CloudAssistantDialogSignals {
         Self {
             api_key: signal(String::new()),
             display_name: signal(String::new()),
-            accent_color: signal("teal".to_string()),
+            color: signal(BotAvatarColor::Teal),
+            color_picker_open: signal(false),
+            color_picker: ColorPickerSignals::new(),
+            custom_silhouette: signal(None),
+            json_open: signal(false),
+            json_text: signal(String::new()),
+            json_error: signal(None),
+            carousel: AvatarCarouselSignals::new(),
         }
     }
 
     pub fn reset(&self) {
         self.api_key.set(String::new());
         self.display_name.set(String::new());
-        self.accent_color.set("teal".to_string());
+        self.color.set(BotAvatarColor::Teal);
+        self.color_picker_open.set(false);
+        self.color_picker.reset();
+        self.custom_silhouette.set(None);
+        self.json_open.set(false);
+        self.json_text.set(String::new());
+        self.json_error.set(None);
+        self.carousel.reset();
     }
+}
+
+fn avatar_color_wire_value(color: BotAvatarColor) -> String {
+    match color {
+        BotAvatarColor::Slate => "slate".to_string(),
+        BotAvatarColor::Indigo => "indigo".to_string(),
+        BotAvatarColor::Sky => "sky".to_string(),
+        BotAvatarColor::Teal => "teal".to_string(),
+        BotAvatarColor::Emerald => "emerald".to_string(),
+        BotAvatarColor::Amber => "amber".to_string(),
+        BotAvatarColor::Coral => "coral".to_string(),
+        BotAvatarColor::Rose => "rose".to_string(),
+        BotAvatarColor::Plum => "plum".to_string(),
+        BotAvatarColor::Obsidian => "obsidian".to_string(),
+        BotAvatarColor::Monochrome => "monochrome".to_string(),
+        BotAvatarColor::Custom { .. } => color.to_hex(),
+    }
+}
+
+fn locale_tag_candidates(locale: BotSpaceLocale) -> &'static [&'static str] {
+    match locale {
+        BotSpaceLocale::En => &["en-US", "en"],
+        BotSpaceLocale::ZhCn => &["zh-CN", "zh-Hans", "zh"],
+        BotSpaceLocale::ZhTw => &["zh-TW", "zh-Hant", "zh-CN", "zh"],
+        BotSpaceLocale::Ja => &["ja-JP", "ja"],
+        BotSpaceLocale::Ko => &["ko-KR", "ko"],
+        BotSpaceLocale::De => &["de-DE", "de"],
+        BotSpaceLocale::Fr => &["fr-FR", "fr"],
+        BotSpaceLocale::Es => &["es-ES", "es"],
+        BotSpaceLocale::PtBr => &["pt-BR", "pt"],
+        BotSpaceLocale::Ru => &["ru-RU", "ru"],
+    }
+}
+
+/// Resolves the best localized description for a Cloud Assistant connector,
+/// preferring the owning plugin's `descriptionLocales` entries when present.
+pub(crate) fn localized_connector_description(
+    connector: &CloudAssistantConnectorSummary,
+    locale: BotSpaceLocale,
+) -> &str {
+    for key in locale_tag_candidates(locale) {
+        if let Some(value) = connector.description_locales.get(*key)
+            && !value.trim().is_empty()
+        {
+            return value.trim();
+        }
+        if let Some((_, value)) = connector
+            .description_locales
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
+        {
+            return value.trim();
+        }
+    }
+    connector.description.trim()
+}
+
+fn svg_uses_current_color(markup: &str) -> bool {
+    let lower = markup.to_ascii_lowercase();
+    lower.contains("currentcolor")
+        && !lower.contains("<lineargradient")
+        && !lower.contains("<radialgradient")
+}
+
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            break;
+        }
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn decode_monochrome_svg_data_uri(uri: &str) -> Option<String> {
+    const MAX_ENCODED_LEN: usize = 256 * 1024;
+    let trimmed = uri.trim();
+    let (header, payload) = trimmed.split_once(',')?;
+    let header_lower = header.to_ascii_lowercase();
+    if !header_lower.starts_with("data:image/svg+xml") || !header_lower.contains(";base64") {
+        return None;
+    }
+    if payload.is_empty() || payload.len() > MAX_ENCODED_LEN {
+        return None;
+    }
+    let bytes = decode_base64_standard(payload)?;
+    let markup = String::from_utf8(bytes).ok()?;
+    let trimmed_markup = markup.trim();
+    if !trimmed_markup.contains("<svg") || !svg_uses_current_color(trimmed_markup) {
+        return None;
+    }
+    Some(trimmed_markup.to_owned())
+}
+
+fn render_connector_logo(
+    connector: Option<&CloudAssistantConnectorSummary>,
+    size_px: f32,
+    radius_px: f32,
+    theme: SpaceTheme,
+    mono_color: Hsla,
+) -> AnyElement {
+    let icon_uri = connector.and_then(|c| c.icon_for_theme(theme.dark));
+    let mut slot = view()
+        .size(px(size_px))
+        .rounded(px(radius_px))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .overflow_hidden();
+
+    if let Some(uri) = icon_uri {
+        if let Some(mono_svg) = decode_monochrome_svg_data_uri(uri) {
+            slot = slot.child(
+                svg(ImageSrc::svg_markup(&mono_svg))
+                    .size(px(size_px))
+                    .text_color(mono_color),
+            );
+        } else {
+            slot = slot.child(
+                image(ImageSrc::from(uri.to_string()))
+                    .size(px(size_px))
+                    .rounded(px(radius_px)),
+            );
+        }
+    } else {
+        slot = slot.child(
+            svg(icons::cloud())
+                .size(px((size_px * 0.85).clamp(12.0, 24.0)))
+                .text_color(mono_color),
+        );
+    }
+    slot.into_element()
 }
 
 /// Human-readable status label and semantic tone color for a Cloud Assistant state.
@@ -103,6 +280,7 @@ pub fn render_cloud_assistant_connect_dialog(
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     sig: CloudAssistantDialogSignals,
+    avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let dlg = &snap.cloud_assistant_dialog;
@@ -138,7 +316,7 @@ pub fn render_cloud_assistant_connect_dialog(
                 .to_string()
         });
     let service_description = connector_summary
-        .map(|c| c.description.clone())
+        .map(|c| localized_connector_description(c, locale).to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
             locale
@@ -241,14 +419,19 @@ pub fn render_cloud_assistant_connect_dialog(
                 },
             ));
         } else if let Some(cid) = connector_id.clone() {
+            if sig.json_error.get_untracked().is_some() {
+                return;
+            }
             let name = sig.display_name.get_untracked().trim().to_string();
-            let color = sig.accent_color.get_untracked();
+            let color = avatar_color_wire_value(sig.color.get_untracked());
+            let custom_silhouette = sig.custom_silhouette.get_untracked();
             b.send(BotSpaceCommand::ConnectCloudAssistant(
                 CloudAssistantConnectRequest {
                     connector_id: cid,
                     api_key: api_key_opt,
                     display_name: (!name.is_empty()).then_some(name),
                     accent_color: Some(color),
+                    custom_silhouette,
                 },
             ));
         }
@@ -301,7 +484,7 @@ pub fn render_cloud_assistant_connect_dialog(
 
     let mut body = view().w_full().gap(px(14.0));
 
-    if !is_reconnect && !has_connector {
+    let footer: AnyElement = if !is_reconnect && !has_connector {
         let b_market = bridge.clone();
         body = body.child(
             view()
@@ -365,40 +548,42 @@ pub fn render_cloud_assistant_connect_dialog(
         );
 
         let b_cancel = bridge.clone();
-        body = body.child(
-            view()
-                .w_full()
-                .pt(px(4.0))
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(pill_button(
-                    locale.tr("Cancel", "取消", "取消"),
-                    None,
-                    theme.surface_card,
-                    theme.border,
-                    theme.fg,
-                    None,
-                    move || {
-                        sig.reset();
-                        b_cancel.send(BotSpaceCommand::CloseCloudAssistantDialog);
-                    },
-                ))
-                .child(pill_button(
-                    locale.tr("Browse Marketplace", "前往插件市场下载", "前往外掛市場下載"),
-                    Some(icons::plus()),
-                    theme.primary,
-                    theme.primary,
-                    theme.primary_fg,
-                    None,
-                    move || {
-                        sig.reset();
-                        b_market.send(BotSpaceCommand::CloseCloudAssistantDialog);
-                        b_market.send(BotSpaceCommand::OpenPluginsConnectors { plugin_id: None });
-                    },
-                )),
-        );
+        view()
+            .w_full()
+            .px(px(20.0))
+            .py(px(12.0))
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(pill_button(
+                locale.tr("Cancel", "取消", "取消"),
+                None,
+                theme.surface_card,
+                theme.border,
+                theme.fg,
+                None,
+                move || {
+                    sig.reset();
+                    b_cancel.send(BotSpaceCommand::CloseCloudAssistantDialog);
+                },
+            ))
+            .child(pill_button(
+                locale.tr("Browse Marketplace", "前往插件市场下载", "前往外掛市場下載"),
+                Some(icons::plus()),
+                theme.primary,
+                theme.primary,
+                theme.primary_fg,
+                None,
+                move || {
+                    sig.reset();
+                    b_market.send(BotSpaceCommand::CloseCloudAssistantDialog);
+                    b_market.send(BotSpaceCommand::OpenPluginsConnectors { plugin_id: None });
+                },
+            ))
+            .into_element()
     } else {
         // Multi-connector picker strip (shown on fresh connect)
         if !is_reconnect {
@@ -415,6 +600,17 @@ pub fn render_cloud_assistant_connect_dialog(
                 let cid = connector.connector_id.clone();
                 let b_pick = bridge.clone();
                 let label = connector.display_name.clone();
+                let logo = render_connector_logo(
+                    Some(connector),
+                    15.0,
+                    3.5,
+                    theme,
+                    if is_selected {
+                        theme.primary
+                    } else {
+                        theme.fg_secondary
+                    },
+                );
                 picker_row = picker_row.child(
                     button()
                         .on_press(move || {
@@ -437,6 +633,10 @@ pub fn render_cloud_assistant_connect_dialog(
                             theme.border_subtle
                         })
                         .hover(move |s| s.bg(theme.surface_hover))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(logo)
                         .child(
                             text(label)
                                 .text_size(px(11.5))
@@ -482,6 +682,7 @@ pub fn render_cloud_assistant_connect_dialog(
         }
 
         // Selected connector summary card
+        let service_logo = render_connector_logo(connector_summary, 32.0, 7.0, theme, theme.fg);
         let mut service_info = view()
             .flex_1()
             .min_w(px(0.0))
@@ -537,6 +738,7 @@ pub fn render_cloud_assistant_connect_dialog(
             .items_center()
             .justify_between()
             .gap(px(10.0))
+            .child(service_logo)
             .child(service_info);
 
         if let Some(url) = help_url {
@@ -747,95 +949,283 @@ pub fn render_cloud_assistant_connect_dialog(
             );
         }
 
-        // Optional display name & accent color (only on fresh connect)
-        if !is_reconnect {
-            let color_options: &[(&str, &str)] = &[
-                ("teal", "Teal"),
-                ("indigo", "Indigo"),
-                ("sky", "Sky"),
-                ("emerald", "Emerald"),
-                ("amber", "Amber"),
-                ("coral", "Coral"),
-            ];
-            let mut color_row = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-            let active_color = sig.accent_color.get();
-            for (key, label) in color_options {
-                let key_owned = (*key).to_string();
-                let selected = active_color == *key;
-                color_row = color_row.child(
-                    button()
-                        .on_press(move || sig.accent_color.set(key_owned.clone()))
-                        .px(px(9.0))
-                        .py(px(4.0))
-                        .rounded(px(999.0))
-                        .bg(if selected {
-                            with_alpha(theme.primary, 0.14)
-                        } else {
-                            theme.surface_card
-                        })
-                        .border_1()
-                        .border_color(if selected {
-                            theme.primary
-                        } else {
-                            theme.border_subtle
-                        })
+        // Optional display name & customizable 3D Bot avatar (only on fresh connect)
+        let cur_json_err = if !is_reconnect {
+            let cur_color = sig.color.get();
+            let cur_color_picker_open = sig.color_picker_open.get();
+            let cur_custom = sig.custom_silhouette.get();
+            let cur_json_open = sig.json_open.get();
+            let cur_json_text = sig.json_text.get();
+            let cur_json_err = sig.json_error.get();
+
+            let preview_spec = cur_custom.clone().unwrap_or_else(default_bot_silhouette);
+            let preview_avatar = BotAvatar {
+                kind: BotAvatarKind::Silhouette {
+                    spec: preview_spec.clone(),
+                },
+                tile_color: cur_color,
+                outfit: None,
+                revision: 1,
+            };
+            let presets = gallery_presets();
+            let active_shape_label = presets
+                .iter()
+                .find(|p| p.spec.id == preview_spec.id)
+                .map(|p| preset_label(p, locale).to_string())
+                .unwrap_or_else(|| preview_spec.name.clone());
+            let active_color_label = avatar_color_label(cur_color, theme.dark, locale);
+
+            let avatar_preview_tile = view()
+                .size(px(62.0))
+                .rounded(px(12.0))
+                .bg(theme.surface_subtle)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(bot_avatar_live(
+                    "cloud-assistant-connect-preview",
+                    &preview_avatar,
+                    BotExpressionState::Idle,
+                    54.0,
+                    theme.dark,
+                    false,
+                    avatar_clock,
+                ));
+
+            let name_col = view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(5.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
                         .child(
-                            text(*label)
-                                .text_size(px(11.0))
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if selected {
-                                    theme.primary
-                                } else {
-                                    theme.fg_secondary
-                                }),
+                            text(locale.tr(
+                                "Display name (optional)",
+                                "显示名称（可选）",
+                                "顯示名稱（選填）",
+                            ))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg),
+                        )
+                        .child(
+                            text(format!("{active_shape_label} · {active_color_label}"))
+                                .text_size(px(10.5))
+                                .text_color(theme.fg_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(34.0))
+                        .px(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(theme.input_bg)
+                        .border_1()
+                        .border_color(theme.border)
+                        .justify_center()
+                        .child(
+                            input()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .value(move || sig.display_name.get())
+                                .placeholder(service_name.clone())
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.primary)
+                                .text_size(px(12.0))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| sig.display_name.set(v.to_string())),
                         ),
                 );
+
+            let identity_row = view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .child(avatar_preview_tile)
+                .child(name_col);
+
+            let preset_carousel = avatar_preset_carousel(
+                Some(preview_spec.id.clone()),
+                cur_color,
+                locale,
+                theme,
+                avatar_clock,
+                sig.carousel,
+                true,
+                move |preset| {
+                    sig.custom_silhouette.set(Some(preset.spec.clone()));
+                    sig.color.set(preset.default_color);
+                    sig.json_error.set(None);
+                    if sig.json_open.with_untracked(|v| *v) {
+                        sig.json_text.set(to_silhouette_json(&preset.spec));
+                    }
+                },
+            );
+
+            let mut color_row = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(7.0));
+            for c in ALL_AVATAR_COLORS {
+                let p = bot_palette(c, theme.dark);
+                let is_sel = cur_color == c;
+                color_row = color_row.child(
+                    button()
+                        .on_press(move || sig.color.set(c))
+                        .size(px(22.0))
+                        .rounded_full()
+                        .bg_linear_to_br()
+                        .gradient_from(p.grad_from)
+                        .gradient_to(p.grad_to)
+                        .border_2()
+                        .border_color(if is_sel {
+                            theme.fg
+                        } else if c == BotAvatarColor::Monochrome {
+                            with_alpha(theme.fg, 0.22)
+                        } else {
+                            Hsla::transparent_black()
+                        })
+                        .cursor_pointer()
+                        .transition_all()
+                        .duration(130.0)
+                        .hover(|s| s.scale(1.10))
+                        .active(|s| s.scale(0.92)),
+                );
+            }
+            color_row = color_row.child(rainbow_color_trigger(
+                cur_color,
+                cur_color_picker_open,
+                theme,
+                22.0,
+                16.0,
+                move || {
+                    let next = !sig.color_picker_open.with_untracked(|v| *v);
+                    sig.color_picker_open.set(next);
+                },
+            ));
+
+            let mut color_section = view().w_full().gap(px(8.0)).child(color_row);
+            if cur_color_picker_open {
+                color_section = color_section.child(render_color_picker_panel(
+                    cur_color,
+                    sig.color_picker,
+                    locale,
+                    theme,
+                    move |picked| sig.color.set(picked),
+                    move || sig.color_picker_open.set(false),
+                ));
+            }
+
+            let template_json = to_silhouette_json(&preview_spec);
+            let mut custom_silhouette_section = view().w_full().gap(px(6.0)).child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(locale.tr("Custom Silhouette", "自定义剪影", "自訂剪影"))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(pill_button(
+                        if cur_json_open {
+                            locale.tr("Hide JSON", "收起", "收合")
+                        } else {
+                            locale.tr("JSON", "自定义 JSON", "自訂 JSON")
+                        },
+                        None,
+                        theme.surface_subtle,
+                        theme.border_subtle,
+                        theme.fg_secondary,
+                        None,
+                        move || {
+                            let next_open = !sig.json_open.with_untracked(|v| *v);
+                            if next_open && sig.json_text.with_untracked(|s| s.trim().is_empty()) {
+                                sig.json_text.set(template_json.clone());
+                            }
+                            sig.json_open.set(next_open);
+                        },
+                    )),
+            );
+
+            if cur_json_open {
+                let mut panel = view().w_full().gap(px(6.0)).child(styled_input(
+                    cur_json_text,
+                    "{ \"version\": 1, \"id\": \"custom-bot\" }",
+                    theme.fg,
+                    theme,
+                    true,
+                    move |raw| {
+                        sig.json_text.set(raw.clone());
+                        if raw.trim().is_empty() {
+                            sig.json_error.set(None);
+                            sig.custom_silhouette.set(None);
+                        } else {
+                            match parse_silhouette_json(&raw) {
+                                Ok(valid) => {
+                                    sig.custom_silhouette.set(Some(valid.spec));
+                                    sig.json_error.set(None);
+                                }
+                                Err(errs) => {
+                                    sig.json_error.set(errs.into_iter().next());
+                                }
+                            }
+                        }
+                    },
+                ));
+                if let Some(ref err) = cur_json_err {
+                    panel = panel.child(
+                        text(err.clone())
+                            .text_size(px(10.5))
+                            .text_color(theme.danger),
+                    );
+                } else if let Some(spec) = &cur_custom {
+                    panel = panel.child(
+                        text(format!(
+                            "{}: {}",
+                            locale.tr("Active", "已生效", "已生效"),
+                            spec.name
+                        ))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.success),
+                    );
+                }
+                custom_silhouette_section = custom_silhouette_section.child(panel);
             }
 
             body = body.child(
                 view()
                     .w_full()
-                    .gap(px(5.0))
-                    .child(
-                        text(locale.tr(
-                            "Display name (optional)",
-                            "显示名称（可选）",
-                            "顯示名稱（選填）",
-                        ))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg),
-                    )
-                    .child(
-                        view()
-                            .w_full()
-                            .h(px(34.0))
-                            .px(px(10.0))
-                            .rounded(px(8.0))
-                            .bg(theme.input_bg)
-                            .border_1()
-                            .border_color(theme.border)
-                            .justify_center()
-                            .child(
-                                input()
-                                    .w_full()
-                                    .min_w(px(0.0))
-                                    .value(move || sig.display_name.get())
-                                    .placeholder(service_name.clone())
-                                    .placeholder_color(theme.fg_muted)
-                                    .caret_color(theme.primary)
-                                    .text_size(px(12.0))
-                                    .text_color(theme.fg)
-                                    .on_change(move |v: &str| sig.display_name.set(v.to_string())),
-                            ),
-                    )
-                    .child(view().pt(px(4.0)).child(color_row)),
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(theme.surface_card)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .gap(px(10.0))
+                    .child(identity_row)
+                    .child(preset_carousel)
+                    .child(color_section)
+                    .child(custom_silhouette_section),
             );
-        }
+            cur_json_err
+        } else {
+            None
+        };
 
         // Calm local-isolation reassurance
         body = body.child(
@@ -886,7 +1276,7 @@ pub fn render_cloud_assistant_connect_dialog(
         }
 
         let b_cancel = bridge.clone();
-        let can_submit = if busy || active_connector_id.is_none() {
+        let can_submit = if busy || active_connector_id.is_none() || cur_json_err.is_some() {
             false
         } else if requires_api_key {
             !sig.api_key.get().trim().is_empty()
@@ -895,9 +1285,12 @@ pub fn render_cloud_assistant_connect_dialog(
         } else {
             true
         };
-        let footer = view()
+        view()
             .w_full()
-            .pt(px(4.0))
+            .px(px(20.0))
+            .py(px(12.0))
+            .border_t_1()
+            .border_color(theme.border_subtle)
             .flex_row()
             .items_center()
             .justify_end()
@@ -937,13 +1330,14 @@ pub fn render_cloud_assistant_connect_dialog(
                         sig.api_key.get_untracked(),
                     );
                 },
-            ));
-        body = body.child(footer);
-    }
+            ))
+            .into_element()
+    };
 
     let dialog_card = view()
-        .w(px(460.0))
+        .w(px(520.0))
         .max_w(relative(0.92))
+        .max_h(relative(0.88))
         .rounded(px(14.0))
         .bg(theme.surface_elevated)
         .border_1()
@@ -953,7 +1347,15 @@ pub fn render_cloud_assistant_connect_dialog(
         .on_press_down(|_ev: &PressEvent| {})
         .on_press(|_ev: &PressEvent| {})
         .child(header)
-        .child(view().w_full().px(px(20.0)).py(px(16.0)).child(body));
+        .child(
+            scroll()
+                .w_full()
+                .max_h(px(620.0))
+                .flex_shrink(1.0)
+                .min_h(px(0.0))
+                .child(view().w_full().px(px(20.0)).py(px(16.0)).child(body)),
+        )
+        .child(footer);
 
     view()
         .absolute()
@@ -2538,4 +2940,95 @@ pub(crate) fn render_cloud_bot_delegation_tab(
         col = col.child(sec);
     }
     col
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use vibex_core::{CloudAssistantCapabilities, CloudAssistantConnectorId};
+
+    use super::*;
+
+    fn sample_connector(
+        description: &str,
+        locales: &[(&str, &str)],
+    ) -> CloudAssistantConnectorSummary {
+        let mut description_locales = BTreeMap::new();
+        for (k, v) in locales {
+            description_locales.insert((*k).to_string(), (*v).to_string());
+        }
+        CloudAssistantConnectorSummary {
+            connector_id: CloudAssistantConnectorId::parse("plugin:acme.cloud:main").unwrap(),
+            display_name: "Acme".to_string(),
+            description: description.to_string(),
+            description_locales,
+            auth_kind: CloudAssistantAuthKind::PluginGuided,
+            capabilities: CloudAssistantCapabilities::default(),
+            account_help_url: None,
+            service_home_url: None,
+            is_builtin: false,
+            plugin_id: Some("acme.cloud".to_string()),
+            allowed_hosts: Vec::new(),
+            oauth_connected: false,
+            icon_data_uri: None,
+            icon_light_data_uri: None,
+            icon_dark_data_uri: None,
+        }
+    }
+
+    #[test]
+    fn localized_connector_description_prefers_matching_plugin_locale() {
+        let summary = sample_connector(
+            "English fallback description",
+            &[
+                ("zh-CN", "简体中文插件介绍"),
+                ("ja", "日本語プラグイン説明"),
+            ],
+        );
+
+        assert_eq!(
+            localized_connector_description(&summary, BotSpaceLocale::ZhCn),
+            "简体中文插件介绍"
+        );
+        assert_eq!(
+            localized_connector_description(&summary, BotSpaceLocale::ZhTw),
+            "简体中文插件介绍"
+        );
+        assert_eq!(
+            localized_connector_description(&summary, BotSpaceLocale::Ja),
+            "日本語プラグイン説明"
+        );
+        assert_eq!(
+            localized_connector_description(&summary, BotSpaceLocale::En),
+            "English fallback description"
+        );
+    }
+
+    #[test]
+    fn decode_monochrome_svg_data_uri_distinguishes_themed_and_raster_logos() {
+        let themed = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjxjaXJjbGUgZmlsbD0iY3VycmVudENvbG9yIi8+PC9zdmc+";
+        let colored = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjxjaXJjbGUgZmlsbD0iIzAwMDBmZiIvPjwvc3ZnPg==";
+
+        assert!(decode_monochrome_svg_data_uri(themed).is_some_and(|m| m.contains("currentColor")));
+        assert!(decode_monochrome_svg_data_uri(colored).is_none());
+        assert!(decode_monochrome_svg_data_uri("data:image/png;base64,AAAA").is_none());
+    }
+
+    #[test]
+    fn avatar_color_wire_value_preserves_presets_and_custom_hex() {
+        assert_eq!(avatar_color_wire_value(BotAvatarColor::Teal), "teal");
+        assert_eq!(
+            avatar_color_wire_value(BotAvatarColor::Monochrome),
+            "monochrome"
+        );
+        assert_eq!(
+            avatar_color_wire_value(BotAvatarColor::Custom {
+                r: 0x12,
+                g: 0xAB,
+                b: 0xEF,
+            }),
+            "#12ABEF"
+        );
+    }
 }

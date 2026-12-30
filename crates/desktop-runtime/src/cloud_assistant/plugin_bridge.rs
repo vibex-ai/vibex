@@ -16,7 +16,7 @@
 //! 4. `stdio` MCP connectors run inside an isolated per-account directory under
 //!    `<vibex_home>/cloud-assistants/<account_id>/` — never a project workspace.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -79,6 +79,11 @@ pub struct PluginCloudAssistantBridge {
     plugin_version: String,
     connector_id: CloudAssistantConnectorId,
     contribution: PluginCloudAssistantContribution,
+    description: String,
+    description_locales: BTreeMap<String, String>,
+    icon_data_uri: Option<String>,
+    icon_light_data_uri: Option<String>,
+    icon_dark_data_uri: Option<String>,
     allowed_hosts: Vec<String>,
     vibex_use: Weak<VibexUseService>,
     http: reqwest::Client,
@@ -96,6 +101,26 @@ impl PluginCloudAssistantBridge {
     ) -> VibexResult<Self> {
         let connector_id = contribution.connector_id(&plugin.plugin_id)?;
         let allowed_hosts = extract_allowed_hosts(&plugin.manifest, &contribution);
+        let description = if !plugin.manifest.description.trim().is_empty() {
+            plugin.manifest.description.clone()
+        } else {
+            contribution.description.clone()
+        };
+        let description_locales = plugin.manifest.description_locales.clone();
+        let plugin_svc = PluginConfigService::new(home_dir.clone(), db_path.clone());
+        let loaded_icon = plugin_svc.load_installed_plugin_icon_with_fallback(
+            &plugin.plugin_id,
+            contribution.icon.as_deref(),
+        );
+        let icon_data_uri = loaded_icon
+            .as_ref()
+            .and_then(|icon| encode_icon_data_uri(icon.mime.as_deref(), &icon.bytes));
+        let icon_light_data_uri = loaded_icon
+            .as_ref()
+            .and_then(|icon| encode_icon_data_uri(icon.light_mime.as_deref(), &icon.light_bytes));
+        let icon_dark_data_uri = loaded_icon
+            .as_ref()
+            .and_then(|icon| encode_icon_data_uri(icon.dark_mime.as_deref(), &icon.dark_bytes));
         let http = reqwest::Client::builder()
             .timeout(PLUGIN_CALL_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
@@ -126,6 +151,11 @@ impl PluginCloudAssistantBridge {
             plugin_version: plugin.installed_version.clone(),
             connector_id,
             contribution,
+            description,
+            description_locales,
+            icon_data_uri,
+            icon_light_data_uri,
+            icon_dark_data_uri,
             allowed_hosts,
             vibex_use,
             http,
@@ -808,7 +838,8 @@ impl CloudAssistantConnector for PluginCloudAssistantBridge {
         CloudAssistantConnectorSummary {
             connector_id: self.connector_id.clone(),
             display_name: self.contribution.display_name.clone(),
-            description: self.contribution.description.clone(),
+            description: self.description.clone(),
+            description_locales: self.description_locales.clone(),
             auth_kind: self.contribution.auth.kind,
             capabilities: self.capabilities(),
             account_help_url: self.contribution.auth.account_help_url.clone(),
@@ -817,6 +848,9 @@ impl CloudAssistantConnector for PluginCloudAssistantBridge {
             plugin_id: Some(self.plugin_id.as_str().to_string()),
             allowed_hosts: self.allowed_hosts.clone(),
             oauth_connected,
+            icon_data_uri: self.icon_data_uri.clone(),
+            icon_light_data_uri: self.icon_light_data_uri.clone(),
+            icon_dark_data_uri: self.icon_dark_data_uri.clone(),
         }
     }
 
@@ -1760,4 +1794,20 @@ fn parse_pending_approval(item: &Value) -> Option<CloudPendingApproval> {
         options,
         external_url,
     })
+}
+
+fn encode_icon_data_uri(mime: Option<&str>, bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let normalized = mime?
+        .trim()
+        .split(';')
+        .next()
+        .map(str::trim)
+        .filter(|m| m.starts_with("image/"))?;
+    Some(format!(
+        "data:{normalized};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
 }

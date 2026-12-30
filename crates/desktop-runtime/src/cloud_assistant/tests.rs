@@ -301,6 +301,7 @@ async fn manus_connect_duplicate_echo_dedup_external_app_and_unknown_outcome_nev
             api_key: Some("sk-manus-test-key".to_string()),
             display_name: Some("My Manus".to_string()),
             accent_color: Some("teal".to_string()),
+            custom_silhouette: None,
         })
         .await
         .unwrap();
@@ -318,6 +319,7 @@ async fn manus_connect_duplicate_echo_dedup_external_app_and_unknown_outcome_nev
             api_key: Some("sk-manus-test-key".to_string()),
             display_name: None,
             accent_color: None,
+            custom_silhouette: None,
         })
         .await
         .unwrap();
@@ -460,6 +462,7 @@ async fn handoff_redaction_consent_once_only_approval_and_single_info_only_wake(
             api_key: Some("sk-manus-key".to_string()),
             display_name: Some("Manus".to_string()),
             accent_color: None,
+            custom_silhouette: None,
         })
         .await
         .unwrap();
@@ -622,6 +625,7 @@ async fn asleep_connector_skips_background_idle_polling_when_no_turn_in_flight()
                 connector_id: CloudAssistantConnectorId::parse("builtin:sleepy").unwrap(),
                 display_name: "Sleepy".to_string(),
                 description: "Test connector with asleep check".to_string(),
+                description_locales: Default::default(),
                 auth_kind: CloudAssistantAuthKind::ApiKey,
                 capabilities: self.capabilities(),
                 account_help_url: None,
@@ -630,6 +634,9 @@ async fn asleep_connector_skips_background_idle_polling_when_no_turn_in_flight()
                 plugin_id: None,
                 allowed_hosts: Vec::new(),
                 oauth_connected: false,
+                icon_data_uri: None,
+                icon_light_data_uri: None,
+                icon_dark_data_uri: None,
             }
         }
         fn capabilities(&self) -> CloudAssistantCapabilities {
@@ -704,6 +711,7 @@ async fn asleep_connector_skips_background_idle_polling_when_no_turn_in_flight()
             api_key: Some("k".to_string()),
             display_name: None,
             accent_color: None,
+            custom_silhouette: None,
         })
         .await
         .unwrap();
@@ -1015,6 +1023,7 @@ async fn plugin_cloud_assistant_lifecycle_sync_enable_disable_advisory_and_unins
             api_key: Some("plug-secret-ok".to_string()),
             display_name: None,
             accent_color: None,
+            custom_silhouette: None,
         })
         .await
         .unwrap();
@@ -1347,6 +1356,7 @@ async fn plugin_cloud_assistant_mcp_http_bridge_calls_jsonrpc_tools_and_filters_
             api_key: None,
             display_name: None,
             accent_color: None,
+            custom_silhouette: None,
         })
         .await
         .unwrap();
@@ -1398,6 +1408,7 @@ async fn routine_delegation_enforces_opt_in_redaction_and_daily_quota_cap() {
             api_key: Some("routine-key".to_string()),
             display_name: Some("Manus Routine".to_string()),
             accent_color: None,
+            custom_silhouette: None,
         })
         .await
         .unwrap();
@@ -1687,6 +1698,7 @@ rl.on("line", (line) => {
             api_key: None,
             display_name: Some("Warm Bot".to_string()),
             accent_color: None,
+            custom_silhouette: None,
         })
         .await
         .unwrap();
@@ -1776,6 +1788,7 @@ async fn cloud_bot_sets_empty_soul_sha_and_tracks_running_session_state() {
             api_key: Some("valid-key".to_string()),
             display_name: Some("Cloud State Bot".to_string()),
             accent_color: None,
+            custom_silhouette: None,
         })
         .await
         .unwrap();
@@ -1807,4 +1820,229 @@ async fn cloud_bot_sets_empty_soul_sha_and_tracks_running_session_state() {
     let conn = open_database(&db_path).unwrap();
     let idle_sess = SessionRepository::get(&conn, &home_sid).unwrap().unwrap();
     assert_eq!(idle_sess.state, AgentSessionState::Idle);
+}
+
+#[tokio::test]
+async fn plugin_connector_summary_inherits_plugin_i18n_description_and_logo_assets() {
+    use std::collections::BTreeMap;
+    use vibex_core::{
+        InstalledPlugin, PluginCapabilities, PluginCategory, PluginCloudAssistantAuthConfig,
+        PluginCloudAssistantContribution, PluginCloudAssistantExecution,
+        PluginCloudAssistantExecutionKind, PluginContributes, PluginId, PluginLifecycleState,
+        PluginManifest, PluginMcpServerContribution, PluginSourceKind, PluginTrustTier,
+        PluginVersionRecord,
+    };
+    use vibex_db::PluginRepository;
+
+    let (_dir, db_path, handle, _events, _wakes) = setup_test_service(None);
+    let home_dir = db_path.parent().unwrap().join("home");
+    let install_dir = home_dir.join("plugins").join("i18n-logo-connector");
+    let assets_dir = install_dir.join("assets");
+    std::fs::create_dir_all(&assets_dir).unwrap();
+    let light_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="currentColor"/></svg>"#;
+    let dark_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" fill="currentColor"/></svg>"#;
+    std::fs::write(assets_dir.join("logo-light.svg"), light_svg).unwrap();
+    std::fs::write(assets_dir.join("logo-dark.svg"), dark_svg).unwrap();
+
+    let plugin_id = PluginId::parse("acme.i18n-logo").unwrap();
+    let mut description_locales = BTreeMap::new();
+    description_locales.insert(
+        "zh-CN".to_string(),
+        "支持多语言简介与图标的云端助手".to_string(),
+    );
+    description_locales.insert(
+        "ja".to_string(),
+        "多言語対応のクラウド接続プラグイン".to_string(),
+    );
+
+    let manifest = PluginManifest {
+        schema_version: vibex_core::PLUGIN_MANIFEST_SCHEMA_VERSION.to_string(),
+        api_version: Some("1".to_string()),
+        id: plugin_id.clone(),
+        slug: "i18n-logo-connector".to_string(),
+        name: "Acme Cloud".to_string(),
+        name_locales: Default::default(),
+        version: "1.0.0".to_string(),
+        min_vibex_version: "0.2.0".to_string(),
+        nsh_runtime_version: None,
+        publisher: "acme".to_string(),
+        license: "MIT".to_string(),
+        description: "Localized plugin description".to_string(),
+        description_locales: description_locales.clone(),
+        readme_locales: Default::default(),
+        screenshots: Vec::new(),
+        category: PluginCategory::Connector,
+        tags: vec!["cloud-assistant".to_string()],
+        icon: Some("assets/logo-light.svg".to_string()),
+        icon_light: Some("assets/logo-light.svg".to_string()),
+        icon_dark: Some("assets/logo-dark.svg".to_string()),
+        homepage: None,
+        repository: None,
+        capabilities: PluginCapabilities::default(),
+        contributes: PluginContributes {
+            mcp_servers: vec![PluginMcpServerContribution {
+                id: "bridge".to_string(),
+                display_name: "Bridge".to_string(),
+                transport: "http".to_string(),
+                command: None,
+                args: Vec::new(),
+                url: Some("https://bridge.acme.example/mcp".to_string()),
+                env: Default::default(),
+                headers: Default::default(),
+                expose_to_agents_by_default: false,
+            }],
+            cloud_assistants: vec![PluginCloudAssistantContribution {
+                id: "main".to_string(),
+                display_name: "Acme".to_string(),
+                description: "Fallback contribution description".to_string(),
+                icon: None,
+                auth: PluginCloudAssistantAuthConfig {
+                    kind: CloudAssistantAuthKind::PluginGuided,
+                    oauth_ref: None,
+                    key_header: None,
+                    account_help_url: None,
+                    service_home_url: None,
+                },
+                capabilities: CloudAssistantCapabilities::default(),
+                poll_profile: CloudAssistantPollProfile::default(),
+                execution: PluginCloudAssistantExecution {
+                    runtime: PluginCloudAssistantExecutionKind::McpServer,
+                    mcp_server_id: Some("bridge".to_string()),
+                    verify_account_tool: "verify".to_string(),
+                    list_conversations_tool: None,
+                    read_conversation_tool: "read".to_string(),
+                    send_message_tool: "send".to_string(),
+                    cancel_turn_tool: None,
+                    resolve_approval_tool: None,
+                    check_asleep_tool: None,
+                    download_attachment_tool: None,
+                },
+            }],
+            ..Default::default()
+        },
+    };
+
+    let now = unix_timestamp_ms();
+    let conn = open_database(&db_path).unwrap();
+    PluginRepository::upsert_plugin(
+        &conn,
+        &InstalledPlugin {
+            plugin_id: plugin_id.clone(),
+            slug: "i18n-logo-connector".to_string(),
+            display_name: "Acme Cloud".to_string(),
+            source_kind: PluginSourceKind::LocalDirectory,
+            trust_tier: PluginTrustTier::Official,
+            category: PluginCategory::Connector,
+            lifecycle_state: PluginLifecycleState::Enabled,
+            installed_version: "1.0.0".to_string(),
+            pinned_version: None,
+            auto_update_policy: Default::default(),
+            expose_tools_to_agents: false,
+            idle_keep_forever: false,
+            source_uri: Some(install_dir.to_string_lossy().into_owned()),
+            created_by_session_id: None,
+            active_content_sha256: "b".repeat(64),
+            manifest: manifest.clone(),
+            last_used_at_ms: None,
+            last_error_code: None,
+            last_error_message: None,
+            installed_at_ms: now,
+            updated_at_ms: now,
+        },
+    )
+    .unwrap();
+    PluginRepository::upsert_version(
+        &conn,
+        &PluginVersionRecord {
+            plugin_id: plugin_id.clone(),
+            version: "1.0.0".to_string(),
+            content_sha256: "b".repeat(64),
+            install_dir: install_dir.to_string_lossy().into_owned(),
+            signature_verified: true,
+            manifest,
+            installed_at_ms: now,
+        },
+    )
+    .unwrap();
+    drop(conn);
+
+    handle.sync_plugin_connectors().unwrap();
+    let summary = handle
+        .list_connectors()
+        .into_iter()
+        .find(|c| c.plugin_id.as_deref() == Some("acme.i18n-logo"))
+        .expect("connector summary present");
+
+    assert_eq!(summary.description, "Localized plugin description");
+    assert_eq!(summary.description_locales, description_locales);
+    assert!(
+        summary
+            .icon_for_theme(false)
+            .is_some_and(|uri| uri.starts_with("data:image/svg+xml;base64,"))
+    );
+    assert!(
+        summary
+            .icon_for_theme(true)
+            .is_some_and(|uri| uri.starts_with("data:image/svg+xml;base64,"))
+    );
+    assert_ne!(summary.icon_for_theme(false), summary.icon_for_theme(true));
+}
+
+#[tokio::test]
+async fn connect_account_persists_custom_silhouette_and_hex_accent_color() {
+    use vibex_core::{BotAvatarColor, BotAvatarKind, default_bot_silhouette};
+
+    let state = Arc::new(Mutex::new(MockManusState {
+        expected_key: "sk-avatar-key".to_string(),
+        user_id: "usr_avatar_1".to_string(),
+        ..Default::default()
+    }));
+    let url = spawn_mock_manus(Arc::clone(&state)).await;
+    let (_dir, _db_path, handle, _events, _wakes) = setup_test_service(Some(&url));
+
+    let mut custom = default_bot_silhouette();
+    custom.id = "custom-cloud-buddy".to_string();
+    custom.name = "Cloud Buddy".to_string();
+
+    let connected = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id: CloudAssistantConnectorId::builtin_manus(),
+            api_key: Some("sk-avatar-key".to_string()),
+            display_name: Some("Cloud Buddy".to_string()),
+            accent_color: Some("#FF6B6B".to_string()),
+            custom_silhouette: Some(custom.clone()),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        connected.bot.avatar.tile_color,
+        BotAvatarColor::Custom {
+            r: 0xFF,
+            g: 0x6B,
+            b: 0x6B,
+        }
+    );
+    match &connected.bot.avatar.kind {
+        BotAvatarKind::Silhouette { spec } => {
+            assert_eq!(spec.id, "custom-cloud-buddy");
+            assert_eq!(spec.name, "Cloud Buddy");
+        }
+        other => panic!("expected Silhouette avatar kind, got {other:?}"),
+    }
+
+    // Invalid custom silhouette is rejected cleanly with typed validation error.
+    let mut bad = default_bot_silhouette();
+    bad.body_path = String::new();
+    let err = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id: CloudAssistantConnectorId::builtin_manus(),
+            api_key: Some("sk-avatar-key".to_string()),
+            display_name: Some("Bad Avatar".to_string()),
+            accent_color: None,
+            custom_silhouette: Some(bad),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "invalid_bot_silhouette");
 }
