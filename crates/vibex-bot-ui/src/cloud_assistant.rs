@@ -11,19 +11,20 @@ use std::sync::Arc;
 use nsh_base::{button, input};
 use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_core::{
-    BotAvatar, BotAvatarColor, BotAvatarKind, BotExpressionState, BotNeedsYouEntry,
-    BotSilhouetteSpec, BotStatusSnapshot, CloudAssistantAccountUpdateRequest,
-    CloudAssistantAccountView, CloudAssistantAuthKind, CloudAssistantConnectRequest,
-    CloudAssistantConnectionState, CloudAssistantConnectorId, CloudAssistantConnectorSummary,
-    CloudAssistantHandoffCardPayload, CloudAssistantHandoffConsentDecision,
-    CloudAssistantHandoffGrantRequest, CloudAssistantHandoffPhase, CloudAssistantNeedsYouKind,
-    CloudAssistantNeedsYouPayload, CloudAssistantOpenConversationRequest,
-    CloudAssistantReconnectRequest, CloudAssistantResolveApprovalRequest,
-    CloudAssistantResolveHandoffConsentRequest, default_bot_silhouette, unix_timestamp_ms,
+    BotAvatar, BotAvatarColor, BotAvatarKind, BotExpressionState, BotId, BotNeedsYouEntry,
+    BotSilhouetteSpec, BotStatusSnapshot, CloudAssistantAccountId,
+    CloudAssistantAccountUpdateRequest, CloudAssistantAccountView, CloudAssistantAuthKind,
+    CloudAssistantConnectRequest, CloudAssistantConnectionState, CloudAssistantConnectorId,
+    CloudAssistantConnectorSummary, CloudAssistantHandoffCardPayload,
+    CloudAssistantHandoffConsentDecision, CloudAssistantHandoffGrantRequest,
+    CloudAssistantHandoffPhase, CloudAssistantNeedsYouKind, CloudAssistantNeedsYouPayload,
+    CloudAssistantOpenConversationRequest, CloudAssistantReconnectRequest,
+    CloudAssistantResolveApprovalRequest, CloudAssistantResolveHandoffConsentRequest,
+    default_bot_silhouette, unix_timestamp_ms,
 };
 use vibex_ui::bot_avatar::{gallery_presets, parse_silhouette_json, to_silhouette_json};
 
-use crate::avatar::{AvatarLiveClock, bot_avatar_live};
+use crate::avatar::{AvatarLiveClock, bot_avatar_circle, bot_avatar_live};
 use crate::bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot};
 use crate::carousel::{AvatarCarouselSignals, avatar_preset_carousel, preset_label};
 use crate::color_picker::{ColorPickerSignals, rainbow_color_trigger, render_color_picker_panel};
@@ -32,7 +33,9 @@ use crate::controls::{
 };
 use crate::icons;
 use crate::inspector::primitives::{card_box, card_section_static_header, info_row, styled_input};
-use crate::theme::{ALL_AVATAR_COLORS, SpaceTheme, avatar_color_label, bot_palette, with_alpha};
+use crate::theme::{
+    ALL_AVATAR_COLORS, SpaceTheme, avatar_color_label, bot_palette, mix_hsla, with_alpha,
+};
 
 /// Local ephemeral state for the 1-step Connect / Reconnect Cloud Assistant dialog.
 #[derive(Clone, Copy)]
@@ -2560,6 +2563,344 @@ pub(crate) fn render_cloud_bot_activity_tab(
     col
 }
 
+#[derive(Clone)]
+struct DelegationGrantRow {
+    bot_id: BotId,
+    bot_name: String,
+    avatar: BotAvatar,
+    auto_approve_handoff: bool,
+    allow_in_routines: bool,
+    max_routine_runs_day: u32,
+    used_today: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DelegationGrantScope {
+    AutoApproveHandoff,
+    AllowInRoutines,
+}
+
+impl DelegationGrantRow {
+    fn is_enabled(&self, scope: DelegationGrantScope) -> bool {
+        match scope {
+            DelegationGrantScope::AutoApproveHandoff => self.auto_approve_handoff,
+            DelegationGrantScope::AllowInRoutines => self.allow_in_routines,
+        }
+    }
+}
+
+fn build_single_grant_toggle_request(
+    row: &DelegationGrantRow,
+    target_account_id: &CloudAssistantAccountId,
+    scope: DelegationGrantScope,
+) -> CloudAssistantHandoffGrantRequest {
+    match scope {
+        DelegationGrantScope::AutoApproveHandoff => CloudAssistantHandoffGrantRequest {
+            source_bot_id: row.bot_id.clone(),
+            target_account_id: target_account_id.clone(),
+            auto_approve_handoff: !row.auto_approve_handoff,
+            allow_in_routines: row.allow_in_routines,
+            max_routine_runs_day: row.max_routine_runs_day,
+        },
+        DelegationGrantScope::AllowInRoutines => CloudAssistantHandoffGrantRequest {
+            source_bot_id: row.bot_id.clone(),
+            target_account_id: target_account_id.clone(),
+            auto_approve_handoff: row.auto_approve_handoff,
+            allow_in_routines: !row.allow_in_routines,
+            max_routine_runs_day: row.max_routine_runs_day,
+        },
+    }
+}
+
+fn build_bulk_grant_toggle_requests(
+    rows: &[DelegationGrantRow],
+    target_account_id: &CloudAssistantAccountId,
+    scope: DelegationGrantScope,
+    enable: bool,
+) -> Vec<CloudAssistantHandoffGrantRequest> {
+    rows.iter()
+        .filter(|row| row.is_enabled(scope) != enable)
+        .map(|row| match scope {
+            DelegationGrantScope::AutoApproveHandoff => CloudAssistantHandoffGrantRequest {
+                source_bot_id: row.bot_id.clone(),
+                target_account_id: target_account_id.clone(),
+                auto_approve_handoff: enable,
+                allow_in_routines: row.allow_in_routines,
+                max_routine_runs_day: row.max_routine_runs_day,
+            },
+            DelegationGrantScope::AllowInRoutines => CloudAssistantHandoffGrantRequest {
+                source_bot_id: row.bot_id.clone(),
+                target_account_id: target_account_id.clone(),
+                auto_approve_handoff: row.auto_approve_handoff,
+                allow_in_routines: enable,
+                max_routine_runs_day: row.max_routine_runs_day,
+            },
+        })
+        .collect()
+}
+
+fn render_delegation_bulk_action_btn(
+    label: &'static str,
+    disabled: bool,
+    theme: SpaceTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let hover_bg = theme.surface_hover;
+    let fg = if disabled {
+        theme.fg_muted
+    } else {
+        theme.fg_secondary
+    };
+    let mut btn = button()
+        .disabled(disabled)
+        .on_press(on_press)
+        .h(px(22.0))
+        .px(px(6.0))
+        .rounded(px(6.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .opacity(if disabled { 0.45 } else { 1.0 })
+        .transition_colors()
+        .duration(110.0)
+        .child(
+            text(label)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg),
+        );
+    if !disabled {
+        btn = btn.cursor_pointer().hover(move |s| s.bg(hover_bg));
+    }
+    btn.into_element()
+}
+
+fn render_bot_delegation_capsule(
+    row: &DelegationGrantRow,
+    enabled: bool,
+    theme: SpaceTheme,
+    on_toggle: impl Fn() + 'static,
+) -> AnyElement {
+    let base_bg = if enabled {
+        mix_hsla(
+            theme.surface_card,
+            theme.primary,
+            if theme.dark { 0.22 } else { 0.14 },
+        )
+    } else {
+        theme.surface_card
+    };
+    let hover_bg = if enabled {
+        mix_hsla(
+            theme.surface_card,
+            theme.primary,
+            if theme.dark { 0.30 } else { 0.21 },
+        )
+    } else {
+        theme.surface_hover
+    };
+    let border = if enabled {
+        with_alpha(theme.primary, if theme.dark { 0.54 } else { 0.48 })
+    } else {
+        theme.border
+    };
+    let fg = if enabled {
+        mix_hsla(
+            theme.primary,
+            theme.fg,
+            if theme.dark { 0.32 } else { 0.28 },
+        )
+    } else {
+        theme.fg_muted
+    };
+
+    let mut btn = button()
+        .on_press(on_toggle)
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .max_w(relative(1.0))
+        .gap(px(6.0))
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(8.0))
+        .bg(base_bg)
+        .border_1()
+        .border_color(border)
+        .cursor_pointer()
+        .transition_colors()
+        .duration(110.0)
+        .hover(move |s| s.bg(hover_bg))
+        .child(
+            view()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .opacity(if enabled { 1.0 } else { 0.65 })
+                .child(bot_avatar_circle(
+                    &row.avatar,
+                    BotExpressionState::Idle,
+                    18.0,
+                    theme.dark,
+                    false,
+                )),
+        )
+        .child(
+            text(row.bot_name.clone())
+                .text_size(px(11.5))
+                .font_weight(if enabled {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(fg)
+                .truncate(),
+        );
+
+    if enabled {
+        btn = btn.child(
+            svg(icons::check())
+                .size(px(11.5))
+                .flex_shrink_0()
+                .text_color(fg),
+        );
+    }
+
+    btn.into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_delegation_scope_section(
+    title: &'static str,
+    subtitle: &'static str,
+    scope: DelegationGrantScope,
+    rows: &[DelegationGrantRow],
+    target_account_id: &CloudAssistantAccountId,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: &Arc<BotSpaceBridge>,
+) -> AnyElement {
+    let total = rows.len();
+    let enabled_count = rows.iter().filter(|r| r.is_enabled(scope)).count();
+    let all_enabled = total > 0 && enabled_count == total;
+    let any_enabled = enabled_count > 0;
+
+    let enable_all_reqs = build_bulk_grant_toggle_requests(rows, target_account_id, scope, true);
+    let disable_all_reqs = build_bulk_grant_toggle_requests(rows, target_account_id, scope, false);
+    let b_enable_all = bridge.clone();
+    let b_disable_all = bridge.clone();
+
+    let header = view()
+        .w_full()
+        .gap(px(3.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            text(title)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!("{enabled_count}/{total}"))
+                                .text_size(px(10.5))
+                                .text_color(if any_enabled {
+                                    theme.primary
+                                } else {
+                                    theme.fg_muted
+                                }),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap(px(2.0))
+                        .child(render_delegation_bulk_action_btn(
+                            locale.tr("Enable all", "全部启用", "全部啟用"),
+                            all_enabled || total == 0,
+                            theme,
+                            move || {
+                                for req in &enable_all_reqs {
+                                    b_enable_all.send(
+                                        BotSpaceCommand::UpdateCloudAssistantHandoffGrant(
+                                            req.clone(),
+                                        ),
+                                    );
+                                }
+                            },
+                        ))
+                        .child(render_delegation_bulk_action_btn(
+                            locale.tr("Disable all", "全部停用", "全部停用"),
+                            !any_enabled,
+                            theme,
+                            move || {
+                                for req in &disable_all_reqs {
+                                    b_disable_all.send(
+                                        BotSpaceCommand::UpdateCloudAssistantHandoffGrant(
+                                            req.clone(),
+                                        ),
+                                    );
+                                }
+                            },
+                        )),
+                ),
+        )
+        .child(
+            text(subtitle)
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted),
+        );
+
+    let mut tray = view()
+        .w_full()
+        .p(px(9.0))
+        .rounded(px(10.0))
+        .bg(theme.surface_subtle)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .flex_row()
+        .flex_wrap()
+        .gap(px(7.0));
+
+    for row in rows {
+        let enabled = row.is_enabled(scope);
+        let req = build_single_grant_toggle_request(row, target_account_id, scope);
+        let b_toggle = bridge.clone();
+        tray = tray.child(render_bot_delegation_capsule(
+            row,
+            enabled,
+            theme,
+            move || {
+                b_toggle.send(BotSpaceCommand::UpdateCloudAssistantHandoffGrant(
+                    req.clone(),
+                ));
+            },
+        ));
+    }
+
+    view()
+        .w_full()
+        .gap(px(7.0))
+        .child(header)
+        .child(tray)
+        .into_element()
+}
+
 /// Renders the Cloud Assistant `Delegation` work tab inside the unified Bot
 /// Inspector shell (Local Bot handoff grants, active/recent cloud handoffs, and
 /// the local-isolation boundary summary).
@@ -2574,43 +2915,18 @@ pub(crate) fn render_cloud_bot_delegation_tab(
     let mut sections: Vec<AnyElement> = Vec::new();
 
     if let Some(acc) = account {
-        let local_bots: Vec<&BotStatusSnapshot> = snap
+        let since_24h_ms = unix_timestamp_ms().saturating_sub(24 * 60 * 60 * 1000);
+        let rows: Vec<DelegationGrantRow> = snap
             .statuses
             .iter()
-            .filter(|s| s.bot.backing_kind != vibex_core::BotBackingKind::CloudAssistant)
-            .collect();
-        let since_24h_ms = unix_timestamp_ms().saturating_sub(24 * 60 * 60 * 1000);
-
-        let mut grants_card = card_box(theme).child(card_section_static_header(
-            locale.tr(
-                "Local Bot delegation grants",
-                "本地 Bot 委派授权",
-                "本地 Bot 委派授權",
-            ),
-            (!local_bots.is_empty()).then(|| local_bots.len().to_string()),
-            None,
-            theme,
-        ));
-        if local_bots.is_empty() {
-            grants_card = grants_card.child(
-                text(locale.tr(
-                    "Create a local Bot first to authorize handoffs or scheduled routine delegations.",
-                    "创建本地 Bot 后即可在此管理委派与定时任务授权。",
-                    "建立本機 Bot 後即可在此管理委派與排程任務授權。",
-                ))
-                .text_size(px(11.5))
-                .text_color(theme.fg_muted),
-            );
-        } else {
-            for local_st in local_bots {
+            .filter(|s| {
+                s.bot.backing_kind != vibex_core::BotBackingKind::CloudAssistant
+                    && s.bot.archived_at_ms.is_none()
+            })
+            .map(|local_st| {
                 let existing_grant = snap.cloud_assistant_grants.iter().find(|g| {
                     g.source_bot_id == local_st.bot.id && g.target_account_id == acc.account_id
                 });
-                let auto = existing_grant.is_some_and(|g| g.auto_approve_handoff);
-                let allow_routines = existing_grant.is_some_and(|g| g.allow_in_routines);
-                let max_runs = existing_grant
-                    .map(|g| g.max_routine_runs_day.clamp(1, 20))
-                    .unwrap_or(5);
                 let used_today = snap
                     .cloud_assistant_handoffs
                     .iter()
@@ -2623,121 +2939,160 @@ pub(crate) fn render_cloud_bot_delegation_tab(
                             && h.phase != CloudAssistantHandoffPhase::Declined
                     })
                     .count();
+                DelegationGrantRow {
+                    bot_id: local_st.bot.id.clone(),
+                    bot_name: local_st.bot.name.clone(),
+                    avatar: local_st.bot.avatar.clone(),
+                    auto_approve_handoff: existing_grant.is_some_and(|g| g.auto_approve_handoff),
+                    allow_in_routines: existing_grant.is_some_and(|g| g.allow_in_routines),
+                    max_routine_runs_day: existing_grant
+                        .map(|g| g.max_routine_runs_day.clamp(1, 20))
+                        .unwrap_or(5),
+                    used_today,
+                }
+            })
+            .collect();
 
-                let src_auto = local_st.bot.id.clone();
-                let tgt_auto = acc.account_id.clone();
-                let b_auto = bridge.clone();
-                let src_routine = local_st.bot.id.clone();
-                let tgt_routine = acc.account_id.clone();
-                let b_routine = bridge.clone();
-                let src_dec = local_st.bot.id.clone();
-                let tgt_dec = acc.account_id.clone();
-                let b_dec = bridge.clone();
-                let src_inc = local_st.bot.id.clone();
-                let tgt_inc = acc.account_id.clone();
-                let b_inc = bridge.clone();
+        let mut grants_card = card_box(theme).child(card_section_static_header(
+            locale.tr(
+                "Local Bot delegation grants",
+                "本地 Bot 委派授权",
+                "本地 Bot 委派授權",
+            ),
+            (!rows.is_empty()).then(|| rows.len().to_string()),
+            None,
+            theme,
+        ));
+        if rows.is_empty() {
+            grants_card = grants_card.child(
+                text(locale.tr(
+                    "Create a local Bot first to authorize handoffs or scheduled routine delegations.",
+                    "创建本地 Bot 后即可在此管理委派与定时任务授权。",
+                    "建立本機 Bot 後即可在此管理委派與排程任務授權。",
+                ))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+            );
+        } else {
+            grants_card = grants_card
+                .child(render_delegation_scope_section(
+                    locale.tr(
+                        "Skip handoff confirmation",
+                        "免确认发送非敏感委派",
+                        "免確認傳送非敏感委派",
+                    ),
+                    locale.tr(
+                        "Choose which local Bots can delegate non-sensitive tasks without prompting.",
+                        "选择哪些本地 Bot 可免确认直接委派非敏感任务。",
+                        "選擇哪些本機 Bot 可免確認直接委派非敏感任務。",
+                    ),
+                    DelegationGrantScope::AutoApproveHandoff,
+                    &rows,
+                    &acc.account_id,
+                    locale,
+                    theme,
+                    &bridge,
+                ))
+                .child(render_delegation_scope_section(
+                    locale.tr(
+                        "Allow in scheduled routines",
+                        "允许定时任务委派",
+                        "允許定時任務委派",
+                    ),
+                    locale.tr(
+                        "Choose which local Bots may delegate during scheduled routines.",
+                        "选择哪些本地 Bot 可在定时任务中自动委派。",
+                        "選擇哪些本機 Bot 可在定時任務中自動委派。",
+                    ),
+                    DelegationGrantScope::AllowInRoutines,
+                    &rows,
+                    &acc.account_id,
+                    locale,
+                    theme,
+                    &bridge,
+                ));
 
-                let mut bot_block = view()
+            let routine_rows: Vec<&DelegationGrantRow> =
+                rows.iter().filter(|r| r.allow_in_routines).collect();
+            if !routine_rows.is_empty() {
+                let mut quota_list = view()
                     .w_full()
-                    .p(px(10.0))
+                    .p(px(9.0))
                     .rounded(px(10.0))
                     .bg(theme.surface_subtle)
-                    .gap(px(7.0))
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .gap(px(6.0))
                     .child(
-                        text(local_st.bot.name.clone())
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.fg),
-                    )
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                text(locale.tr(
-                                    "Skip handoff confirmation",
-                                    "免确认发送非敏感委派",
-                                    "免確認傳送非敏感委派",
-                                ))
-                                .text_size(px(11.5))
-                                .text_color(theme.fg_secondary),
-                            )
-                            .child(toggle_switch(auto, theme.primary, theme, move || {
-                                b_auto.send(BotSpaceCommand::UpdateCloudAssistantHandoffGrant(
-                                    CloudAssistantHandoffGrantRequest {
-                                        source_bot_id: src_auto.clone(),
-                                        target_account_id: tgt_auto.clone(),
-                                        auto_approve_handoff: !auto,
-                                        allow_in_routines: allow_routines,
-                                        max_routine_runs_day: max_runs,
-                                    },
-                                ));
-                            })),
-                    )
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                text(locale.tr(
-                                    "Allow in scheduled routines",
-                                    "允许定时任务委派",
-                                    "允許定時任務委派",
-                                ))
-                                .text_size(px(11.5))
-                                .text_color(theme.fg_secondary),
-                            )
-                            .child(toggle_switch(
-                                allow_routines,
-                                theme.primary,
-                                theme,
-                                move || {
-                                    b_routine.send(
-                                        BotSpaceCommand::UpdateCloudAssistantHandoffGrant(
-                                            CloudAssistantHandoffGrantRequest {
-                                                source_bot_id: src_routine.clone(),
-                                                target_account_id: tgt_routine.clone(),
-                                                auto_approve_handoff: auto,
-                                                allow_in_routines: !allow_routines,
-                                                max_routine_runs_day: max_runs,
-                                            },
-                                        ),
-                                    );
-                                },
-                            )),
+                        text(locale.tr(
+                            "Routine daily caps",
+                            "定时任务每日配额",
+                            "定時任務每日配額",
+                        ))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_muted),
                     );
 
-                if allow_routines {
-                    bot_block = bot_block.child(
+                for row in routine_rows {
+                    let src_dec = row.bot_id.clone();
+                    let tgt_dec = acc.account_id.clone();
+                    let b_dec = bridge.clone();
+                    let src_inc = row.bot_id.clone();
+                    let tgt_inc = acc.account_id.clone();
+                    let b_inc = bridge.clone();
+                    let auto = row.auto_approve_handoff;
+                    let allow_routines = row.allow_in_routines;
+                    let max_runs = row.max_routine_runs_day;
+
+                    quota_list = quota_list.child(
                         view()
                             .w_full()
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .child(
-                                text(locale.tr_fmt(
-                                    "Daily cap: {used} / {cap}",
-                                    "今日配额：{used} / {cap} 次",
-                                    "今日配額：{used} / {cap} 次",
-                                    &[
-                                        ("used", used_today.to_string()),
-                                        ("cap", max_runs.to_string()),
-                                    ],
-                                ))
-                                .text_size(px(11.0))
-                                .text_color(theme.fg_muted),
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(bot_avatar_circle(
+                                        &row.avatar,
+                                        BotExpressionState::Idle,
+                                        16.0,
+                                        theme.dark,
+                                        false,
+                                    ))
+                                    .child(
+                                        text(row.bot_name.clone())
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.fg)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        text(locale.tr_fmt(
+                                            "{used} / {cap} today",
+                                            "今日 {used}/{cap}",
+                                            "今日 {used}/{cap}",
+                                            &[
+                                                ("used", row.used_today.to_string()),
+                                                ("cap", max_runs.to_string()),
+                                            ],
+                                        ))
+                                        .text_size(px(10.5))
+                                        .text_color(theme.fg_muted)
+                                        .flex_shrink_0(),
+                                    ),
                             )
                             .child(
                                 view()
                                     .flex_row()
                                     .items_center()
+                                    .flex_shrink_0()
                                     .gap(px(4.0))
                                     .child(pill_button(
                                         "-",
@@ -2791,7 +3146,7 @@ pub(crate) fn render_cloud_bot_delegation_tab(
                     );
                 }
 
-                grants_card = grants_card.child(bot_block);
+                grants_card = grants_card.child(quota_list);
             }
         }
         sections.push(grants_card.into_element());
@@ -3029,6 +3384,249 @@ mod tests {
                 b: 0xEF,
             }),
             "#12ABEF"
+        );
+    }
+
+    #[test]
+    fn delegation_capsule_grant_builders_preserve_orthogonal_flags_and_filter_bulk_noop() {
+        let acct = CloudAssistantAccountId::parse("ca_acc_test").unwrap();
+        let rows = vec![
+            DelegationGrantRow {
+                bot_id: BotId::parse("bot_alpha").unwrap(),
+                bot_name: "团子".to_string(),
+                avatar: BotAvatar::default(),
+                auto_approve_handoff: true,
+                allow_in_routines: false,
+                max_routine_runs_day: 7,
+                used_today: 0,
+            },
+            DelegationGrantRow {
+                bot_id: BotId::parse("bot_beta").unwrap(),
+                bot_name: "星宝".to_string(),
+                avatar: BotAvatar::default(),
+                auto_approve_handoff: false,
+                allow_in_routines: true,
+                max_routine_runs_day: 9,
+                used_today: 2,
+            },
+        ];
+
+        // Single toggle flips only the target scope and preserves the other flag & daily cap.
+        let toggle_alpha = build_single_grant_toggle_request(
+            &rows[0],
+            &acct,
+            DelegationGrantScope::AutoApproveHandoff,
+        );
+        assert!(!toggle_alpha.auto_approve_handoff);
+        assert!(!toggle_alpha.allow_in_routines);
+        assert_eq!(toggle_alpha.max_routine_runs_day, 7);
+
+        let toggle_beta = build_single_grant_toggle_request(
+            &rows[1],
+            &acct,
+            DelegationGrantScope::AllowInRoutines,
+        );
+        assert!(!toggle_beta.auto_approve_handoff);
+        assert!(!toggle_beta.allow_in_routines);
+        assert_eq!(toggle_beta.max_routine_runs_day, 9);
+
+        // Bulk enable all for AutoApproveHandoff emits only for `bot_beta`, preserving routines=true & cap=9.
+        let enable_all_auto = build_bulk_grant_toggle_requests(
+            &rows,
+            &acct,
+            DelegationGrantScope::AutoApproveHandoff,
+            true,
+        );
+        assert_eq!(enable_all_auto.len(), 1);
+        assert_eq!(enable_all_auto[0].source_bot_id.as_str(), "bot_beta");
+        assert!(enable_all_auto[0].auto_approve_handoff);
+        assert!(enable_all_auto[0].allow_in_routines);
+        assert_eq!(enable_all_auto[0].max_routine_runs_day, 9);
+
+        // Bulk disable all for AllowInRoutines emits only for `bot_beta`, preserving auto=false & cap=9.
+        let disable_all_routines = build_bulk_grant_toggle_requests(
+            &rows,
+            &acct,
+            DelegationGrantScope::AllowInRoutines,
+            false,
+        );
+        assert_eq!(disable_all_routines.len(), 1);
+        assert_eq!(disable_all_routines[0].source_bot_id.as_str(), "bot_beta");
+        assert!(!disable_all_routines[0].auto_approve_handoff);
+        assert!(!disable_all_routines[0].allow_in_routines);
+        assert_eq!(disable_all_routines[0].max_routine_runs_day, 9);
+    }
+
+    #[test]
+    fn delegation_tab_mounts_bot_3d_canvas_avatars_inside_capsules() {
+        use nsh_core::{
+            AttributedText, Core, MountItem, Points, Size, TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotBackingKind, BotExecutionPolicy,
+            BotLookAroundConfig, BotMemoryConfig, BotPeerLinkPreset, BotRecord, BotReplyStyle,
+            CloudAssistantHandoffGrant, SessionToolSettings, WorkspaceId,
+        };
+
+        #[derive(Default)]
+        struct NoopTextEngine;
+
+        impl TextEngine for NoopTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points(chars as f32 * 8.0),
+                    height: Points(16.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        fn make_bot(
+            id: &str,
+            name: &str,
+            backing: BotBackingKind,
+            cloud_account_id: Option<CloudAssistantAccountId>,
+        ) -> BotStatusSnapshot {
+            let bot_id = BotId::parse(id).unwrap();
+            BotStatusSnapshot {
+                bot: BotRecord {
+                    id: bot_id,
+                    slug: id.to_string(),
+                    name: name.to_string(),
+                    description: String::new(),
+                    backing_kind: backing,
+                    cloud_assistant_account_id: cloud_account_id,
+                    template_id: None,
+                    avatar: BotAvatar::default(),
+                    reply_style: BotReplyStyle::default(),
+                    soul: String::new(),
+                    soul_sha256: String::new(),
+                    paused: false,
+                    first_look_completed: true,
+                    default_runtime: None,
+                    autonomy_preset: BotAutonomyPreset::default(),
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    tools: SessionToolSettings::default(),
+                    execution_policy: BotExecutionPolicy::default(),
+                    allowed_project_ids: Vec::new(),
+                    skill_project_ids: Vec::new(),
+                    home_workspace_id: WorkspaceId::new(),
+                    home_session_id: Some(vibex_core::VibexSessionId::new()),
+                    accepted_offers: Vec::new(),
+                    memory_config: BotMemoryConfig::default(),
+                    look_around: BotLookAroundConfig::default(),
+                    peer_link_preset: BotPeerLinkPreset::default(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    archived_at_ms: None,
+                },
+                expression: BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                managed_sessions: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: String::new(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+            }
+        }
+
+        #[component]
+        fn DelegationTabRoot() -> impl IntoElement {
+            let account_id = CloudAssistantAccountId::parse("ca_acc_muse").unwrap();
+            let cloud_bot = make_bot(
+                "bot_muse",
+                "Muse",
+                BotBackingKind::CloudAssistant,
+                Some(account_id.clone()),
+            );
+            let local_a = make_bot("bot_dango", "团子", BotBackingKind::LocalRuntime, None);
+            let local_b = make_bot("bot_star", "星宝", BotBackingKind::LocalRuntime, None);
+
+            let snap = BotSpaceSnapshot {
+                locale: BotSpaceLocale::ZhCn,
+                statuses: vec![cloud_bot.clone(), local_a.clone(), local_b],
+                cloud_assistant_accounts: vec![CloudAssistantAccountView {
+                    account_id: account_id.clone(),
+                    connector_id: CloudAssistantConnectorId::parse("plugin:acme.muse:main")
+                        .unwrap(),
+                    connector_display_name: "Muse".to_string(),
+                    bot_id: cloud_bot.bot.id.clone(),
+                    remote_account_id: "u1".to_string(),
+                    display_name: Some("Muse".to_string()),
+                    account_email: None,
+                    accent_color: None,
+                    connection_state: CloudAssistantConnectionState::Ready,
+                    state_detail: None,
+                    receive_proactive: true,
+                    last_synced_at_ms: None,
+                    capabilities: CloudAssistantCapabilities::default(),
+                    service_home_url: None,
+                    active_handoff_count: 0,
+                    pending_approval_count: 0,
+                    plugin_id: Some("acme.muse".to_string()),
+                    plugin_version: Some("1.0.0".to_string()),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                }],
+                cloud_assistant_grants: vec![CloudAssistantHandoffGrant {
+                    source_bot_id: local_a.bot.id,
+                    target_account_id: account_id,
+                    auto_approve_handoff: true,
+                    allow_in_routines: true,
+                    max_routine_runs_day: 5,
+                    granted_at_ms: 1,
+                    updated_at_ms: 1,
+                }],
+                ..Default::default()
+            };
+
+            let theme = SpaceTheme::from_snapshot(&snap);
+            let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+            super::render_cloud_bot_delegation_tab(&snap, &cloud_bot, theme, bridge).into_element()
+        }
+
+        let mut core = Core::new(
+            NoopTextEngine,
+            Size {
+                width: Points(380.0),
+                height: Points(720.0),
+            },
+        );
+        let root = Root::new::<DelegationTabRoot>(|| ());
+        core.mount_root(&root);
+
+        let mut canvas_count = 0usize;
+        for _ in 0..6 {
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                if let MountItem::Create {
+                    kind: ViewKind::Canvas,
+                    ..
+                } = item
+                {
+                    canvas_count += 1;
+                }
+            }
+        }
+
+        // 2 local Bots × 2 capsule trays + 1 routine daily-cap row = 5 synchronous 3D Bot canvases.
+        assert!(
+            canvas_count >= 5,
+            "expected at least 5 synchronous 3D Bot avatar canvases across capsules and quota row, got {canvas_count}"
         );
     }
 }
