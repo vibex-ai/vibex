@@ -101,7 +101,7 @@ Rules:
      or `"silent"` with `items: []` (bugfix-only patches that need no prompt).
    - Keep `items` focused (at most 5), with unique lowercase kebab-case `id`s,
      explicit `surfaces` (`desktop`, `mobile`, `tui`), and both `en` and `zh-CN`
-     copy within length limits (`title` ≤ 70 / 32 chars, `summary` ≤ 160 / 85
+     copy within length limits (`title` ≤ 70 / 40 chars, `summary` ≤ 160 / 85
      chars, `action.label` ≤ 24 / 10 chars with no trailing `…` or `...`).
    - Only use allowed typed `action.kind` values (`open_settings_section`,
      `open_plugins`, `open_bot_link`, `open_pairing`, `open_release_notes`), and

@@ -25,7 +25,7 @@ use vibex_nsh_ui::{
 };
 use vibex_ui::{
     DEFAULT_EXPANDED_RELEASES, WhatsNewActionKind, WhatsNewDetailBlock, WhatsNewEntry,
-    WhatsNewItem, WhatsNewItemKind, resolve_whats_new_media_uri, split_expanded_and_folded,
+    WhatsNewItem, WhatsNewItemKind, split_expanded_and_folded,
 };
 
 pub const WHATS_NEW_DIALOG_MAX_WIDTH: f32 = 580.0;
@@ -797,17 +797,11 @@ fn render_detail_block(
                 }))
                 .into_element()
         }
-        WhatsNewDetailBlock::Image {
-            src,
-            dark_src,
-            alt,
-            caption,
-            ..
-        } => {
+        WhatsNewDetailBlock::Image { alt, caption, .. } => {
             let animated = block.is_animated_media();
             let aspect = block.aspect_ratio_value();
             let frame_h = (inner_media_width / aspect).clamp(150.0, 290.0);
-            let resolved_uri = resolve_whats_new_media_uri(src, dark_src.as_deref(), theme.dark);
+            let resolved_uri = block.resolve_media_uri(locale_tag, theme.dark);
             let caption_text = caption
                 .as_ref()
                 .map(|c| c.resolve(locale_tag).to_string())
@@ -817,7 +811,15 @@ fn render_detail_block(
                 .map(|a| a.resolve(locale_tag).to_string())
                 .filter(|a| !a.is_empty());
 
-            let media_key = format!("{block_key}:{}", if theme.dark { "dark" } else { "light" });
+            let media_locale_bucket = if locale_tag.trim().to_ascii_lowercase().starts_with("zh") {
+                "zh"
+            } else {
+                "en"
+            };
+            let media_key = format!(
+                "{block_key}:{media_locale_bucket}:{}",
+                if theme.dark { "dark" } else { "light" }
+            );
             let is_remote = resolved_uri
                 .as_deref()
                 .is_some_and(|u| u.starts_with("https://"));
