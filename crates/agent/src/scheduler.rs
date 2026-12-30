@@ -1340,7 +1340,9 @@ impl<'a> ScheduledTaskRunner<'a> {
             vibex_core::TimelineRedactionState::None,
         ) {
             Ok(item) => {
-                let _ = self.manager.publish_external_timeline_item(item);
+                if let Ok(published) = self.manager.publish_external_timeline_item(item) {
+                    self.manager.publish_turn_completed_notification(&published);
+                }
                 Some(RedactedDiagnostic {
                     key: "routineDeliveredTo".to_string(),
                     value: delivery_session_id.as_str().to_string(),
@@ -3054,6 +3056,8 @@ mod tests {
             delivery_session_id: Some(delivery_topic.id.clone()),
         };
 
+        let mut notifications = harness.subscribe_notifications();
+
         // 1. Substantive output is delivered to delivery_session_id without triggering a second turn.
         let task_substantive = insert_bot_routine_task(
             &conn,
@@ -3097,6 +3101,20 @@ mod tests {
         assert!(delivered_msgs[0].contains("Routine: CI Watch"));
         assert!(delivered_msgs[0].contains("Found 2 flaky tests in CI."));
 
+        // Only the delivered Home topic raises a completion notification — never the isolated RoutineRun.
+        let delivered_notif = notifications
+            .try_recv()
+            .expect("substantive routine delivery notifies bound delivery topic");
+        assert_eq!(delivered_notif.session_id, delivery_topic.id);
+        assert_eq!(
+            delivered_notif.kind,
+            vibex_core::AgentNotificationKind::TurnCompleted
+        );
+        assert!(matches!(
+            notifications.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
         // 2. [[QUIET]] output is suppressed (no new message delivered).
         provider.set_reply("[[QUIET]]");
         let conn = harness.open_migrated().unwrap();
@@ -3116,6 +3134,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r2.succeeded, 1);
+        assert!(
+            matches!(
+                notifications.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "[[QUIET]] routine run must not emit any notification"
+        );
 
         // 3. vibex_bot_noop notice suppresses delivery even when assistant emits a closing note.
         provider.set_reply("Nothing to report.");
@@ -3137,6 +3162,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r3.succeeded, 1);
+        assert!(
+            matches!(
+                notifications.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "vibex_bot_noop routine run must not emit any notification"
+        );
 
         let page_after = harness
             .fetch_timeline(FetchTimelineRequest {

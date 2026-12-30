@@ -6193,6 +6193,8 @@ impl AgentManager {
 
         let session_title_locked =
             SessionRepository::is_title_locked(&conn, &session.id).unwrap_or(false);
+        let pre_turn_sequence =
+            TimelineRepository::latest_sequence(&conn, &session.id).unwrap_or(0);
 
         drop(conn);
 
@@ -6202,6 +6204,7 @@ impl AgentManager {
             .chain(startup_items)
             .collect::<Vec<_>>();
         let coalesce_after_sequence = appended.iter().map(|item| item.sequence).max().unwrap_or(0);
+        let turn_start_sequence = coalesce_after_sequence.max(pre_turn_sequence);
 
         if let Some(submission_id) = message_submission_id.as_ref()
             && !appended.is_empty()
@@ -6212,6 +6215,12 @@ impl AgentManager {
         if let Some(on_turn_dispatched) = on_turn_dispatched {
             on_turn_dispatched(appended.clone());
         }
+
+        let is_system_continuation =
+            matches!(
+                request.provenance,
+                vibex_core::MessageProvenance::SystemContinuation { .. }
+            ) || vibex_core::is_internal_provenance_envelope_text(&request.text);
 
         let (expanded_request_text, provider_attachments) =
             vibex_core::expand_pasted_text_attachments(&request.text, &request.attachments);
@@ -6649,6 +6658,13 @@ impl AgentManager {
         if turn_completed
             && next_state == AgentSessionState::Idle
             && let Some(item) = appended.iter().max_by_key(|item| item.sequence)
+            && should_publish_turn_completed_notification(
+                &conn,
+                &session.id,
+                is_system_continuation,
+                turn_start_sequence,
+                &appended,
+            )
         {
             self.publish_notification(AgentNotificationIntent::turn_completed(item));
         }
@@ -9079,7 +9095,9 @@ impl AgentManager {
         if let Some(session) = SessionRepository::get(conn, session_id)? {
             self.publish_root_session_update(conn, session);
         }
-        if let Ok(item) = item {
+        if let Ok(item) = item
+            && should_publish_turn_failed_notification(conn, session_id)
+        {
             self.publish_notification(AgentNotificationIntent::turn_failed(&item));
         }
         Ok(())
@@ -9653,6 +9671,10 @@ impl AgentManager {
         }
     }
 
+    pub(crate) fn publish_turn_completed_notification(&self, item: &TimelineItem) {
+        self.publish_notification(AgentNotificationIntent::turn_completed(item));
+    }
+
     fn publish_notification(&self, notification: AgentNotificationIntent) {
         let _ = self.notification_events.send(notification);
     }
@@ -10204,6 +10226,148 @@ fn attention_notification(item: &TimelineItem) -> Option<AgentNotificationIntent
         }
         _ => None,
     }
+}
+
+/// Returns `true` when `session_id` is an internal/background session or a
+/// non-standalone Bot backing session (`Thread`, `ImThread`, `RoutineRun`,
+/// `LookAroundRun`, `TidyUpRun`, `StandbyTopic`, `PeerConsult`, delegated
+/// child worker, or `/btw` side-chat) that must not emit standalone
+/// `TurnCompleted` / `TurnFailed` notifications.
+pub(super) fn session_suppresses_terminal_notifications(
+    conn: &DbConnection,
+    session_id: &VibexSessionId,
+) -> bool {
+    if vibex_db::BotSessionRepository::get_by_session(conn, session_id)
+        .ok()
+        .flatten()
+        .is_some_and(|link| link.kind.suppresses_terminal_notifications())
+    {
+        return true;
+    }
+    if SessionRepository::is_delegated_child(conn, session_id).unwrap_or(false) {
+        return true;
+    }
+    if SessionSideChatRepository::is_side_chat(conn, session_id).unwrap_or(false) {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when the timeline items produced in a turn carry no
+/// user-facing assistant reply that should raise a completion notification
+/// (e.g. `vibex_bot_noop`, `[[QUIET]]`, `[[NEXT]]`-only, empty/whitespace, or
+/// internal provenance envelopes).
+pub(super) fn turn_output_is_silent(items: &[TimelineItem], require_visible_reply: bool) -> bool {
+    if items.iter().any(|item| {
+        matches!(item.payload, TimelinePayload::SystemNotice(_))
+            && item
+                .provider_correlation_id
+                .as_deref()
+                .is_some_and(|cid| cid.starts_with(vibex_core::BOT_NOOP_CORRELATION_PREFIX))
+    }) {
+        return true;
+    }
+
+    let mut saw_agent_message = false;
+    let mut saw_visible_agent_message = false;
+    let mut streamed_delta = String::new();
+
+    for item in items {
+        match &item.payload {
+            TimelinePayload::AgentMessage(msg) => {
+                saw_agent_message = true;
+                if vibex_core::sanitize_bot_preview_text(&msg.text).is_some() {
+                    saw_visible_agent_message = true;
+                }
+            }
+            TimelinePayload::AgentMessageDelta(delta) => {
+                streamed_delta.push_str(&delta.text_delta);
+            }
+            _ => {}
+        }
+    }
+
+    if saw_agent_message {
+        return !saw_visible_agent_message;
+    }
+    if !streamed_delta.is_empty() {
+        return vibex_core::sanitize_bot_preview_text(&streamed_delta).is_none();
+    }
+    require_visible_reply
+}
+
+fn should_publish_turn_completed_notification(
+    conn: &DbConnection,
+    session_id: &VibexSessionId,
+    is_system_continuation: bool,
+    after_sequence: i64,
+    appended: &[TimelineItem],
+) -> bool {
+    if session_suppresses_terminal_notifications(conn, session_id) {
+        return false;
+    }
+    if TimelineRepository::has_provider_correlation_prefix_after(
+        conn,
+        session_id,
+        vibex_core::BOT_NOOP_CORRELATION_PREFIX,
+        after_sequence,
+    )
+    .unwrap_or(false)
+    {
+        return false;
+    }
+    let is_bot_session = vibex_db::BotSessionRepository::get_by_session(conn, session_id)
+        .ok()
+        .flatten()
+        .is_some();
+    !turn_output_is_silent(appended, is_system_continuation || is_bot_session)
+}
+
+pub(super) fn should_publish_agent_initiated_turn_completed_notification(
+    conn: &DbConnection,
+    session_id: &VibexSessionId,
+    after_sequence: i64,
+) -> bool {
+    if session_suppresses_terminal_notifications(conn, session_id) {
+        return false;
+    }
+    if TimelineRepository::has_provider_correlation_prefix_after(
+        conn,
+        session_id,
+        vibex_core::BOT_NOOP_CORRELATION_PREFIX,
+        after_sequence,
+    )
+    .unwrap_or(false)
+    {
+        return false;
+    }
+    let is_bot_session = vibex_db::BotSessionRepository::get_by_session(conn, session_id)
+        .ok()
+        .flatten()
+        .is_some();
+    let Ok(page) = TimelineRepository::fetch_after(conn, session_id, Some(after_sequence), 100)
+    else {
+        return !is_bot_session;
+    };
+    !turn_output_is_silent(&page.items, is_bot_session)
+}
+
+fn should_publish_turn_failed_notification(
+    conn: &DbConnection,
+    session_id: &VibexSessionId,
+) -> bool {
+    if session_suppresses_terminal_notifications(conn, session_id) {
+        return false;
+    }
+    let is_bot_session = vibex_db::BotSessionRepository::get_by_session(conn, session_id)
+        .ok()
+        .flatten()
+        .is_some();
+    !(is_bot_session
+        && TimelineRepository::latest_user_message(conn, session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|msg| vibex_core::is_hidden_system_user_message(&msg)))
 }
 
 fn should_coalesce_provider_event(event: &ProviderEvent) -> bool {
@@ -17191,6 +17355,281 @@ mod tests {
                 .unwrap()
                 .contains("private provider failure")
         );
+
+        drop(conn);
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn bot_silent_and_internal_sessions_suppress_terminal_notifications() {
+        let db_path = temp_db_path("bot-silent-terminal-notifications");
+        let workspace_root = temp_workspace_path("bot-silent-terminal-notifications");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let manager = AgentManager::new(&db_path).unwrap();
+        let mut conn = manager.open_migrated().unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+
+        let make_session = |conn: &DbConnection, title: &str| {
+            insert_session(
+                conn,
+                title,
+                &project.id,
+                &workspace.id,
+                &workspace.root_path,
+                AgentId::parse("bot-notif-agent").unwrap(),
+                AgentSessionState::Idle,
+            )
+        };
+        let home = make_session(&conn, "Steward Home");
+        let bot = vibex_core::BotRecord {
+            id: vibex_core::BotId::new(),
+            slug: "steward-notif-test".to_string(),
+            name: "Steward".to_string(),
+            description: String::new(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
+            template_id: None,
+            avatar: Default::default(),
+            reply_style: Default::default(),
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: false,
+            default_runtime: None,
+            autonomy_preset: Default::default(),
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: Default::default(),
+            execution_policy: Default::default(),
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: workspace.id.clone(),
+            home_session_id: Some(home.id.clone()),
+            accepted_offers: Vec::new(),
+            memory_config: Default::default(),
+            look_around: Default::default(),
+            peer_link_preset: Default::default(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            archived_at_ms: None,
+        };
+        vibex_db::BotRepository::insert(&conn, &bot).unwrap();
+        vibex_db::BotSessionRepository::link(
+            &conn,
+            &vibex_core::BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: home.id.clone(),
+                kind: vibex_core::BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+        let make_item = |session_id: &VibexSessionId,
+                         seq: i64,
+                         payload: TimelinePayload,
+                         provider_corr: Option<&str>| TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence: seq,
+            timestamp_ms: seq * 1_000,
+            source: TimelineSource::Agent,
+            kind: payload.kind(),
+            correlation_id: None,
+            provider_correlation_id: provider_corr.map(str::to_string),
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload,
+        };
+
+        // 1. [[QUIET]] and internal-envelope replies in Bot Home are suppressed.
+        let quiet_items = vec![make_item(
+            &home.id,
+            1,
+            TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: "[[QUIET]]".to_string(),
+                is_final: true,
+            }),
+            None,
+        )];
+        assert!(!should_publish_turn_completed_notification(
+            &conn,
+            &home.id,
+            true,
+            0,
+            &quiet_items
+        ));
+        assert!(!should_publish_turn_completed_notification(
+            &conn,
+            &home.id,
+            false,
+            0,
+            &quiet_items
+        ));
+
+        // 2. Real reply in Bot Home IS published.
+        let real_items = vec![make_item(
+            &home.id,
+            2,
+            TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: "PR #42 CI failed on clippy.".to_string(),
+                is_final: true,
+            }),
+            None,
+        )];
+        assert!(should_publish_turn_completed_notification(
+            &conn,
+            &home.id,
+            true,
+            0,
+            &real_items
+        ));
+
+        // 3. Tool-only silent Bot turn (no AgentMessage) is suppressed.
+        let tool_only = vec![make_item(
+            &home.id,
+            3,
+            TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                tool_call_id: "tc-1".to_string(),
+                tool_name: "vibex_forge_list_prs".to_string(),
+                status: vibex_core::ToolCallStatus::Completed,
+                summary: "List PRs".to_string(),
+                input_summary: None,
+                output_summary: None,
+                raw_extension: None,
+            }),
+            None,
+        )];
+        assert!(!should_publish_turn_completed_notification(
+            &conn, &home.id, true, 0, &tool_only
+        ));
+
+        // 4. Persisted vibex_bot_noop notice in this turn suppresses even a non-empty closing note,
+        //    but does NOT suppress a subsequent turn whose start sequence is after the noop notice.
+        let noop_notice = TimelineRepository::append(
+            &mut conn,
+            &home.id,
+            TimelineSource::System,
+            TimelinePayload::SystemNotice(SystemNoticePayload {
+                level: SystemNoticeLevel::Info,
+                message: "Bot noop (silent): nothing actionable".to_string(),
+            }),
+            None,
+            Some(&format!(
+                "{}test-1",
+                vibex_core::BOT_NOOP_CORRELATION_PREFIX
+            )),
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        assert!(!should_publish_turn_completed_notification(
+            &conn,
+            &home.id,
+            true,
+            noop_notice.sequence - 1,
+            &real_items
+        ));
+        assert!(should_publish_turn_completed_notification(
+            &conn,
+            &home.id,
+            false,
+            noop_notice.sequence,
+            &real_items
+        ));
+
+        // 5. Internal/non-standalone Bot session kinds suppress both completed and failed notifications.
+        for kind in [
+            vibex_core::BotSessionKind::Thread,
+            vibex_core::BotSessionKind::ImThread,
+            vibex_core::BotSessionKind::RoutineRun,
+            vibex_core::BotSessionKind::LookAroundRun,
+            vibex_core::BotSessionKind::TidyUpRun,
+            vibex_core::BotSessionKind::StandbyTopic,
+            vibex_core::BotSessionKind::PeerConsult,
+        ] {
+            let s = make_session(&conn, &format!("Bot {kind:?}"));
+            vibex_db::BotSessionRepository::link(
+                &conn,
+                &vibex_core::BotSessionLink {
+                    bot_id: bot.id.clone(),
+                    session_id: s.id.clone(),
+                    kind,
+                    external_ref: None,
+                    is_home: false,
+                    created_at_ms: 1_000,
+                },
+            )
+            .unwrap();
+            assert!(
+                !should_publish_turn_completed_notification(&conn, &s.id, false, 0, &real_items),
+                "{kind:?} must suppress TurnCompleted"
+            );
+            assert!(
+                !should_publish_turn_failed_notification(&conn, &s.id),
+                "{kind:?} must suppress TurnFailed"
+            );
+        }
+
+        // 6. Side-chat sessions suppress terminal notifications.
+        let side_chat = make_session(&conn, "Side Chat");
+        SessionSideChatRepository::link(&conn, &side_chat.id, &home.id).unwrap();
+        assert!(!should_publish_turn_completed_notification(
+            &conn,
+            &side_chat.id,
+            false,
+            0,
+            &real_items
+        ));
+        assert!(!should_publish_turn_failed_notification(
+            &conn,
+            &side_chat.id
+        ));
+
+        // 7. Bot Home failures on SystemContinuation are suppressed; HumanInput failures still notify.
+        TimelineRepository::append(
+            &mut conn,
+            &home.id,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "[From GitHub:org/repo · github_steward_event · authority=info_only]\nopened"
+                    .to_string(),
+                attachments: Vec::new(),
+                delivery: UserMessageDelivery::Prompt,
+                provenance: vibex_core::MessageProvenance::SystemContinuation {
+                    policy_id: "bot:github_steward_event".to_string(),
+                    trigger_event_id: "evt-1".to_string(),
+                },
+                mentions: Vec::new(),
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        assert!(!should_publish_turn_failed_notification(&conn, &home.id));
+
+        TimelineRepository::append(
+            &mut conn,
+            &home.id,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "Check latest PR".to_string(),
+                attachments: Vec::new(),
+                delivery: UserMessageDelivery::Prompt,
+                provenance: vibex_core::MessageProvenance::HumanInput,
+                mentions: Vec::new(),
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        assert!(should_publish_turn_failed_notification(&conn, &home.id));
 
         drop(conn);
         cleanup_db(&db_path);

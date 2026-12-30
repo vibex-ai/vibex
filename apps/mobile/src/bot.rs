@@ -181,6 +181,11 @@ struct BotCache {
     topics_supported: bool,
     /// Maps every known Bot session id (home + side topics + thread + routine runs) to its owning `BotId`.
     session_to_bot: BTreeMap<String, BotId>,
+    /// Maps known Bot session ids to their authoritative [`vibex_core::BotSessionKind`]
+    /// so internal/background runs (`RoutineRun`, `LookAroundRun`, `TidyUpRun`,
+    /// `StandbyTopic`, `PeerConsult`) and backing threads (`Thread`, `ImThread`)
+    /// stay excluded from notifications, Live Updates, and direct Bot unread badges.
+    session_kinds: BTreeMap<String, vibex_core::BotSessionKind>,
     /// Maps `BotNeedsYouEntry.id` to the backing entry so approve/snooze/dismiss can dispatch RPCs.
     needs_you_by_id: BTreeMap<String, BotNeedsYouEntry>,
 }
@@ -204,6 +209,7 @@ impl Default for BotCache {
             selected_session_by_bot: BTreeMap::new(),
             topics_supported: true,
             session_to_bot: BTreeMap::new(),
+            session_kinds: BTreeMap::new(),
             needs_you_by_id: BTreeMap::new(),
         }
     }
@@ -603,6 +609,7 @@ impl BotController {
                 persisted.topics_by_bot,
                 persisted.topics_supported,
                 persisted.session_to_bot,
+                persisted.session_kinds,
             )
         };
         if self.excluded_ids.get_untracked() != excluded {
@@ -624,6 +631,7 @@ impl BotController {
                 cache.topics_by_bot.clone(),
                 cache.topics_supported,
                 cache.session_to_bot.clone(),
+                cache.session_kinds.clone(),
             )
         };
         drop(crate::runtime::handle().spawn_blocking(move || {
@@ -1142,6 +1150,19 @@ impl BotController {
         self.cache.borrow().session_to_bot.get(session_id).cloned()
     }
 
+    /// Returns `true` when `session_id` belongs to a non-user-facing Bot
+    /// background run (`RoutineRun`, `LookAroundRun`, `TidyUpRun`,
+    /// `StandbyTopic`, `PeerConsult`) or a non-standalone backing thread
+    /// (`Thread`, `ImThread`) that must never trigger standalone mobile
+    /// notifications, Live Updates cards, or direct Bot unread badges.
+    pub(crate) fn is_non_notification_bot_session(&self, session_id: &str) -> bool {
+        if !self.feature_enabled.get_untracked() {
+            return false;
+        }
+        let cache = self.cache.borrow();
+        is_non_notification_bot_session(&cache, session_id)
+    }
+
     /// Returns display name, 3D avatar, expression, and optional topic metadata
     /// for a session owned by a persistent Vibex Bot.
     pub(crate) fn live_metadata_for_session(&self, session_id: &str) -> Option<BotLiveMetadata> {
@@ -1175,9 +1196,7 @@ impl BotController {
         };
         let topic_preview = topic
             .and_then(|t| t.preview.as_deref())
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned);
+            .and_then(vibex_core::sanitize_bot_preview_text);
         Some(BotLiveMetadata {
             bot_id: status.bot.id.as_str().to_owned(),
             bot_name: status.bot.name.clone(),
@@ -1484,6 +1503,9 @@ impl BotController {
             let Some(bot_id) = cache.session_to_bot.get(session.id.as_str()) else {
                 continue;
             };
+            if is_non_notification_bot_session(&cache, session.id.as_str()) {
+                continue;
+            }
             let ts = session.last_message_at_ms.max(session.updated_at_ms);
             let is_active = active_session.as_deref() == Some(session.id.as_str());
             match seen.get(session.id.as_str()).copied() {
@@ -1569,6 +1591,7 @@ impl BotController {
                     topics_by_bot,
                     topics_supported,
                     session_to_bot,
+                    session_kinds,
                 })) => {
                     let excluded = {
                         let mut cache = controller.cache.borrow_mut();
@@ -1580,6 +1603,7 @@ impl BotController {
                             topics_by_bot,
                             topics_supported,
                             session_to_bot,
+                            session_kinds,
                         )
                     };
                     if controller.excluded_ids.get_untracked() != excluded {
@@ -1746,11 +1770,12 @@ impl BotController {
                     cache
                         .room_streaming
                         .insert(key, (sender_label.clone(), text.clone()));
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
+                    if !vibex_core::is_potential_bot_quiet_prefix(text)
+                        && let Some(clean) = vibex_core::sanitize_bot_preview_text(text)
+                    {
                         cache
                             .room_previews
-                            .insert(room_id.clone(), format!("{sender_label}: {trimmed}"));
+                            .insert(room_id.clone(), format!("{sender_label}: {clean}"));
                     }
                 }
                 self.reproject_rooms();
@@ -1763,9 +1788,12 @@ impl BotController {
                     if viewing && cache.room_streaming.contains_key(&key) {
                         cache.room_settling.insert(key);
                     } else {
-                        cache.room_streaming.remove(&key);
+                        let had_visible_reply =
+                            cache.room_streaming.remove(&key).is_none_or(|(_, text)| {
+                                vibex_core::sanitize_bot_preview_text(&text).is_some()
+                            });
                         cache.room_settling.remove(&key);
-                        if !viewing {
+                        if !viewing && had_visible_reply {
                             *cache.room_unread.entry(room_id.clone()).or_insert(0) += 1;
                         }
                     }
@@ -1817,6 +1845,10 @@ impl BotController {
                             cache
                                 .session_to_bot
                                 .insert(topic.session_id.as_str().to_owned(), bot_id.clone());
+                            cache.session_kinds.insert(
+                                topic.session_id.as_str().to_owned(),
+                                vibex_core::BotSessionKind::Home,
+                            );
                         }
                         cache.topics_by_bot.insert(bot_id.clone(), topics);
                         build_excluded_ids(&cache.statuses, &cache.session_to_bot)
@@ -1858,6 +1890,9 @@ impl BotController {
                 cache
                     .session_to_bot
                     .insert(session_id.to_owned(), parsed_bot_id);
+                cache
+                    .session_kinds
+                    .insert(session_id.to_owned(), vibex_core::BotSessionKind::Home);
                 build_excluded_ids(&cache.statuses, &cache.session_to_bot)
             };
             if self.excluded_ids.get_untracked() != excluded {
@@ -1920,6 +1955,9 @@ impl BotController {
                         let mut cache = controller.cache.borrow_mut();
                         cache.topics_supported = true;
                         cache.session_to_bot.insert(new_id.clone(), parsed.clone());
+                        cache
+                            .session_kinds
+                            .insert(new_id.clone(), vibex_core::BotSessionKind::Home);
                         cache
                             .selected_session_by_bot
                             .insert(parsed.clone(), new_id.clone());
@@ -2207,6 +2245,7 @@ impl BotController {
             active_bot_id.as_ref(),
             active_session.as_deref(),
             &cache.session_to_bot,
+            &cache.session_kinds,
             &cache.topics_by_bot,
             cache.topics_supported,
             &sessions,
@@ -3391,6 +3430,9 @@ impl BotController {
                 let excluded = {
                     let mut cache = controller.cache.borrow_mut();
                     cache.session_to_bot.insert(new_id.clone(), parsed.clone());
+                    cache
+                        .session_kinds
+                        .insert(new_id.clone(), vibex_core::BotSessionKind::Home);
                     cache.selected_session_by_bot.insert(parsed, new_id.clone());
                     build_excluded_ids(&cache.statuses, &cache.session_to_bot)
                 };
@@ -4333,6 +4375,9 @@ impl BotController {
                             let mut cache = controller.cache.borrow_mut();
                             cache.session_to_bot.insert(sid.clone(), bot.id.clone());
                             cache
+                                .session_kinds
+                                .insert(sid.clone(), vibex_core::BotSessionKind::Home);
+                            cache
                                 .selected_session_by_bot
                                 .insert(bot.id.clone(), sid.clone());
                             build_excluded_ids(&cache.statuses, &cache.session_to_bot)
@@ -4838,6 +4883,7 @@ enum OverviewFetch {
         topics_by_bot: BTreeMap<BotId, Vec<BotHomeSessionSummary>>,
         topics_supported: bool,
         session_to_bot: BTreeMap<String, BotId>,
+        session_kinds: BTreeMap<String, vibex_core::BotSessionKind>,
     },
 }
 
@@ -4915,9 +4961,14 @@ async fn fetch_bot_overview_with<B: OverviewDataSource + ?Sized>(
     let rooms = rooms_res.unwrap_or_default();
 
     let mut session_to_bot = BTreeMap::new();
+    let mut session_kinds = BTreeMap::new();
     for status in &statuses {
         if let Some(home_id) = &status.bot.home_session_id {
             session_to_bot.insert(home_id.as_str().to_owned(), status.bot.id.clone());
+            session_kinds.insert(
+                home_id.as_str().to_owned(),
+                vibex_core::BotSessionKind::Home,
+            );
         }
     }
     for entry in &needs_you {
@@ -4953,12 +5004,17 @@ async fn fetch_bot_overview_with<B: OverviewDataSource + ?Sized>(
     for (bot_id, topics_res, links) in per_bot_fetches {
         for link in links {
             session_to_bot.insert(link.session_id.as_str().to_owned(), bot_id.clone());
+            session_kinds.insert(link.session_id.as_str().to_owned(), link.kind);
         }
         match topics_res {
             TopicsFetchResult::Loaded(topics) => {
                 any_topics_loaded = true;
                 for topic in &topics {
                     session_to_bot.insert(topic.session_id.as_str().to_owned(), bot_id.clone());
+                    session_kinds.insert(
+                        topic.session_id.as_str().to_owned(),
+                        vibex_core::BotSessionKind::Home,
+                    );
                 }
                 topics_by_bot.insert(bot_id, topics);
             }
@@ -4977,6 +5033,7 @@ async fn fetch_bot_overview_with<B: OverviewDataSource + ?Sized>(
         topics_by_bot,
         topics_supported,
         session_to_bot,
+        session_kinds,
     })
 }
 
@@ -4997,6 +5054,19 @@ fn build_excluded_ids(
         excluded.session_ids.insert(session_id.clone());
     }
     excluded
+}
+
+fn is_non_notification_bot_session(cache: &BotCache, session_id: &str) -> bool {
+    if let Some(kind) = cache.session_kinds.get(session_id) {
+        return kind.suppresses_terminal_notifications();
+    }
+    let Some(bot_id) = cache.session_to_bot.get(session_id) else {
+        return false;
+    };
+    if cache.topics_supported && cache.topics_by_bot.contains_key(bot_id) {
+        return !is_direct_topic_session(cache, bot_id, session_id);
+    }
+    false
 }
 
 fn is_direct_topic_session(cache: &BotCache, bot_id: &BotId, session_id: &str) -> bool {
@@ -5053,6 +5123,7 @@ fn resolve_preferred_session_for_bot(
         .map(|topic| topic.session_id.as_str().to_owned())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_overview_to_cache(
     cache: &mut BotCache,
     statuses: Vec<BotStatusSnapshot>,
@@ -5061,6 +5132,7 @@ fn apply_overview_to_cache(
     mut topics_by_bot: BTreeMap<BotId, Vec<BotHomeSessionSummary>>,
     topics_supported: bool,
     mut session_to_bot: BTreeMap<String, BotId>,
+    mut session_kinds: BTreeMap<String, vibex_core::BotSessionKind>,
 ) -> BotExcludedIds {
     let surviving_ids: HashSet<BotId> = statuses.iter().map(|s| s.bot.id.clone()).collect();
     if topics_supported {
@@ -5074,6 +5146,10 @@ fn apply_overview_to_cache(
                 for topic in prev {
                     session_to_bot
                         .insert(topic.session_id.as_str().to_owned(), status.bot.id.clone());
+                    session_kinds.insert(
+                        topic.session_id.as_str().to_owned(),
+                        vibex_core::BotSessionKind::Home,
+                    );
                 }
                 topics_by_bot.insert(status.bot.id.clone(), prev.clone());
             }
@@ -5092,6 +5168,7 @@ fn apply_overview_to_cache(
     cache.topics_by_bot = topics_by_bot;
     cache.topics_supported = topics_supported;
     cache.session_to_bot = session_to_bot;
+    cache.session_kinds = session_kinds;
 
     cache
         .selected_session_by_bot
@@ -5192,6 +5269,7 @@ fn apply_topic_delete_update(
         topics.retain(|t| t.session_id.as_str() != target_session_id);
     }
     cache.session_to_bot.remove(target_session_id);
+    cache.session_kinds.remove(target_session_id);
 
     let home_session_id = cache
         .statuses
@@ -6309,6 +6387,7 @@ fn project_sidebar_rows(
     active_bot_id: Option<&BotId>,
     active_session_id: Option<&str>,
     session_to_bot: &BTreeMap<String, BotId>,
+    session_kinds: &BTreeMap<String, vibex_core::BotSessionKind>,
     topics_by_bot: &BTreeMap<BotId, Vec<BotHomeSessionSummary>>,
     topics_supported: bool,
     sessions: &[AgentSession],
@@ -6352,6 +6431,9 @@ fn project_sidebar_rows(
             let mut desktop_unread_count = 0usize;
             for (sid, owner) in session_to_bot {
                 if owner == &status.bot.id
+                    && !session_kinds
+                        .get(sid.as_str())
+                        .is_some_and(|kind| kind.suppresses_terminal_notifications())
                     && active_session_id != Some(sid.as_str())
                     && !active_state_session_ids.contains(sid.as_str())
                     && unread_set.contains(sid.as_str())
@@ -7245,11 +7327,13 @@ mod tests {
         let mut bot_tags = BTreeMap::new();
         bot_tags.insert(status.bot.id.as_str().to_owned(), "Core".to_owned());
 
+        let session_kinds = BTreeMap::new();
         let inactive_rows = project_sidebar_rows(
             std::slice::from_ref(&status),
             None,
             None,
             &session_to_bot,
+            &session_kinds,
             &topics_by_bot,
             true,
             &[],
@@ -7271,6 +7355,7 @@ mod tests {
             Some(&status.bot.id),
             Some(&home_sid),
             &session_to_bot,
+            &session_kinds,
             &topics_by_bot,
             true,
             &[],
@@ -7283,6 +7368,76 @@ mod tests {
         assert_eq!(active_rows[0].unread_count, 0);
         assert!(active_rows[0].active);
         assert!(active_rows[0].topics[0].is_active);
+    }
+
+    #[test]
+    fn non_notification_bot_session_kinds_suppress_alerts_and_unread() {
+        let status = sample_status("bot_01J000000000000000000000A", "Steward");
+        let home_sid = status
+            .bot
+            .home_session_id
+            .as_ref()
+            .expect("home session")
+            .as_str()
+            .to_owned();
+        let routine_sid = VibexSessionId::new().as_str().to_owned();
+        let look_around_sid = VibexSessionId::new().as_str().to_owned();
+        let room_thread_sid = VibexSessionId::new().as_str().to_owned();
+        let peer_consult_sid = VibexSessionId::new().as_str().to_owned();
+
+        let mut cache = BotCache::default();
+        let mut session_to_bot = BTreeMap::new();
+        let mut session_kinds = BTreeMap::new();
+        for (sid, kind) in [
+            (&home_sid, vibex_core::BotSessionKind::Home),
+            (&routine_sid, vibex_core::BotSessionKind::RoutineRun),
+            (&look_around_sid, vibex_core::BotSessionKind::LookAroundRun),
+            (&room_thread_sid, vibex_core::BotSessionKind::Thread),
+            (&peer_consult_sid, vibex_core::BotSessionKind::PeerConsult),
+        ] {
+            session_to_bot.insert(sid.clone(), status.bot.id.clone());
+            session_kinds.insert(sid.clone(), kind);
+        }
+
+        apply_overview_to_cache(
+            &mut cache,
+            vec![status.clone()],
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+            true,
+            session_to_bot,
+            session_kinds,
+        );
+
+        assert!(!is_non_notification_bot_session(&cache, &home_sid));
+        assert!(is_non_notification_bot_session(&cache, &routine_sid));
+        assert!(is_non_notification_bot_session(&cache, &look_around_sid));
+        assert!(is_non_notification_bot_session(&cache, &room_thread_sid));
+        assert!(is_non_notification_bot_session(&cache, &peer_consult_sid));
+
+        // Unread markers on internal/background Bot sessions must not inflate sidebar unread counts.
+        let rows = project_sidebar_rows(
+            std::slice::from_ref(&status),
+            None,
+            None,
+            &cache.session_to_bot,
+            &cache.session_kinds,
+            &cache.topics_by_bot,
+            true,
+            &[],
+            &[
+                routine_sid,
+                look_around_sid,
+                room_thread_sid,
+                peer_consult_sid,
+            ],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            vibex_ui::locale::Locale::En,
+        );
+        assert_eq!(rows[0].unread_count, 0);
     }
 
     #[tokio::test]
@@ -7533,6 +7688,7 @@ mod tests {
             topics_by_bot,
             true,
             session_to_bot,
+            BTreeMap::new(),
         );
         assert!(excluded.session_ids.contains(side_sid.as_str()));
         assert_eq!(

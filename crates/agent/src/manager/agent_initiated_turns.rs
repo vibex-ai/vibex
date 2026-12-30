@@ -400,7 +400,14 @@ impl SessionEventPump {
                 last_sequence,
             );
         }
-        if settled_idle && let Some(item) = turn.last_item.as_ref() {
+        if settled_idle
+            && let Some(item) = turn.last_item.as_ref()
+            && super::should_publish_agent_initiated_turn_completed_notification(
+                conn,
+                &self.session_id,
+                turn.first_sequence - 1,
+            )
+        {
             let _ = self
                 .notification_events
                 .send(AgentNotificationIntent::turn_completed(item));

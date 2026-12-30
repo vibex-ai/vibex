@@ -989,18 +989,31 @@ impl BotShellState {
     /// Handles `BotEvent::RoomReplyCompleted`: while viewing the room, marks the
     /// streaming reply as settling so it stays rendered until the triggered room
     /// message refresh swaps in the persisted row atomically.
+    ///
+    /// Returns `true` when the completed reply carried visible content (or had
+    /// no live streaming placeholder) so silent `[[QUIET]]` completions that
+    /// only clear an empty typing indicator do not increment unread counts.
     pub fn record_room_reply_completed(
         &mut self,
         room_id: &str,
         bot_id: &BotId,
         viewing_room: bool,
-    ) {
+    ) -> bool {
         let key = (room_id.to_string(), bot_id.clone());
         if viewing_room && self.room_streaming_replies.contains_key(&key) {
+            let had_visible = self
+                .room_streaming_replies
+                .get(&key)
+                .is_none_or(|(_, text)| vibex_core::sanitize_bot_preview_text(text).is_some());
             self.settling_room_streaming_replies.insert(key);
+            had_visible
         } else {
-            self.room_streaming_replies.remove(&key);
+            let had_visible = self
+                .room_streaming_replies
+                .remove(&key)
+                .is_none_or(|(_, text)| vibex_core::sanitize_bot_preview_text(&text).is_some());
             self.settling_room_streaming_replies.remove(&key);
+            had_visible
         }
     }
 
@@ -2718,9 +2731,12 @@ impl VibexWorkbench {
                         let viewing_room = this.bot_shell.bot_mode
                             && this.bot_shell.space_target.as_ref()
                                 == Some(&BotSpaceTarget::Room(room_id.clone()));
-                        this.bot_shell
-                            .record_room_reply_completed(&room_id, &bot_id, viewing_room);
-                        if !viewing_room {
+                        let had_visible_reply = this.bot_shell.record_room_reply_completed(
+                            &room_id,
+                            &bot_id,
+                            viewing_room,
+                        );
+                        if !viewing_room && had_visible_reply {
                             *this
                                 .bot_shell
                                 .unread_room_counts

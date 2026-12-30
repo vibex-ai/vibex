@@ -10432,6 +10432,18 @@ impl TimelineRepository {
         session_id: &VibexSessionId,
         prefix: &str,
     ) -> VibexResult<bool> {
+        Self::has_provider_correlation_prefix_after(conn, session_id, prefix, 0)
+    }
+
+    /// Returns whether any persisted timeline item in `session_id` strictly
+    /// after `after_sequence` carries a `provider_correlation_id` starting with
+    /// `prefix`.
+    pub fn has_provider_correlation_prefix_after(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+        prefix: &str,
+        after_sequence: i64,
+    ) -> VibexResult<bool> {
         let escaped = prefix
             .replace('\\', "\\\\")
             .replace('%', "\\%")
@@ -10442,10 +10454,11 @@ impl TimelineRepository {
                 "
                 SELECT 1 FROM agent_timeline_items
                 WHERE session_id = ?1
-                  AND provider_correlation_id LIKE ?2 ESCAPE '\\'
+                  AND sequence > ?2
+                  AND provider_correlation_id LIKE ?3 ESCAPE '\\'
                 LIMIT 1
                 ",
-                params![session_id.as_str(), pattern],
+                params![session_id.as_str(), after_sequence, pattern],
                 |row| row.get(0),
             )
             .optional()

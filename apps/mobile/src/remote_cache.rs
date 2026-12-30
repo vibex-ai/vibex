@@ -101,6 +101,8 @@ pub(crate) struct PersistedBotOverview {
     pub(crate) topics_supported: bool,
     #[serde(default)]
     pub(crate) session_to_bot: BTreeMap<String, vibex_core::BotId>,
+    #[serde(default)]
+    pub(crate) session_kinds: BTreeMap<String, vibex_core::BotSessionKind>,
 }
 
 impl PersistedBotOverview {
@@ -110,6 +112,7 @@ impl PersistedBotOverview {
         topics_by_bot: BTreeMap<vibex_core::BotId, Vec<vibex_core::BotHomeSessionSummary>>,
         topics_supported: bool,
         session_to_bot: BTreeMap<String, vibex_core::BotId>,
+        session_kinds: BTreeMap<String, vibex_core::BotSessionKind>,
     ) -> Self {
         Self {
             version: BOT_OVERVIEW_VERSION,
@@ -118,6 +121,7 @@ impl PersistedBotOverview {
             topics_by_bot,
             topics_supported,
             session_to_bot,
+            session_kinds,
         }
     }
 }
@@ -631,6 +635,7 @@ mod tests {
             BTreeMap::new(),
             true,
             BTreeMap::new(),
+            BTreeMap::new(),
         );
         cache.save_bot_overview(&overview).unwrap();
         assert_eq!(cache.load_bot_overview(), Some(overview.clone()));
@@ -770,6 +775,7 @@ mod tests {
             Vec::new(),
             BTreeMap::new(),
             false,
+            BTreeMap::new(),
             BTreeMap::new(),
         );
         cache.save_catalog(&catalog).unwrap();

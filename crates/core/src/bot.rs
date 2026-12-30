@@ -701,7 +701,9 @@ pub fn is_internal_provenance_envelope_text(text: &str) -> bool {
         return false;
     };
     if first_line.starts_with("[From Worker Coordinator · ")
+        || first_line.starts_with("[From Remote Worker Coordinator · ")
         || first_line.starts_with("[From Routine: ")
+        || (first_line.starts_with("[Group Chat: ") && first_line.contains(" · You are: @"))
     {
         return true;
     }
@@ -722,22 +724,54 @@ pub fn is_internal_provenance_envelope_text(text: &str) -> bool {
                 kind_token,
                 "routine"
                     | "worker_wake"
+                    | "remote_worker_wake"
+                    | "worker_resume_digest"
                     | "github_steward_event"
+                    | "gitlab_steward_event"
+                    | "forgejo_steward_event"
+                    | "gitee_steward_event"
+                    | "bitbucket_steward_event"
                     | "forge_steward_event"
                     | "check_back"
                     | "dream"
                     | "first_look_greeting"
                     | "bot_first_look_greeting"
+                    | "direct_topic_kickoff"
+                    | "quota_resume"
+                    | "watch_pr"
+                    | "watch_pr_autofix"
                     | "delegation_report"
                     | "wait_fired"
                     | "bot_wait"
-            ) || ((first_line.ends_with('…') || first_line.ends_with("..."))
-                && (after_sender.starts_with("github_steward_")
-                    || after_sender.starts_with("forge_steward_")
-                    || after_sender.starts_with("worker_wake")
-                    || after_sender.starts_with("routine")
-                    || after_sender.starts_with("check_back")
-                    || after_sender.starts_with("delegation_")))
+                    | "peer_message"
+                    | "peer_bot_handoff"
+                    | "peer_collab_result"
+                    | "peer_reply"
+                    | "remote_bot_room"
+                    | "bot_room_handoff"
+                    | "cloud_assistant_handoff_result"
+            ) || kind_token.starts_with("peer_bot:")
+                || ((first_line.ends_with('…') || first_line.ends_with("..."))
+                    && (after_sender.starts_with("github_steward_")
+                        || after_sender.starts_with("gitlab_steward_")
+                        || after_sender.starts_with("forgejo_steward_")
+                        || after_sender.starts_with("gitee_steward_")
+                        || after_sender.starts_with("bitbucket_steward_")
+                        || after_sender.starts_with("forge_steward_")
+                        || after_sender.starts_with("worker_wake")
+                        || after_sender.starts_with("remote_worker_")
+                        || after_sender.starts_with("worker_resume_")
+                        || after_sender.starts_with("routine")
+                        || after_sender.starts_with("check_back")
+                        || after_sender.starts_with("direct_topic_")
+                        || after_sender.starts_with("quota_resume")
+                        || after_sender.starts_with("watch_pr")
+                        || after_sender.starts_with("delegation_")
+                        || after_sender.starts_with("peer_collab_")
+                        || after_sender.starts_with("peer_bot")
+                        || after_sender.starts_with("remote_bot_room")
+                        || after_sender.starts_with("bot_room_handoff")
+                        || after_sender.starts_with("cloud_assistant_")))
             {
                 return true;
             }
@@ -765,8 +799,12 @@ pub fn sanitize_bot_preview_text(raw: &str) -> Option<String> {
     if is_internal_provenance_envelope_text(raw) {
         return None;
     }
-    let cleaned = raw.replace("[[NEXT]]", " ").replace("[[next]]", " ");
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bubbles = split_bot_message_bubbles(raw);
+    if bubbles.is_empty() {
+        return None;
+    }
+    let joined = bubbles.join(" ");
+    let collapsed = joined.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty()
         || is_bot_quiet_reply(&collapsed)
         || is_internal_provenance_envelope_text(&collapsed)
@@ -962,6 +1000,46 @@ pub enum BotSessionKind {
     PeerConsult,
     /// Local append-only mirror of a remote third-party Cloud Assistant conversation.
     CloudMirror,
+}
+
+impl BotSessionKind {
+    /// Returns `true` when this Bot session kind is an internal background
+    /// execution session rather than a direct user conversation.
+    pub const fn is_internal_background(self) -> bool {
+        matches!(
+            self,
+            Self::RoutineRun
+                | Self::LookAroundRun
+                | Self::TidyUpRun
+                | Self::StandbyTopic
+                | Self::PeerConsult
+        )
+    }
+
+    /// Returns `true` when standalone terminal turn notifications
+    /// (`TurnCompleted` / `TurnFailed`), Live Updates cards, and direct Bot
+    /// unread counters must be suppressed for this session kind.
+    ///
+    /// - Background kinds (`RoutineRun`, `LookAroundRun`, `TidyUpRun`,
+    ///   `StandbyTopic`, `PeerConsult`) are internal execution sessions.
+    /// - `Thread` is a per-Bot backing session inside a multi-Bot `BotRoom`
+    ///   (rooms surface replies via room events rather than raw thread sessions).
+    /// - `ImThread` delivers replies directly to the bound external IM platform.
+    ///
+    /// Blocking attention notifications (`ApprovalRequired` / `InputRequired`)
+    /// are unaffected so permission cards still reach every surface.
+    pub const fn suppresses_terminal_notifications(self) -> bool {
+        matches!(
+            self,
+            Self::Thread
+                | Self::ImThread
+                | Self::RoutineRun
+                | Self::LookAroundRun
+                | Self::TidyUpRun
+                | Self::StandbyTopic
+                | Self::PeerConsult
+        )
+    }
 }
 
 /// Association between a Bot and an underlying `AgentSession`.
@@ -3745,15 +3823,61 @@ mod tests {
         assert_eq!(sanitize_bot_preview_text("[[QUIET]]"), None);
         assert_eq!(sanitize_bot_preview_text("  [[quiet]] \n"), None);
         assert_eq!(
+            sanitize_bot_preview_text("[[QUIET]]\n[[NEXT]]\n[[QUIET]]"),
+            None
+        );
+        assert_eq!(sanitize_bot_preview_text("[[Next]]"), None);
+        assert_eq!(
             sanitize_bot_preview_text(
                 "[From GitHub:vibex-ai/vibex (stillmoon) · github_steward_event · authority=info_only]\nhello"
             ),
             None
         );
         assert_eq!(
+            sanitize_bot_preview_text(
+                "[Group Chat: Eng Room · You are: @Steward · Lead: @Lead · Members: @Steward]\n[Room rules]"
+            ),
+            None
+        );
+        assert!(is_internal_provenance_envelope_text(
+            "[From GitLab:team/repo · gitlab_steward_ev…"
+        ));
+        assert!(is_internal_provenance_envelope_text(
+            "[From Remote Worker Coordinator · job-9] done"
+        ));
+        assert!(is_internal_provenance_envelope_text(
+            "[From OpsBot@gpu-box · peer_bot:consult · …"
+        ));
+        assert!(is_internal_provenance_envelope_text(
+            "[From Cloud Assistant · cloud_assistant_handoff_res…"
+        ));
+        assert_eq!(
             sanitize_bot_preview_text("First line[[NEXT]]Second\nline"),
             Some("First line Second line".to_string())
         );
+
+        assert!(!BotSessionKind::Home.suppresses_terminal_notifications());
+        assert!(!BotSessionKind::CloudMirror.suppresses_terminal_notifications());
+        for kind in [
+            BotSessionKind::Thread,
+            BotSessionKind::ImThread,
+            BotSessionKind::RoutineRun,
+            BotSessionKind::LookAroundRun,
+            BotSessionKind::TidyUpRun,
+            BotSessionKind::StandbyTopic,
+            BotSessionKind::PeerConsult,
+        ] {
+            assert!(
+                kind.suppresses_terminal_notifications(),
+                "{kind:?} must suppress standalone terminal notifications"
+            );
+        }
+        assert!(BotSessionKind::RoutineRun.is_internal_background());
+        assert!(BotSessionKind::LookAroundRun.is_internal_background());
+        assert!(BotSessionKind::TidyUpRun.is_internal_background());
+        assert!(BotSessionKind::StandbyTopic.is_internal_background());
+        assert!(BotSessionKind::PeerConsult.is_internal_background());
+        assert!(!BotSessionKind::Home.is_internal_background());
     }
 
     #[test]

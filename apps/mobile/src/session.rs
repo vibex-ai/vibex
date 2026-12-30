@@ -453,6 +453,8 @@ struct BackgroundLiveMeta {
     running_detail: Option<String>,
     failed_detail: Option<String>,
     completed_detail: Option<String>,
+    silent_bot_turn: bool,
+    hidden_system_turn: bool,
 }
 
 /// Workspace-scoped file tree and Git state kept warm across session switches.
@@ -4620,6 +4622,46 @@ impl SessionService {
         })
     }
 
+    fn loaded_session_is_silent_bot_turn(&self, session_id: &str) -> bool {
+        {
+            let model = self.model.borrow();
+            if model.session_id.as_ref().map(|id| id.as_str()) == Some(session_id)
+                && !model.items.is_empty()
+            {
+                return is_latest_turn_silent_bot_turn(&model.items);
+            }
+        }
+        if let Some(entry) = self
+            .session_cache
+            .borrow()
+            .get(session_id)
+            .filter(|entry| !entry.items.is_empty())
+        {
+            return is_latest_turn_silent_bot_turn(&entry.items);
+        }
+        false
+    }
+
+    fn loaded_session_is_hidden_system_turn(&self, session_id: &str) -> bool {
+        {
+            let model = self.model.borrow();
+            if model.session_id.as_ref().map(|id| id.as_str()) == Some(session_id)
+                && !model.items.is_empty()
+            {
+                return is_latest_turn_hidden_system_trigger(&model.items);
+            }
+        }
+        if let Some(entry) = self
+            .session_cache
+            .borrow()
+            .get(session_id)
+            .filter(|entry| !entry.items.is_empty())
+        {
+            return is_latest_turn_hidden_system_trigger(&entry.items);
+        }
+        false
+    }
+
     /// Resolves pending approval or question metadata for any session (active,
     /// in-memory `session_cache`, or prefetched `bg_live_meta`).
     fn live_pending_for_session(
@@ -4722,6 +4764,8 @@ impl SessionService {
                 running_detail: extract_running_action_detail(&page.items),
                 failed_detail: extract_summary_detail_from_items(&page.items, true),
                 completed_detail: extract_summary_detail_from_items(&page.items, false),
+                silent_bot_turn: is_latest_turn_silent_bot_turn(&page.items),
+                hidden_system_turn: is_latest_turn_hidden_system_trigger(&page.items),
             };
             let mut store = service.bg_live_meta.borrow_mut();
             store.insert(sid, meta);
@@ -4831,7 +4875,7 @@ impl SessionService {
         self.request_refresh(RefreshUrgency::Prompt, false);
         let is_active_for_live =
             self.active.get_untracked().as_deref() == Some(session_id.as_str());
-        if !is_active_for_live {
+        let removed_bg_meta = if !is_active_for_live {
             match &intent.kind {
                 AgentNotificationKind::ApprovalRequired { request_id }
                 | AgentNotificationKind::InputRequired { request_id } => {
@@ -4845,6 +4889,7 @@ impl SessionService {
                     if !has_matching {
                         self.prefetch_background_live_meta(&session_id, true);
                     }
+                    None
                 }
                 AgentNotificationKind::TurnFailed => {
                     if self
@@ -4853,12 +4898,15 @@ impl SessionService {
                     {
                         self.prefetch_background_live_meta(&session_id, false);
                     }
+                    self.bg_live_meta.borrow().get(session_id.as_str()).cloned()
                 }
                 AgentNotificationKind::TurnCompleted => {
-                    self.bg_live_meta.borrow_mut().remove(session_id.as_str());
+                    self.bg_live_meta.borrow_mut().remove(session_id.as_str())
                 }
             }
-        }
+        } else {
+            None
+        };
         let kind = match intent.kind {
             AgentNotificationKind::TurnCompleted => crate::settings::NotificationKind::Completed,
             AgentNotificationKind::ApprovalRequired { .. }
@@ -4879,6 +4927,26 @@ impl SessionService {
             return;
         }
 
+        // Defense-in-depth against internal/background Bot sessions, side-chats,
+        // and silent (`[[QUIET]]` / `vibex_bot_noop`) turns — including when paired
+        // with an older desktop/server host that still emits intents for them.
+        if matches!(
+            intent.kind,
+            AgentNotificationKind::TurnCompleted | AgentNotificationKind::TurnFailed
+        ) && (self.is_side_chat_session(&session_id)
+            || self.bots.is_non_notification_bot_session(&session_id))
+        {
+            return;
+        }
+        if matches!(intent.kind, AgentNotificationKind::TurnCompleted)
+            && (self.loaded_session_is_silent_bot_turn(&session_id)
+                || removed_bg_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.silent_bot_turn))
+        {
+            return;
+        }
+
         let sessions_summary = self.sessions.get_untracked();
         let records = self.session_records.get_untracked();
 
@@ -4893,6 +4961,8 @@ impl SessionService {
         {
             let other_active = sessions_summary.iter().any(|s| {
                 s.id != session_id
+                    && !self.is_side_chat_session(&s.id)
+                    && !self.bots.is_non_notification_bot_session(&s.id)
                     && matches!(s.state, SessionState::Running | SessionState::Waiting)
             });
             if !other_active {
@@ -4903,6 +4973,15 @@ impl SessionService {
         let summary = sessions_summary.iter().find(|s| s.id == session_id);
         let record = records.iter().find(|r| r.id.as_str() == session_id);
         let bot_meta = self.bots.live_metadata_for_session(&session_id);
+        if matches!(intent.kind, AgentNotificationKind::TurnFailed)
+            && bot_meta.is_some()
+            && (self.loaded_session_is_hidden_system_turn(&session_id)
+                || removed_bg_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.hidden_system_turn))
+        {
+            return;
+        }
 
         let (
             is_bot,
@@ -7599,6 +7678,10 @@ impl SessionService {
 
         let sessions = sessions_summary
             .iter()
+            .filter(|summary| {
+                !self.is_side_chat_session(&summary.id)
+                    && !self.bots.is_non_notification_bot_session(&summary.id)
+            })
             .map(|summary| {
                 let record = record_by_id.get(summary.id.as_str()).copied();
                 let agent_id = record
@@ -7729,6 +7812,23 @@ impl SessionService {
                     SessionState::Waiting => None,
                 };
 
+                let suppress_terminal_card = match summary.state {
+                    SessionState::Idle => active_items
+                        .or(cached_items)
+                        .map(is_latest_turn_silent_bot_turn)
+                        .unwrap_or_else(|| bg_meta.is_some_and(|meta| meta.silent_bot_turn)),
+                    SessionState::Failed => {
+                        bot_id.is_some()
+                            && active_items
+                                .or(cached_items)
+                                .map(is_latest_turn_hidden_system_trigger)
+                                .unwrap_or_else(|| {
+                                    bg_meta.is_some_and(|meta| meta.hidden_system_turn)
+                                })
+                    }
+                    SessionState::Running | SessionState::Waiting => false,
+                };
+
                 crate::live_activity::LiveActivitySessionInput {
                     id: summary.id.clone(),
                     title,
@@ -7747,6 +7847,7 @@ impl SessionService {
                     pending,
                     question,
                     plan,
+                    suppress_terminal_card,
                 }
             })
             .collect();
@@ -21144,11 +21245,87 @@ fn extract_pending_from_items(
     (pending, question)
 }
 
+/// Returns `true` when the latest turn in `items` was triggered by a hidden
+/// system continuation (routine, repo steward event, worker wake, etc.).
+fn is_latest_turn_hidden_system_trigger(items: &[vibex_core::TimelineItem]) -> bool {
+    items
+        .iter()
+        .rev()
+        .find_map(|item| match &item.payload {
+            TimelinePayload::UserMessage(msg) => {
+                Some(vibex_core::is_hidden_system_user_message(msg))
+            }
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// Returns `true` when the latest turn in `items` is a silent Bot/system turn
+/// (`vibex_bot_noop`, `[[QUIET]]`, `[[NEXT]]`-only, internal provenance
+/// envelope, or a hidden system-continuation turn with no visible reply) that
+/// must not trigger a completion notification or Live Update terminal card.
+fn is_latest_turn_silent_bot_turn(items: &[vibex_core::TimelineItem]) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    let last_user_idx = items
+        .iter()
+        .rposition(|item| matches!(item.payload, TimelinePayload::UserMessage(_)));
+    let hidden_system_trigger = last_user_idx.is_some_and(|idx| match &items[idx].payload {
+        TimelinePayload::UserMessage(msg) => vibex_core::is_hidden_system_user_message(msg),
+        _ => false,
+    });
+    let turn_slice = &items[last_user_idx.unwrap_or(0)..];
+
+    if turn_slice.iter().any(|item| {
+        matches!(item.payload, TimelinePayload::SystemNotice(_))
+            && item
+                .provider_correlation_id
+                .as_deref()
+                .is_some_and(|cid| cid.starts_with(vibex_core::BOT_NOOP_CORRELATION_PREFIX))
+    }) {
+        return true;
+    }
+
+    let mut saw_agent_message = false;
+    let mut saw_visible_agent_message = false;
+    let mut streamed_delta = String::new();
+    for item in turn_slice {
+        match &item.payload {
+            TimelinePayload::AgentMessage(msg) => {
+                saw_agent_message = true;
+                if vibex_core::sanitize_bot_preview_text(&msg.text).is_some() {
+                    saw_visible_agent_message = true;
+                }
+            }
+            TimelinePayload::AgentMessageDelta(delta) => {
+                streamed_delta.push_str(&delta.text_delta);
+            }
+            _ => {}
+        }
+    }
+    if saw_agent_message {
+        return !saw_visible_agent_message;
+    }
+    if !streamed_delta.is_empty() {
+        return vibex_core::sanitize_bot_preview_text(&streamed_delta).is_none();
+    }
+    hidden_system_trigger
+}
+
 /// Extracts a concise single-line summary from `items` for completed or failed
 /// notifications and Live Update terminal cards.
 fn extract_summary_detail_from_items(
     items: &[vibex_core::TimelineItem],
     is_failed: bool,
+) -> Option<String> {
+    extract_summary_detail_from_items_for_locale(items, is_failed, copy::language().locale())
+}
+
+fn extract_summary_detail_from_items_for_locale(
+    items: &[vibex_core::TimelineItem],
+    is_failed: bool,
+    locale: vibex_ui::locale::Locale,
 ) -> Option<String> {
     if items.is_empty() {
         return None;
@@ -21162,6 +21339,10 @@ fn extract_summary_detail_from_items(
                 }
             }
         }
+        return None;
+    }
+
+    if is_latest_turn_silent_bot_turn(items) {
         return None;
     }
 
@@ -21182,7 +21363,9 @@ fn extract_summary_detail_from_items(
                     touched_files.insert(path);
                 }
             }
-            TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+            TimelinePayload::AgentMessage(msg)
+                if vibex_core::sanitize_bot_preview_text(&msg.text).is_some() =>
+            {
                 last_agent_text = Some(msg.text.as_str());
             }
             _ => {}
@@ -21193,7 +21376,6 @@ fn extract_summary_detail_from_items(
         .map(|raw| clean_notification_excerpt(raw, 110))
         .filter(|s| !s.is_empty());
     let file_count = touched_files.len();
-    let locale = copy::language().locale();
     let count_str = file_count.to_string();
     let file_label = if file_count == 1 {
         locale.text_filled("Updated 1 file", "修改 1 个文件", "修改 1 個檔案", &[])
@@ -22121,9 +22303,18 @@ fn resolve_bot_notification_title(
 }
 
 fn clean_notification_excerpt(raw: &str, max_chars: usize) -> String {
+    if vibex_core::is_bot_quiet_reply(raw) || vibex_core::is_internal_provenance_envelope_text(raw)
+    {
+        return String::new();
+    }
+    let bubbles = vibex_core::split_bot_message_bubbles(raw);
+    if bubbles.is_empty() {
+        return String::new();
+    }
+    let normalized = bubbles.join("\n");
     let mut out = String::new();
     let mut prev_space = true;
-    for line in raw.lines() {
+    for line in normalized.lines() {
         let trimmed = line
             .trim()
             .trim_start_matches(['#', '>', '-', '*', '•', ' '])
@@ -36454,6 +36645,149 @@ mod background_send_reconciliation_tests {
         )
         .expect("reply detail");
         assert_eq!(msg_detail, "Writing reply…");
+    }
+
+    #[test]
+    fn notification_excerpts_and_silent_bot_turn_detection_suppress_internal_markers() {
+        assert_eq!(super::clean_notification_excerpt("[[QUIET]]", 110), "");
+        assert_eq!(super::clean_notification_excerpt("  [[quiet]] \n", 110), "");
+        assert_eq!(super::clean_notification_excerpt("[[NEXT]]", 110), "");
+        assert_eq!(
+            super::clean_notification_excerpt(
+                "[From GitHub:vibex-ai/vibex · github_steward_event · authority=info_only]\nPR opened",
+                110
+            ),
+            ""
+        );
+        assert_eq!(
+            super::clean_notification_excerpt(
+                "[Group Chat: Core · You are: @Steward · Lead: @Lead · Members: @Steward]\n[Room rules]",
+                110
+            ),
+            ""
+        );
+        assert_eq!(
+            super::clean_notification_excerpt("收到！[[NEXT]]我这就去看一下", 110),
+            "收到！ 我这就去看一下"
+        );
+
+        let session_id = VibexSessionId::new();
+        let make_item =
+            |seq: i64, payload: TimelinePayload, provider_corr: Option<&str>| TimelineItem {
+                id: TimelineItemId::new(),
+                session_id: session_id.clone(),
+                sequence: seq,
+                timestamp_ms: seq * 1_000,
+                source: TimelineSource::Agent,
+                kind: payload.kind(),
+                correlation_id: None,
+                provider_correlation_id: provider_corr.map(str::to_string),
+                redaction_state: vibex_core::TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: vibex_core::TimelinePayloadDepth::Summary,
+                payload,
+            };
+
+        let quiet_turn = vec![
+            make_item(
+                1,
+                TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "[From GitHub:org/repo · github_steward_event · authority=info_only]\nCI green"
+                        .into(),
+                    attachments: Vec::new(),
+                    delivery: vibex_core::UserMessageDelivery::Prompt,
+                    provenance: vibex_core::MessageProvenance::SystemContinuation {
+                        policy_id: "bot:github_steward_event".into(),
+                        trigger_event_id: "evt-1".into(),
+                    },
+                    mentions: Vec::new(),
+                }),
+                None,
+            ),
+            make_item(
+                2,
+                TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: "[[QUIET]]".into(),
+                    is_final: true,
+                }),
+                None,
+            ),
+        ];
+        assert!(super::is_latest_turn_silent_bot_turn(&quiet_turn));
+        assert!(super::is_latest_turn_hidden_system_trigger(&quiet_turn));
+        assert_eq!(
+            super::extract_summary_detail_from_items_for_locale(
+                &quiet_turn,
+                false,
+                vibex_ui::locale::Locale::ZhCn,
+            ),
+            None
+        );
+
+        let noop_turn = vec![
+            quiet_turn[0].clone(),
+            make_item(
+                2,
+                TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                    level: vibex_core::SystemNoticeLevel::Info,
+                    message: "Bot noop (silent)".into(),
+                }),
+                Some(&format!(
+                    "{}turn-1",
+                    vibex_core::BOT_NOOP_CORRELATION_PREFIX
+                )),
+            ),
+            make_item(
+                3,
+                TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: "Everything looks good, no action needed.".into(),
+                    is_final: true,
+                }),
+                None,
+            ),
+        ];
+        assert!(super::is_latest_turn_silent_bot_turn(&noop_turn));
+        assert_eq!(
+            super::extract_summary_detail_from_items_for_locale(
+                &noop_turn,
+                false,
+                vibex_ui::locale::Locale::ZhCn,
+            ),
+            None
+        );
+
+        let burst_turn = vec![
+            make_item(
+                1,
+                TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "帮我看下 PR #42".into(),
+                    attachments: Vec::new(),
+                    delivery: vibex_core::UserMessageDelivery::Prompt,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
+                    mentions: Vec::new(),
+                }),
+                None,
+            ),
+            make_item(
+                2,
+                TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: "已看完 PR #42[[NEXT]]有一处 clippy 警告我已修复".into(),
+                    is_final: true,
+                }),
+                None,
+            ),
+        ];
+        assert!(!super::is_latest_turn_silent_bot_turn(&burst_turn));
+        assert!(!super::is_latest_turn_hidden_system_trigger(&burst_turn));
+        assert_eq!(
+            super::extract_summary_detail_from_items_for_locale(
+                &burst_turn,
+                false,
+                vibex_ui::locale::Locale::ZhCn,
+            )
+            .as_deref(),
+            Some("已看完 PR #42 有一处 clippy 警告我已修复")
+        );
     }
 }
 

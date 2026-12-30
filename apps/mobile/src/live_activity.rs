@@ -246,6 +246,10 @@ pub struct LiveActivitySessionInput {
     /// Per-session plan progress (available for active and cached/prefetched
     /// background sessions).
     pub plan: Option<PlanView>,
+    /// Suppresses Live Update COMPLETED / FAILED terminal cards when the latest
+    /// turn was a silent Bot turn (`[[QUIET]]`, `vibex_bot_noop`) or a hidden
+    /// system-continuation Bot turn.
+    pub suppress_terminal_card: bool,
 }
 
 impl LiveActivitySessionInput {
@@ -505,7 +509,10 @@ impl LiveActivityTracker {
                 input.in_foreground && active_id == Some(prev_id.as_str());
 
             match current_session.map(|s| s.state) {
-                Some(SessionState::Failed) if input.notify_failed => {
+                Some(SessionState::Failed)
+                    if input.notify_failed
+                        && !current_session.is_some_and(|s| s.suppress_terminal_card) =>
+                {
                     let lead_key = format!("failed:{prev_id}:{ended_at}");
                     if !self.dismissed_keys.contains(&lead_key) {
                         newly_failed = Some(TerminalCard {
@@ -528,7 +535,9 @@ impl LiveActivityTracker {
                     }
                 }
                 Some(SessionState::Idle)
-                    if input.notify_completed && !viewing_this_in_foreground =>
+                    if input.notify_completed
+                        && !viewing_this_in_foreground
+                        && !current_session.is_some_and(|s| s.suppress_terminal_card) =>
                 {
                     let lead_key = format!("completed:{prev_id}:{ended_at}");
                     if !self.dismissed_keys.contains(&lead_key) {
@@ -563,7 +572,8 @@ impl LiveActivityTracker {
             && let Some(failed) = failed_candidates
                 .iter()
                 .filter(|s| {
-                    s.updated_at_ms > 0
+                    !s.suppress_terminal_card
+                        && s.updated_at_ms > 0
                         && input.now_ms.saturating_sub(s.updated_at_ms) <= FAILED_WINDOW_MS
                 })
                 .max_by_key(|s| s.updated_at_ms)
@@ -2318,6 +2328,7 @@ mod tests {
             pending: None,
             question: None,
             plan: None,
+            suppress_terminal_card: false,
         }
     }
 
@@ -2866,6 +2877,50 @@ mod tests {
         assert_eq!(approval.allow_provider_id.as_deref(), Some("opt_bg_allow"));
         assert!(approval.deny_available);
         assert_eq!(snap.plan.as_ref().map(|p| (p.done, p.total)), Some((1, 2)));
+    }
+
+    #[test]
+    fn silent_bot_turn_suppresses_completed_and_failed_live_activity_cards() {
+        let mut tracker = LiveActivityTracker::default();
+        let mut running_bot =
+            sample_session("bot_home", "仓库管家", "codex", SessionState::Running);
+        running_bot.bot_id = Some("bot_1".to_owned());
+        running_bot.bot_name = Some("仓库管家".to_owned());
+
+        let mut start_input = base_input(100_000);
+        start_input.active_session_id = Some("other".to_owned());
+        start_input.sessions = vec![running_bot.clone()];
+        let snap_running = tracker.evaluate(&start_input);
+        assert_eq!(snap_running.phase, "running");
+
+        // Transitioning to Idle with `suppress_terminal_card = true` (e.g., [[QUIET]] / vibex_bot_noop)
+        // clears Live Updates instead of posting a bogus COMPLETED card.
+        let mut quiet_idle = running_bot.clone();
+        quiet_idle.state = SessionState::Idle;
+        quiet_idle.suppress_terminal_card = true;
+        let mut done_input = base_input(105_000);
+        done_input.active_session_id = Some("other".to_owned());
+        done_input.sessions = vec![quiet_idle];
+        let snap_done = tracker.evaluate(&done_input);
+        assert_eq!(snap_done.phase, "idle");
+        assert_eq!(snap_done.lead_session_id, None);
+
+        // Same for suppressed hidden-system failure transitions.
+        let mut start_fail = base_input(200_000);
+        start_fail.active_session_id = Some("other".to_owned());
+        start_fail.sessions = vec![running_bot.clone()];
+        assert_eq!(tracker.evaluate(&start_fail).phase, "running");
+
+        let mut hidden_failed = running_bot;
+        hidden_failed.state = SessionState::Failed;
+        hidden_failed.updated_at_ms = 205_000;
+        hidden_failed.suppress_terminal_card = true;
+        let mut fail_input = base_input(205_000);
+        fail_input.active_session_id = Some("other".to_owned());
+        fail_input.sessions = vec![hidden_failed];
+        let snap_failed = tracker.evaluate(&fail_input);
+        assert_eq!(snap_failed.phase, "idle");
+        assert_eq!(snap_failed.lead_session_id, None);
     }
 
     #[test]

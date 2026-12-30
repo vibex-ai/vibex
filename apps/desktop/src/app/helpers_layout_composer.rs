@@ -10680,11 +10680,23 @@ pub(in crate::app) fn timeline_notification_kind(
     {
         return Some(NotificationKind::NeedsInput);
     }
+    if events.iter().any(|event| {
+        matches!(event.item.payload, TimelinePayload::SystemNotice(_))
+            && event
+                .item
+                .provider_correlation_id
+                .as_deref()
+                .is_some_and(|cid| cid.starts_with(vibex_core::BOT_NOOP_CORRELATION_PREFIX))
+    }) {
+        return None;
+    }
     (preferences.notify_agent_completed
         && events.iter().any(|event| {
             matches!(
                 &event.item.payload,
-                TimelinePayload::AgentMessage(message) if message.is_final
+                TimelinePayload::AgentMessage(message)
+                    if message.is_final
+                        && vibex_core::sanitize_bot_preview_text(&message.text).is_some()
             )
         }))
     .then_some(NotificationKind::Completed)
