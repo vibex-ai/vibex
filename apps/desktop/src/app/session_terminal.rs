@@ -930,9 +930,11 @@ impl VibexWorkbench {
         content: impl IntoElement,
         right_gap: f32,
         floating: bool,
+        sheet_frame: Option<(Hsla, f32)>,
         cx: &App,
     ) -> Div {
-        let surface = theme::semantic_color("right-rail-surface", cx.theme().is_dark());
+        let is_dark = cx.theme().is_dark();
+        let surface = theme::semantic_color("right-rail-surface", is_dark);
         div()
             .flex_1()
             .min_w_0()
@@ -942,6 +944,9 @@ impl VibexWorkbench {
             .pb(px(RIGHT_PANEL_INSET_BOTTOM))
             .pl(px(RIGHT_PANEL_INSET_GAP))
             .pr(px(right_gap))
+            .when_some(sheet_frame, |this, (_, bottom_pad)| {
+                this.pt_0().pb(px(bottom_pad)).pl(px(FLOATING_SHEET_GAP))
+            })
             .child(
                 div()
                     .size_full()
@@ -952,6 +957,11 @@ impl VibexWorkbench {
                     .border_1()
                     .border_color(surface)
                     .bg(surface)
+                    .when_some(sheet_frame, |this, (sheet_border, _)| {
+                        this.rounded(px(FLOATING_SHEET_RADIUS))
+                            .border_color(sheet_border)
+                            .when(!is_dark && !floating, |card| card.shadow_xs())
+                    })
                     .when(floating, |this| this.shadow_lg().occlude())
                     .child(content),
             )
@@ -962,11 +972,33 @@ impl VibexWorkbench {
         panel: RightPanelKind,
         visibility: WorkbenchVisibility,
         width: f32,
+        bottom_pad: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some((min_width, max_width)) = self.right_panel_resize_limits(panel, visibility, cx)
         else {
             return Empty.into_any_element();
+        };
+        let floating_sheets = self.is_floating_sheets_style();
+        let top_inset = if floating_sheets {
+            0.0
+        } else {
+            RIGHT_PANEL_INSET_TOP
+        };
+        let bottom_inset = if floating_sheets {
+            bottom_pad
+        } else {
+            RIGHT_PANEL_INSET_BOTTOM
+        };
+        let corner_radius = if floating_sheets {
+            FLOATING_SHEET_RADIUS
+        } else {
+            RIGHT_PANEL_INSET_RADIUS
+        };
+        let left_gap = if floating_sheets {
+            FLOATING_SHEET_GAP
+        } else {
+            RIGHT_PANEL_INSET_GAP
         };
         let (id, label) = match panel {
             RightPanelKind::Preview => ("preview-resize-handle", "Resize Preview"),
@@ -994,9 +1026,9 @@ impl VibexWorkbench {
             .focusable()
             .tab_index(0)
             .absolute()
-            .top(px(RIGHT_PANEL_INSET_TOP))
+            .top(px(top_inset))
             .left_0()
-            .bottom(px(RIGHT_PANEL_INSET_BOTTOM))
+            .bottom(px(bottom_inset))
             .w(px(RIGHT_PANEL_RESIZE_HANDLE_WIDTH))
             .rounded(px(4.0))
             .cursor_col_resize()
@@ -1057,9 +1089,9 @@ impl VibexWorkbench {
             .child(
                 resize_seam::seam_line(&seam_key, cx.theme().border, false, resize_active, false)
                     .absolute()
-                    .top(px(RIGHT_PANEL_INSET_RADIUS))
-                    .left(px(RIGHT_PANEL_INSET_GAP * 0.5))
-                    .bottom(px(RIGHT_PANEL_INSET_RADIUS))
+                    .top(px(corner_radius))
+                    .left(px(left_gap * 0.5))
+                    .bottom(px(corner_radius))
                     .w(px(1.0)),
             )
             .into_any_element()
@@ -2254,6 +2286,8 @@ impl VibexWorkbench {
         let animation_state = *animation_state.read(cx);
         let panel = if animation_state.render_child && !floating_active {
             let is_dark = cx.theme().is_dark();
+            let floating_sheets = self.is_floating_sheets_style();
+            let activity_rail_docked = self.left_activity_rail_docked(visibility);
             let effective_wp = self.effective_wallpaper(is_dark);
             let has_wallpaper = effective_wp.is_some();
             let sidebar_bg =
@@ -2273,22 +2307,26 @@ impl VibexWorkbench {
                     )
                 })
                 .unwrap_or(0);
-            let sidebar_wallpaper_layer = effective_wp.as_ref().and_then(|(wp_path, wp_state)| {
-                if !has_wallpaper || sidebar_blur_percent <= main_blur_percent {
-                    return None;
-                }
-                let render_path = if wp_state.file.is_some() {
-                    self.resolve_blurred_wallpaper_path(sidebar_blur_percent, cx)?
-                } else {
-                    wp_path.clone()
-                };
-                Some(appearance_background::sidebar_frosted_wallpaper_layer(
-                    wp_state,
-                    &render_path,
-                    window.viewport_size(),
-                    is_dark,
-                ))
-            });
+            let sidebar_wallpaper_layer = (!floating_sheets)
+                .then(|| {
+                    effective_wp.as_ref().and_then(|(wp_path, wp_state)| {
+                        if !has_wallpaper || sidebar_blur_percent <= main_blur_percent {
+                            return None;
+                        }
+                        let render_path = if wp_state.file.is_some() {
+                            self.resolve_blurred_wallpaper_path(sidebar_blur_percent, cx)?
+                        } else {
+                            wp_path.clone()
+                        };
+                        Some(appearance_background::sidebar_frosted_wallpaper_layer(
+                            wp_state,
+                            &render_path,
+                            window.viewport_size(),
+                            is_dark,
+                        ))
+                    })
+                })
+                .flatten();
             let mut panel = div()
                 .relative()
                 .overflow_hidden()
@@ -2297,20 +2335,25 @@ impl VibexWorkbench {
                 .w(px(sidebar_width))
                 .h_full()
                 .flex_none()
-                .rounded_tl(window_radii.top_left)
-                .rounded_bl(window_radii.bottom_left)
-                .border_r_1()
-                .border_color(cx.theme().border)
+                .when(!activity_rail_docked, |this| {
+                    this.rounded_tl(window_radii.top_left)
+                        .rounded_bl(window_radii.bottom_left)
+                })
+                .when(!floating_sheets, |this| {
+                    this.border_r_1()
+                        .border_color(cx.theme().border)
+                        .when(sidebar_wallpaper_layer.is_none(), |inner| {
+                            inner.bg(sidebar_bg)
+                        })
+                        .when_some(sidebar_wallpaper_layer, |inner, layer| {
+                            inner
+                                .child(layer)
+                                .child(div().absolute().inset_0().bg(sidebar_bg))
+                        })
+                })
                 // The rail owns the left end of the floating chrome: its tone
                 // and seam run the full height, and its content starts under
                 // the bar.
-                .when(sidebar_wallpaper_layer.is_none(), |this| {
-                    this.bg(sidebar_bg)
-                })
-                .when_some(sidebar_wallpaper_layer, |this, layer| {
-                    this.child(layer)
-                        .child(div().absolute().inset_0().bg(sidebar_bg))
-                })
                 .pt(px(TITLE_BAR_HEIGHT))
                 .child(
                     div().relative().flex_1().min_h_0().child(
@@ -2419,6 +2462,36 @@ impl VibexWorkbench {
             return None;
         }
 
+        let is_hover_preview =
+            animation_state.presentation == SidebarFloatingPresentation::HoverPreview;
+        let floating_sheets = self.is_floating_sheets_style();
+        let activity_rail_docked = self.left_activity_rail_docked(visibility);
+        let peek_left = if !is_hover_preview {
+            0.0
+        } else if activity_rail_docked {
+            LEFT_ACTIVITY_RAIL_WIDTH + 4.0
+        } else if floating_sheets {
+            FLOATING_SHEET_OUTER_MARGIN
+        } else {
+            0.0
+        };
+        let peek_bottom = if is_hover_preview && (floating_sheets || activity_rail_docked) {
+            FLOATING_SHEET_OUTER_MARGIN
+        } else {
+            0.0
+        };
+        let is_dark = cx.theme().is_dark();
+        let peek_bg = if self.ui_state.appearance.sidebar_frosted_glass {
+            let mut glass = theme::inline_sidebar_surface(
+                &self.ui_state.appearance,
+                self.has_effective_wallpaper(cx),
+                is_dark,
+            );
+            glass.a = glass.a.max(if is_dark { 0.86 } else { 0.88 });
+            glass
+        } else {
+            cx.theme().sidebar
+        };
         let panel_top = match animation_state.presentation {
             SidebarFloatingPresentation::Drawer => 0.0,
             SidebarFloatingPresentation::HoverPreview => TITLE_BAR_HEIGHT,
@@ -2431,14 +2504,28 @@ impl VibexWorkbench {
             .id(panel_id)
             .absolute()
             .top(px(panel_top))
-            .bottom_0()
-            .left_0()
+            .bottom(px(peek_bottom))
+            .left(px(peek_left))
             .w(px(width))
             .max_w_full()
             .overflow_hidden()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().sidebar)
+            .when(
+                is_hover_preview && (floating_sheets || activity_rail_docked),
+                |this| {
+                    this.rounded(px(FLOATING_SHEET_RADIUS))
+                        .border_1()
+                        .border_color(theme::sheet_border_color(
+                            &self.ui_state.appearance,
+                            false,
+                            is_dark,
+                        ))
+                },
+            )
+            .when(
+                !(is_hover_preview && (floating_sheets || activity_rail_docked)),
+                |this| this.border_r_1().border_color(cx.theme().border),
+            )
+            .bg(peek_bg)
             .shadow_lg()
             .occlude()
             .on_hover(cx.listener(|this, hovered, _, cx| this.handle_sidebar_hover(*hovered, cx)))
@@ -2456,7 +2543,7 @@ impl VibexWorkbench {
                     == animation_state.animation.target_opacity)
         {
             panel
-                .left(px(animation_state.animation.target_value))
+                .left(px(peek_left + animation_state.animation.target_value))
                 .opacity(animation_state.animation.target_opacity)
                 .into_any_element()
         } else {
@@ -3571,33 +3658,59 @@ impl VibexWorkbench {
             }
         }
         let agent_open = !bot_mode && self.ui_state.workbench.active_tab == "agent";
+        let floating_sheets = self.is_floating_sheets_style();
+        let unified_right_style = self.is_unified_right_panel_style();
+        let activity_rail_docked = self.left_activity_rail_docked(visibility);
         let sidebar_docked = visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible;
         let new_session_open = !bot_mode && self.new_session_open;
+        let effective_preview_open = if unified_right_style {
+            self.unified_right_panel_open()
+        } else {
+            self.preview_visible_flag()
+        };
+        let effective_preview_overlay = if unified_right_style {
+            self.preview_overlay_open || self.right_rail_overlay_open
+        } else {
+            self.preview_overlay_open
+        };
         let placement = preview_panel_placement(
-            self.preview_window.is_some(),
+            !unified_right_style && self.preview_window.is_some(),
             agent_open,
             visibility.preview_docked,
-            self.preview_visible_flag(),
-            self.preview_overlay_open,
+            effective_preview_open,
+            effective_preview_overlay,
             self.preview_fullscreen_active,
         );
         let preview_fullscreen = placement.fullscreen;
         let preview_docked = placement.docked;
-        let right_rail_docked =
-            visibility.right_rail_docked && self.right_rail_panel_open() && agent_open;
+        let right_rail_docked = !unified_right_style
+            && visibility.right_rail_docked
+            && self.right_rail_panel_open()
+            && agent_open;
         let sidebar_width = self.sidebar_panel_width(visibility);
+        let left_reserved_width = (if activity_rail_docked {
+            LEFT_ACTIVITY_RAIL_WIDTH
+        } else {
+            0.0
+        }) + (if sidebar_docked { sidebar_width } else { 0.0 });
         let preview_width = self.preview_panel_width(visibility);
         let right_rail_width = self.right_rail_panel_width(visibility);
         let right_rail_content_width = docked_right_rail_content_width(right_rail_width);
+        let activity_bar_extra = if agent_open && !unified_right_style && floating_sheets {
+            FLOATING_SHEET_GAP + FLOATING_SHEET_OUTER_MARGIN
+        } else {
+            0.0
+        };
         // The column the editor panel sweeps over, and the width it takes while
         // it is full screen: its own docked slot plus that whole column.
-        let column_width = workbench_column_width(
+        let column_width = (workbench_column_width(
             visibility.layout.viewport_width,
-            sidebar_docked.then_some(sidebar_width),
+            (left_reserved_width > 0.0).then_some(left_reserved_width),
             preview_docked.then_some(preview_width),
             right_rail_docked.then_some(right_rail_content_width),
-            agent_open,
-        );
+            agent_open && !unified_right_style,
+        ) - activity_bar_extra)
+            .max(0.0);
         let group_width_rem = column_width / f32::from(window.rem_size()).max(1.0);
         if (self.session_group_available_width_rem - group_width_rem).abs() > 0.05
             || self
@@ -3655,6 +3768,8 @@ impl VibexWorkbench {
         // While the panel is between two widths it is drawn over the page it is
         // passing, which is why the page travels with the panel's slot.
         let preview_travelling = preview_animation.is_travelling();
+        let left_activity_rail = activity_rail_docked
+            .then(|| self.render_left_activity_rail(visibility, sidebar_docked, window, cx));
         let inline_sidebar = self.render_inline_sidebar(
             visibility,
             sidebar_docked,
@@ -3668,6 +3783,11 @@ impl VibexWorkbench {
         // belongs to the selected session's Composer — the view the root still
         // holds at this point — not to whichever pane happened to be painted
         // last.
+        let terminal_conversation_only = self
+            .ui_state
+            .workbench
+            .bottom_terminal_span
+            .is_conversation_only();
         let terminal_panel = (agent_open && !new_session_open)
             .then(|| self.render_composer_terminal_panel(cx))
             .flatten();
@@ -3855,6 +3975,14 @@ impl VibexWorkbench {
             // A shell that docks no panels has no slot to widen — the compact
             // sheet draws its panel over the column — so the column hosts the
             // full screen editor itself.
+            let fullscreen_body: AnyElement = if unified_right_style {
+                self.render_unified_right_panel(window, cx)
+            } else {
+                self.code_workbench
+                    .clone()
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element()
+            };
             div()
                 .id("preview-fullscreen-column")
                 .size_full()
@@ -3862,14 +3990,18 @@ impl VibexWorkbench {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(Self::inset_right_panel_frame(
-                    self.code_workbench
-                        .clone()
-                        .cached(StyleRefinement::default().size_full()),
-                    RIGHT_PANEL_ACTIVITY_BAR_GAP,
-                    false,
-                    cx,
-                ))
+                .child(if floating_sheets {
+                    fullscreen_body
+                } else {
+                    Self::inset_right_panel_frame(
+                        fullscreen_body,
+                        RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                        false,
+                        None,
+                        cx,
+                    )
+                    .into_any_element()
+                })
                 .into_any_element()
         } else if page_in_panel_slot && preview_travelling {
             if new_session_open {
@@ -3884,6 +4016,59 @@ impl VibexWorkbench {
             self.render_new_session_panel(strings, column_width, window, cx)
         } else {
             self.render_column_page(cx)
+        };
+        let multi_pane_split_sheets = floating_sheets
+            && agent_open
+            && !new_session_open
+            && self
+                .active_pane_host()
+                .and_then(|host| self.pane_layout(&host))
+                .is_some_and(|layout| {
+                    layout.tree.pane_count() > 1 && layout.maximized_pane_id.is_none()
+                });
+        let any_right_docked =
+            preview_docked || right_rail_docked || (agent_open && !unified_right_style);
+        let center_left_pad = if floating_sheets && !sidebar_docked && !activity_rail_docked {
+            FLOATING_SHEET_OUTER_MARGIN
+        } else {
+            0.0
+        };
+        let center_right_pad = if floating_sheets && !any_right_docked {
+            FLOATING_SHEET_OUTER_MARGIN
+        } else {
+            0.0
+        };
+        let has_terminal = terminal_panel.is_some();
+        let (center_terminal_panel, terminal_panel) = match terminal_panel {
+            Some(panel) if terminal_conversation_only => (
+                Some(self.wrap_bottom_terminal_sheet_frame(
+                    panel,
+                    center_left_pad,
+                    center_right_pad,
+                    cx,
+                )),
+                None,
+            ),
+            Some(panel) => (
+                None,
+                Some(self.wrap_bottom_terminal_sheet_frame(
+                    panel,
+                    center_left_pad,
+                    FLOATING_SHEET_OUTER_MARGIN,
+                    cx,
+                )),
+            ),
+            None => (None, None),
+        };
+        let center_bottom_pad = if floating_sheets && !has_terminal {
+            FLOATING_SHEET_OUTER_MARGIN
+        } else {
+            0.0
+        };
+        let framed_center_content = if multi_pane_split_sheets || page_in_panel_slot {
+            center_content
+        } else {
+            self.wrap_center_sheet_frame(center_content, false, cx)
         };
         shell = shell.child(
             div()
@@ -3907,24 +4092,57 @@ impl VibexWorkbench {
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
+                        .pl(px(center_left_pad))
+                        .pr(px(center_right_pad))
+                        .pb(px(center_bottom_pad))
                         .overflow_hidden()
-                        .child(center_content),
-                ),
+                        .child(framed_center_content),
+                )
+                .when_some(center_terminal_panel, |this, panel| this.child(panel)),
         );
+        let right_columns_bottom_pad = if floating_sheets && terminal_panel.is_none() {
+            FLOATING_SHEET_OUTER_MARGIN
+        } else {
+            0.0
+        };
+        let right_sheet_border = floating_sheets.then(|| {
+            theme::sheet_border_color(&self.ui_state.appearance, false, cx.theme().is_dark())
+        });
+        let docked_right_sheet_frame =
+            right_sheet_border.map(|border| (border, right_columns_bottom_pad));
+        let overlay_right_sheet_frame =
+            right_sheet_border.map(|border| (border, FLOATING_SHEET_OUTER_MARGIN));
+        let docked_panel_right_gap = if floating_sheets {
+            0.0
+        } else {
+            RIGHT_PANEL_ACTIVITY_BAR_GAP
+        };
         let preview_panel =
             (preview_animation.render_child && !preview_hosted_elsewhere).then(|| {
                 let resize_handle = self.render_right_panel_resize_handle(
                     RightPanelKind::Preview,
                     visibility,
                     preview_width,
+                    right_columns_bottom_pad,
                     cx,
                 );
-                // When the right rail is docked beside the editor, its own left
-                // inset provides the 8px gap between the two cards.
+                // When another docked Sheet or the Sheet-framed right activity
+                // bar sits to the right, its own left gap provides the exact
+                // inter-sheet separation without double-padding.
                 let right_gap = if right_rail_docked {
                     0.0
+                } else if unified_right_style && floating_sheets {
+                    FLOATING_SHEET_OUTER_MARGIN
                 } else {
-                    RIGHT_PANEL_ACTIVITY_BAR_GAP
+                    docked_panel_right_gap
+                };
+                let inner_preview_body: AnyElement = if unified_right_style {
+                    self.render_unified_right_panel(window, cx)
+                } else {
+                    self.code_workbench
+                        .clone()
+                        .cached(StyleRefinement::default().size_full())
+                        .into_any_element()
                 };
                 div()
                     .flex()
@@ -3943,11 +4161,10 @@ impl VibexWorkbench {
                             .flex()
                             .flex_col()
                             .child(Self::inset_right_panel_frame(
-                                self.code_workbench
-                                    .clone()
-                                    .cached(StyleRefinement::default().size_full()),
+                                inner_preview_body,
                                 right_gap,
                                 false,
+                                docked_right_sheet_frame,
                                 cx,
                             ))
                             .child(resize_handle),
@@ -3964,8 +4181,10 @@ impl VibexWorkbench {
         } else {
             Self::render_docked_side_panel("preview", preview_animation, preview_panel)
         });
-        let floating_right_rail_open =
-            agent_open && !visibility.right_rail_docked && self.right_rail_panel_open();
+        let floating_right_rail_open = !unified_right_style
+            && agent_open
+            && !visibility.right_rail_docked
+            && self.right_rail_panel_open();
         let right_rail_animation = self.update_docked_panel_animation(
             "right-rail",
             right_rail_docked,
@@ -3984,6 +4203,7 @@ impl VibexWorkbench {
                     RightPanelKind::RightRail,
                     visibility,
                     right_rail_width,
+                    right_columns_bottom_pad,
                     cx,
                 );
                 let panel = self.render_right_rail_panel(cx);
@@ -4005,8 +4225,9 @@ impl VibexWorkbench {
                             .flex_col()
                             .child(Self::inset_right_panel_frame(
                                 panel,
-                                RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                                docked_panel_right_gap,
                                 false,
+                                docked_right_sheet_frame,
                                 cx,
                             ))
                             .child(resize_handle),
@@ -4029,20 +4250,32 @@ impl VibexWorkbench {
                     .pt(px(TITLE_BAR_HEIGHT))
                     .child(Self::inset_right_panel_frame(
                         plugin_wb_pane,
-                        RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                        docked_panel_right_gap,
                         false,
+                        docked_right_sheet_frame,
                         cx,
                     )),
             );
         }
-        if agent_open {
-            shell = shell.child(self.render_right_rail_activity_bar(cx));
+        if agent_open && !unified_right_style {
+            shell = shell.child(self.render_right_rail_activity_bar(right_columns_bottom_pad, cx));
         }
+        let overlay_right_offset = self.right_activity_bar_outer_width();
+        let overlay_right_gap = if floating_sheets {
+            if unified_right_style {
+                FLOATING_SHEET_OUTER_MARGIN
+            } else {
+                0.0
+            }
+        } else {
+            RIGHT_PANEL_ACTIVITY_BAR_GAP
+        };
         let floating_right_rail = floating_right_rail_open.then(|| {
             let resize_handle = self.render_right_panel_resize_handle(
                 RightPanelKind::RightRail,
                 visibility,
                 right_rail_width,
+                FLOATING_SHEET_OUTER_MARGIN,
                 cx,
             );
             let panel = self.render_right_rail_panel(cx);
@@ -4052,38 +4285,48 @@ impl VibexWorkbench {
                 // Overlay panels start below the floating chrome too.
                 .top(px(TITLE_BAR_HEIGHT))
                 .bottom_0()
-                .right(px(RIGHT_ACTIVITY_BAR_WIDTH))
+                .right(px(overlay_right_offset))
                 .w(px(right_rail_width))
                 .max_w_full()
                 .flex()
                 .flex_col()
                 .child(Self::inset_right_panel_frame(
                     panel,
-                    RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                    overlay_right_gap,
                     true,
+                    overlay_right_sheet_frame,
                     cx,
                 ))
                 .child(resize_handle)
         });
+        let overlay_preview_body: Option<AnyElement> = placement.overlay.then(|| {
+            if unified_right_style {
+                self.render_unified_right_panel(window, cx)
+            } else {
+                self.code_workbench
+                    .clone()
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element()
+            }
+        });
         let workbench = shell
-            .when(placement.overlay, |this| {
+            .when_some(overlay_preview_body, |this, body| {
                 this.child(
                     div()
                         .id("preview-overlay-panel")
                         .absolute()
                         .top(px(TITLE_BAR_HEIGHT))
                         .bottom_0()
-                        .right(px(RIGHT_ACTIVITY_BAR_WIDTH))
+                        .right(px(overlay_right_offset))
                         .w(px(visibility.layout.preview_min_width.max(280.0)))
                         .max_w_full()
                         .flex()
                         .flex_col()
                         .child(Self::inset_right_panel_frame(
-                            self.code_workbench
-                                .clone()
-                                .cached(StyleRefinement::default().size_full()),
-                            RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                            body,
+                            overlay_right_gap,
                             true,
+                            overlay_right_sheet_frame,
                             cx,
                         )),
                 )
@@ -4103,6 +4346,7 @@ impl VibexWorkbench {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
+            .when_some(left_activity_rail, |this, rail| this.child(rail))
             .child(inline_sidebar)
             .child(
                 v_flex()
@@ -4112,12 +4356,13 @@ impl VibexWorkbench {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .when(frosted_window_blur, |this| {
+                    .when(frosted_window_blur && !floating_sheets, |this| {
                         this.bg(cx.theme().background)
                             .rounded_tr(window_radii.top_right)
                             .rounded_br(window_radii.bottom_right)
-                            .when(!sidebar_docked, |this| {
-                                this.rounded_tl(window_radii.top_left)
+                            .when(!sidebar_docked && !activity_rail_docked, |inner| {
+                                inner
+                                    .rounded_tl(window_radii.top_left)
                                     .rounded_bl(window_radii.bottom_left)
                             })
                     })

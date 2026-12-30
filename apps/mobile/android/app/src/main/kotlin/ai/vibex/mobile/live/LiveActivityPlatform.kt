@@ -3,6 +3,7 @@ package ai.vibex.mobile.live
 import ai.vibex.mobile.NativeHost
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
@@ -14,6 +15,13 @@ import android.os.PowerManager
 import android.provider.Settings
 import org.json.JSONObject
 import java.util.Locale
+
+/** Next action for fulfilling base OS notification permission on Android. */
+internal enum class NotificationPermissionAction {
+    ALREADY_GRANTED,
+    REQUEST_RUNTIME_DIALOG,
+    OPEN_SYSTEM_SETTINGS,
+}
 
 /** Device ROM family relevant to Android 16 Promoted Live Updates / Fluid Cloud. */
 enum class OemLiveBrand(val wireValue: String) {
@@ -67,6 +75,8 @@ data class OemLiveEnvironment(
  */
 object LiveActivityPlatform {
     private val MAJOR_VERSION_REGEX = Regex("""(\d+)""")
+    private const val PREFS_NAME = "vibex_live_prefs"
+    private const val KEY_NOTIF_PERMISSION_ASKED = "notif_permission_asked"
 
     @JvmStatic
     fun detect(): OemLiveEnvironment = detectEnvironment(
@@ -198,6 +208,97 @@ object LiveActivityPlatform {
         runCatching {
             NativeHost.nativeLiveActivitySystemStatus(buildSystemStatusJson(context))
         }
+    }
+
+    internal fun decideNotificationPermissionAction(
+        sdkInt: Int,
+        notificationsGranted: Boolean,
+        hasAskedBefore: Boolean,
+        shouldShowRationale: Boolean,
+    ): NotificationPermissionAction {
+        if (notificationsGranted) {
+            return NotificationPermissionAction.ALREADY_GRANTED
+        }
+        if (sdkInt < 33) {
+            return NotificationPermissionAction.OPEN_SYSTEM_SETTINGS
+        }
+        return if (!hasAskedBefore || shouldShowRationale) {
+            NotificationPermissionAction.REQUEST_RUNTIME_DIALOG
+        } else {
+            NotificationPermissionAction.OPEN_SYSTEM_SETTINGS
+        }
+    }
+
+    /**
+     * Requests Android 13+ runtime `POST_NOTIFICATIONS` in place when possible,
+     * falling back to system app notification settings when permanently denied
+     * or disabled on Android 12 and below.
+     */
+    @JvmStatic
+    fun requestNotificationPermission(activity: Activity, requestCode: Int) {
+        val granted = canPostNotifications(activity)
+        val prefs = activity.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val hasAskedBefore = prefs.getBoolean(KEY_NOTIF_PERMISSION_ASKED, false)
+        val shouldShowRationale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            activity.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            false
+        }
+        when (decideNotificationPermissionAction(
+            sdkInt = Build.VERSION.SDK_INT,
+            notificationsGranted = granted,
+            hasAskedBefore = hasAskedBefore,
+            shouldShowRationale = shouldShowRationale,
+        )) {
+            NotificationPermissionAction.ALREADY_GRANTED -> reportSystemStatus(activity)
+            NotificationPermissionAction.REQUEST_RUNTIME_DIALOG -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    prefs.edit().putBoolean(KEY_NOTIF_PERMISSION_ASKED, true).apply()
+                    activity.requestPermissions(
+                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                        requestCode,
+                    )
+                } else {
+                    openAppNotificationSettings(activity)
+                }
+            }
+            NotificationPermissionAction.OPEN_SYSTEM_SETTINGS -> {
+                openAppNotificationSettings(activity)
+            }
+        }
+    }
+
+    /** Opens standard Android app notification settings with App Info fallback. */
+    @JvmStatic
+    fun openAppNotificationSettings(context: Context) {
+        val candidates = listOf(
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            },
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", context.packageName, null)
+            },
+        )
+        for (intent in candidates) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (runCatching { context.startActivity(intent) }.isSuccess) {
+                return
+            }
+        }
+    }
+
+    /**
+     * Activity-aware entry point: when base OS notifications are still disabled,
+     * asks for `POST_NOTIFICATIONS` first so the user gets a 1-tap prompt before
+     * being sent into system promotion settings.
+     */
+    @JvmStatic
+    fun openPromotionSettings(activity: Activity, requestCode: Int) {
+        if (!canPostNotifications(activity)) {
+            requestNotificationPermission(activity, requestCode)
+            return
+        }
+        openPromotionSettings(activity as Context)
     }
 
     /**

@@ -21,6 +21,11 @@ pub struct ToggleComposerMode;
 #[action(namespace = vibex, no_json)]
 pub struct RephraseComposerDraft;
 
+/// Saves the current Composer input as a draft, or toggles the Drafts popover when empty.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = vibex, no_json)]
+pub struct SaveOrOpenComposerDraft;
+
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = vibex, no_json)]
 pub struct OpenSettings;

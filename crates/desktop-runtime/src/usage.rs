@@ -9,17 +9,17 @@ use chrono::{
 };
 use vibex_agent::AgentUsageTelemetryEvent;
 use vibex_core::{
-    AgentTokenUsage, AgentTurnUsageFact, AgentUsageAggregate, AgentUsageAnnualDay,
-    AgentUsageAnnualProjection, AgentUsageBreakdowns, AgentUsageCacheHitRate,
+    AgentSessionTurnTokenUsage, AgentTokenUsage, AgentTurnUsageFact, AgentUsageAggregate,
+    AgentUsageAnnualDay, AgentUsageAnnualProjection, AgentUsageBreakdowns, AgentUsageCacheHitRate,
     AgentUsageCounterOrigin, AgentUsageCoverage, AgentUsageCoverageSummary,
     AgentUsageDailyModelUsage, AgentUsageDimension, AgentUsageDimensionRow,
     AgentUsageEffectiveRange, AgentUsageFilterOption, AgentUsageFilterOptions,
     AgentUsageMetricCoverage, AgentUsageMetricValue, AgentUsageRange, AgentUsageRankedEntry,
     AgentUsageSortDirection, AgentUsageSortMetric, AgentUsageStatistics,
     AgentUsageStatisticsRequest, AgentUsageTimeZone, AgentUsageTrendBucket,
-    AgentUsageWeekdayHourCell, RuntimeBindingId, VibexError, VibexResult, VibexSessionId,
-    agent_usage_reporting_contract, uncached_input_tokens_without_cache_double_count,
-    unix_timestamp_ms,
+    AgentUsageWeekdayHourCell, RuntimeBindingId, TimelineItemId, VibexError, VibexResult,
+    VibexSessionId, agent_usage_reporting_contract,
+    uncached_input_tokens_without_cache_double_count, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentSessionRuntimeRepository, AgentUsageFactProjection, AgentUsageRepository,
@@ -28,6 +28,9 @@ use vibex_db::{
 };
 
 type TokenUsageCacheMap = BTreeMap<(String, String), Option<AgentTokenUsage>>;
+type SessionTurnUsageCacheMap = BTreeMap<String, Vec<AgentSessionTurnTokenUsage>>;
+
+const MAX_SESSION_TURN_USAGE_ROWS: usize = 2_000;
 
 /// Opens the usage database, migrating it only when the recorded schema version
 /// is behind this build so hot read/write queries never trigger redundant schema
@@ -44,6 +47,7 @@ fn open_migrated_database(path: &Path) -> VibexResult<rusqlite::Connection> {
 pub struct AgentUsageService {
     db_path: PathBuf,
     token_usage_cache: Arc<Mutex<TokenUsageCacheMap>>,
+    session_turn_usage_cache: Arc<Mutex<SessionTurnUsageCacheMap>>,
 }
 
 impl AgentUsageService {
@@ -53,6 +57,7 @@ impl AgentUsageService {
         Ok(Self {
             db_path,
             token_usage_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            session_turn_usage_cache: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
@@ -81,11 +86,20 @@ impl AgentUsageService {
                         "Agent usage zero-baseline claim failed after prompt dispatch"
                     );
                 }
-                AgentUsageRepository::record_execution(&connection, &execution)
+                let session_key = execution.stream.session_id.as_str().to_string();
+                let changed = AgentUsageRepository::record_execution(&connection, &execution)?;
+                if changed {
+                    self.session_turn_usage_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&session_key);
+                }
+                Ok(changed)
             }
             AgentUsageTelemetryEvent::Observation(observation) => {
+                let session_key = observation.stream.session_id.as_str().to_string();
                 let cache_key = (
-                    observation.stream.session_id.as_str().to_string(),
+                    session_key.clone(),
                     observation.stream.binding_id.as_str().to_string(),
                 );
                 let changed =
@@ -96,11 +110,23 @@ impl AgentUsageService {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .remove(&cache_key);
+                    self.session_turn_usage_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&session_key);
                 }
                 Ok(changed)
             }
             AgentUsageTelemetryEvent::ExecutionStatus(update) => {
-                AgentUsageRepository::record_execution_status(&connection, &update)
+                let session_key = update.execution.stream.session_id.as_str().to_string();
+                let changed = AgentUsageRepository::record_execution_status(&connection, &update)?;
+                if changed {
+                    self.session_turn_usage_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&session_key);
+                }
+                Ok(changed)
             }
         }
     }
@@ -153,6 +179,39 @@ impl AgentUsageService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(cache_key, usage.clone());
         Ok(usage)
+    }
+
+    pub fn session_turn_token_usage(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Vec<AgentSessionTurnTokenUsage>> {
+        let cache_key = session_id.as_str().to_string();
+        {
+            let cache = self
+                .session_turn_usage_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(turns) = cache.get(&cache_key) {
+                return Ok(turns.clone());
+            }
+        }
+        let connection = open_migrated_database(&self.db_path)?;
+        let facts = AgentUsageRepository::list_session_turn_facts(
+            &connection,
+            session_id,
+            MAX_SESSION_TURN_USAGE_ROWS,
+        )?;
+        let turns: Vec<AgentSessionTurnTokenUsage> = facts
+            .into_iter()
+            .map(|(fact, user_timeline_item_id)| {
+                session_turn_token_usage_from_fact(fact, user_timeline_item_id)
+            })
+            .collect();
+        self.session_turn_usage_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(cache_key, turns.clone());
+        Ok(turns)
     }
 
     pub fn query_statistics(
@@ -283,6 +342,34 @@ fn token_usage_from_fact(fact: AgentTurnUsageFact) -> AgentTokenUsage {
         total_tokens: fact.cumulative_after.total_tokens,
         context_window_used_tokens: fact.context_window_used_tokens,
         context_window_size_tokens: fact.context_window_size_tokens,
+        active_turn: None,
+    }
+}
+
+fn session_turn_token_usage_from_fact(
+    fact: AgentTurnUsageFact,
+    user_message_timeline_item_id: Option<TimelineItemId>,
+) -> AgentSessionTurnTokenUsage {
+    let input_tokens = effective_uncached_input_tokens(&fact);
+    AgentSessionTurnTokenUsage {
+        usage_execution_id: fact.usage_execution_id,
+        message_submission_id: fact.message_submission_id,
+        user_message_timeline_item_id,
+        agent_id: fact.agent_id,
+        model_id: fact.model_id,
+        execution_status: fact.execution_status,
+        counter_scope: fact.counter_scope,
+        api_requests: fact.api_requests,
+        input_tokens,
+        output_tokens: fact.delta.output_tokens,
+        thought_tokens: fact.delta.thought_tokens,
+        cached_read_tokens: fact.delta.cached_read_tokens,
+        cached_write_tokens: fact.delta.cached_write_tokens,
+        total_tokens: fact.delta.total_tokens,
+        context_window_used_tokens: fact.context_window_used_tokens,
+        context_window_size_tokens: fact.context_window_size_tokens,
+        dispatched_at_ms: fact.dispatched_at_ms,
+        completed_at_ms: fact.completed_at_ms,
     }
 }
 
@@ -2898,5 +2985,63 @@ mod tests {
         assert_eq!(claude_stats.totals.cached_tokens.value, Some(1_400));
         assert_eq!(claude_stats.totals.cache_hit_rate.denominator_tokens, 2_000);
         assert_eq!(claude_stats.totals.cache_hit_rate.basis_points, Some(7_000));
+    }
+
+    #[test]
+    fn session_turn_token_usage_returns_per_turn_deltas_and_invalidates_cache() {
+        let (_directory, service, session) = seeded_service();
+        let stream = stream(
+            &service,
+            &session,
+            session.agent_id.as_str(),
+            ProviderProfileId::new(),
+            "test-model",
+        );
+        let turn_1 = execution(&service, &session, &stream, 9);
+        service
+            .apply_telemetry_event(dispatched_event(turn_1.clone()))
+            .unwrap();
+        service
+            .apply_telemetry_event(AgentUsageTelemetryEvent::Observation(observation(
+                turn_1.clone(),
+                1,
+                1_000,
+                300,
+                4_000,
+                5_300,
+            )))
+            .unwrap();
+
+        let first_read = service.session_turn_token_usage(&session.id).unwrap();
+        assert_eq!(first_read.len(), 1);
+        assert_eq!(first_read[0].usage_execution_id, turn_1.usage_execution_id);
+        assert_eq!(first_read[0].input_tokens, Some(1_000));
+        assert_eq!(first_read[0].output_tokens, Some(300));
+        assert_eq!(first_read[0].cached_read_tokens, Some(4_000));
+        assert_eq!(first_read[0].total_tokens, Some(5_300));
+
+        // Recording a second turn invalidates the cached list.
+        let turn_2 = execution(&service, &session, &stream, 10);
+        service
+            .apply_telemetry_event(dispatched_event(turn_2.clone()))
+            .unwrap();
+        service
+            .apply_telemetry_event(AgentUsageTelemetryEvent::Observation(observation(
+                turn_2.clone(),
+                2,
+                1_600,
+                700,
+                8_000,
+                10_300,
+            )))
+            .unwrap();
+
+        let second_read = service.session_turn_token_usage(&session.id).unwrap();
+        assert_eq!(second_read.len(), 2);
+        assert_eq!(second_read[1].usage_execution_id, turn_2.usage_execution_id);
+        assert_eq!(second_read[1].input_tokens, Some(600));
+        assert_eq!(second_read[1].output_tokens, Some(400));
+        assert_eq!(second_read[1].cached_read_tokens, Some(4_000));
+        assert_eq!(second_read[1].total_tokens, Some(5_000));
     }
 }

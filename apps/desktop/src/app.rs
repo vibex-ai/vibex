@@ -26,10 +26,15 @@ mod bot_canvas;
 mod bot_nsh_host;
 #[path = "bot_wiring.rs"]
 mod bot_wiring;
+#[path = "composer_drafts.rs"]
+mod composer_drafts;
 #[path = "composer_rephrase.rs"]
 mod composer_rephrase;
 #[path = "speech_host.rs"]
 mod speech_host;
+use composer_drafts::{
+    PromptDraftPopover, PromptDraftPreview, PromptDraftTarget, PromptDraftUndoState,
+};
 use composer_rephrase::ComposerRephrase;
 #[path = "inline_tokens.rs"]
 pub(crate) mod inline_tokens;
@@ -304,9 +309,10 @@ use crate::actions::{
     FocusWorkspaceSearch, FormatActiveFile, GoToLineInEditor, NavigateBack, NavigateForward,
     NewSession, OpenCommandPalette, OpenConversationFind, OpenDocumentOutline, OpenQuickOpen,
     OpenRuntimeManager, OpenSettings, PairMobileDevice, RedoImageEdit, RephraseComposerDraft,
-    RetryRuntime, SaveActiveFile, SendSelectionToChat, SplitSessionDown, SplitSessionRight,
-    ToggleBotLiveCoPilot, ToggleBotLiveMute, ToggleComposerMode, ToggleLineComment, TogglePreview,
-    ToggleRightRail, ToggleSidebar, UndoImageEdit, ZoomEditorIn, ZoomEditorOut, ZoomEditorReset,
+    RetryRuntime, SaveActiveFile, SaveOrOpenComposerDraft, SendSelectionToChat, SplitSessionDown,
+    SplitSessionRight, ToggleBotLiveCoPilot, ToggleBotLiveMute, ToggleComposerMode,
+    ToggleLineComment, TogglePreview, ToggleRightRail, ToggleSidebar, UndoImageEdit, ZoomEditorIn,
+    ZoomEditorOut, ZoomEditorReset,
 };
 
 use crate::activity_indicator::ActivityIndicator;
@@ -399,6 +405,9 @@ mod composer_actions;
 mod composer_render;
 mod delegation_and_stall;
 mod helpers_layout_composer;
+mod layout_shell;
+#[allow(unused_imports)]
+pub(in crate::app) use layout_shell::*;
 mod new_session_actions;
 mod new_session_render;
 mod remote_events_and_catalog;
@@ -462,6 +471,8 @@ pub struct SessionView {
     timeline: TimelineModel,
     runtime_selection: Option<AgentSessionRuntimeSelectionState>,
     token_usage: Option<AgentTokenUsage>,
+    session_turn_usage: Rc<Vec<vibex_core::AgentSessionTurnTokenUsage>>,
+    session_turn_usage_map: HashMap<String, crate::turn_token_usage::ResolvedTurnTokenUsage>,
     agent_generation_stats: Option<AgentGenerationStats>,
     agent_loading: bool,
     agent_error: Option<String>,
@@ -1436,6 +1447,20 @@ pub struct VibexWorkbench {
     /// `code_workbench` so `VibexWorkbench::render_right_rail_activity_bar`
     /// never calls `code_workbench.read(cx)`.
     code_active_side_chat_session_ids: crate::code_workbench::SharedActiveSideChatSessionIds,
+    /// Shared read-only mirror of active right-rail tool tab IDs inside
+    /// `code_workbench` (`RightWorkbenchStyle::UnifiedPanel`).
+    code_active_right_rail_tool_ids: crate::code_workbench::SharedActiveRightRailToolIds,
+    /// Shared snapshot pushed from `VibexWorkbench` to `CodeWorkbench` so the
+    /// unified panel's initial view lists all right-rail entries without
+    /// cross-entity `.read(cx)` dependencies during `render`.
+    unified_right_workbench_snapshot: crate::code_workbench::SharedUnifiedRightWorkbenchSnapshot,
+    /// Dedicated `CodeRightRail` locked to `RightRailMode::Git` for the unified
+    /// panel's `Git` tab so `Files` (or pinned file tree) and `Git` can render
+    /// side-by-side without sharing one entity's mode.
+    code_git_rail: Option<Entity<CodeRightRail>>,
+    /// Whether the inner sidebar was automatically collapsed when entering a
+    /// stage page in `SidebarLayoutStyle::ActivityRail` mode.
+    sidebar_auto_collapsed_for_stage: bool,
     /// Tracks pointer-down window drag state for the client-decorated title bar
     /// without creating a `window.use_state` entity observed by the workbench.
     title_bar_drag_move: Rc<Cell<bool>>,
@@ -1994,6 +2019,9 @@ pub struct VibexWorkbench {
     /// and migrate the database on a cold binding, so it never runs on the UI
     /// thread; this set keeps a burst of attachments from queueing duplicates.
     token_usage_reads_in_flight: BTreeSet<VibexSessionId>,
+    token_usage_reads_dirty: BTreeSet<VibexSessionId>,
+    session_turn_usage_reads_in_flight: BTreeSet<VibexSessionId>,
+    session_turn_usage_reads_dirty: BTreeSet<VibexSessionId>,
     composer_runtime_menu_open: bool,
     composer_runtime_menu_session_id: Option<VibexSessionId>,
     composer_runtime_menu_view: ComposerRuntimeMenuView,
@@ -2042,6 +2070,14 @@ pub struct VibexWorkbench {
     /// the same target, and a menu item has no trigger to press.
     message_schedule_open: Option<MessageScheduleTarget>,
     message_schedule_task: Option<Task<()>>,
+    /// The target whose Drafts popover is currently open, if any.
+    prompt_drafts_open: Option<PromptDraftTarget>,
+    /// Retained Drafts popover view owned while the panel is open.
+    prompt_drafts_popover: Option<PromptDraftPopover>,
+    /// Active empty-composer hover/focus preview driven by the open Drafts popover.
+    prompt_draft_preview: Option<PromptDraftPreview>,
+    /// Six-second reversible undo buffer for deleted or cleared prompt drafts.
+    prompt_draft_undo: Option<PromptDraftUndoState>,
     composer_queue: Vec<ComposerQueueMessage>,
     composer_queue_serial: u64,
     /// A restored queue that has not met the authoritative session list yet. Its

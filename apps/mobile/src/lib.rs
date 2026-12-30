@@ -25,6 +25,7 @@ mod host;
 mod live_activity;
 mod management;
 mod migration;
+mod notification_setup;
 mod pairing;
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 mod phone_control;
@@ -48,6 +49,7 @@ use std::{
     time::Duration,
 };
 
+use notification_setup::NotificationSetupController;
 use nsh_core::{
     element::{screen, stack},
     keymap::When,
@@ -57,6 +59,7 @@ use nsh_core::{
 use pairing::PairingService;
 use session::SessionService;
 use settings::SettingsState;
+use vibex_mobile_ui::screens::session::NotificationSetupBannerHost;
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 use vibex_mobile_ui::screens::session::PhoneControlBannerHost;
 use vibex_mobile_ui::screens::settings::{
@@ -69,7 +72,10 @@ use vibex_mobile_ui::screens::{
     pairing as pairing_screen, session as session_screen,
     settings::{self as settings_screen, SettingsHost},
 };
-use vibex_mobile_ui::ui::whats_new_sheet::{self, WhatsNewSheetHost, WhatsNewSubtleBannerHost};
+use vibex_mobile_ui::ui::{
+    notification_setup_sheet::{self, NotificationSetupSheetHost},
+    whats_new_sheet::{self, WhatsNewSheetHost, WhatsNewSubtleBannerHost},
+};
 use whats_new::WhatsNewController;
 
 /// The root a custom phone host mounts: the app with its packaged theme and
@@ -181,10 +187,18 @@ pub fn App() -> impl IntoElement {
     let attempt = signal(0u64);
     let whats_new = WhatsNewController::new();
     whats_new.evaluate_on_boot(&settings, !pairing.saved().get_untracked().is_empty());
-    whats_new.install_presentation_effect(services, settings_open);
+    whats_new.install_presentation_effect(services, pairing.clone(), settings_open);
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     let phone_control_state = signal(phone_control::snapshot());
     let live_updates_system_status = signal(live_activity::system_status());
+    let notification_setup = NotificationSetupController::new();
+    notification_setup.install_effects(
+        &settings,
+        services,
+        settings_open,
+        whats_new.sheet_open(),
+        live_updates_system_status,
+    );
 
     install_service_effect(
         pairing.clone(),
@@ -198,17 +212,22 @@ pub fn App() -> impl IntoElement {
     start_host_poller(
         services,
         pairing.clone(),
+        settings.clone(),
         settings_open,
         live_updates_system_status,
+        notification_setup.clone(),
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         phone_control_state,
     );
     let handle_back_action: Rc<dyn Fn() -> bool> = {
         let pairing = pairing.clone();
         let whats_new = whats_new.clone();
+        let notification_setup = notification_setup.clone();
         let settings_for_back = settings.clone();
         Rc::new(move || {
-            if whats_new.is_sheet_open() {
+            if notification_setup.is_sheet_open() {
+                notification_setup.dismiss_sheet(&settings_for_back);
+            } else if whats_new.is_sheet_open() {
                 whats_new.dismiss_sheet(&settings_for_back);
             } else if settings_open.get_untracked() {
                 let wide = untracked(vibex_mobile_ui::layout::is_wide);
@@ -267,6 +286,7 @@ pub fn App() -> impl IntoElement {
         &pairing,
         &settings,
         &whats_new,
+        &notification_setup,
         settings_open,
         settings_page,
         services,
@@ -277,6 +297,9 @@ pub fn App() -> impl IntoElement {
     let whats_new_sheet_host =
         whats_new.sheet_host(&settings, &pairing, settings_open, settings_page);
     let whats_new_subtle_host = whats_new.subtle_banner_host(&settings, services);
+    let notification_setup_sheet_host =
+        notification_setup.sheet_host(&settings, live_updates_system_status);
+    let notification_setup_banner_host = notification_setup.banner_host(&settings);
 
     // A screen is what carries a status-bar setting, and a screen lives in a
     // stack. The bar's glyphs follow the appearance the app is drawn in rather
@@ -307,6 +330,8 @@ pub fn App() -> impl IntoElement {
                 let open_settings = open_settings.clone();
                 let whats_new_sheet_host = whats_new_sheet_host.clone();
                 let whats_new_subtle_host = whats_new_subtle_host.clone();
+                let notification_setup_sheet_host = notification_setup_sheet_host.clone();
+                let notification_setup_banner_host = notification_setup_banner_host.clone();
                 move || {
                     // The copy is read while the tree is built, so the language is
                     // a rebuild of the surface rather than a value looked up per
@@ -322,6 +347,8 @@ pub fn App() -> impl IntoElement {
                         settings_host.clone(),
                         whats_new_sheet_host.clone(),
                         whats_new_subtle_host.clone(),
+                        notification_setup_sheet_host.clone(),
+                        notification_setup_banner_host.clone(),
                         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
                         phone_control_state,
                     )
@@ -342,6 +369,8 @@ fn root_view(
     settings_host: SettingsHost,
     whats_new_sheet_host: WhatsNewSheetHost,
     whats_new_subtle_host: WhatsNewSubtleBannerHost,
+    notification_setup_sheet_host: NotificationSetupSheetHost,
+    notification_setup_banner_host: NotificationSetupBannerHost,
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))] phone_control_state: Signal<
         PhoneControlUiState,
     >,
@@ -379,6 +408,7 @@ fn root_view(
         .child(dynamic({
             let connecting_actions = connecting_actions.clone();
             let open_settings = open_settings.clone();
+            let notification_setup_banner_host = notification_setup_banner_host.clone();
             move || {
                 let Some(runtime) = connected.get() else {
                     return view().into_element();
@@ -386,11 +416,8 @@ fn root_view(
                 let service = services.get();
                 match service {
                     Some(service) if service.host_id() == runtime.bundle.host_id() => {
-                        #[cfg_attr(
-                            not(all(feature = "phone-control", not(target_os = "ios"))),
-                            allow(unused_mut)
-                        )]
                         let mut host = service.host();
+                        host.notification_setup = Some(notification_setup_banner_host.clone());
                         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
                         if phone_control::is_supported() {
                             let state = phone_control_state;
@@ -440,6 +467,9 @@ fn root_view(
             whats_new_subtle_host,
         ))
         .child(whats_new_sheet::whats_new_sheet(whats_new_sheet_host))
+        .child(notification_setup_sheet::notification_setup_sheet(
+            notification_setup_sheet_host,
+        ))
         .into_element()
 }
 
@@ -449,6 +479,7 @@ fn settings_host(
     pairing: &PairingService,
     settings: &SettingsState,
     whats_new: &WhatsNewController,
+    notification_setup: &NotificationSetupController,
     open: Signal<bool>,
     page: Signal<SettingsPage>,
     services: Signal<Option<Rc<SessionService>>>,
@@ -591,21 +622,30 @@ fn settings_host(
     let live_updates = if cfg!(target_os = "android") {
         let settings_for_live = settings.clone();
         let settings_for_lock = settings.clone();
+        let settings_for_test = settings.clone();
+        let notif_for_guide = notification_setup.clone();
+        let notif_for_test = notification_setup.clone();
         Some(LiveUpdatesSettingsHost {
             enabled: settings.live_updates,
             lock_screen_details: settings.lock_screen_details,
             system_status: live_updates_system_status,
+            test_remaining_secs: notification_setup.test_remaining_secs(),
             on_set_enabled: Rc::new(move |enabled| {
                 settings_for_live.set_live_updates(enabled);
             }),
             on_set_lock_screen_details: Rc::new(move |enabled| {
                 settings_for_lock.set_lock_screen_details(enabled);
             }),
+            on_request_notifications: Rc::new(host::request_notification_permission_prompt),
             on_open_promotion_settings: Rc::new(host::request_live_updates_settings),
             on_open_battery_settings: Rc::new(host::request_background_keepalive_settings),
+            on_open_setup_guide: Rc::new(move || notif_for_guide.open_manual()),
+            on_send_test: Rc::new(move || {
+                notif_for_test.trigger_test_preview(&settings_for_test, live_updates_system_status);
+            }),
         })
     } else {
-        let _ = live_updates_system_status;
+        let _ = (live_updates_system_status, notification_setup);
         None
     };
     SettingsHost {
@@ -729,8 +769,10 @@ fn settings_host(
 fn start_host_poller(
     services: Signal<Option<Rc<SessionService>>>,
     pairing: PairingService,
+    settings: SettingsState,
     settings_open: Signal<bool>,
     live_updates_system_status: Signal<LiveUpdatesSystemStatus>,
+    notification_setup: NotificationSetupController,
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))] phone_control_state: Signal<
         PhoneControlUiState,
     >,
@@ -791,6 +833,7 @@ fn start_host_poller(
             }
             for dismissed_key in live_activity::take_dismissed() {
                 live_tracker.dismiss(&dismissed_key);
+                notification_setup.clear_test_if_dismissed(&dismissed_key);
             }
             for target_session_id in live_activity::take_open_sessions() {
                 settings_open.set(false);
@@ -913,7 +956,32 @@ fn start_host_poller(
                         last_capsule_status = next_status;
                     }
                 }
-                let next_live = live_tracker.evaluate(&service.live_activity_input());
+                let evaluated_live = live_tracker.evaluate(&service.live_activity_input());
+                let has_active_session = matches!(evaluated_live.phase, "running" | "waiting");
+                let current_sys_status = live_updates_system_status.get_untracked();
+                notification_setup.sync_active_session_presence(
+                    &settings,
+                    &current_sys_status,
+                    has_active_session,
+                );
+                let next_live = if evaluated_live.phase == "idle" {
+                    let locale = vibex_mobile_ui::copy::language().locale().tag();
+                    let host_label = pairing
+                        .connected_label()
+                        .get_untracked()
+                        .map(|label| label.to_string())
+                        .unwrap_or_default();
+                    notification_setup
+                        .active_test_snapshot(
+                            now_wall_ms,
+                            crate::settings::lock_screen_details_enabled(),
+                            locale,
+                            &host_label,
+                        )
+                        .unwrap_or(evaluated_live)
+                } else {
+                    evaluated_live
+                };
                 let in_freeze_reconcile =
                     freeze_reconcile_until.is_some_and(|until| now_instant < until);
                 let elapsed_only = last_live_snapshot
@@ -932,7 +1000,24 @@ fn start_host_poller(
                     last_capsule_status = session::CapsuleStatusSnapshot::idle();
                     phone_control::update_capsule_status("idle", "", "");
                 }
-                if last_live_snapshot
+                let current_sys_status = live_updates_system_status.get_untracked();
+                notification_setup.sync_active_session_presence(
+                    &settings,
+                    &current_sys_status,
+                    false,
+                );
+                let locale = vibex_mobile_ui::copy::language().locale().tag();
+                if let Some(test_snap) = notification_setup.active_test_snapshot(
+                    now_wall_ms,
+                    crate::settings::lock_screen_details_enabled(),
+                    locale,
+                    "",
+                ) {
+                    if last_live_snapshot.as_ref() != Some(&test_snap) {
+                        live_activity::push_snapshot(&test_snap);
+                        last_live_snapshot = Some(test_snap);
+                    }
+                } else if last_live_snapshot
                     .as_ref()
                     .is_some_and(|snap| snap.phase != "idle")
                 {
@@ -941,7 +1026,7 @@ fn start_host_poller(
                         crate::settings::notifications_master_enabled()
                             && crate::settings::live_updates_enabled(),
                         crate::settings::lock_screen_details_enabled(),
-                        vibex_mobile_ui::copy::language().locale().tag().to_owned(),
+                        locale.to_owned(),
                     );
                     live_activity::push_snapshot(&idle);
                     last_live_snapshot = Some(idle);

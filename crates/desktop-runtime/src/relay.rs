@@ -2,15 +2,19 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::Role;
 use vibex_core::{
     RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE, RELAY_NETWORK_BLOCKED_CODE, RelayBridgeMessage,
     RelayControlMessage, RelayError, RelayErrorCode, RelayFrameKind, RelayHandshakeHello,
@@ -40,6 +44,8 @@ const RELAY_BULK_CHANNEL_CAPACITY: usize = 4;
 
 const RELAY_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RELAY_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const RELAY_WS_TCP_KEEPALIVE: Duration = Duration::from_secs(20);
+const RELAY_WS_ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
 const MAX_MISSED_HEARTBEAT_ACKS: u32 = 3;
 /// Longest `Retry-After` the desktop honours; the Relay's longest ban is 24 h.
 const RELAY_MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -217,6 +223,23 @@ pub struct RelayClientRuntime {
     inner: Arc<RelayClientRuntimeInner>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RelayTarget {
+    relay_url: Option<String>,
+    room_id: RelayRoomId,
+    pc_peer_id: RelayPeerId,
+}
+
+impl RelayTarget {
+    fn from_settings(settings: &RelayClientSettings) -> Self {
+        Self {
+            relay_url: settings.relay_url.clone(),
+            room_id: settings.room_id.clone(),
+            pc_peer_id: settings.pc_peer_id.clone(),
+        }
+    }
+}
+
 struct RelayClientRuntimeInner {
     settings: Mutex<RelayClientSettings>,
     status: Mutex<RelayClientStatus>,
@@ -225,6 +248,9 @@ struct RelayClientRuntimeInner {
     remote_gateway: Option<vibex_remote::RemoteGateway>,
     task: Mutex<Option<JoinHandle<()>>>,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
+    reconnect_tx: watch::Sender<u64>,
+    active_target: Mutex<Option<RelayTarget>>,
+    connecting_proxy_revision: AtomicU64,
     refusal_backoff: RelayRefusalBackoff,
     /// What the Relay's advertised limits allow; see `relay_pacer`.
     pacing: std::sync::Mutex<RelayPacing>,
@@ -316,6 +342,7 @@ impl RelayClientRuntime {
         keypair: RelayKeypair,
     ) -> Self {
         let settings = RelayClientSettings::default();
+        let (reconnect_tx, _) = watch::channel(0_u64);
         Self {
             inner: Arc::new(RelayClientRuntimeInner {
                 status: Mutex::new(RelayClientStatus::disabled(&settings)),
@@ -325,6 +352,9 @@ impl RelayClientRuntime {
                 remote_gateway,
                 task: Mutex::new(None),
                 stop_tx: Mutex::new(None),
+                reconnect_tx,
+                active_target: Mutex::new(None),
+                connecting_proxy_revision: AtomicU64::new(0),
                 refusal_backoff: RelayRefusalBackoff::default(),
                 pacing: std::sync::Mutex::new(RelayPacing::default()),
                 #[cfg(test)]
@@ -439,7 +469,23 @@ impl RelayClientRuntime {
         status
     }
 
+    fn bump_reconnect_signal(&self) {
+        let next = self.inner.reconnect_tx.borrow().wrapping_add(1);
+        let _ = self.inner.reconnect_tx.send(next);
+    }
+
     pub async fn start(&self) -> VibexResult<RelayClientStatus> {
+        self.start_inner(false).await
+    }
+
+    /// Ensures the Relay loop is running against the current settings and wakes
+    /// any backoff sleep immediately so an explicit enable or retry action does
+    /// not wait behind a long reconnect timer.
+    pub async fn reconnect_now(&self) -> VibexResult<RelayClientStatus> {
+        self.start_inner(true).await
+    }
+
+    async fn start_inner(&self, force_wake: bool) -> VibexResult<RelayClientStatus> {
         let settings = self.get_settings().await;
         if !settings.enabled {
             self.set_status(RelayClientStatus::disabled(&settings))
@@ -453,19 +499,89 @@ impl RelayClientRuntime {
             )
         })?;
         let _ = relay_websocket_url(&relay_url)?;
+        let desired_target = RelayTarget::from_settings(&settings);
 
-        let mut task = self.inner.task.lock().await;
-        if task.as_ref().is_some_and(|handle| !handle.is_finished()) {
-            return Ok(self.get_status().await);
+        let needs_restart = {
+            let mut task = self.inner.task.lock().await;
+            if task.as_ref().is_some_and(|handle| !handle.is_finished()) {
+                let target_matches =
+                    self.inner.active_target.lock().await.as_ref() == Some(&desired_target);
+                if !target_matches {
+                    true
+                } else {
+                    let mut status = self.inner.status.lock().await;
+                    match status.state {
+                        RelayClientConnectionState::Connected => {
+                            drop(status);
+                            drop(task);
+                            return Ok(self.get_status().await);
+                        }
+                        RelayClientConnectionState::Connecting => {
+                            let proxy_changed =
+                                self.inner.connecting_proxy_revision.load(Ordering::SeqCst)
+                                    != crate::network_proxy::revision();
+                            drop(status);
+                            if force_wake && proxy_changed {
+                                true
+                            } else {
+                                drop(task);
+                                return Ok(self.get_status().await);
+                            }
+                        }
+                        RelayClientConnectionState::Retrying => {
+                            let wake = force_wake || status.last_error_code.is_none();
+                            if wake {
+                                *status = RelayClientStatus::with_state(
+                                    &settings,
+                                    RelayClientConnectionState::Connecting,
+                                    0,
+                                    None,
+                                    None,
+                                );
+                                drop(status);
+                                self.bump_reconnect_signal();
+                            } else {
+                                drop(status);
+                            }
+                            drop(task);
+                            return Ok(self.get_status().await);
+                        }
+                        RelayClientConnectionState::Disabled
+                        | RelayClientConnectionState::Disconnected
+                        | RelayClientConnectionState::Degraded
+                        | RelayClientConnectionState::Error => {
+                            drop(status);
+                            true
+                        }
+                    }
+                }
+            } else {
+                *self.inner.active_target.lock().await = Some(desired_target);
+                let (stop_tx, stop_rx) = oneshot::channel();
+                *self.inner.stop_tx.lock().await = Some(stop_tx);
+                let runtime = self.clone();
+                *task = Some(tokio::spawn(async move {
+                    Box::pin(runtime.run_loop(stop_rx)).await;
+                }));
+                drop(task);
+                return Ok(self.get_status().await);
+            }
+        };
+
+        if needs_restart {
+            let _ = self.stop().await;
+            let mut task = self.inner.task.lock().await;
+            if !task.as_ref().is_some_and(|handle| !handle.is_finished()) {
+                *self.inner.active_target.lock().await = Some(desired_target);
+                let (stop_tx, stop_rx) = oneshot::channel();
+                *self.inner.stop_tx.lock().await = Some(stop_tx);
+                let runtime = self.clone();
+                *task = Some(tokio::spawn(async move {
+                    Box::pin(runtime.run_loop(stop_rx)).await;
+                }));
+            }
+            drop(task);
         }
-
-        let (stop_tx, stop_rx) = oneshot::channel();
-        *self.inner.stop_tx.lock().await = Some(stop_tx);
-        let runtime = self.clone();
-        *task = Some(tokio::spawn(async move {
-            Box::pin(runtime.run_loop(stop_rx)).await;
-        }));
-        drop(task);
 
         Ok(self.get_status().await)
     }
@@ -474,8 +590,12 @@ impl RelayClientRuntime {
         if let Some(stop_tx) = self.inner.stop_tx.lock().await.take() {
             let _ = stop_tx.send(());
         }
-        if let Some(handle) = self.inner.task.lock().await.take() {
-            handle.abort();
+        {
+            let mut task = self.inner.task.lock().await;
+            if let Some(handle) = task.take() {
+                handle.abort();
+            }
+            *self.inner.active_target.lock().await = None;
         }
         if let Some(gateway) = self.inner.remote_gateway.as_ref() {
             gateway.set_relay_server_live_preview(true);
@@ -496,10 +616,17 @@ impl RelayClientRuntime {
         Ok(self.get_status().await)
     }
 
-    async fn run_loop(&self, mut stop_rx: oneshot::Receiver<()>) {
+    async fn run_loop(&self, stop_rx: oneshot::Receiver<()>) {
+        Box::pin(self.run_loop_inner(stop_rx)).await;
+        *self.inner.active_target.lock().await = None;
+    }
+
+    async fn run_loop_inner(&self, mut stop_rx: oneshot::Receiver<()>) {
         let mut reconnect_attempt = 0_u32;
         // Address bans seen in a row; a connection that heartbeats clears it.
         let mut ban_strikes = 0_u32;
+        let mut reconnect_rx = self.inner.reconnect_tx.subscribe();
+        let mut proxy_rev_rx = crate::network_proxy::subscribe_revision();
         loop {
             let settings = self.get_settings().await;
             if !settings.enabled {
@@ -532,6 +659,13 @@ impl RelayClientRuntime {
                     return;
                 }
             };
+
+            *self.inner.active_target.lock().await = Some(RelayTarget::from_settings(&settings));
+            self.inner
+                .connecting_proxy_revision
+                .store(crate::network_proxy::revision(), Ordering::SeqCst);
+            let _ = reconnect_rx.borrow_and_update();
+            let _ = proxy_rev_rx.borrow_and_update();
 
             self.set_status(RelayClientStatus::with_state(
                 &settings,
@@ -582,11 +716,23 @@ impl RelayClientRuntime {
                         Some(message),
                     ))
                     .await;
-                    if !self
-                        .wait_or_stop(&settings, delay, reconnect_attempt, &mut stop_rx)
+                    match self
+                        .wait_or_stop(
+                            RelayWaitKind::Refusal,
+                            &settings,
+                            delay,
+                            reconnect_attempt,
+                            &mut stop_rx,
+                            &mut reconnect_rx,
+                            &mut proxy_rev_rx,
+                        )
                         .await
                     {
-                        return;
+                        RelayWaitOutcome::Elapsed => {}
+                        RelayWaitOutcome::ReconnectNow => {
+                            reconnect_attempt = 0;
+                        }
+                        RelayWaitOutcome::Stopped => return,
                     }
                 }
                 RelayLoopExit::Disconnected {
@@ -624,42 +770,94 @@ impl RelayClientRuntime {
                         Some(reason),
                     ))
                     .await;
-                    if !self
+                    match self
                         .wait_or_stop(
+                            RelayWaitKind::Disconnect,
                             &settings,
                             Duration::from_millis(delay_ms),
                             reconnect_attempt,
                             &mut stop_rx,
+                            &mut reconnect_rx,
+                            &mut proxy_rev_rx,
                         )
                         .await
                     {
-                        return;
+                        RelayWaitOutcome::Elapsed => {}
+                        RelayWaitOutcome::ReconnectNow => {
+                            reconnect_attempt = 0;
+                        }
+                        RelayWaitOutcome::Stopped => return,
                     }
                 }
             }
         }
     }
 
-    /// Sleeps before the next attempt. `false` when the client was stopped.
+    /// Sleeps before the next attempt, waking early when stopped, explicitly
+    /// nudged by [`Self::reconnect_now`], or (after an ordinary disconnect)
+    /// when the process network proxy configuration changes.
+    #[allow(clippy::too_many_arguments)]
     async fn wait_or_stop(
         &self,
+        kind: RelayWaitKind,
         settings: &RelayClientSettings,
         delay: Duration,
         reconnect_attempt: u32,
         stop_rx: &mut oneshot::Receiver<()>,
-    ) -> bool {
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => true,
-            _ = &mut *stop_rx => {
-                self.set_status(RelayClientStatus::with_state(
-                    settings,
-                    RelayClientConnectionState::Disconnected,
-                    reconnect_attempt,
-                    None,
-                    None,
-                )).await;
-                false
-            }
+        reconnect_rx: &mut watch::Receiver<u64>,
+        proxy_rev_rx: &mut watch::Receiver<u64>,
+    ) -> RelayWaitOutcome {
+        match kind {
+            RelayWaitKind::Disconnect => tokio::select! {
+                _ = tokio::time::sleep(delay) => RelayWaitOutcome::Elapsed,
+                changed = reconnect_rx.changed() => {
+                    if changed.is_ok() {
+                        let _ = reconnect_rx.borrow_and_update();
+                        RelayWaitOutcome::ReconnectNow
+                    } else {
+                        RelayWaitOutcome::Stopped
+                    }
+                }
+                changed = proxy_rev_rx.changed() => {
+                    if changed.is_ok() {
+                        let _ = proxy_rev_rx.borrow_and_update();
+                        RelayWaitOutcome::ReconnectNow
+                    } else {
+                        RelayWaitOutcome::Elapsed
+                    }
+                }
+                _ = &mut *stop_rx => {
+                    self.set_status(RelayClientStatus::with_state(
+                        settings,
+                        RelayClientConnectionState::Disconnected,
+                        reconnect_attempt,
+                        None,
+                        None,
+                    )).await;
+                    RelayWaitOutcome::Stopped
+                }
+            },
+            RelayWaitKind::Refusal => tokio::select! {
+                _ = tokio::time::sleep(delay) => RelayWaitOutcome::Elapsed,
+                changed = reconnect_rx.changed() => {
+                    if changed.is_ok() {
+                        let _ = reconnect_rx.borrow_and_update();
+                        RelayWaitOutcome::ReconnectNow
+                    } else {
+                        RelayWaitOutcome::Stopped
+                    }
+                }
+                _ = &mut *stop_rx => {
+                    self.set_status(RelayClientStatus::with_state(
+                        settings,
+                        RelayClientConnectionState::Disconnected,
+                        reconnect_attempt,
+                        None,
+                        None,
+                    )).await;
+                    RelayWaitOutcome::Stopped
+                }
+            },
         }
     }
 
@@ -712,13 +910,17 @@ impl RelayClientRuntime {
             return RelayLoopExit::Stopped;
         }
         let connect_result = tokio::select! {
-            result = tokio::time::timeout(RELAY_WS_CONNECT_TIMEOUT, connect_async(ws_url)) => result,
+            result = tokio::time::timeout(RELAY_WS_CONNECT_TIMEOUT, connect_relay_websocket(ws_url)) => result,
             _ = &mut *stop_rx => return RelayLoopExit::Stopped,
         };
-        let (ws_stream, _) = match connect_result {
+        let ws_stream = match connect_result {
             Ok(Ok(connected)) => connected,
-            Ok(Err(err)) => {
-                if let Some(relay_error) = parse_ws_handshake_relay_error(&err) {
+            Ok(Err(RelayWsConnectError::Http {
+                status,
+                relay_error,
+                retry_after,
+            })) => {
+                if let Some(relay_error) = relay_error {
                     if relay_error.code == RelayErrorCode::TrafficLimitExceeded {
                         return RelayLoopExit::Fatal {
                             code: relay_error.code.as_str().to_string(),
@@ -731,15 +933,18 @@ impl RelayClientRuntime {
                             // The body's millisecond hint is more precise than
                             // the header's whole seconds; older Relays send
                             // neither.
-                            retry_after: relay_error_retry_after(&relay_error)
-                                .or_else(|| ws_handshake_retry_after(&err)),
+                            retry_after: relay_error_retry_after(&relay_error).or(retry_after),
                             error: relay_error,
                             refusal,
                             reset_backoff: false,
                         });
                     }
+                    return RelayLoopExit::disconnected(redact_error(relay_error.message), false);
                 }
-                return RelayLoopExit::disconnected(redact_error(err.to_string()), false);
+                return RelayLoopExit::disconnected(format!("HTTP error: {status}"), false);
+            }
+            Ok(Err(RelayWsConnectError::Transport(reason))) => {
+                return RelayLoopExit::disconnected(redact_error(reason), false);
             }
             Err(_) => {
                 return RelayLoopExit::disconnected("Relay WebSocket handshake timed out", false);
@@ -2295,14 +2500,188 @@ where
     )
 }
 
-fn parse_ws_handshake_relay_error(
-    err: &tokio_tungstenite::tungstenite::Error,
-) -> Option<RelayError> {
-    let tokio_tungstenite::tungstenite::Error::Http(response) = err else {
-        return None;
-    };
-    let body = response.body().as_ref()?;
-    serde_json::from_slice::<RelayError>(body).ok()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayWaitKind {
+    Disconnect,
+    Refusal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayWaitOutcome {
+    Elapsed,
+    ReconnectNow,
+    Stopped,
+}
+
+#[derive(Debug)]
+enum RelayWsConnectError {
+    Http {
+        status: reqwest::StatusCode,
+        relay_error: Option<RelayError>,
+        retry_after: Option<Duration>,
+    },
+    Transport(String),
+}
+
+fn relay_ws_http_url(ws_url: &str) -> Result<String, RelayWsConnectError> {
+    if let Some(rest) = ws_url.strip_prefix("ws://") {
+        Ok(format!("http://{rest}"))
+    } else if let Some(rest) = ws_url.strip_prefix("wss://") {
+        Ok(format!("https://{rest}"))
+    } else if ws_url.starts_with("http://") || ws_url.starts_with("https://") {
+        Ok(ws_url.to_string())
+    } else {
+        Err(RelayWsConnectError::Transport(
+            "Relay WebSocket URL must use ws or wss".to_string(),
+        ))
+    }
+}
+
+/// Dials the Relay WebSocket through the process-wide `network_proxy` client so
+/// system proxies, custom HTTP/HTTPS/SOCKS5 proxies, and bypass rules apply the
+/// same way they do for `/api/info` probes.
+async fn connect_relay_websocket(
+    ws_url: &str,
+) -> Result<WebSocketStream<reqwest::Upgraded>, RelayWsConnectError> {
+    let builder =
+        crate::network_proxy::async_client_builder().map_err(RelayWsConnectError::Transport)?;
+    connect_relay_websocket_with_builder(ws_url, builder).await
+}
+
+async fn connect_relay_websocket_with_builder(
+    ws_url: &str,
+    builder: reqwest::ClientBuilder,
+) -> Result<WebSocketStream<reqwest::Upgraded>, RelayWsConnectError> {
+    let http_url = relay_ws_http_url(ws_url)?;
+    // Force HTTP/1.1 (and TLS ALPN `http/1.1`) so RFC 6455 Upgrade works over
+    // TLS tunnels and proxies. Leave total request timeout unset so the
+    // upgraded stream stays alive; handshake time is bounded by the caller.
+    let client = builder
+        .http1_only()
+        .connect_timeout(RELAY_WS_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(RELAY_WS_TCP_KEEPALIVE))
+        .build()
+        .map_err(|err| RelayWsConnectError::Transport(format_reqwest_error(err)))?;
+
+    let ws_key = generate_key();
+    let response = client
+        .get(&http_url)
+        .version(reqwest::Version::HTTP_11)
+        .header(reqwest::header::CONNECTION, "Upgrade")
+        .header(reqwest::header::UPGRADE, "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", &ws_key)
+        .send()
+        .await
+        .map_err(|err| RelayWsConnectError::Transport(format_reqwest_error(err)))?;
+
+    let status = response.status();
+    if status != reqwest::StatusCode::SWITCHING_PROTOCOLS {
+        let retry_after = parse_retry_after_header(response.headers());
+        let body = read_bounded_ws_error_body(response).await;
+        let relay_error = serde_json::from_slice::<RelayError>(&body).ok();
+        return Err(RelayWsConnectError::Http {
+            status,
+            relay_error,
+            retry_after,
+        });
+    }
+
+    if !header_contains_token(response.headers(), reqwest::header::UPGRADE, "websocket")
+        || !header_contains_token(response.headers(), reqwest::header::CONNECTION, "upgrade")
+    {
+        return Err(RelayWsConnectError::Transport(
+            "Relay WebSocket upgrade response missed Upgrade/Connection headers".to_string(),
+        ));
+    }
+
+    let expected_accept = derive_accept_key(ws_key.as_bytes());
+    let actual_accept = response
+        .headers()
+        .get("sec-websocket-accept")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim);
+    if actual_accept != Some(expected_accept.as_str()) {
+        return Err(RelayWsConnectError::Transport(
+            "Relay WebSocket upgrade response had an invalid Sec-WebSocket-Accept header"
+                .to_string(),
+        ));
+    }
+
+    let upgraded = response
+        .upgrade()
+        .await
+        .map_err(|err| RelayWsConnectError::Transport(format_reqwest_error(err)))?;
+    Ok(WebSocketStream::from_raw_socket(upgraded, Role::Client, None).await)
+}
+
+fn header_contains_token(
+    headers: &reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+    expected: &str,
+) -> bool {
+    headers.get_all(name).iter().any(|value| {
+        value.to_str().ok().is_some_and(|text| {
+            text.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(expected))
+        })
+    })
+}
+
+async fn read_bounded_ws_error_body(mut response: reqwest::Response) -> Vec<u8> {
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = RELAY_WS_ERROR_BODY_MAX_BYTES.saturating_sub(body.len());
+        if remaining == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if body.len() >= RELAY_WS_ERROR_BODY_MAX_BYTES {
+            break;
+        }
+    }
+    body
+}
+
+fn format_reqwest_error(err: reqwest::Error) -> String {
+    let mut deepest: Option<String> = None;
+    let mut current = std::error::Error::source(&err);
+    while let Some(source) = current {
+        let text = source.to_string();
+        if !text.trim().is_empty() {
+            deepest = Some(text);
+        }
+        current = source.source();
+    }
+    let message = deepest.unwrap_or_else(|| err.without_url().to_string());
+    scrub_url_credentials(&message)
+}
+
+fn scrub_url_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_end) = rest.find("://") {
+        let authority_start = scheme_end + 3;
+        out.push_str(&rest[..authority_start]);
+        rest = &rest[authority_start..];
+        let authority_end = rest
+            .find(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | ')' | ']' | '"' | '\'' | ',')
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[authority_end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The wait a refusal's body asks for (`retryAfterMs`, else `bannedUntilMs`),
@@ -2317,13 +2696,9 @@ fn relay_error_retry_after(error: &RelayError) -> Option<Duration> {
 }
 
 /// `Retry-After` (in seconds) on a refused WebSocket upgrade, when present.
-fn ws_handshake_retry_after(err: &tokio_tungstenite::tungstenite::Error) -> Option<Duration> {
-    let tokio_tungstenite::tungstenite::Error::Http(response) = err else {
-        return None;
-    };
-    let seconds = response
-        .headers()
-        .get("retry-after")?
+fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let seconds = headers
+        .get(reqwest::header::RETRY_AFTER)?
         .to_str()
         .ok()?
         .trim()
@@ -4885,6 +5260,429 @@ mod tests {
     async fn without_acknowledgements_a_slower_device_can_still_overflow() {
         let run = run_slow_device(false).await;
         assert!(run.refused > 0, "half rate still outran a 1 MiB/s reader");
+    }
+
+    struct RelayTestProxyGuard {
+        original: vibex_desktop_model::NetworkProxyUiState,
+    }
+
+    impl RelayTestProxyGuard {
+        fn capture() -> Self {
+            Self {
+                original: crate::network_proxy::current_settings(),
+            }
+        }
+    }
+
+    impl Drop for RelayTestProxyGuard {
+        fn drop(&mut self) {
+            let _ = crate::network_proxy::configure(&self.original);
+        }
+    }
+
+    /// Minimal HTTP/1.1 forward proxy for tests that rewrites an absolute-form
+    /// WebSocket upgrade request targeting `expected_host` and tunnels it to
+    /// `upstream_addr` once upgraded.
+    async fn spawn_test_http_ws_proxy(
+        expected_host: &'static str,
+        upstream_addr: std::net::SocketAddr,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(1024);
+                    let mut chunk = [0_u8; 1024];
+                    let header_end = loop {
+                        let Ok(n) = client.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]);
+                    let mut lines = head.split("\r\n");
+                    let Some(request_line) = lines.next() else {
+                        return;
+                    };
+                    let expected_prefix = format!("GET http://{expected_host}");
+                    if !request_line.starts_with(&expected_prefix) {
+                        let _ = client
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let rest = &request_line[expected_prefix.len()..];
+                    let rest = if let Some(after_port) = rest.strip_prefix(':') {
+                        after_port
+                            .find(' ')
+                            .and_then(|_| after_port.find('/'))
+                            .map(|idx| &after_port[idx..])
+                            .unwrap_or(rest)
+                    } else {
+                        rest
+                    };
+                    let rewritten_line = format!("GET {rest}");
+                    let mut rewritten = Vec::with_capacity(buf.len());
+                    rewritten.extend_from_slice(rewritten_line.as_bytes());
+                    rewritten.extend_from_slice(b"\r\n");
+                    let first_crlf = buf
+                        .windows(2)
+                        .position(|w| w == b"\r\n")
+                        .unwrap_or(header_end);
+                    rewritten.extend_from_slice(&buf[first_crlf + 2..]);
+
+                    let Ok(mut upstream) = tokio::net::TcpStream::connect(upstream_addr).await
+                    else {
+                        return;
+                    };
+                    if upstream.write_all(&rewritten).await.is_err() {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        (proxy_addr, handle)
+    }
+
+    async fn spawn_test_socks5h_proxy(
+        expected_host: &'static str,
+        upstream_addr: std::net::SocketAddr,
+    ) -> (
+        std::net::SocketAddr,
+        oneshot::Receiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (domain_tx, domain_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let Ok((mut client, _)) = listener.accept().await else {
+                return;
+            };
+            let mut greeting = [0_u8; 2];
+            if client.read_exact(&mut greeting).await.is_err() || greeting[0] != 0x05 {
+                return;
+            }
+            let mut methods = vec![0_u8; usize::from(greeting[1])];
+            if client.read_exact(&mut methods).await.is_err() {
+                return;
+            }
+            if client.write_all(&[0x05, 0x00]).await.is_err() {
+                return;
+            }
+
+            let mut req_head = [0_u8; 4];
+            if client.read_exact(&mut req_head).await.is_err()
+                || req_head[0] != 0x05
+                || req_head[1] != 0x01
+                || req_head[3] != 0x03
+            {
+                return;
+            }
+            let mut len_buf = [0_u8; 1];
+            if client.read_exact(&mut len_buf).await.is_err() {
+                return;
+            }
+            let mut domain = vec![0_u8; usize::from(len_buf[0])];
+            if client.read_exact(&mut domain).await.is_err() {
+                return;
+            }
+            let mut port = [0_u8; 2];
+            if client.read_exact(&mut port).await.is_err() {
+                return;
+            }
+            let domain_str = String::from_utf8_lossy(&domain).into_owned();
+            if domain_str != expected_host {
+                return;
+            }
+            let _ = domain_tx.send(domain_str);
+
+            let Ok(mut upstream) = tokio::net::TcpStream::connect(upstream_addr).await else {
+                return;
+            };
+            if client
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+        (proxy_addr, domain_rx, handle)
+    }
+
+    #[test]
+    fn scrub_url_credentials_redacts_proxy_userinfo() {
+        assert_eq!(
+            scrub_url_credentials("proxy connect failed for http://alice:s3cr3t@127.0.0.1:7890"),
+            "proxy connect failed for http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            scrub_url_credentials("socks5h://a@b:pw@proxy.local:1080/ws"),
+            "socks5h://proxy.local:1080/ws"
+        );
+        assert_eq!(
+            scrub_url_credentials("https://relay.vibex-ai.dev/ws"),
+            "https://relay.vibex-ai.dev/ws"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_websocket_connects_through_socks5h_proxy_for_unresolvable_host() {
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_server = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let frame = socket.next().await.unwrap().unwrap();
+            assert_eq!(frame.into_text().unwrap(), "ping-via-socks5h");
+            socket
+                .send(Message::Text("pong-via-socks5h".into()))
+                .await
+                .unwrap();
+        });
+
+        let (proxy_addr, domain_rx, proxy_task) =
+            spawn_test_socks5h_proxy("relay.socks.invalid", ws_addr).await;
+
+        let builder = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(format!("socks5h://{proxy_addr}")).unwrap());
+        let mut ws = connect_relay_websocket_with_builder("ws://relay.socks.invalid/ws", builder)
+            .await
+            .expect("WebSocket must dial through SOCKS5h proxy without local DNS");
+        assert_eq!(domain_rx.await.unwrap(), "relay.socks.invalid");
+        ws.send(Message::Text("ping-via-socks5h".into()))
+            .await
+            .unwrap();
+        let reply = ws.next().await.unwrap().unwrap();
+        assert_eq!(reply.into_text().unwrap(), "pong-via-socks5h");
+        let _ = ws.close(None).await;
+        drop(ws);
+        ws_server.await.unwrap();
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_client_uses_network_proxy_and_wakes_immediately_when_proxy_changes() {
+        let _lock = crate::network_proxy::test_lock().lock().await;
+        let _restore = RelayTestProxyGuard::capture();
+
+        crate::network_proxy::configure(&vibex_desktop_model::NetworkProxyUiState {
+            mode: vibex_desktop_model::NetworkProxyMode::Direct,
+            proxy_url: None,
+            bypass: "localhost,127.0.0.1,::1".to_string(),
+        })
+        .unwrap();
+
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let (hello_tx, hello_rx) = oneshot::channel::<()>();
+        let ws_server = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let hello = socket.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)), "PC hello expected");
+            let _ = hello_tx.send(());
+            while let Some(Ok(_)) = socket.next().await {}
+        });
+
+        let (proxy_addr, proxy_task) =
+            spawn_test_http_ws_proxy("relay.proxy-wake.invalid", ws_addr).await;
+
+        let runtime = RelayClientRuntime::new(RemoteDispatcher::new(
+            RemoteServiceConfig::loopback_disabled(),
+        ));
+        runtime
+            .update_settings(RelayClientSettingsUpdate {
+                enabled: Some(true),
+                relay_url: Some(Some("http://relay.proxy-wake.invalid".to_string())),
+                reconnect_initial_ms: Some(30_000),
+                reconnect_max_ms: Some(30_000),
+                ..RelayClientSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        runtime.start().await.unwrap();
+
+        // Direct mode cannot resolve `.invalid`, so the loop enters a 30 s backoff.
+        let retrying = wait_for_relay_status(&runtime, |status| {
+            status.state == RelayClientConnectionState::Retrying
+        })
+        .await;
+        assert!(
+            retrying.next_retry_at_ms.unwrap() - unix_timestamp_ms() >= 10_000,
+            "expected long disconnect backoff before proxy change"
+        );
+
+        let started_at = std::time::Instant::now();
+        crate::network_proxy::configure(&vibex_desktop_model::NetworkProxyUiState {
+            mode: vibex_desktop_model::NetworkProxyMode::Custom,
+            proxy_url: Some(format!("http://{proxy_addr}")),
+            bypass: "localhost,127.0.0.1,::1".to_string(),
+        })
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), hello_rx)
+            .await
+            .expect("proxy revision change must wake the 30 s backoff immediately")
+            .unwrap();
+        wait_for_relay_status(&runtime, |status| {
+            status.state == RelayClientConnectionState::Connected
+        })
+        .await;
+        assert!(
+            started_at.elapsed() < Duration::from_secs(3),
+            "reconnected too slowly after proxy change: {:?}",
+            started_at.elapsed()
+        );
+
+        let _ = runtime.stop().await;
+        proxy_task.abort();
+        let _ = ws_server.await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_now_wakes_long_retry_backoff_immediately() {
+        let _proxy_lock = crate::network_proxy::test_lock().lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hello_tx, hello_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            // Attempt 1 fails immediately so the client enters its 30 s sleep.
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+            // Attempt 2 succeeds as soon as `reconnect_now()` wakes the loop.
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let hello = socket.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)), "PC hello expected");
+            let _ = hello_tx.send(());
+            while let Some(Ok(_)) = socket.next().await {}
+        });
+
+        let runtime = RelayClientRuntime::new(RemoteDispatcher::new(
+            RemoteServiceConfig::loopback_disabled(),
+        ));
+        runtime
+            .update_settings(RelayClientSettingsUpdate {
+                enabled: Some(true),
+                relay_url: Some(Some(format!("http://{addr}"))),
+                reconnect_initial_ms: Some(30_000),
+                reconnect_max_ms: Some(30_000),
+                ..RelayClientSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        runtime.start().await.unwrap();
+
+        let retrying = wait_for_relay_status(&runtime, |status| {
+            status.state == RelayClientConnectionState::Retrying
+        })
+        .await;
+        assert!(
+            retrying.next_retry_at_ms.unwrap() - unix_timestamp_ms() >= 10_000,
+            "client must be sleeping in a long backoff"
+        );
+
+        let nudged_at = std::time::Instant::now();
+        runtime.reconnect_now().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), hello_rx)
+            .await
+            .expect("reconnect_now() must wake the backoff sleep immediately")
+            .unwrap();
+        wait_for_relay_status(&runtime, |status| {
+            status.state == RelayClientConnectionState::Connected
+        })
+        .await;
+        assert!(
+            nudged_at.elapsed() < Duration::from_secs(3),
+            "reconnect_now took too long: {:?}",
+            nudged_at.elapsed()
+        );
+
+        let _ = runtime.stop().await;
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_now_restarts_when_relay_url_changes() {
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let server_a = tokio::spawn(async move {
+            let (stream, _) = listener_a.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(_)) = socket.next().await {}
+        });
+
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let (hello_b_tx, hello_b_rx) = oneshot::channel::<()>();
+        let server_b = tokio::spawn(async move {
+            let (stream, _) = listener_b.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let hello = socket.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)), "PC hello expected on B");
+            let _ = hello_b_tx.send(());
+            while let Some(Ok(_)) = socket.next().await {}
+        });
+
+        let runtime = RelayClientRuntime::new(RemoteDispatcher::new(
+            RemoteServiceConfig::loopback_disabled(),
+        ));
+        runtime
+            .update_settings(RelayClientSettingsUpdate {
+                enabled: Some(true),
+                relay_url: Some(Some(format!("http://{addr_a}"))),
+                ..RelayClientSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        runtime.start().await.unwrap();
+        wait_for_relay_status(&runtime, |status| {
+            status.state == RelayClientConnectionState::Connected
+        })
+        .await;
+
+        runtime
+            .update_settings(RelayClientSettingsUpdate {
+                relay_url: Some(Some(format!("http://{addr_b}"))),
+                ..RelayClientSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        runtime.reconnect_now().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), hello_b_rx)
+            .await
+            .expect("changing relay_url must reconnect to the new Relay")
+            .unwrap();
+        let status = wait_for_relay_status(&runtime, |status| {
+            status.state == RelayClientConnectionState::Connected
+                && status.relay_url.as_deref() == Some(&format!("http://{addr_b}"))
+        })
+        .await;
+        assert_eq!(
+            status.relay_url.as_deref(),
+            Some(&*format!("http://{addr_b}"))
+        );
+
+        let _ = runtime.stop().await;
+        server_a.abort();
+        let _ = server_b.await;
     }
 
     fn cleanup_db(path: std::path::PathBuf) {

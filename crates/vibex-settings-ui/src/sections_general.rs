@@ -8,9 +8,7 @@ use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_desktop_model::{
     BACKGROUND_IMAGE_MAX_BLUR_PERCENT, BACKGROUND_IMAGE_MAX_DIM_PERCENT, BackgroundImageFit,
     CloseBehavior, EditorAutosaveMode, LocaleMode, MAX_EDITOR_AUTOSAVE_DELAY_MS, NetworkProxyMode,
-    NewSessionLocation, PreviewWindowMode, SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT,
-    SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT, SidebarHierarchyMode, SidebarModeTabOrder,
-    StartupDestination, ThemeMode, WorkspaceStateScope,
+    NewSessionLocation, PreviewWindowMode, StartupDestination, ThemeMode, WorkspaceStateScope,
 };
 
 use crate::{
@@ -1473,73 +1471,6 @@ pub fn render_appearance_page(
         theme,
     );
 
-    let frosted = app.sidebar_frosted_glass;
-    let b_frosted = bridge.clone();
-    let frosted_title = locale.tr("Sidebar frosted glass", "侧栏毛玻璃", "側欄毛玻璃");
-    let frosted_row = setting_row(
-        frosted_title,
-        Some(
-            locale
-                .tr(
-                    "Give the left sidebar a translucent frosted-glass / acrylic surface. Desktops without window blur keep soft translucency.",
-                    "为左侧栏启用半透明毛玻璃 / 亚克力材质；在不支持窗口模糊的桌面环境下保留柔和半透明。",
-                    "為左側欄啟用半透明毛玻璃 / 壓克力材質；在不支援視窗模糊的桌面環境下保留柔和半透明。",
-                )
-                .to_string(),
-        ),
-        toggle_switch(frosted, false, theme, move || {
-            b_frosted.send(SettingsCommand::SetSidebarFrostedGlass(!frosted));
-        }),
-        stacked,
-        is_highlighted(signals, frosted_title),
-        theme,
-    );
-
-    let frosted_opacity = app.sidebar_frosted_glass_opacity_percent.clamp(
-        SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT,
-        SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT,
-    );
-    let b_frosted_opacity = bridge.clone();
-    let frosted_opacity_title = locale.tr(
-        "Sidebar frosted glass opacity",
-        "侧栏毛玻璃不透明度",
-        "側欄毛玻璃不透明度",
-    );
-    let frosted_opacity_row = frosted.then(|| {
-        setting_row(
-            frosted_opacity_title,
-            Some(
-                locale
-                    .tr(
-                        "Adjust how strongly the sidebar tint covers the blurred desktop or wallpaper (20% – 95%).",
-                        "调节左侧栏毛玻璃底色的不透明度，数值越低越通透（20% – 95%）。",
-                        "調節左側欄毛玻璃底色的不透明度，數值越低越通透（20% – 95%）。",
-                    )
-                    .to_string(),
-            ),
-            slider_control(
-                f32::from(frosted_opacity),
-                f32::from(SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT),
-                f32::from(SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT),
-                5.0,
-                format!("{frosted_opacity}%"),
-                false,
-                theme,
-                move |v| {
-                    b_frosted_opacity.send(SettingsCommand::SetSidebarFrostedGlassOpacityPercent(
-                        v.round().clamp(
-                            f32::from(SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT),
-                            f32::from(SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT),
-                        ) as u16,
-                    ));
-                },
-            ),
-            stacked,
-            is_highlighted(signals, frosted_opacity_title),
-            theme,
-        )
-    });
-
     let reduced = app.reduced_motion;
     let b_reduced = bridge.clone();
     let reduced_title = locale.tr("Reduced motion", "减弱动态效果", "減少動態效果");
@@ -1632,11 +1563,7 @@ pub fn render_appearance_page(
         theme,
     );
 
-    let mut display_rows = vec![scale_row, frosted_row];
-    if let Some(row) = frosted_opacity_row {
-        display_rows.push(row);
-    }
-    display_rows.extend([reduced_row, arena_row, pause_row, hc_row]);
+    let display_rows = vec![scale_row, reduced_row, arena_row, pause_row, hc_row];
 
     let display_card = settings_card(
         Some(locale.tr("Display", "显示", "顯示")),
@@ -1913,74 +1840,7 @@ pub fn render_workbench_page(
     let locale = snap.locale;
     let wb = &snap.workbench;
 
-    // Sidebar group
-    let hier_idx = match snap.sidebar_hierarchy {
-        SidebarHierarchyMode::Compact => 0,
-        SidebarHierarchyMode::Detailed => 1,
-    };
-    let b_hier = bridge.clone();
-    let hier_title = locale.tr("Sidebar hierarchy", "侧栏层级样式", "側邊欄層級樣式");
-    let hier_row = setting_row(
-        hier_title,
-        Some(
-            locale
-                .tr(
-                    "Compact keeps projects and sessions tight; Detailed adds branch and status lines.",
-                    "紧凑模式保持列表精炼；详细模式显示更多分支与状态信息。",
-                    "緊湊模式保持清單精簡；詳細模式顯示更多分支與狀態資訊。",
-                )
-                .to_string(),
-        ),
-        segmented_control(
-            vec![
-                SegmentItem::text(locale.tr("Session view", "会话视图", "會話視圖")),
-                SegmentItem::text(locale.tr("Workspace view", "工作区视图", "工作區視圖")),
-            ],
-            hier_idx,
-            true,
-            30.0,
-            false,
-            theme,
-            move |idx| {
-                let mode = if idx == 0 {
-                    SidebarHierarchyMode::Compact
-                } else {
-                    SidebarHierarchyMode::Detailed
-                };
-                b_hier.send(SettingsCommand::SetSidebarHierarchy(mode));
-            },
-        ),
-        stacked,
-        is_highlighted(signals, hier_title),
-        theme,
-    );
-
-    let show_git = wb.show_git_change_count;
-    let b_git = bridge.clone();
-    let git_title = locale.tr(
-        "Show Git change count",
-        "显示 Git 变更计数",
-        "顯示 Git 變更計數",
-    );
-    let git_row = setting_row(
-        git_title,
-        Some(
-            locale
-                .tr(
-                    "Display modified file counts alongside projects in the sidebar.",
-                    "在侧栏项目旁显示未提交的修改文件计数。",
-                    "在側邊欄專案旁顯示未提交的修改檔案計數。",
-                )
-                .to_string(),
-        ),
-        toggle_switch(show_git, false, theme, move || {
-            b_git.send(SettingsCommand::SetShowGitChangeCount(!show_git));
-        }),
-        stacked,
-        is_highlighted(signals, git_title),
-        theme,
-    );
-
+    // New-session workspace location card
     let loc_idx = match wb.default_new_session_location {
         NewSessionLocation::CurrentCheckout => 0,
         NewSessionLocation::NewWorktree => 1,
@@ -2054,104 +1914,15 @@ pub fn render_workbench_page(
         theme,
     );
 
-    let top_nav_customized = snap.sidebar_top_nav_customized;
-    let b_reset_nav = bridge.clone();
-    let top_nav_title = locale.tr("Top navigation order", "顶部功能区排序", "頂部功能區排序");
-    let top_nav_row = setting_row(
-        top_nav_title,
-        Some(
-            locale
-                .tr(
-                    "Drag rows below the instance switcher or right-click them to reorder.",
-                    "可在左侧栏按住拖动实例切换行下方的入口，或右键调整顺序。",
-                    "可在左側邊欄按住拖曳執行個體切換列下方的入口，或右鍵調整順序。",
-                )
-                .to_string(),
-        ),
-        secondary_btn(
-            locale.tr("Reset order", "恢复默认", "還原預設"),
-            Some(icons::rotate_ccw()),
-            !top_nav_customized,
-            true,
-            30.0,
-            theme,
-            move || b_reset_nav.send(SettingsCommand::ResetSidebarTopNavOrder),
-        ),
-        stacked,
-        is_highlighted(signals, top_nav_title),
-        theme,
-    );
-
-    let bot_enabled = snap.bot_workspace_enabled;
-    let mode_tab_order_idx = match wb.sidebar_mode_tab_order {
-        SidebarModeTabOrder::ProjectsFirst => 0,
-        SidebarModeTabOrder::BotsFirst => 1,
-    };
-    let b_mode_tab_order = bridge.clone();
-    let mode_tab_order_title = locale.tr(
-        "Projects & Bots tab order",
-        "项目与 Bots 切换栏顺序",
-        "專案與 Bots 切換列順序",
-    );
-    let mode_tab_order_desc = if bot_enabled {
-        locale.tr(
-            "Choose the display order of Projects and Bots in the left sidebar switcher when Bot is enabled. The first tab is shown by default.",
-            "开启 Bot 时，调整左侧栏「项目」与「Bots」切换栏的显示顺序，排在前面的页面将默认显示。",
-            "啟用 Bot 時，調整左側邊欄「專案」與「Bots」切換列的顯示順序，排在前面的頁面將預設顯示。",
-        )
-    } else {
-        locale.tr(
-            "Enable Bot in Workspace → Bot to show and reorder the Projects and Bots sidebar switcher. The first tab is shown by default.",
-            "在「工作区 → Bot」中启用 Bot 后，可调整左侧栏「项目」与「Bots」切换栏的显示顺序，排在前面的页面将默认显示。",
-            "在「工作區 → Bot」中啟用 Bot 後，可調整左側邊欄「專案」與「Bots」切換列的顯示順序，排在前面的頁面將預設顯示。",
-        )
-    };
-    let mode_tab_order_row = setting_row(
-        mode_tab_order_title,
-        Some(mode_tab_order_desc.to_string()),
-        segmented_control(
-            vec![
-                SegmentItem::text(locale.tr("Projects / Bots", "项目 / Bots", "專案 / Bots")),
-                SegmentItem::text(locale.tr("Bots / Projects", "Bots / 项目", "Bots / 專案")),
-            ],
-            mode_tab_order_idx,
-            true,
-            30.0,
-            !bot_enabled,
-            theme,
-            move |idx| {
-                if !bot_enabled {
-                    return;
-                }
-                let order = if idx == 0 {
-                    SidebarModeTabOrder::ProjectsFirst
-                } else {
-                    SidebarModeTabOrder::BotsFirst
-                };
-                b_mode_tab_order.send(SettingsCommand::SetSidebarModeTabOrder(order));
-            },
-        ),
-        stacked,
-        is_highlighted(signals, mode_tab_order_title),
-        theme,
-    );
-
     let sidebar_card = settings_card(
         Some(locale.tr(
-            "Sidebar & sessions",
-            "侧栏与新建会话",
-            "側邊欄與新增工作階段",
+            "New-session workspace",
+            "新建会话工作区",
+            "新增工作階段工作區",
         )),
         None,
         None,
-        vec![
-            hier_row,
-            top_nav_row,
-            mode_tab_order_row,
-            git_row,
-            loc_row,
-            ov_row,
-        ],
+        vec![loc_row, ov_row],
         theme,
     );
 
@@ -2244,53 +2015,6 @@ pub fn render_workbench_page(
         theme,
     );
 
-    let remember = wb.remember_layout;
-    let b_rem = bridge.clone();
-    let rem_row = setting_row(
-        locale.tr("Remember layout", "记住面板布局", "記住面板版面"),
-        Some(
-            locale
-                .tr(
-                    "Persist sidebar, editor, and right-rail widths across restarts.",
-                    "重启后保留侧栏、编辑器与右侧栏的面板宽度与展开状态。",
-                    "重啟後保留側邊欄、編輯器與右側欄的面板寬度與展開狀態。",
-                )
-                .to_string(),
-        ),
-        toggle_switch(remember, false, theme, move || {
-            b_rem.send(SettingsCommand::SetRememberLayout(!remember));
-        }),
-        stacked,
-        false,
-        theme,
-    );
-
-    let b_reset_layout = bridge.clone();
-    let reset_row = setting_row(
-        locale.tr("Reset workbench layout", "重置工作台布局", "重設工作台版面"),
-        Some(
-            locale
-                .tr(
-                    "Restore default panel widths and visibility.",
-                    "将所有面板宽度与显隐状态恢复为默认布局。",
-                    "將所有面板寬度與顯隱狀態還原為預設版面。",
-                )
-                .to_string(),
-        ),
-        secondary_btn(
-            locale.tr("Reset layout", "重置布局", "重設版面"),
-            Some(icons::rotate_ccw()),
-            false,
-            true,
-            30.0,
-            theme,
-            move || b_reset_layout.send(SettingsCommand::ResetWorkbenchLayout),
-        ),
-        stacked,
-        false,
-        theme,
-    );
-
     let autosave_idx = match snap.editor_autosave {
         EditorAutosaveMode::Manual => 0,
         EditorAutosaveMode::AfterDelay => 1,
@@ -2301,8 +2025,6 @@ pub fn render_workbench_page(
     let mut editor_rows = vec![
         win_row,
         scope_row,
-        rem_row,
-        reset_row,
         setting_row(
             auto_title,
             Some(

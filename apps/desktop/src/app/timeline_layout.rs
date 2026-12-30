@@ -1893,7 +1893,12 @@ pub(in crate::app) enum AgentGenerationPhase {
 pub(in crate::app) struct AgentGenerationStats {
     pub(in crate::app) turn_id: String,
     pub(in crate::app) started_at_ms: i64,
+    pub(in crate::app) input_token_baseline: Option<u64>,
     pub(in crate::app) output_token_baseline: Option<u64>,
+    pub(in crate::app) total_token_baseline: Option<u64>,
+    pub(in crate::app) context_used_baseline: Option<u64>,
+    pub(in crate::app) last_reported_output_tokens: Option<u64>,
+    pub(in crate::app) estimated_chars_at_last_report: usize,
     pub(in crate::app) estimated_output_chars: Option<usize>,
     pub(in crate::app) compaction_count: Option<usize>,
     pub(in crate::app) last_generated_tokens: Option<u64>,
@@ -1911,12 +1916,43 @@ impl AgentGenerationStats {
         Self {
             turn_id,
             started_at_ms,
+            input_token_baseline: None,
             output_token_baseline,
+            total_token_baseline: None,
+            context_used_baseline: None,
+            last_reported_output_tokens: None,
+            estimated_chars_at_last_report: 0,
             estimated_output_chars: None,
             compaction_count: Some(compaction_count),
             last_generated_tokens: None,
             last_token_sample_at: Instant::now(),
             tokens_per_second: None,
+        }
+    }
+
+    pub(in crate::app) fn with_baselines(
+        mut self,
+        input_token_baseline: Option<u64>,
+        total_token_baseline: Option<u64>,
+        context_used_baseline: Option<u64>,
+    ) -> Self {
+        self.input_token_baseline = input_token_baseline;
+        self.total_token_baseline = total_token_baseline;
+        self.context_used_baseline = context_used_baseline;
+        self
+    }
+
+    /// Estimated output tokens streamed after the latest authoritative output
+    /// token report landed for this turn.
+    pub(in crate::app) fn in_flight_estimated_output_tokens(&self) -> u64 {
+        let Some(current_chars) = self.estimated_output_chars else {
+            return 0;
+        };
+        let delta_chars = current_chars.saturating_sub(self.estimated_chars_at_last_report);
+        if delta_chars == 0 {
+            0
+        } else {
+            (delta_chars as u64).saturating_add(3) / 4
         }
     }
 }

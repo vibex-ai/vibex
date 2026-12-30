@@ -842,6 +842,8 @@ pub enum HostRequest {
     LiveUpdatesSettings,
     /// Open Android battery-optimization / background keepalive settings.
     BackgroundKeepaliveSettings,
+    /// Request Android 13+ runtime POST_NOTIFICATIONS permission (or fall back to settings).
+    RequestNotificationPermission,
 }
 
 impl HostRequest {
@@ -859,6 +861,7 @@ impl HostRequest {
             HostRequest::VoiceStartSystemOnly => 9,
             HostRequest::LiveUpdatesSettings => 10,
             HostRequest::BackgroundKeepaliveSettings => 11,
+            HostRequest::RequestNotificationPermission => 12,
         }
     }
 }
@@ -1204,6 +1207,19 @@ pub fn request_live_updates_settings() {
 )]
 pub fn request_background_keepalive_settings() {
     push_request(HostRequest::BackgroundKeepaliveSettings);
+}
+
+/// Asks the Android host to prompt for runtime `POST_NOTIFICATIONS` permission
+/// in place (or fall back to system app notification settings when blocked).
+#[cfg_attr(
+    not(target_os = "android"),
+    allow(
+        dead_code,
+        reason = "only Android exposes the runtime notification permission host request"
+    )
+)]
+pub fn request_notification_permission_prompt() {
+    push_request(HostRequest::RequestNotificationPermission);
 }
 
 /// Asks the shell to start or stop local-network discovery.

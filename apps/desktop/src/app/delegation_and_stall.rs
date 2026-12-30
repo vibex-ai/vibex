@@ -5802,28 +5802,34 @@ impl VibexWorkbench {
         session_id: &VibexSessionId,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.selected_session_id.as_ref() != Some(session_id) {
+        let is_selected = self.selected_session_id.as_ref() == Some(session_id);
+        let is_mounted = is_selected || self.session_view_exists(session_id);
+        if !is_mounted {
             return false;
         }
         let Some(runtime) = self.local_authority() else {
             // A paired runtime serves the same snapshot over Remote v2. The
             // read is asynchronous, so the indicator updates when it lands
             // instead of reporting an immediate change.
-            self.request_remote_token_usage(session_id.clone(), cx);
+            if is_selected {
+                self.request_remote_token_usage(session_id.clone(), cx);
+            }
             return false;
         };
         // Every streamed chunk publishes an attachment update, and a cold
         // binding resolves the snapshot by opening and migrating the database.
         // The read therefore runs on the background executor — the UI thread
         // only sees the finished value — and a session only ever has one read
-        // in flight.
+        // in flight, with a dirty bit ensuring the latest update is never lost.
         let tracked_session_id = session_id.clone();
         if !self
             .token_usage_reads_in_flight
             .insert(tracked_session_id.clone())
         {
+            self.token_usage_reads_dirty.insert(tracked_session_id);
             return false;
         }
+        self.token_usage_reads_dirty.remove(&tracked_session_id);
         let request_session_id = tracked_session_id.clone();
         cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -5836,14 +5842,34 @@ impl VibexWorkbench {
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.token_usage_reads_in_flight.remove(&tracked_session_id);
-                    if this.selected_session_id.as_ref() != Some(&tracked_session_id) {
-                        return;
+                    let dirty = this.token_usage_reads_dirty.remove(&tracked_session_id);
+                    let changed = if this.selected_session_id.as_ref() == Some(&tracked_session_id)
+                    {
+                        if this.token_usage == usage {
+                            false
+                        } else {
+                            this.token_usage = usage;
+                            true
+                        }
+                    } else if this.session_view_exists(&tracked_session_id) {
+                        this.with_session_view(&tracked_session_id, |this| {
+                            if this.token_usage == usage {
+                                false
+                            } else {
+                                this.token_usage = usage;
+                                true
+                            }
+                        })
+                    } else {
+                        false
+                    };
+                    if changed {
+                        this.notify_composer_view(Some(&tracked_session_id), cx);
+                        cx.notify();
                     }
-                    if this.token_usage == usage {
-                        return;
+                    if dirty {
+                        this.refresh_agent_token_usage(&tracked_session_id, cx);
                     }
-                    this.token_usage = usage;
-                    cx.notify();
                 });
             },
         )
@@ -5937,24 +5963,183 @@ impl VibexWorkbench {
         ));
     }
 
+    pub(in crate::app) fn rebuild_session_turn_usage_map(&mut self) {
+        self.session_turn_usage_map = crate::turn_token_usage::build_turn_token_usage_map(
+            self.conversation_turns_cache.as_slice(),
+            self.session_turn_usage.as_slice(),
+        );
+    }
+
+    pub(in crate::app) fn apply_session_turn_token_usage(
+        &mut self,
+        session_id: &VibexSessionId,
+        turns: Vec<vibex_core::AgentSessionTurnTokenUsage>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = if self.selected_session_id.as_ref() == Some(session_id) {
+            if self.session_turn_usage.as_slice() == turns.as_slice() {
+                false
+            } else {
+                self.session_turn_usage = Rc::new(turns);
+                self.rebuild_session_turn_usage_map();
+                self.timeline_turn_layout_signature_cache.clear();
+                true
+            }
+        } else if self.session_view_exists(session_id) {
+            self.with_session_view(session_id, |this| {
+                if this.session_turn_usage.as_slice() == turns.as_slice() {
+                    false
+                } else {
+                    this.session_turn_usage = Rc::new(turns);
+                    this.rebuild_session_turn_usage_map();
+                    this.timeline_turn_layout_signature_cache.clear();
+                    true
+                }
+            })
+        } else {
+            false
+        };
+        if changed {
+            self.notify_timeline_surface_views_only(cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::app) fn refresh_session_turn_token_usage(
+        &mut self,
+        session_id: &VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let is_selected = self.selected_session_id.as_ref() == Some(session_id);
+        if !is_selected && !self.session_view_exists(session_id) {
+            return;
+        }
+        let tracked_session_id = session_id.clone();
+        if !self
+            .session_turn_usage_reads_in_flight
+            .insert(tracked_session_id.clone())
+        {
+            self.session_turn_usage_reads_dirty
+                .insert(tracked_session_id);
+            return;
+        }
+        self.session_turn_usage_reads_dirty
+            .remove(&tracked_session_id);
+        let request_session_id = tracked_session_id.clone();
+        if let Some(runtime) = self.local_authority() {
+            cx.spawn(
+                async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    let turns = cx
+                        .background_spawn(async move {
+                            runtime_session_turn_token_usage(&runtime, &request_session_id).ok()
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.session_turn_usage_reads_in_flight
+                            .remove(&tracked_session_id);
+                        let dirty = this
+                            .session_turn_usage_reads_dirty
+                            .remove(&tracked_session_id);
+                        if let Some(turns) = turns {
+                            this.apply_session_turn_token_usage(&tracked_session_id, turns, cx);
+                        }
+                        if dirty {
+                            this.refresh_session_turn_token_usage(&tracked_session_id, cx);
+                        }
+                    });
+                },
+            )
+            .detach();
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            self.session_turn_usage_reads_in_flight
+                .remove(&tracked_session_id);
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .session_turn_token_usage(request_session_id)
+                .await
+        });
+        cx.spawn(
+            async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.session_turn_usage_reads_in_flight
+                        .remove(&tracked_session_id);
+                    let dirty = this
+                        .session_turn_usage_reads_dirty
+                        .remove(&tracked_session_id);
+                    if let Ok(Ok(turns)) = outcome {
+                        this.apply_session_turn_token_usage(&tracked_session_id, turns, cx);
+                    }
+                    if dirty {
+                        this.refresh_session_turn_token_usage(&tracked_session_id, cx);
+                    }
+                });
+            },
+        )
+        .detach();
+    }
+
+    pub(in crate::app) fn refresh_visible_sessions_token_usage(&mut self, cx: &mut Context<Self>) {
+        let mut session_ids: Vec<VibexSessionId> = Vec::new();
+        if let Some(selected) = self.selected_session_id.clone() {
+            session_ids.push(selected);
+        }
+        for key in self.visible_timeline_surface_keys() {
+            if let Ok(session_id) = VibexSessionId::parse(key)
+                && !session_ids.contains(&session_id)
+            {
+                session_ids.push(session_id);
+            }
+        }
+        for session_id in session_ids {
+            self.refresh_agent_token_usage(&session_id, cx);
+            self.refresh_session_turn_token_usage(&session_id, cx);
+        }
+    }
+
     pub(in crate::app) fn sync_agent_generation_stats(&mut self, turn: &TimelineConversationTurn) {
         let now = Instant::now();
-        let output_tokens = self
+        let active_turn_output = self
+            .token_usage
+            .as_ref()
+            .and_then(|usage| usage.active_turn.as_deref())
+            .and_then(|active| active.output_tokens);
+        let session_input = self
+            .token_usage
+            .as_ref()
+            .and_then(|usage| usage.input_tokens);
+        let session_output = self
             .token_usage
             .as_ref()
             .and_then(|usage| usage.output_tokens);
+        let session_total = self
+            .token_usage
+            .as_ref()
+            .and_then(|usage| usage.total_tokens);
+        let session_context_used = self
+            .token_usage
+            .as_ref()
+            .and_then(|usage| usage.context_window_used_tokens);
         let should_reset = self
             .agent_generation_stats
             .as_ref()
             .is_none_or(|stats| stats.turn_id != turn.id);
         if should_reset {
             let compaction_count = agent_generation_compaction_count(turn, &self.timeline.items);
-            self.agent_generation_stats = Some(AgentGenerationStats::new(
-                turn.id.clone(),
-                turn.started_at_ms,
-                output_tokens,
-                compaction_count,
-            ));
+            self.agent_generation_stats = Some(
+                AgentGenerationStats::new(
+                    turn.id.clone(),
+                    turn.started_at_ms,
+                    session_output,
+                    compaction_count,
+                )
+                .with_baselines(session_input, session_total, session_context_used),
+            );
         }
 
         let refreshed_compaction_count = self
@@ -5974,21 +6159,31 @@ impl VibexWorkbench {
         if let Some(compaction_count) = refreshed_compaction_count {
             stats.compaction_count = Some(compaction_count);
         }
-        let reported_tokens = match (output_tokens, stats.output_token_baseline) {
-            (Some(current), Some(baseline)) => {
-                current.checked_sub(baseline).filter(|tokens| *tokens > 0)
-            }
-            (Some(current), None) if current > 0 => Some(current),
-            _ => None,
-        };
-        let generated_tokens = if let Some(reported_tokens) = reported_tokens {
-            Some(reported_tokens)
+        let estimated_output_chars = *stats
+            .estimated_output_chars
+            .get_or_insert_with(|| estimated_agent_output_chars(turn).unwrap_or_default());
+        let reported_tokens = if let Some(active_out) = active_turn_output.filter(|&v| v > 0) {
+            Some(active_out)
         } else {
-            let estimated_output_chars = stats
-                .estimated_output_chars
-                .get_or_insert_with(|| estimated_agent_output_chars(turn).unwrap_or_default());
-            (*estimated_output_chars > 0)
-                .then_some((*estimated_output_chars as u64).saturating_add(3) / 4)
+            match (session_output, stats.output_token_baseline) {
+                (Some(current), Some(baseline)) => {
+                    current.checked_sub(baseline).filter(|tokens| *tokens > 0)
+                }
+                (Some(current), None) if current > 0 => Some(current),
+                _ => None,
+            }
+        };
+        if let Some(reported) = reported_tokens
+            && stats.last_reported_output_tokens != Some(reported)
+        {
+            stats.last_reported_output_tokens = Some(reported);
+            stats.estimated_chars_at_last_report = estimated_output_chars;
+        }
+        let generated_tokens = if let Some(reported_tokens) = reported_tokens {
+            Some(reported_tokens.saturating_add(stats.in_flight_estimated_output_tokens()))
+        } else {
+            (estimated_output_chars > 0)
+                .then_some((estimated_output_chars as u64).saturating_add(3) / 4)
         };
         if generated_tokens == stats.last_generated_tokens {
             return;
@@ -6580,7 +6775,56 @@ impl VibexWorkbench {
             ),
         };
         let tokens_per_second = tokens_per_second.map(format_generation_speed);
-        let (input_tokens, output_tokens, cache_rate) = self.agent_token_usage_metrics();
+        let live_stats_inputs = self.agent_generation_stats.as_ref().map(|stats| {
+            crate::turn_token_usage::LiveTurnGenerationInputs {
+                input_token_baseline: stats.input_token_baseline,
+                output_token_baseline: stats.output_token_baseline,
+                total_token_baseline: stats.total_token_baseline,
+                context_used_baseline: stats.context_used_baseline,
+                estimated_output_chars: stats.estimated_output_chars,
+                in_flight_estimated_output_tokens: stats.in_flight_estimated_output_tokens(),
+            }
+        });
+        let live_tokens = crate::turn_token_usage::resolve_live_turn_token_display(
+            self.token_usage.as_ref(),
+            live_stats_inputs,
+        );
+        let (fallback_input, fallback_output, fallback_cache) = self.agent_token_usage_metrics();
+        let input_tokens = live_tokens.input_tokens.or_else(|| {
+            self.token_usage
+                .as_ref()
+                .is_some_and(|u| u.active_turn.is_none())
+                .then_some(fallback_input)
+                .flatten()
+                .filter(|_| !live_tokens.has_any_metric())
+        });
+        let output_tokens = live_tokens.output_tokens.or_else(|| {
+            self.token_usage
+                .as_ref()
+                .is_some_and(|u| u.active_turn.is_none())
+                .then_some(fallback_output)
+                .flatten()
+                .filter(|_| !live_tokens.has_any_metric())
+        });
+        let cache_rate = live_tokens.cache_rate_pct.or_else(|| {
+            self.token_usage
+                .as_ref()
+                .is_some_and(|u| u.active_turn.is_none())
+                .then_some(fallback_cache)
+                .flatten()
+                .filter(|_| !live_tokens.has_any_metric())
+        });
+        let total_only_tokens = if input_tokens.is_some() {
+            None
+        } else {
+            live_tokens.total_only_tokens
+        };
+        let output_is_estimated =
+            live_tokens.output_is_estimated && live_tokens.output_tokens.is_some();
+        let token_tooltip =
+            crate::turn_token_usage::format_live_turn_token_tooltip(&live_tokens, locale);
+        let has_token_tooltip = !token_tooltip.is_empty();
+        let turn_id_for_tokens = turn.id.clone();
         Some(
             h_flex()
                 .id("agent-generation-status")
@@ -6647,26 +6891,82 @@ impl VibexWorkbench {
                 .when(compaction_count > 0, |this| {
                     this.child(separator()).child(compaction_label)
                 })
+                .when_some(total_only_tokens, |this, tokens| {
+                    let tip = token_tooltip.clone();
+                    this.child(separator()).child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "agent-generation-tokens-total:{turn_id_for_tokens}"
+                            )))
+                            .flex_none()
+                            .font_features(tabular_numerals())
+                            .child(crate::turn_token_usage::format_tokens_short(tokens))
+                            .when(has_token_tooltip, |el| {
+                                el.tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                            }),
+                    )
+                })
                 .when_some(input_tokens, |this, tokens| {
+                    let tip = token_tooltip.clone();
                     this.child(separator()).child(
                         h_flex()
+                            .id(SharedString::from(format!(
+                                "agent-generation-tokens-in:{turn_id_for_tokens}"
+                            )))
                             .items_center()
                             .gap(px(2.0))
+                            .font_features(tabular_numerals())
                             .child(Icon::new(IconName::ArrowUp).size(px(12.0)))
-                            .child(format_compact_tokens(tokens)),
+                            .child(format_compact_tokens(tokens))
+                            .when(has_token_tooltip, |el| {
+                                el.tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                            }),
                     )
                 })
                 .when_some(output_tokens, |this, tokens| {
+                    let tip = token_tooltip.clone();
+                    let label = if output_is_estimated {
+                        format!("~{}", format_compact_tokens(tokens))
+                    } else {
+                        format_compact_tokens(tokens)
+                    };
                     this.child(separator()).child(
                         h_flex()
+                            .id(SharedString::from(format!(
+                                "agent-generation-tokens-out:{turn_id_for_tokens}"
+                            )))
                             .items_center()
                             .gap(px(2.0))
+                            .font_features(tabular_numerals())
                             .child(Icon::new(IconName::ArrowDown).size(px(12.0)))
-                            .child(format_compact_tokens(tokens)),
+                            .child(label)
+                            .when(has_token_tooltip, |el| {
+                                el.tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                            }),
                     )
                 })
                 .when_some(cache_rate, |this, rate| {
-                    this.child(separator()).child(format!("{rate}%"))
+                    let tip = token_tooltip.clone();
+                    this.child(separator()).child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "agent-generation-tokens-cache:{turn_id_for_tokens}"
+                            )))
+                            .flex_none()
+                            .font_features(tabular_numerals())
+                            .child(format!("{rate}%"))
+                            .when(has_token_tooltip, |el| {
+                                el.tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                            }),
+                    )
                 })
                 .when_some(tokens_per_second, |this, speed| {
                     this.child(separator()).child(
@@ -8021,6 +8321,7 @@ impl VibexWorkbench {
             // advance those sequences without moving any count the shape key
             // sees, so drop the walk here as well.
             self.timeline_process_units_cache.clear();
+            self.rebuild_session_turn_usage_map();
             self.sync_conversation_turns_render_cache();
         }
         self.conversation_turns_cache.clone()
@@ -8223,6 +8524,7 @@ impl VibexWorkbench {
             // carrying the open flag across would open the next session's clock.
             self.message_schedule_open = None;
             self.message_schedule_editor = None;
+            self.clear_prompt_drafts_popover_without_window();
         }
         let runtime_initializing = self
             .registered_session(session_id.as_str())
@@ -8367,6 +8669,7 @@ impl VibexWorkbench {
             self.agent_loading = true;
         }
         self.refresh_agent_token_usage(&session_id, cx);
+        self.refresh_session_turn_token_usage(&session_id, cx);
         // A borrowed view already holds settled history. When clean, patch
         // above its end sequence; when parked while the session ran, keep every
         // settled turn before the live turn and re-read from that turn's user
@@ -10593,9 +10896,19 @@ impl VibexWorkbench {
                         existing.display_state() == AgentSessionState::Running
                     })
                     && session.display_state() == AgentSessionState::Idle;
+                let turn_started_running = !hidden
+                    && session.display_state() == AgentSessionState::Running
+                    && previous_session.is_none_or(|existing| {
+                        existing.display_state() != AgentSessionState::Running
+                    });
                 if let Some(payload) = turn_completed_hook_payload {
                     self.plugin_slots
                         .enqueue_hook_event("session.turnCompleted", payload);
+                    self.refresh_agent_token_usage(&session_id, cx);
+                    self.refresh_session_turn_token_usage(&session_id, cx);
+                }
+                if turn_started_running {
+                    self.refresh_agent_token_usage(&session_id, cx);
                 }
                 if theme_authoring_turn_finished {
                     self.on_live_theme_authoring_turn_completed(&session_id, cx);
@@ -10710,6 +11023,8 @@ impl VibexWorkbench {
                         gpui::ListState::new(0, gpui::ListAlignment::Top, px(0.0));
                     self.runtime_selection = None;
                     self.token_usage = None;
+                    self.session_turn_usage = Rc::new(Vec::new());
+                    self.session_turn_usage_map.clear();
                 }
                 self.sessions
                     .retain(|session| !removed.contains(session.id.as_str()));
@@ -10797,11 +11112,9 @@ impl VibexWorkbench {
                 ),
             },
             DesktopEvent::Runtime(event) => {
-                let changed = self
-                    .selected_session_id
-                    .as_ref()
-                    .is_some_and(|selected| selected == &event.session_id)
-                    && self.refresh_agent_token_usage(&event.session_id, cx);
+                let tracked = self.selected_session_id.as_ref() == Some(&event.session_id)
+                    || self.session_view_exists(&event.session_id);
+                let changed = tracked && self.refresh_agent_token_usage(&event.session_id, cx);
                 agent_projection_should_repaint(&self.ui_state.workbench.active_tab, changed)
             }
             DesktopEvent::RuntimeSelection(event) => {
@@ -10918,6 +11231,7 @@ impl VibexWorkbench {
                 let visible = self.ui_state.workbench.active_tab == "usage";
                 self.usage_view
                     .update(cx, |usage, cx| usage.invalidate(visible, cx));
+                self.refresh_visible_sessions_token_usage(cx);
                 visible
             }
             DesktopEvent::AgentQuotaUpdated(quota) => {
@@ -10952,6 +11266,7 @@ impl VibexWorkbench {
                     && let Some(session_id) = self.selected_session_id.clone()
                 {
                     self.refresh_agent_token_usage(&session_id, cx);
+                    self.refresh_session_turn_token_usage(&session_id, cx);
                 }
                 if refetch.timeline || refetch.runtime_selection {
                     self.timeline.mark_lagged();
@@ -10963,6 +11278,7 @@ impl VibexWorkbench {
                     let visible = self.ui_state.workbench.active_tab == "usage";
                     self.usage_view
                         .update(cx, |usage, cx| usage.invalidate(visible, cx));
+                    self.refresh_visible_sessions_token_usage(cx);
                 }
                 // The fanout is the stream a creation rides. A gap in it means
                 // a session snapshot that no later event names was dropped —

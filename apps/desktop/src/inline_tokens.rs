@@ -1323,18 +1323,25 @@ fn resolve_file_hover_target(
     if trimmed.is_empty()
         || trimmed.starts_with("vibex://")
         || trimmed.starts_with("vibex-attachment:")
-        || matches!(
-            vibex_ui::markdown::markdown_link_kind(trimmed),
-            vibex_ui::markdown::MarkdownLinkKind::Web
-                | vibex_ui::markdown::MarkdownLinkKind::Unsupported
-        )
     {
         return None;
     }
     let stripped = trimmed
         .strip_prefix("reference:file:")
         .unwrap_or(trimmed)
-        .trim_start_matches('@');
+        .trim_start_matches('@')
+        .trim();
+    if stripped.is_empty()
+        || stripped.starts_with("vibex://")
+        || stripped.starts_with("vibex-attachment:")
+        || matches!(
+            vibex_ui::markdown::markdown_link_kind(stripped),
+            vibex_ui::markdown::MarkdownLinkKind::Web
+                | vibex_ui::markdown::MarkdownLinkKind::Unsupported
+        )
+    {
+        return None;
+    }
     let (without_range, range) = parse_file_target_with_range(stripped);
     let decoded = vibex_ui::markdown::normalize_local_file_path(&without_range);
     let clean = decoded.trim();
@@ -1785,5 +1792,55 @@ mod tests {
 
         assert!(resolve_file_hover_target("https://example.com/foo.rs", &index).is_none());
         assert!(resolve_file_hover_target("file://", &index).is_none());
+
+        let bare_range = resolve_file_hover_target("cancellation.rs:42-50", &index)
+            .expect("unique basename link with line range should resolve");
+        assert_eq!(bare_range.path, "crates/db/src/cancellation.rs");
+        assert_eq!(
+            bare_range.range,
+            Some(vibex_ui::file_preview::FileLineRange { start: 42, end: 50 })
+        );
+
+        let bare_col = resolve_file_hover_target("cancellation.rs:42:8", &index)
+            .expect("unique basename link with line:col should resolve");
+        assert_eq!(bare_col.path, "crates/db/src/cancellation.rs");
+        assert_eq!(
+            bare_col.range,
+            Some(vibex_ui::file_preview::FileLineRange { start: 42, end: 42 })
+        );
+
+        let ref_prefixed = resolve_file_hover_target("reference:file:cancellation.rs:42", &index)
+            .expect("reference:file: target should strip prefix before link classification");
+        assert_eq!(ref_prefixed.path, "crates/db/src/cancellation.rs");
+        assert_eq!(
+            ref_prefixed.range,
+            Some(vibex_ui::file_preview::FileLineRange { start: 42, end: 42 })
+        );
+
+        let win_colon_range =
+            resolve_file_hover_target(r"C:\Users\Alice\repo\src\lib.rs:12:4", &win_index)
+                .expect("Windows path with :line:col should resolve");
+        assert_eq!(win_colon_range.path, "src/lib.rs");
+        assert_eq!(
+            win_colon_range.range,
+            Some(vibex_ui::file_preview::FileLineRange { start: 12, end: 12 })
+        );
+
+        for rejected in [
+            "mailto:someone@example.com",
+            "javascript:alert(1)",
+            "javascript:1",
+            "data:text/plain,hello",
+            "ftp://example.com/cancellation.rs",
+            "tel:555-1234",
+            "vibex://session/sess-1",
+            "vibex-attachment:0",
+            "reference:file:mailto:someone@example.com",
+        ] {
+            assert!(
+                resolve_file_hover_target(rejected, &index).is_none(),
+                "unsupported scheme or non-file URI must be rejected: {rejected}"
+            );
+        }
     }
 }

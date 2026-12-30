@@ -6353,6 +6353,7 @@ impl VibexWorkbench {
         // goes with it; keeping the flag would reopen the panel on return.
         self.message_schedule_open = None;
         self.message_schedule_editor = None;
+        self.close_prompt_drafts_popover(window, cx);
         // The page is a fresh start every time it is opened, so the input
         // arrives in its compact shape rather than in the reading shape the
         // previous draft left behind.
@@ -6523,10 +6524,17 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let placeholder = if let Some(draft) = self.new_session_plugin_authoring.as_ref() {
-            plugin_authoring_input_placeholder(draft.template)
+        let placeholder: SharedString = if let Some(preview) =
+            self.active_prompt_draft_preview(&PromptDraftTarget::NewSession)
+            && self.new_session_input.read(cx).value().is_empty()
+        {
+            SharedString::from(preview.to_string())
+        } else if let Some(draft) = self.new_session_plugin_authoring.as_ref() {
+            SharedString::from(plugin_authoring_input_placeholder(draft.template))
         } else {
-            locale::strings(self.resolved_locale()).new_session_prompt_placeholder
+            SharedString::from(
+                locale::strings(self.resolved_locale()).new_session_prompt_placeholder,
+            )
         };
         self.new_session_input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx)

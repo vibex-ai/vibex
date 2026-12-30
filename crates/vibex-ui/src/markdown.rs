@@ -329,11 +329,13 @@ pub enum MarkdownLinkKind {
 
 /// Classify a Markdown link destination.
 ///
-/// The URL parser must not be asked first: a Windows drive path such as
-/// `C:\work\a.md` parses as a URL whose scheme is the drive letter, so a plain
-/// local file would be mistaken for an unknown scheme and a click on its link
-/// would do nothing. A `file:` URL and a drive-letter path are local,
-/// `http`/`https` are web, and every other parseable scheme is unsupported.
+/// The URL parser must not be asked blindly: a Windows drive path such as
+/// `C:\work\a.md` parses as a URL whose scheme is the drive letter, and a bare
+/// filename with an editor line suffix such as `cancellation.rs:42` parses as a
+/// URL with RFC 3986 scheme `cancellation.rs` (since `.` is allowed in URI
+/// schemes). A `file:` URL, a drive-letter path, and a bare local filename with
+/// a `:line` / `:line-end` / `:line:col` suffix are local; `http`/`https` are
+/// web; and every other parseable scheme is unsupported.
 pub fn markdown_link_kind(destination: &str) -> MarkdownLinkKind {
     let destination = destination.trim();
     if destination.is_empty() || destination.starts_with('#') {
@@ -344,9 +346,59 @@ pub fn markdown_link_kind(destination: &str) -> MarkdownLinkKind {
     }
     match url::Url::parse(destination) {
         Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => MarkdownLinkKind::Web,
+        Ok(_) if is_bare_local_file_with_line_location(destination) => MarkdownLinkKind::Local,
         Ok(_) => MarkdownLinkKind::Unsupported,
         Err(_) => MarkdownLinkKind::Local,
     }
+}
+
+/// Whether `destination` is a bare single-segment local filename followed by a
+/// `:line`, `:line-end` / `:line–end`, or `:line:col` editor location suffix
+/// (such as `cancellation.rs:42`, `Cargo.toml:10-24`, `app.rs:12:4`, or
+/// `Makefile:15`) that `url::Url::parse` mistakes for an RFC 3986 URI scheme.
+///
+/// Real opaque URI schemes with numeric tails (such as `tel:555-1234`,
+/// `sms:10086`, `javascript:1`, `mailto:123`, `data:123`) and hierarchical URIs
+/// (`ftp://host:21`, `asset://localhost/a.png`) return `false`.
+fn is_bare_local_file_with_line_location(destination: &str) -> bool {
+    let before_query = destination.split(['?', '#']).next().unwrap_or(destination);
+    let (base, range) = crate::file_preview::parse_file_target_with_range(before_query);
+    if range.is_none() || base.is_empty() || base.contains(':') {
+        return false;
+    }
+    looks_like_bare_local_filename(&base)
+}
+
+fn looks_like_bare_local_filename(name: &str) -> bool {
+    if matches!(
+        name,
+        "Makefile"
+            | "Dockerfile"
+            | "Containerfile"
+            | "Gemfile"
+            | "Rakefile"
+            | "Justfile"
+            | "Procfile"
+            | "Vagrantfile"
+            | "Brewfile"
+            | "LICENSE"
+            | "README"
+            | "CHANGELOG"
+    ) {
+        return true;
+    }
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && !stem.starts_with('.')
+        && !stem.ends_with('.')
+        && !ext.is_empty()
+        && ext.len() <= 12
+        && ext
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+')
+        && ext.bytes().any(|byte| byte.is_ascii_alphabetic())
 }
 
 /// Whether `destination` starts with the `file:` scheme.
@@ -1085,22 +1137,38 @@ fn normalize_base_path(base_path: &str) -> String {
         .join("/")
 }
 
-/// Drop a trailing `:line` or `:line:column` from a link destination.
+/// Drop a trailing `:line`, `:line-end` / `:line–end`, or `:line:column` from
+/// a link destination.
 fn strip_editor_location(source: &str) -> &str {
     let Some((without_last_number, last_number)) = source.rsplit_once(':') else {
         return source;
     };
-    if last_number.is_empty() || !last_number.bytes().all(|byte| byte.is_ascii_digit()) {
+    if last_number.is_empty() {
         return source;
     }
-    let Some((without_line, line)) = without_last_number.rsplit_once(':') else {
-        return without_last_number;
-    };
-    if !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()) {
-        without_line
-    } else {
-        without_last_number
+    if last_number.bytes().all(|byte| byte.is_ascii_digit()) {
+        let Some((without_line, line)) = without_last_number.rsplit_once(':') else {
+            return without_last_number;
+        };
+        return if !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()) {
+            without_line
+        } else {
+            without_last_number
+        };
     }
+    if let Some((start, end)) = last_number
+        .split_once('-')
+        .or_else(|| last_number.split_once('\u{2013}'))
+        && !start.is_empty()
+        && !end.is_empty()
+        && start.bytes().all(|byte| byte.is_ascii_digit())
+        && end.bytes().all(|byte| byte.is_ascii_digit())
+        && (without_last_number.contains(['/', '\\'])
+            || looks_like_bare_local_filename(without_last_number))
+    {
+        return without_last_number;
+    }
+    source
 }
 
 fn append_plain(node: &mdast::Node, output: &mut String) {
@@ -2107,13 +2175,23 @@ mod tests {
         // letter; it must stay local so the platform path resolver sees it.
         for local in [
             r"C:\work\notes.md",
+            r"C:\work\notes.md:12:3",
             "C:/work/notes.md",
+            "C:/work/notes.md:12-20",
             "/C:/10000000/vibex/apps/desktop/src/timeline_activity.rs:354",
             r"/C:\work\notes.md",
             "file:///C:/work/notes.md",
             "FILE:///tmp/notes.md",
             "docs/notes.md",
+            "docs/notes.md:12-20",
             "../notes.md",
+            "cancellation.rs:42",
+            "cancellation.rs:42-50",
+            "cancellation.rs:42\u{2013}50",
+            "cancellation.rs:42:8",
+            "Cargo.toml:10:2",
+            "Makefile:15",
+            "Dockerfile:1-8",
         ] {
             assert_eq!(
                 markdown_link_kind(local),
@@ -2124,8 +2202,19 @@ mod tests {
         for unsupported in [
             "#fragment",
             "mailto:someone@example.com",
+            "mailto:12345",
+            "javascript:alert(1)",
+            "javascript:1",
             "data:image/png;base64,AA",
+            "data:123",
+            "ftp://example.com/cancellation.rs",
+            "ftp://example.com:21",
+            "tel:555-1234",
+            "tel:123456",
+            "sms:10086",
             "asset://localhost/a.png",
+            "vibex://session/sess-1",
+            "about:blank",
             "",
         ] {
             assert_eq!(
@@ -2150,7 +2239,17 @@ mod tests {
         );
         // A plain Windows path and a relative path keep their shape.
         assert_eq!(local_file_path(r"C:\work\notes.md:12"), r"C:\work\notes.md");
+        assert_eq!(
+            local_file_path(r"C:\work\notes.md:12-20"),
+            r"C:\work\notes.md"
+        );
         assert_eq!(local_file_path("docs/notes.md:12:3"), "docs/notes.md");
+        assert_eq!(local_file_path("docs/notes.md:12-20"), "docs/notes.md");
+        assert_eq!(local_file_path("cancellation.rs:42-50"), "cancellation.rs");
+        assert_eq!(
+            local_file_path("cancellation.rs:42\u{2013}50"),
+            "cancellation.rs"
+        );
         // A POSIX absolute path is not a drive path and stays untouched.
         assert_eq!(
             local_file_path("/home/user/notes.md:9"),
@@ -2161,6 +2260,7 @@ mod tests {
             local_file_path("file:///C:/work/notes.md:354"),
             "file:///C:/work/notes.md"
         );
+        assert_eq!(resolve_workspace_path("docs", "tel:555-1234"), None);
     }
 
     #[test]

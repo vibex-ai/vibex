@@ -38,7 +38,8 @@ use vibex_core::{
     RemoteAgentRuntimeSelectionResponse, RemoteAgentRuntimeSnapshotResponse,
     RemoteAgentSendMessageResponse, RemoteAgentSessionActionResponse,
     RemoteAgentSessionDetailResponse, RemoteAgentSessionListResponse,
-    RemoteAgentSessionTokenUsageResponse, RemoteAgentSetDesiredRuntimeResponse,
+    RemoteAgentSessionTokenUsageResponse, RemoteAgentSessionTurnTokenUsageResponse,
+    RemoteAgentSetDesiredRuntimeResponse,
     RemoteAgentSetUiSurfacePinnedResponse, RemoteAgentSteerMessageResponse,
     RemoteAgentSubmitUiSurfaceResponse, RemoteAgentSubscriptionQuotaListResponse,
     RemoteAgentSubscriptionQuotaResponse, RemoteAgentTimelineCursor,
@@ -409,6 +410,13 @@ pub trait RemoteAgentUsageSource: Send + Sync {
         &self,
         session_id: &vibex_core::VibexSessionId,
     ) -> VibexResult<Option<vibex_core::AgentTokenUsage>>;
+
+    async fn session_turn_token_usage(
+        &self,
+        _session_id: &vibex_core::VibexSessionId,
+    ) -> VibexResult<Vec<vibex_core::AgentSessionTurnTokenUsage>> {
+        Ok(Vec::new())
+    }
 
     async fn usage_statistics(
         &self,
@@ -7964,6 +7972,7 @@ async fn dispatch_agent_request(
         | RemoteAgentRequest::CancelRuntimeSwitch(..)
         | RemoteAgentRequest::GetRuntimeSnapshot(..)
         | RemoteAgentRequest::GetSessionTokenUsage(..)
+        | RemoteAgentRequest::GetSessionTurnTokenUsage(..)
         | RemoteAgentRequest::UsageStatistics(..)
         | RemoteAgentRequest::GetSubscriptionQuota(..)
         | RemoteAgentRequest::ListSubscriptionQuotas(..)
@@ -9615,6 +9624,20 @@ async fn dispatch_agent_request_part_3(
             let source = remote_agent_usage(state)?;
             let usage = source.session_token_usage(&request.session_id).await?;
             serde_json::to_value(RemoteAgentSessionTokenUsageResponse { usage })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::GetSessionTurnTokenUsage(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ReadAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            manager.get_session(&request.session_id).await?;
+            let source = remote_agent_usage(state)?;
+            let turns = source.session_turn_token_usage(&request.session_id).await?;
+            serde_json::to_value(RemoteAgentSessionTurnTokenUsageResponse { turns })
                 .map_err(remote_payload_encode_error)
         }
         RemoteAgentRequest::UsageStatistics(request) => {

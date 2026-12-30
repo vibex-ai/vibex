@@ -163,7 +163,7 @@ fn widget_icon_path(kind: TrayWidgetKind) -> &'static str {
     match kind {
         TrayWidgetKind::ActiveSessions => "icons/vibex/message-square.svg",
         TrayWidgetKind::PendingApprovals => "icons/vibex/shield-alert.svg",
-        TrayWidgetKind::TodayUsage => "icons/vibex/activity.svg",
+        TrayWidgetKind::TodayUsage => "icons/vibex/speedometer.svg",
         TrayWidgetKind::SubscriptionQuota => "icons/vibex/gauge.svg",
         TrayWidgetKind::WorkflowsStatus => "icons/vibex/workflow.svg",
         TrayWidgetKind::QuickActions => "icons/vibex/sparkles.svg",
@@ -1145,7 +1145,7 @@ impl TrayPanelView {
             ),
             (
                 "tray-qa-config",
-                "icons/vibex/boxes.svg",
+                "icons/vibex/extensions.svg",
                 locale::text("Config", "配置中心", "設定中心"),
                 TrayPanelAction::OpenConfigCenter,
             ),

@@ -4699,6 +4699,8 @@ impl SessionView {
             timeline: TimelineModel::default(),
             runtime_selection: None,
             token_usage: None,
+            session_turn_usage: Rc::new(Vec::new()),
+            session_turn_usage_map: HashMap::new(),
             agent_generation_stats: None,
             agent_loading: true,
             agent_error: None,
@@ -4945,6 +4947,7 @@ impl SessionView {
         self.timeline_pending_turn_heights.clear();
         self.conversation_turns_cache = Rc::new(Vec::new());
         self.conversation_turns_cache_key = None;
+        self.session_turn_usage_map.clear();
         self.conversation_turns_summary = ConversationTurnsSummary::default();
         self.streaming_row_state = None;
         *self.conversation_turns_render_cache.borrow_mut() = Rc::new(Vec::new());
