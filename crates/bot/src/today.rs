@@ -161,7 +161,11 @@ pub fn build_bot_today_digest(
                         .clone()
                         .unwrap_or_else(|| "Completed".to_string()),
                     pr_url,
-                    session_id: item.origin_session_id.clone(),
+                    session_id: item
+                        .question
+                        .as_ref()
+                        .and_then(|q| q.session_id.clone())
+                        .or_else(|| item.origin_session_id.clone()),
                     timestamp_ms: item.updated_at_ms,
                     is_blocker: false,
                 });
@@ -183,11 +187,23 @@ pub fn build_bot_today_digest(
                     summary: item
                         .question
                         .as_ref()
-                        .map(|q| q.prompt.clone())
-                        .or_else(|| item.summary.clone())
+                        .map(|q| q.prompt.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| {
+                            item.summary
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                        })
                         .unwrap_or_else(|| "Waiting for your input".to_string()),
                     pr_url: item.linked_pr_refs.first().and_then(|pr| pr.url.clone()),
-                    session_id: item.origin_session_id.clone(),
+                    session_id: item
+                        .question
+                        .as_ref()
+                        .and_then(|q| q.session_id.clone())
+                        .or_else(|| item.origin_session_id.clone()),
                     timestamp_ms: item.updated_at_ms,
                     is_blocker: true,
                 });
@@ -323,5 +339,76 @@ mod tests {
         assert_eq!(digest.delivered[0].item_number, Some(1));
         assert_eq!(digest.blockers.len(), 1);
         assert_eq!(digest.blockers[0].title, "Approve migration");
+    }
+
+    #[test]
+    fn today_digest_blocker_prefers_question_session_id_over_origin_session_id() {
+        let now = 1_750_000_000_000_i64;
+        let bot_id = BotId::new();
+        let origin_sid = VibexSessionId::new();
+        let asking_sid = VibexSessionId::new();
+        let needs_you_item = BotItem {
+            id: BotItemId::new(),
+            bot_id: bot_id.clone(),
+            number: 7,
+            title: "Verify canary rollout".to_string(),
+            summary: Some("Created in Topic A, escalated in Topic B".to_string()),
+            status: BotItemStatus::NeedsYou,
+            origin_session_id: Some(origin_sid),
+            linked_delegation_ids: Vec::new(),
+            linked_pr_refs: Vec::new(),
+            linked_issue_refs: Vec::new(),
+            question: Some(vibex_core::BotItemQuestion {
+                prompt: "Proceed with canary?".to_string(),
+                detail: None,
+                session_id: Some(asking_sid.clone()),
+                worker_session_id: None,
+                approval_request_id: None,
+                options: vec!["Proceed".to_string()],
+            }),
+            snoozed_until_ms: None,
+            dismissed_at_ms: None,
+            created_at_ms: now - 3600 * 1000,
+            updated_at_ms: now - 600 * 1000,
+        };
+
+        let digest = build_bot_today_digest(Some(&bot_id), &[], &[needs_you_item], &[], now, 24);
+        assert_eq!(digest.blockers.len(), 1);
+        assert_eq!(digest.blockers[0].session_id, Some(asking_sid.clone()));
+        assert_eq!(digest.blockers[0].summary, "Proceed with canary?");
+
+        // Empty synthesized question prompt falls back cleanly to item.summary.
+        let promptless_item = BotItem {
+            id: BotItemId::new(),
+            bot_id: bot_id.clone(),
+            number: 8,
+            title: "Sign off migration".to_string(),
+            summary: Some("Migration checklist ready in Topic B".to_string()),
+            status: BotItemStatus::NeedsYou,
+            origin_session_id: Some(VibexSessionId::new()),
+            linked_delegation_ids: Vec::new(),
+            linked_pr_refs: Vec::new(),
+            linked_issue_refs: Vec::new(),
+            question: Some(vibex_core::BotItemQuestion {
+                prompt: String::new(),
+                detail: None,
+                session_id: Some(asking_sid.clone()),
+                worker_session_id: None,
+                approval_request_id: None,
+                options: Vec::new(),
+            }),
+            snoozed_until_ms: None,
+            dismissed_at_ms: None,
+            created_at_ms: now - 3600 * 1000,
+            updated_at_ms: now - 300 * 1000,
+        };
+        let promptless_digest =
+            build_bot_today_digest(Some(&bot_id), &[], &[promptless_item], &[], now, 24);
+        assert_eq!(promptless_digest.blockers.len(), 1);
+        assert_eq!(promptless_digest.blockers[0].session_id, Some(asking_sid));
+        assert_eq!(
+            promptless_digest.blockers[0].summary,
+            "Migration checklist ready in Topic B"
+        );
     }
 }

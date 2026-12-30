@@ -4248,28 +4248,36 @@ fn direct_needs_you_memo(
     } else {
         snap.topics_for_bot(&bot.id)
     };
-    let has_active_topic_cards = status.needs_you.iter().any(|entry| {
-        entry.worker_session_id.is_none()
-            && active_session_id
-                .as_ref()
-                .is_none_or(|cur| cur == &entry.session_id)
-    });
     let needs_you: Vec<DirectNeedsYouCardMemo> = status
         .needs_you
         .iter()
-        .map(|entry| {
+        .filter_map(|entry| {
             let is_other_topic = active_session_id
                 .as_ref()
                 .is_some_and(|cur| cur != &entry.session_id)
                 && topics_for_bot
                     .iter()
-                    .any(|t| t.session_id == entry.session_id);
-            DirectNeedsYouCardMemo {
+                    .any(|t| t.session_id == entry.session_id && t.archived_at_ms.is_none());
+            // Isolate work-item confirmation cards to their owning active topic while
+            // keeping permission approvals, peer inbound collaborations, archived-topic
+            // items, and orphaned/unknown-topic items visible across topics.
+            let is_work_item_card =
+                entry.approval_request_id.is_none() && entry.peer_collaboration_id.is_none();
+            if is_work_item_card && is_other_topic {
+                return None;
+            }
+            Some(DirectNeedsYouCardMemo {
                 entry: entry.clone(),
                 is_other_topic,
-            }
+            })
         })
         .collect();
+    let has_active_topic_cards = needs_you.iter().any(|card| {
+        card.entry.worker_session_id.is_none()
+            && active_session_id
+                .as_ref()
+                .is_none_or(|cur| cur == &card.entry.session_id)
+    });
 
     Some(DirectNeedsYouMemo {
         bot_id: bot.id.clone(),
@@ -35739,5 +35747,345 @@ mod tests {
             !st.pinned_to_bottom,
             "genuine user scroll up after overscan settles must immediately unpin"
         );
+    }
+
+    #[test]
+    fn direct_needs_you_memo_isolates_work_items_to_owning_topic_while_keeping_approvals_peer_and_orphans()
+     {
+        use vibex_core::{
+            AgentSessionSafety, AgentSessionState, BotAutonomyPreset, BotAvatar,
+            BotExecutionPolicy, BotExpressionState, BotHomeSessionSummary, BotId, BotItemId,
+            BotLookAroundConfig, BotMemoryConfig, BotNeedsYouEntry, BotRecord, BotReplyStyle,
+            BotStatusSnapshot, PeerNeedsYouActionKind, SessionToolSettings, VibexSessionId,
+            WorkspaceId,
+        };
+
+        use crate::{bridge::BotSpaceSnapshot, theme::SpaceTheme};
+
+        let bot_id = BotId::parse("bot_tray_iso").unwrap();
+        let topic_a = VibexSessionId::parse("session_iso_topic_a").unwrap();
+        let topic_b = VibexSessionId::parse("session_iso_topic_b").unwrap();
+        let archived_topic = VibexSessionId::parse("session_iso_archived_listed").unwrap();
+        let orphan_topic = VibexSessionId::parse("session_iso_archived_orphan").unwrap();
+
+        let mut snap = BotSpaceSnapshot::default();
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "alpha".into(),
+                name: "Alpha".into(),
+                description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(topic_a.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::NeedsYou,
+            active_workers: Vec::new(),
+            needs_you: vec![
+                // 1. Work-item confirmation bound to Topic B.
+                BotNeedsYouEntry {
+                    id: "item:topic-b".into(),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Alpha".into(),
+                    item_id: Some(BotItemId::new()),
+                    item_number: Some(12),
+                    session_id: topic_b.clone(),
+                    worker_session_id: None,
+                    title: "#12 Confirm release".into(),
+                    detail: "Tag now?".into(),
+                    question_detail: None,
+                    linked_pr_url: None,
+                    options: vec!["Tag".into(), "Wait".into()],
+                    approval_request_id: None,
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    peer_collaboration_id: None,
+                    peer_action_kind: None,
+                    peer_recipient_label: None,
+                    peer_reply_draft: None,
+                    peer_redaction_warning: None,
+                    cloud_action: None,
+                    unread: true,
+                    created_at_ms: 2_000,
+                },
+                // 2. Permission approval bound to Topic A.
+                BotNeedsYouEntry {
+                    id: "perm:topic-a".into(),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Alpha".into(),
+                    item_id: None,
+                    item_number: None,
+                    session_id: topic_a.clone(),
+                    worker_session_id: None,
+                    title: "Approve shell command".into(),
+                    detail: "cargo test".into(),
+                    question_detail: None,
+                    linked_pr_url: None,
+                    options: Vec::new(),
+                    approval_request_id: Some("apr-topic-a".into()),
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    peer_collaboration_id: None,
+                    peer_action_kind: None,
+                    peer_recipient_label: None,
+                    peer_reply_draft: None,
+                    peer_redaction_warning: None,
+                    cloud_action: None,
+                    unread: true,
+                    created_at_ms: 2_100,
+                },
+                // 3. Peer inbound collaboration card bound to Topic A.
+                BotNeedsYouEntry {
+                    id: "item:peer-a".into(),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Alpha".into(),
+                    item_id: Some(BotItemId::new()),
+                    item_number: Some(13),
+                    session_id: topic_a.clone(),
+                    worker_session_id: None,
+                    title: "#13 Peer review".into(),
+                    detail: "Confirm reply to peer".into(),
+                    question_detail: None,
+                    linked_pr_url: None,
+                    options: vec!["Send".into(), "Decline".into()],
+                    approval_request_id: None,
+                    source_instance_id: Some("peer-node".into()),
+                    source_instance_label: Some("Peer".into()),
+                    peer_collaboration_id: Some("pinb-1".into()),
+                    peer_action_kind: Some(PeerNeedsYouActionKind::ReviewOutboundDraft),
+                    peer_recipient_label: Some("Peer".into()),
+                    peer_reply_draft: Some("Looks good".into()),
+                    peer_redaction_warning: None,
+                    cloud_action: None,
+                    unread: true,
+                    created_at_ms: 2_200,
+                },
+                // 4. Unresolved work-item card bound to an archived topic present in `bot_topics`.
+                BotNeedsYouEntry {
+                    id: "item:archived-topic".into(),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Alpha".into(),
+                    item_id: Some(BotItemId::new()),
+                    item_number: Some(15),
+                    session_id: archived_topic.clone(),
+                    worker_session_id: None,
+                    title: "#15 Archived topic follow-up".into(),
+                    detail: "Still unresolved after archiving".into(),
+                    question_detail: None,
+                    linked_pr_url: None,
+                    options: vec!["Confirm".into()],
+                    approval_request_id: None,
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    peer_collaboration_id: None,
+                    peer_action_kind: None,
+                    peer_recipient_label: None,
+                    peer_reply_draft: None,
+                    peer_redaction_warning: None,
+                    cloud_action: None,
+                    unread: true,
+                    created_at_ms: 2_250,
+                },
+                // 5. Orphaned work-item card whose session is not in `bot_topics`.
+                BotNeedsYouEntry {
+                    id: "item:orphan".into(),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Alpha".into(),
+                    item_id: Some(BotItemId::new()),
+                    item_number: Some(14),
+                    session_id: orphan_topic,
+                    worker_session_id: None,
+                    title: "#14 Unknown topic question".into(),
+                    detail: "Still needs a decision".into(),
+                    question_detail: None,
+                    linked_pr_url: None,
+                    options: vec!["Resolve".into()],
+                    approval_request_id: None,
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    peer_collaboration_id: None,
+                    peer_action_kind: None,
+                    peer_recipient_label: None,
+                    peer_reply_draft: None,
+                    peer_redaction_warning: None,
+                    cloud_action: None,
+                    unread: true,
+                    created_at_ms: 2_300,
+                },
+            ],
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        });
+        snap.bot_topics.insert(
+            bot_id.clone(),
+            vec![
+                BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: topic_a.clone(),
+                    is_home: true,
+                    title: "Topic A".into(),
+                    message_count: 2,
+                    preview: None,
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                    state: AgentSessionState::Idle,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    archived_at_ms: None,
+                    pending_context_reset_at_ms: None,
+                },
+                BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: topic_b.clone(),
+                    is_home: false,
+                    title: "Topic B".into(),
+                    message_count: 2,
+                    preview: None,
+                    created_at_ms: 1_100,
+                    updated_at_ms: 1_100,
+                    state: AgentSessionState::Idle,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    archived_at_ms: None,
+                    pending_context_reset_at_ms: None,
+                },
+                BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: archived_topic,
+                    is_home: false,
+                    title: "Archived Topic".into(),
+                    message_count: 2,
+                    preview: None,
+                    created_at_ms: 1_200,
+                    updated_at_ms: 1_200,
+                    state: AgentSessionState::Idle,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    archived_at_ms: Some(1_500),
+                    pending_context_reset_at_ms: None,
+                },
+            ],
+        );
+
+        let theme = SpaceTheme::from_snapshot(&snap);
+
+        // Viewing Topic A: Topic B's work-item card is hidden, while Topic A's approval,
+        // peer collaboration, archived-topic work item, and orphaned work item remain visible.
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), topic_a.clone());
+        let memo_a = super::direct_needs_you_memo(&snap, &bot_id, theme).expect("memo on Topic A");
+        let ids_a: Vec<&str> = memo_a
+            .needs_you
+            .iter()
+            .map(|c| c.entry.id.as_str())
+            .collect();
+        assert_eq!(
+            ids_a,
+            vec![
+                "perm:topic-a",
+                "item:peer-a",
+                "item:archived-topic",
+                "item:orphan"
+            ]
+        );
+        assert!(
+            !memo_a
+                .needs_you
+                .iter()
+                .find(|c| c.entry.id == "item:archived-topic")
+                .unwrap()
+                .is_other_topic
+        );
+        assert!(memo_a.has_active_topic_cards);
+
+        // Viewing Topic B: Topic B's work-item card is visible (not marked other-topic),
+        // and Topic A's approval + peer card + archived-topic card + orphan remain visible.
+        snap.selected_session_by_bot.insert(bot_id.clone(), topic_b);
+        let memo_b = super::direct_needs_you_memo(&snap, &bot_id, theme).expect("memo on Topic B");
+        let ids_b: Vec<&str> = memo_b
+            .needs_you
+            .iter()
+            .map(|c| c.entry.id.as_str())
+            .collect();
+        assert_eq!(
+            ids_b,
+            vec![
+                "item:topic-b",
+                "perm:topic-a",
+                "item:peer-a",
+                "item:archived-topic",
+                "item:orphan"
+            ]
+        );
+        assert!(
+            !memo_b
+                .needs_you
+                .iter()
+                .find(|c| c.entry.id == "item:topic-b")
+                .unwrap()
+                .is_other_topic
+        );
+        assert!(
+            memo_b
+                .needs_you
+                .iter()
+                .find(|c| c.entry.id == "perm:topic-a")
+                .unwrap()
+                .is_other_topic
+        );
+        assert!(
+            memo_b
+                .needs_you
+                .iter()
+                .find(|c| c.entry.id == "item:peer-a")
+                .unwrap()
+                .is_other_topic
+        );
+        assert!(
+            !memo_b
+                .needs_you
+                .iter()
+                .find(|c| c.entry.id == "item:archived-topic")
+                .unwrap()
+                .is_other_topic
+        );
+        assert!(
+            !memo_b
+                .needs_you
+                .iter()
+                .find(|c| c.entry.id == "item:orphan")
+                .unwrap()
+                .is_other_topic
+        );
+        assert!(memo_b.has_active_topic_cards);
     }
 }

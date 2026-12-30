@@ -13,7 +13,7 @@ use nsh_core::prelude::*;
 use vibex_bot::{build_item_detail, build_smart_snooze_presets};
 use vibex_core::{
     BotItem, BotItemId, BotItemStatus, BotNeedsYouEntry, BotStatusSnapshot, PermissionResponseKind,
-    unix_timestamp_ms,
+    VibexSessionId, unix_timestamp_ms,
 };
 
 use crate::{
@@ -639,21 +639,47 @@ pub(crate) fn render_bot_item_detail_view(
             .into_element(),
         );
     }
-    // Source topic jump chip
-    if let Some(origin_sid) = item.origin_session_id.as_ref() {
-        let topics = snap.topics_for_bot(&bot.id);
+    // Source/asking topic jump chip (prefer active live NeedsYou/asking topic over archived or origin)
+    let topics = snap.topics_for_bot(&bot.id);
+    let is_active_topic_or_home = |sid: &VibexSessionId| {
+        topics
+            .iter()
+            .find(|t| &t.session_id == sid)
+            .is_some_and(|t| t.archived_at_ms.is_none())
+            || (bot.home_session_id.as_ref() == Some(sid)
+                && !topics
+                    .iter()
+                    .any(|t| &t.session_id == sid && t.archived_at_ms.is_some()))
+    };
+    if let Some(topic_sid) = linked_needs_you
+        .map(|e| &e.session_id)
+        .filter(|sid| is_active_topic_or_home(sid))
+        .or_else(|| {
+            item.question
+                .as_ref()
+                .and_then(|q| q.session_id.as_ref())
+                .filter(|sid| is_active_topic_or_home(sid))
+        })
+        .or_else(|| {
+            item.origin_session_id
+                .as_ref()
+                .filter(|sid| is_active_topic_or_home(sid))
+        })
+        .or_else(|| item.question.as_ref().and_then(|q| q.session_id.as_ref()))
+        .or(item.origin_session_id.as_ref())
+    {
         let topic_label = topics
             .iter()
-            .find(|t| &t.session_id == origin_sid)
+            .find(|t| &t.session_id == topic_sid)
             .map(|t| direct_topic_display_title(t, &bot.name, locale))
             .or_else(|| {
-                (bot.home_session_id.as_ref() == Some(origin_sid))
+                (bot.home_session_id.as_ref() == Some(topic_sid))
                     .then(|| locale.tr("Main", "主话题", "主話題").to_string())
             });
         if let Some(lbl) = topic_label {
             let b_top = bridge.clone();
             let bid_top = bot.id.clone();
-            let sid_top = origin_sid.clone();
+            let sid_top = topic_sid.clone();
             link_chips.push(
                 pill_button(
                     locale.tr_fmt(

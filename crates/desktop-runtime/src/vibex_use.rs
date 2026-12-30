@@ -7627,10 +7627,14 @@ impl VibexUseService {
                 }
             }
         }
+        // Leave `session_id: None` so `upsert_item_with_expected_status` acts as the
+        // single authority and stamps `question.session_id` only for user-visible
+        // interactive topic sessions (never for background RoutineRun/LookAroundRun/TidyUpRun).
         let question = optional_string(arguments, "questionPrompt", 1024).map(|prompt| {
             vibex_core::BotItemQuestion {
                 prompt,
                 detail: optional_string(arguments, "questionDetail", 2048),
+                session_id: None,
                 worker_session_id: None,
                 approval_request_id: None,
                 options: question_options,
