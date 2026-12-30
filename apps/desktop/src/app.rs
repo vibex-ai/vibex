@@ -975,6 +975,7 @@ pub struct VibexWorkbench {
     appearance_reload_pending: bool,
     sidebar_overlay_open: bool,
     sidebar_hover_preview_open: bool,
+    sidebar_hover_sources: u8,
     sidebar_hover_preview_suppressed_until: Option<Instant>,
     sidebar_hover_preview_close_task: Option<Task<()>>,
     /// Set while a sidebar popup menu (context/dropdown) is open so the hover

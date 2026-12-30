@@ -2543,6 +2543,7 @@ impl VibexWorkbench {
     pub(in crate::app) fn close_sidebar_hover_preview(&mut self) {
         self.sidebar_hover_preview_close_task = None;
         self.sidebar_hover_preview_open = false;
+        self.sidebar_hover_sources &= !(SidebarHoverSource::FloatingPanel as u8);
         // The menu entity that armed the latch is gone; clear it so a stale
         // latch can never keep a future preview permanently open.
         self.sidebar_menu_hover_latch = false;
@@ -3099,19 +3100,30 @@ impl VibexWorkbench {
                 .await;
             let _ = entity.update(cx, |this, cx| {
                 this.sidebar_hover_preview_close_task = None;
-                if this.sidebar_hover_preview_open {
+                if this.sidebar_hover_preview_open && this.sidebar_hover_sources == 0 {
                     this.sidebar_hover_preview_open = false;
+                    this.sidebar_hover_sources &= !(SidebarHoverSource::FloatingPanel as u8);
                     cx.notify();
                 }
             });
         }));
     }
 
-    pub(in crate::app) fn handle_sidebar_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+    pub(in crate::app) fn handle_sidebar_hover(
+        &mut self,
+        source: SidebarHoverSource,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let bit = source as u8;
         if hovered {
+            self.sidebar_hover_sources |= bit;
             self.open_sidebar_hover_preview(cx);
         } else {
-            self.schedule_sidebar_hover_preview_close(cx);
+            self.sidebar_hover_sources &= !bit;
+            if self.sidebar_hover_sources == 0 {
+                self.schedule_sidebar_hover_preview_close(cx);
+            }
         }
     }
 
@@ -10005,7 +10017,7 @@ impl VibexWorkbench {
         self.appearance_reload_pending = true;
         self.preview_overlay_open = false;
         self.right_rail_overlay_open = false;
-        self.sidebar_hover_preview_open = false;
+        self.close_sidebar_hover_preview();
         self.code_workbench.update(cx, |workbench, cx| {
             workbench.restore_settings_state(
                 preview,
@@ -11531,7 +11543,11 @@ impl VibexWorkbench {
                                         div()
                                             .id("toggle-sidebar-hover-trigger")
                                             .on_hover(cx.listener(|this, hovered, _, cx| {
-                                                this.handle_sidebar_hover(*hovered, cx)
+                                                this.handle_sidebar_hover(
+                                                    SidebarHoverSource::TitleToggle,
+                                                    *hovered,
+                                                    cx,
+                                                )
                                             }))
                                             .child(
                                                 Button::new("toggle-sidebar")

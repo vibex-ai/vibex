@@ -552,6 +552,7 @@ impl VibexWorkbench {
             appearance_reload_pending: false,
             sidebar_overlay_open: false,
             sidebar_hover_preview_open: false,
+            sidebar_hover_sources: 0,
             sidebar_hover_preview_suppressed_until: None,
             sidebar_hover_preview_close_task: None,
             sidebar_menu_hover_latch: false,

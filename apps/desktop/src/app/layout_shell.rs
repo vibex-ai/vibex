@@ -376,8 +376,11 @@ impl VibexWorkbench {
         };
         let projects_pillar = div()
             .id("activity-rail-projects-hover")
+            .w_full()
+            .flex()
+            .justify_center()
             .on_hover(cx.listener(|this, hovered, _, cx| {
-                this.handle_sidebar_hover(*hovered, cx);
+                this.handle_sidebar_hover(SidebarHoverSource::RailProjects, *hovered, cx);
             }))
             .child(
                 Button::new("activity-rail-projects")
@@ -414,40 +417,48 @@ impl VibexWorkbench {
             };
             div()
                 .id("activity-rail-bots-hover")
-                .relative()
+                .w_full()
+                .flex()
+                .justify_center()
                 .on_hover(cx.listener(|this, hovered, _, cx| {
-                    this.handle_sidebar_hover(*hovered, cx);
+                    this.handle_sidebar_hover(SidebarHoverSource::RailBots, *hovered, cx);
                 }))
                 .child(
-                    Button::new("activity-rail-bots")
-                        .small()
-                        .with_variant(btn_variant)
-                        .compact()
-                        .size(px(34.0))
-                        .px_0()
-                        .rounded(gpui_component::button::ButtonRounded::Size(px(9.0)))
-                        .selected(bot_mode)
-                        .tooltip(bots_tip)
-                        .child(sidebar_icon("icons/vibex/bot-circle-fill.svg").size(px(16.0)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.activate_bots_domain_from_rail(cx);
-                        })),
+                    div()
+                        .relative()
+                        .child(
+                            Button::new("activity-rail-bots")
+                                .small()
+                                .with_variant(btn_variant)
+                                .compact()
+                                .size(px(34.0))
+                                .px_0()
+                                .rounded(gpui_component::button::ButtonRounded::Size(px(9.0)))
+                                .selected(bot_mode)
+                                .tooltip(bots_tip)
+                                .child(
+                                    sidebar_icon("icons/vibex/bot-circle-fill.svg").size(px(16.0)),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.activate_bots_domain_from_rail(cx);
+                                })),
+                        )
+                        .when(bot_unread, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .top(px(4.0))
+                                    .right(px(4.0))
+                                    .size(px(7.0))
+                                    .rounded_full()
+                                    .bg(cx.theme().primary),
+                            )
+                        }),
                 )
-                .when(bot_unread, |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .top(px(4.0))
-                            .right(px(4.0))
-                            .size(px(7.0))
-                            .rounded_full()
-                            .bg(cx.theme().primary),
-                    )
-                })
                 .into_any_element()
         });
 
-        let mut top_stack = v_flex().items_center().gap(px(5.0));
+        let mut top_stack = v_flex().w_full().items_center().gap(px(5.0));
         if show_new_session {
             top_stack = top_stack.child(
                 Button::new("activity-rail-new-session")
