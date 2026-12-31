@@ -10,9 +10,9 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use vibex_ui::reply_cards::{
-    ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token, extract_unit, is_no_token,
-    is_yes_token, lower_is_better_unit, parse_file_diff_counts, parse_inline_markdown,
-    parse_numeric_value, parse_reply_card, split_option_list,
+    ReplyCard, ReplyCardKind, ReplyCardState, ReplyCardSummaryLayout, classify_state_token,
+    extract_unit, is_no_token, is_yes_token, lower_is_better_unit, parse_file_diff_counts,
+    parse_inline_markdown, parse_numeric_value, parse_reply_card, split_option_list,
 };
 
 use crate::glyphs::{self, GlyphTier};
@@ -63,13 +63,11 @@ pub(super) fn render_reply_card(
         ReplyCardKind::Status => {
             render_state_list(builder, &card, indent, tier);
         }
-        ReplyCardKind::Summary => {
-            if card.summary_uses_points_layout() {
-                render_points(builder, &card, indent, tier);
-            } else {
-                render_facts(builder, &card, indent, tier);
-            }
-        }
+        ReplyCardKind::Summary => match card.summary_layout() {
+            ReplyCardSummaryLayout::Facts => render_facts(builder, &card, indent, tier),
+            ReplyCardSummaryLayout::Points => render_points(builder, &card, indent, tier),
+            ReplyCardSummaryLayout::Table => render_data_table(builder, &card, indent, tier),
+        },
         ReplyCardKind::Refs => render_links(builder, &card, indent, tier),
         ReplyCardKind::Changeset => render_files(builder, &card, indent, tier),
         ReplyCardKind::Milestones => render_timeline(builder, &card, indent, tier),

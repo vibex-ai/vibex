@@ -18,9 +18,10 @@ use nsh_base::{
 };
 use nsh_core::prelude::*;
 use vibex_ui::reply_cards::{
-    ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token, extract_unit, is_no_token,
-    is_yes_token, lower_is_better_unit, parse_file_diff_counts, parse_inline_markdown,
-    parse_numeric_value, parse_reply_card, split_option_list,
+    ReplyCard, ReplyCardKind, ReplyCardState, ReplyCardSummaryLayout, classify_state_token,
+    extract_unit, is_no_token, is_yes_token, lower_is_better_unit, parse_file_diff_counts,
+    parse_inline_markdown, parse_numeric_value, parse_reply_card, should_stack_trailing_cell,
+    split_option_list,
 };
 
 use crate::{
@@ -35,6 +36,7 @@ use crate::{
 
 pub const REPLY_CARD_CUSTOM_NODE: &str = "vibex-reply-card";
 const MAX_STORED_CARDS: usize = 256;
+const MAX_INLINE_TRAILING_COLS: usize = 18;
 
 /// Callback invoked when an interactive reply card submits a user reply.
 pub type ReplyCardSendAction = Rc<dyn Fn(&str)>;
@@ -679,6 +681,9 @@ fn render_reply_card_frame(
         if let Some(aside_text) = aside {
             right = right.child(
                 text(aside_text)
+                    .min_w(px(0.0))
+                    .max_w(px(140.0))
+                    .truncate()
                     .text_size(px(theme::font_hint()))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text_muted),
@@ -794,13 +799,11 @@ fn render_reply_card_frame(
             ReplyCardKind::Chart => render_chart_card(card, actions),
             ReplyCardKind::Quota => render_usage_card(card, actions),
             ReplyCardKind::Status => render_state_list_card(card, actions),
-            ReplyCardKind::Summary => {
-                if card.summary_uses_points_layout() {
-                    render_points_card(card, actions)
-                } else {
-                    render_facts_card(card, actions)
-                }
-            }
+            ReplyCardKind::Summary => match card.summary_layout() {
+                ReplyCardSummaryLayout::Facts => render_facts_card(card, actions),
+                ReplyCardSummaryLayout::Points => render_points_card(card, actions),
+                ReplyCardSummaryLayout::Table => render_data_table(card, actions),
+            },
             ReplyCardKind::Refs => render_links_card(card, actions),
             ReplyCardKind::Changeset => render_files_card(card, actions),
             ReplyCardKind::Milestones => render_timeline_card(card, actions),
@@ -843,6 +846,8 @@ fn render_state_list_card(card: &ReplyCard, actions: &MobileReplyCardActions) ->
         let detail = row.get(2).map(String::as_str).unwrap_or("");
         let state = classify_state_token(state_raw);
         let is_last = idx + 1 == total;
+        let stack_badge = should_stack_trailing_cell(state_raw, MAX_INLINE_TRAILING_COLS);
+        let color = state_color(state);
 
         let mut text_col = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
             md(name, actions)
@@ -854,6 +859,26 @@ fn render_state_list_card(card: &ReplyCard, actions: &MobileReplyCardActions) ->
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::foreground),
         );
+        if !state_raw.is_empty() && stack_badge {
+            text_col = text_col.child(
+                view()
+                    .self_start()
+                    .max_w(relative(1.0))
+                    .min_w(px(0.0))
+                    .rounded(px(6.0))
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .bg(color.opacity(0.12))
+                    .child(
+                        md(state_raw, actions)
+                            .min_w(px(0.0))
+                            .whitespace_normal()
+                            .text_size(px(theme::font_hint()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color),
+                    ),
+            );
+        }
         if !detail.is_empty() {
             text_col = text_col.child(
                 md(detail, actions)
@@ -887,17 +912,20 @@ fn render_state_list_card(card: &ReplyCard, actions: &MobileReplyCardActions) ->
         if !is_last {
             row_view = row_view.border_b_1().border_color(theme::hairline);
         }
-        if !state_raw.is_empty() {
-            let color = state_color(state);
+        if !state_raw.is_empty() && !stack_badge {
             row_view = row_view.child(
                 view()
-                    .flex_shrink_0()
+                    .min_w(px(0.0))
+                    .flex_shrink_1()
+                    .max_w(relative(0.38))
                     .rounded(px(6.0))
                     .px(px(7.0))
                     .py(px(2.0))
                     .bg(color.opacity(0.12))
                     .child(
                         md(state_raw, actions)
+                            .min_w(px(0.0))
+                            .whitespace_normal()
                             .text_size(px(theme::font_hint()))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color),
@@ -1560,7 +1588,11 @@ fn render_usage_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyE
                     )
                     .child(
                         text(format!("{used_raw} / {limit_raw} ({pct}%)"))
-                            .flex_shrink_0()
+                            .min_w(px(0.0))
+                            .flex_shrink_1()
+                            .max_w(relative(0.48))
+                            .truncate()
+                            .text_right()
                             .text_size(px(theme::font_hint()))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(fill_color),
@@ -1607,7 +1639,15 @@ fn render_points_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> Any
         let point = row.first().map(String::as_str).unwrap_or("");
         let why = row.get(1).map(String::as_str).unwrap_or("");
         let figure = row.get(2).map(String::as_str).unwrap_or("");
-        let mut left = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
+        let stack_figure = should_stack_trailing_cell(figure, MAX_INLINE_TRAILING_COLS);
+
+        let mut primary = view().min_w(px(0.0)).gap(px(2.0));
+        if stack_figure {
+            primary = primary.w_full();
+        } else {
+            primary = primary.flex_1();
+        }
+        primary = primary.child(
             md(point, actions)
                 .w_full()
                 .min_w(px(0.0))
@@ -1617,7 +1657,7 @@ fn render_points_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> Any
                 .text_color(theme::foreground),
         );
         if !why.is_empty() {
-            left = left.child(
+            primary = primary.child(
                 md(why, actions)
                     .w_full()
                     .min_w(px(0.0))
@@ -1627,26 +1667,61 @@ fn render_points_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> Any
                     .text_color(theme::text_muted),
             );
         }
-        let mut row_v = view()
-            .w_full()
-            .min_w(px(0.0))
-            .py(px(8.0))
-            .flex_row()
-            .items_start()
-            .justify_between()
-            .gap(px(10.0))
-            .child(left);
+
+        let mut row_v = if stack_figure {
+            let accent = theme::accent_blue();
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .py(px(8.0))
+                .gap(px(4.0))
+                .child(primary)
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .mt(px(2.0))
+                        .pl(px(9.0))
+                        .border_l(px(2.0))
+                        .border_l_color(accent.opacity(0.55))
+                        .child(
+                            md(figure, actions)
+                                .w_full()
+                                .min_w(px(0.0))
+                                .whitespace_normal()
+                                .text_size(px(theme::font_micro()))
+                                .line_height(theme::line_height_for(theme::font_micro()))
+                                .text_color(theme::foreground),
+                        ),
+                )
+        } else {
+            let mut row = view()
+                .w_full()
+                .min_w(px(0.0))
+                .py(px(8.0))
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap(px(10.0))
+                .child(primary);
+            if !figure.is_empty() {
+                row = row.child(
+                    md(figure, actions)
+                        .min_w(px(0.0))
+                        .flex_shrink_1()
+                        .max_w(relative(0.40))
+                        .whitespace_normal()
+                        .text_right()
+                        .text_size(px(theme::font_caption()))
+                        .line_height(theme::line_height_for(theme::font_caption()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::accent_blue),
+                );
+            }
+            row
+        };
         if idx + 1 < total {
             row_v = row_v.border_b_1().border_color(theme::hairline);
-        }
-        if !figure.is_empty() {
-            row_v = row_v.child(
-                md(figure, actions)
-                    .flex_shrink_0()
-                    .text_size(px(theme::font_caption()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::accent_blue),
-            );
         }
         col = col.child(row_v);
     }
@@ -1673,6 +1748,8 @@ fn render_facts_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyE
             .child(
                 md(name, actions)
                     .w(px(104.0))
+                    .max_w(relative(0.40))
+                    .min_w(px(0.0))
                     .flex_shrink_0()
                     .whitespace_normal()
                     .text_size(px(theme::font_micro()))
@@ -1705,6 +1782,8 @@ fn render_links_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyE
         let url = row.get(1).cloned().unwrap_or_default();
         let state_raw = row.get(2).map(String::as_str).unwrap_or("");
         let note = row.get(3).map(String::as_str).unwrap_or("");
+        let stack_state = should_stack_trailing_cell(state_raw, MAX_INLINE_TRAILING_COLS);
+        let state_badge_color = state_color(classify_state_token(state_raw));
 
         let title_el = if name.is_empty() {
             text(url.clone())
@@ -1720,6 +1799,26 @@ fn render_links_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyE
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::accent_blue),
         );
+        if !state_raw.is_empty() && stack_state {
+            mid = mid.child(
+                view()
+                    .self_start()
+                    .max_w(relative(1.0))
+                    .min_w(px(0.0))
+                    .rounded(px(5.0))
+                    .px(px(6.5))
+                    .py(px(2.0))
+                    .bg(state_badge_color.opacity(0.12))
+                    .child(
+                        md_passive(state_raw, actions)
+                            .min_w(px(0.0))
+                            .whitespace_normal()
+                            .text_size(px(theme::font_hint()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(state_badge_color),
+                    ),
+            );
+        }
         if !note.is_empty() {
             mid = mid.child(
                 md_passive(note, actions)
@@ -1773,21 +1872,23 @@ fn render_links_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyE
                     )
                     .child(mid),
             );
-        if !state_raw.is_empty() {
-            let state = classify_state_token(state_raw);
-            let color = state_color(state);
+        if !state_raw.is_empty() && !stack_state {
             row_btn = row_btn.child(
                 view()
-                    .flex_shrink_0()
+                    .min_w(px(0.0))
+                    .flex_shrink_1()
+                    .max_w(relative(0.36))
                     .rounded(px(5.0))
                     .px(px(6.5))
                     .py(px(2.0))
-                    .bg(color.opacity(0.12))
+                    .bg(state_badge_color.opacity(0.12))
                     .child(
                         md_passive(state_raw, actions)
+                            .min_w(px(0.0))
+                            .whitespace_normal()
                             .text_size(px(theme::font_hint()))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(color),
+                            .text_color(state_badge_color),
                     ),
             );
         }
@@ -2092,13 +2193,17 @@ fn render_code_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyEl
                     .gap(px(8.0))
                     .child(
                         view()
-                            .flex_shrink_0()
+                            .min_w(px(0.0))
+                            .flex_shrink_1()
+                            .max_w(relative(0.36))
                             .rounded(px(4.5))
                             .px(px(6.0))
                             .py(px(1.5))
                             .bg(info.opacity(0.14))
                             .child(
                                 text(mark)
+                                    .min_w(px(0.0))
+                                    .whitespace_normal()
                                     .font_family(theme::TERMINAL_FONT_FAMILY)
                                     .text_size(px(theme::font_hint()))
                                     .font_weight(FontWeight::MEDIUM)
@@ -2410,6 +2515,7 @@ fn render_choice_card(
             );
         }
 
+        let stack_cost = should_stack_trailing_cell(cost, MAX_INLINE_TRAILING_COLS);
         let mut left = view().flex_1().min_w(px(0.0)).gap(px(3.0)).child(head);
         if !why.is_empty() {
             left = left.child(
@@ -2419,6 +2525,17 @@ fn render_choice_card(
                     .whitespace_normal()
                     .text_size(px(theme::font_micro()))
                     .line_height(theme::line_height_for(theme::font_micro()))
+                    .text_color(theme::text_muted),
+            );
+        }
+        if !cost.is_empty() && stack_cost {
+            left = left.child(
+                md_passive(cost, actions)
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_size(px(theme::font_hint()))
+                    .line_height(theme::line_height_for(theme::font_hint()))
                     .text_color(theme::text_muted),
             );
         }
@@ -2449,11 +2566,16 @@ fn render_choice_card(
             .justify_between()
             .gap(px(8.0))
             .child(left);
-        if !cost.is_empty() {
+        if !cost.is_empty() && !stack_cost {
             item = item.child(
                 md_passive(cost, actions)
-                    .flex_shrink_0()
+                    .min_w(px(0.0))
+                    .flex_shrink_1()
+                    .max_w(relative(0.38))
+                    .whitespace_normal()
+                    .text_right()
                     .text_size(px(theme::font_hint()))
+                    .line_height(theme::line_height_for(theme::font_hint()))
                     .text_color(theme::text_muted),
             );
         }
@@ -2689,7 +2811,10 @@ fn render_form_card(
         if !unit.is_empty() {
             field_box = field_box.child(
                 md_passive(&unit, actions)
-                    .flex_shrink_0()
+                    .min_w(px(0.0))
+                    .flex_shrink_1()
+                    .max_w(relative(0.35))
+                    .truncate()
                     .text_size(px(theme::font_hint()))
                     .text_color(theme::text_muted),
             );

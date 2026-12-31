@@ -104,6 +104,17 @@ pub enum ReplyCardState {
     Pending,
 }
 
+/// Layout family selected for [`ReplyCardKind::Summary`] cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReplyCardSummaryLayout {
+    /// Two-column key-value facts (`Field | Value`).
+    Facts,
+    /// Three-column highlighted takeaways (`Point | Detail | Metric`).
+    Points,
+    /// Four or more columns that would lose data in the 3-slot points layout.
+    Table,
+}
+
 /// Typed header metadata parsed from the top section of a ```` ```vibex-card ```` block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReplyCardHeader {
@@ -205,14 +216,33 @@ impl ReplyCard {
         non_empty(self.header.action.as_deref())
     }
 
-    /// Distinguishes 3-column highlighted takeaways (`Point | Detail | Metric`)
-    /// from 2-column key-value facts (`Field | Value`) for [`ReplyCardKind::Summary`].
-    pub fn summary_uses_points_layout(&self) -> bool {
-        self.headers.as_ref().is_some_and(|h| h.len() >= 3)
+    /// Selects the structured layout for [`ReplyCardKind::Summary`] cards:
+    /// 2-column facts (`Field | Value`), 3-column highlighted takeaways
+    /// (`Point | Detail | Metric`), or a full table when 4+ columns are present.
+    pub fn summary_layout(&self) -> ReplyCardSummaryLayout {
+        let col_count = self
+            .headers
+            .as_ref()
+            .map_or(0, Vec::len)
+            .max(self.rows.iter().map(Vec::len).max().unwrap_or(0));
+        if col_count >= 4 {
+            ReplyCardSummaryLayout::Table
+        } else if col_count >= 3
             || self
                 .rows
                 .iter()
                 .any(|row| row.get(2).is_some_and(|cell| !cell.trim().is_empty()))
+        {
+            ReplyCardSummaryLayout::Points
+        } else {
+            ReplyCardSummaryLayout::Facts
+        }
+    }
+
+    /// Distinguishes 3-column highlighted takeaways (`Point | Detail | Metric`)
+    /// from 2-column key-value facts (`Field | Value`) for [`ReplyCardKind::Summary`].
+    pub fn summary_uses_points_layout(&self) -> bool {
+        self.summary_layout() == ReplyCardSummaryLayout::Points
     }
 
     /// Plain-text summary used by search indexing and accessibility labels.
@@ -1174,6 +1204,50 @@ impl ParsedInlineMarkdown {
     }
 }
 
+/// Returns true when an already-stripped visible trailing text string is too
+/// long or multi-line to sit beside the primary column without squeezing it.
+pub fn should_stack_visible_trailing_text(visible: &str, max_inline_cols: usize) -> bool {
+    let trimmed = visible.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.contains('\n') || crate::ui_surface::display_text_width(trimmed) > max_inline_cols
+}
+
+/// Estimates the rendered display column width of a reply-card cell after
+/// stripping inline Markdown delimiters (links, inline code, emphasis).
+pub fn visible_cell_display_width(raw: &str) -> usize {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    if contains_inline_markdown_syntax(trimmed) {
+        let parsed = parse_inline_markdown(trimmed);
+        crate::ui_surface::display_text_width(parsed.text.trim())
+    } else {
+        crate::ui_surface::display_text_width(trimmed)
+    }
+}
+
+/// Returns true when a trailing metadata/metric/status cell is too long or
+/// multi-line to sit beside the primary column without cramping or squeezing
+/// the row, so renderers should stack it cleanly below the primary content.
+pub fn should_stack_trailing_cell(raw: &str, max_inline_cols: usize) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('\n') {
+        return true;
+    }
+    if contains_inline_markdown_syntax(trimmed) {
+        let parsed = parse_inline_markdown(trimmed);
+        should_stack_visible_trailing_text(&parsed.text, max_inline_cols)
+    } else {
+        should_stack_visible_trailing_text(trimmed, max_inline_cols)
+    }
+}
+
 /// Returns true when `raw` may contain inline Markdown syntax requiring AST parsing.
 pub fn contains_inline_markdown_syntax(raw: &str) -> bool {
     raw.bytes()
@@ -1518,6 +1592,33 @@ caption: 基于当前 SDK 能力评估
             true,
         );
         assert!(points_summary.summary_uses_points_layout());
+        assert_eq!(
+            points_summary.summary_layout(),
+            ReplyCardSummaryLayout::Points
+        );
+
+        let wide_summary = parse_reply_card(
+            Some("summary"),
+            "title: Release matrix\n| Channel | Version | Impact | Notes |\n|---|---|---|---|\n| Desktop | 0.2.3 | Blocked | Redirects |\n",
+            true,
+        );
+        assert_eq!(wide_summary.summary_layout(), ReplyCardSummaryLayout::Table);
+        assert!(!wide_summary.summary_uses_points_layout());
+
+        assert_eq!(
+            visible_cell_display_width("[source.rs](file:///a/very/long/path/source.rs)"),
+            "source.rs".len()
+        );
+        assert!(!should_stack_trailing_cell("42 ms", 28));
+        assert!(!should_stack_trailing_cell(
+            "[source.rs](file:///a/very/long/path/source.rs)",
+            28
+        ));
+        assert!(should_stack_trailing_cell(
+            "[source.rs](file:///work/source.rs) 优先探测 `HEAD /releases/latest`，改为 Pre-release 后会重定向回 `v0.2.2`",
+            28
+        ));
+        assert!(should_stack_trailing_cell("Line 1\nLine 2", 28));
     }
 
     #[test]

@@ -37,13 +37,13 @@ use gpui_component::{
 use vibex_core::{FileEntryKind, IntelligentUiMode, UiTableColumn};
 use vibex_desktop_model::file_icon_descriptor;
 use vibex_ui::reply_cards::{
-    InlineStyleFlags, ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token,
-    contains_inline_markdown_syntax, extract_reply_card_fence_meta, extract_unit, is_no_token,
-    is_yes_token, lower_is_better_unit, parse_file_diff_counts,
+    InlineStyleFlags, ReplyCard, ReplyCardKind, ReplyCardState, ReplyCardSummaryLayout,
+    classify_state_token, contains_inline_markdown_syntax, extract_reply_card_fence_meta,
+    extract_unit, is_no_token, is_yes_token, lower_is_better_unit, parse_file_diff_counts,
     parse_inline_markdown as parse_shared_inline_markdown, parse_numeric_value, parse_reply_card,
-    split_option_list,
+    should_stack_visible_trailing_text, split_option_list,
 };
-use vibex_ui::ui_surface::compute_table_column_weights;
+use vibex_ui::ui_surface::{compute_table_column_weights, display_text_width};
 
 use crate::assets::file_icon;
 use crate::locale::{self, ResolvedLocale};
@@ -55,6 +55,7 @@ use crate::markdown::{
 const REPLY_CARD_NODE_NAME: &str = "vibex-reply-card";
 const MAX_REPLY_CARD_SELECTION_SURFACES: usize = 64;
 const INLINE_MARKDOWN_CACHE_CAPACITY: usize = 512;
+const MAX_INLINE_TRAILING_COLS: usize = 28;
 
 /// How a selectable text run joins with a preceding run on the same visual row
 /// when copied to the clipboard.
@@ -613,6 +614,33 @@ fn prewarm_inline_markdown_str(raw: &str) {
     if !raw.is_empty() && contains_inline_markdown_syntax(raw) {
         let _ = parse_inline_markdown(raw);
     }
+}
+
+fn should_stack_trailing_cell(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('\n') {
+        return true;
+    }
+    let parsed = parse_inline_markdown(raw);
+    should_stack_visible_trailing_text(&parsed.text, MAX_INLINE_TRAILING_COLS)
+}
+
+fn should_stack_trailing_pair(primary: &str, secondary: &str) -> bool {
+    if secondary.trim().is_empty() {
+        return should_stack_trailing_cell(primary);
+    }
+    if primary.contains('\n') || secondary.contains('\n') {
+        return true;
+    }
+    let primary_parsed = parse_inline_markdown(primary);
+    let secondary_parsed = parse_inline_markdown(secondary);
+    let combined_width = display_text_width(primary_parsed.text.trim())
+        + 1
+        + display_text_width(secondary_parsed.text.trim());
+    combined_width > MAX_INLINE_TRAILING_COLS
 }
 
 /// Pre-warms the bounded thread-local inline Markdown LRU cache for every text
@@ -1916,6 +1944,9 @@ fn render_reply_card_frame(
                     .when_some(aside, |this, aside| {
                         this.child(
                             div()
+                                .min_w_0()
+                                .max_w(px(220.0))
+                                .truncate()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .cursor_text()
@@ -2006,13 +2037,11 @@ fn render_reply_card_frame(
             ReplyCardKind::Chart => render_chart_card(card, &surface_key, md_ctx, cx),
             ReplyCardKind::Quota => render_usage_card(card, md_ctx, cx),
             ReplyCardKind::Status => render_state_list_card(card, md_ctx, cx),
-            ReplyCardKind::Summary => {
-                if card.summary_uses_points_layout() {
-                    render_points_card(card, md_ctx, cx)
-                } else {
-                    render_facts_card(card, md_ctx, cx)
-                }
-            }
+            ReplyCardKind::Summary => match card.summary_layout() {
+                ReplyCardSummaryLayout::Facts => render_facts_card(card, md_ctx, cx),
+                ReplyCardSummaryLayout::Points => render_points_card(card, md_ctx, cx),
+                ReplyCardSummaryLayout::Table => render_data_table(card, &surface_key, md_ctx, cx),
+            },
             ReplyCardKind::Refs => {
                 render_links_card(card, &surface_key, callbacks, &menu_context, md_ctx, cx)
             }
@@ -3123,12 +3152,14 @@ fn render_usage_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &App) 
             .child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .child(
                         div()
                             .min_w_0()
+                            .flex_1()
                             .truncate()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
@@ -3138,7 +3169,11 @@ fn render_usage_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &App) 
                     )
                     .child(
                         div()
-                            .flex_none()
+                            .min_w_0()
+                            .flex_shrink_1()
+                            .max_w(relative(0.48))
+                            .truncate()
+                            .text_right()
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .cursor_text()
@@ -3179,9 +3214,12 @@ fn render_state_list_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &
         let detail = row.get(2).cloned().unwrap_or_default();
         let state = classify_state_token(state_raw);
         let is_last = idx + 1 == card.rows.len();
+        let stack_badge = should_stack_trailing_cell(state_raw);
+        let badge_color = state_color(state, theme);
 
         h_flex()
             .w_full()
+            .min_w_0()
             .items_start()
             .justify_between()
             .gap_3()
@@ -3195,7 +3233,12 @@ fn render_state_list_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &
                     .flex_1()
                     .items_start()
                     .gap_2()
-                    .child(div().pt(px(2.0)).child(render_state_badge_icon(state, cx)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(2.0))
+                            .child(render_state_badge_icon(state, cx)),
+                    )
                     .child(
                         v_flex()
                             .min_w_0()
@@ -3213,6 +3256,25 @@ fn render_state_list_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &
                                     .cursor_text()
                                     .child(md_ctx.md(&name)),
                             )
+                            .when(!state_raw.is_empty() && stack_badge, |this| {
+                                this.child(
+                                    div()
+                                        .self_start()
+                                        .max_w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .rounded(px(5.0))
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .bg(badge_color.opacity(0.12))
+                                        .text_color(badge_color)
+                                        .text_size(px(11.0))
+                                        .line_height(relative(1.35))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .cursor_text()
+                                        .child(md_ctx.md(state_raw)),
+                                )
+                            })
                             .when(!detail.is_empty(), |this| {
                                 this.child(
                                     div()
@@ -3228,17 +3290,20 @@ fn render_state_list_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &
                             }),
                     ),
             )
-            .when(!state_raw.is_empty(), |this| {
-                let color = state_color(state, theme);
+            .when(!state_raw.is_empty() && !stack_badge, |this| {
                 this.child(
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .flex_shrink_1()
+                        .max_w(relative(0.38))
+                        .whitespace_normal()
                         .rounded(px(5.0))
                         .px_1p5()
                         .py(px(1.0))
-                        .bg(color.opacity(0.12))
-                        .text_color(color)
+                        .bg(badge_color.opacity(0.12))
+                        .text_color(badge_color)
                         .text_size(px(11.0))
+                        .line_height(relative(1.35))
                         .font_weight(FontWeight::MEDIUM)
                         .cursor_text()
                         .child(md_ctx.md(state_raw)),
@@ -3246,7 +3311,11 @@ fn render_state_list_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &
             })
     });
 
-    v_flex().w_full().children(rows).into_any_element()
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .children(rows)
+        .into_any_element()
 }
 
 fn render_points_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &App) -> AnyElement {
@@ -3259,61 +3328,102 @@ fn render_points_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &App)
         let why = row.get(1).cloned().unwrap_or_default();
         let figure = row.get(2).cloned().unwrap_or_default();
         let is_last = idx + 1 == card.rows.len();
+        let stack_figure = should_stack_trailing_cell(&figure);
 
-        h_flex()
-            .w_full()
-            .items_start()
-            .justify_between()
-            .gap_3()
-            .py_2()
-            .when(!is_last, |this| {
-                this.border_b_1().border_color(theme.border.opacity(0.45))
-            })
+        let primary = v_flex()
+            .min_w_0()
+            .when(!stack_figure, |this| this.flex_1())
+            .when(stack_figure, |this| this.w_full())
+            .gap_0p5()
             .child(
-                v_flex()
+                div()
+                    .w_full()
                     .min_w_0()
-                    .flex_1()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_xs()
-                            .line_height(relative(1.45))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .cursor_text()
-                            .child(md_ctx.md(&point)),
-                    )
-                    .when(!why.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .text_xs()
-                                .line_height(relative(1.45))
-                                .text_color(theme.muted_foreground)
-                                .cursor_text()
-                                .child(md_ctx.md(&why)),
-                        )
-                    }),
+                    .whitespace_normal()
+                    .text_xs()
+                    .line_height(relative(1.45))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .cursor_text()
+                    .child(md_ctx.md(&point)),
             )
-            .when(!figure.is_empty(), |this| {
+            .when(!why.is_empty(), |this| {
                 this.child(
                     div()
-                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
                         .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.info)
+                        .line_height(relative(1.45))
+                        .text_color(theme.muted_foreground)
+                        .cursor_text()
+                        .child(md_ctx.md(&why)),
+                )
+            });
+
+        if stack_figure {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .py_2()
+                .when(!is_last, |this| {
+                    this.border_b_1().border_color(theme.border.opacity(0.45))
+                })
+                .child(primary)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .mt_0p5()
+                        .pl_2p5()
+                        .border_l_2()
+                        .border_color(theme.info.opacity(0.55))
+                        .whitespace_normal()
+                        .text_xs()
+                        .line_height(relative(1.45))
+                        .text_color(theme.foreground)
                         .cursor_text()
                         .child(md_ctx.md(&figure)),
                 )
-            })
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .py_2()
+                .when(!is_last, |this| {
+                    this.border_b_1().border_color(theme.border.opacity(0.45))
+                })
+                .child(primary)
+                .when(!figure.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .min_w_0()
+                            .flex_shrink_1()
+                            .max_w(relative(0.40))
+                            .whitespace_normal()
+                            .text_right()
+                            .text_xs()
+                            .line_height(relative(1.45))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.info)
+                            .cursor_text()
+                            .child(md_ctx.md(&figure)),
+                    )
+                })
+                .into_any_element()
+        }
     });
 
-    v_flex().w_full().children(rows).into_any_element()
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .children(rows)
+        .into_any_element()
 }
 
 fn render_facts_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &App) -> AnyElement {
@@ -3338,6 +3448,8 @@ fn render_facts_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &App) 
             .child(
                 div()
                     .w(px(140.0))
+                    .max_w(relative(0.40))
+                    .min_w_0()
                     .flex_none()
                     .overflow_hidden()
                     .whitespace_normal()
@@ -3362,7 +3474,11 @@ fn render_facts_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &App) 
             )
     });
 
-    v_flex().w_full().children(rows).into_any_element()
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .children(rows)
+        .into_any_element()
 }
 
 fn render_links_card(
@@ -3387,11 +3503,14 @@ fn render_links_card(
         let click_url = url.clone();
         let row_menu_ctx = menu_context.clone();
         let row_menu_url = url.clone();
+        let stack_state = should_stack_trailing_cell(&state);
+        let state_badge_color = state_color(classify_state_token(&state), theme);
 
         let row_el = h_flex()
             .id(SharedString::from(format!("rc-link:{card_key}:{idx}")))
             .w_full()
-            .items_center()
+            .min_w_0()
+            .items_start()
             .justify_between()
             .gap_3()
             .py_1p5()
@@ -3420,16 +3539,20 @@ fn render_links_card(
                     .gap_0p5()
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .items_center()
                             .gap_1p5()
                             .child(
                                 Icon::new(IconName::ExternalLink)
                                     .size(px(12.0))
+                                    .flex_none()
                                     .text_color(theme.link),
                             )
                             .child(
                                 div()
                                     .min_w_0()
+                                    .flex_1()
                                     .truncate()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
@@ -3437,9 +3560,28 @@ fn render_links_card(
                                     .child(md_ctx.md(&name)),
                             ),
                     )
+                    .when(!state.is_empty() && stack_state, |this| {
+                        this.child(
+                            div()
+                                .self_start()
+                                .max_w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .rounded(px(5.0))
+                                .px_1p5()
+                                .py(px(1.0))
+                                .bg(state_badge_color.opacity(0.12))
+                                .text_color(state_badge_color)
+                                .text_size(px(11.0))
+                                .line_height(relative(1.35))
+                                .child(md_ctx.md(&state)),
+                        )
+                    })
                     .when(!note.is_empty(), |this| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .truncate()
@@ -3447,17 +3589,20 @@ fn render_links_card(
                         )
                     }),
             )
-            .when(!state.is_empty(), |this| {
-                let color = state_color(classify_state_token(&state), theme);
+            .when(!state.is_empty() && !stack_state, |this| {
                 this.child(
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .flex_shrink_1()
+                        .max_w(relative(0.36))
+                        .whitespace_normal()
                         .rounded(px(5.0))
                         .px_1p5()
                         .py(px(1.0))
-                        .bg(color.opacity(0.12))
-                        .text_color(color)
+                        .bg(state_badge_color.opacity(0.12))
+                        .text_color(state_badge_color)
                         .text_size(px(11.0))
+                        .line_height(relative(1.35))
                         .child(md_ctx.md(&state)),
                 )
             });
@@ -3627,11 +3772,14 @@ fn render_timeline_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &Ap
 
         h_flex()
             .w_full()
+            .min_w_0()
             .items_start()
             .gap_3()
             .child(
                 div()
                     .w(px(86.0))
+                    .max_w(relative(0.32))
+                    .min_w_0()
                     .flex_none()
                     .pt(px(2.0))
                     .font_family(theme.mono_font_family.clone())
@@ -3665,7 +3813,11 @@ fn render_timeline_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &Ap
                     .gap_0p5()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
                             .text_xs()
+                            .line_height(relative(1.45))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .cursor_text()
@@ -3674,7 +3826,11 @@ fn render_timeline_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &Ap
                     .when(!detail.is_empty(), |this| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_xs()
+                                .line_height(relative(1.45))
                                 .text_color(theme.muted_foreground)
                                 .cursor_text()
                                 .child(md_ctx.md(&detail)),
@@ -3782,11 +3938,16 @@ fn render_code_card(
                     let mark = row.first().cloned().unwrap_or_default();
                     let note = row.get(1).cloned().unwrap_or_default();
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .items_start()
                         .gap_2()
                         .child(
                             div()
-                                .flex_none()
+                                .min_w_0()
+                                .flex_shrink_1()
+                                .max_w(relative(0.36))
+                                .whitespace_normal()
                                 .rounded(px(4.0))
                                 .px_1p5()
                                 .py(px(1.0))
@@ -3802,7 +3963,9 @@ fn render_code_card(
                             div()
                                 .min_w_0()
                                 .flex_1()
+                                .whitespace_normal()
                                 .text_xs()
+                                .line_height(relative(1.45))
                                 .text_color(theme.foreground)
                                 .cursor_text()
                                 .child(md_ctx.md(&note)),
@@ -3908,7 +4071,11 @@ fn render_todo_card(
                             .gap_1()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
                                     .text_xs()
+                                    .line_height(relative(1.45))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if ticked {
                                         theme.muted_foreground
@@ -3920,7 +4087,11 @@ fn render_todo_card(
                             .when(!how.is_empty() && command.is_none(), |this| {
                                 this.child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
                                         .text_xs()
+                                        .line_height(relative(1.45))
                                         .text_color(theme.muted_foreground)
                                         .child(md_ctx.md(&how)),
                                 )
@@ -3931,7 +4102,9 @@ fn render_todo_card(
                 let copy_val = cmd.clone();
                 this.child(
                     h_flex()
-                        .flex_none()
+                        .min_w_0()
+                        .flex_shrink_1()
+                        .max_w(relative(0.45))
                         .items_center()
                         .gap_1()
                         .rounded(px(6.0))
@@ -3940,6 +4113,8 @@ fn render_todo_card(
                         .py_0p5()
                         .child(
                             div()
+                                .min_w_0()
+                                .flex_1()
                                 .max_w(px(220.0))
                                 .truncate()
                                 .font_family(theme.mono_font_family.clone())
@@ -4109,11 +4284,13 @@ fn render_choice_card(
         let cb_clone = callbacks.cloned();
         let key_clone = card_key.to_string();
         let reply_text = option.clone();
+        let stack_cost = should_stack_trailing_cell(&cost);
 
         h_flex()
             .id(SharedString::from(format!("rc-choice:{dom_key}:{idx}")))
             .w_full()
-            .items_center()
+            .min_w_0()
+            .items_start()
             .justify_between()
             .gap_3()
             .rounded(px(9.0))
@@ -4200,13 +4377,31 @@ fn render_choice_card(
                                 .text_color(theme.muted_foreground)
                                 .child(md_ctx.md(&why)),
                         )
+                    })
+                    .when(!cost.is_empty() && stack_cost, |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .mt_0p5()
+                                .whitespace_normal()
+                                .text_xs()
+                                .line_height(relative(1.45))
+                                .text_color(theme.muted_foreground)
+                                .child(md_ctx.md(&cost)),
+                        )
                     }),
             )
-            .when(!cost.is_empty(), |this| {
+            .when(!cost.is_empty() && !stack_cost, |this| {
                 this.child(
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .flex_shrink_1()
+                        .max_w(relative(0.38))
+                        .whitespace_normal()
+                        .text_right()
                         .text_xs()
+                        .line_height(relative(1.45))
                         .text_color(theme.muted_foreground)
                         .child(md_ctx.md(&cost)),
                 )
@@ -4409,49 +4604,115 @@ fn render_form_card(
             let name = row.first().cloned().unwrap_or_default();
             let val = row.get(1).cloned().unwrap_or_default();
             let unit = row.get(2).cloned().unwrap_or_default();
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_start()
-                .justify_between()
-                .gap_3()
-                .py_1()
-                .border_b_1()
-                .border_color(theme.border.opacity(0.45))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .whitespace_normal()
-                        .text_xs()
-                        .line_height(relative(1.45))
-                        .text_color(theme.muted_foreground)
-                        .cursor_text()
-                        .child(md_ctx.md(&name)),
-                )
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .cursor_text()
-                                .child(md_ctx.md(&val)),
-                        )
-                        .when(!unit.is_empty(), |this| {
-                            this.child(
+            let stack_value = should_stack_trailing_pair(&val, &unit);
+
+            if stack_value {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_0p5()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.45))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .line_height(relative(1.45))
+                            .text_color(theme.muted_foreground)
+                            .cursor_text()
+                            .child(md_ctx.md(&name)),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_baseline()
+                            .gap_1()
+                            .child(
                                 div()
+                                    .min_w_0()
+                                    .whitespace_normal()
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
+                                    .line_height(relative(1.45))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
                                     .cursor_text()
-                                    .child(md_ctx.md_space(&unit)),
+                                    .child(md_ctx.md(&val)),
                             )
-                        }),
-                )
+                            .when(!unit.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_xs()
+                                        .line_height(relative(1.45))
+                                        .text_color(theme.muted_foreground)
+                                        .cursor_text()
+                                        .child(md_ctx.md_space(&unit)),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .justify_between()
+                    .gap_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.45))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .whitespace_normal()
+                            .text_xs()
+                            .line_height(relative(1.45))
+                            .text_color(theme.muted_foreground)
+                            .cursor_text()
+                            .child(md_ctx.md(&name)),
+                    )
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_shrink_1()
+                            .max_w(relative(0.50))
+                            .flex_wrap()
+                            .justify_end()
+                            .items_baseline()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_xs()
+                                    .line_height(relative(1.45))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .cursor_text()
+                                    .child(md_ctx.md(&val)),
+                            )
+                            .when(!unit.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_xs()
+                                        .line_height(relative(1.45))
+                                        .text_color(theme.muted_foreground)
+                                        .cursor_text()
+                                        .child(md_ctx.md_space(&unit)),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
         }))
         .when(!already_sent && callbacks.is_some(), |this| {
             this.child(
@@ -5434,5 +5695,272 @@ mod tests {
                 && full_selected.contains("top_glass"),
             "expected clean stripped cell text, got {full_selected:?}"
         );
+    }
+
+    #[gpui::test]
+    fn long_trailing_cells_never_crush_primary_column_or_overflow_card(cx: &mut TestAppContext) {
+        struct TrailingLayoutHost {
+            callbacks: ReplyCardCallbacks,
+        }
+
+        impl Render for TrailingLayoutHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let summary_card = parse_reply_card(
+                    Some("summary"),
+                    concat!(
+                        "title: Release Pre-release Impact\n",
+                        "| Channel | Impact | Mechanism |\n",
+                        "| --- | --- | --- |\n",
+                        "| Desktop >= v0.1.15（含全部 0.2.x） | 基本会阻止 | [source.rs](file:///work/source.rs) 优先探测 `HEAD /releases/latest`，改为 Pre-release 后会重定向回 `v0.2.2`。仅在该请求失败时回退读 `releases.atom` |\n",
+                        "| Startup benchmark | Cold launch | 42 ms |\n",
+                    ),
+                    true,
+                );
+                let status_card = parse_reply_card(
+                    Some("status"),
+                    concat!(
+                        "title: Rollout Checks\n",
+                        "| Item | Status | Detail |\n",
+                        "| --- | --- | --- |\n",
+                        "| Desktop auto updater | Blocked until upstream API stops redirecting HEAD /releases/latest to v0.2.2 | Needs manual tag |\n",
+                    ),
+                    true,
+                );
+                let pick_card = parse_reply_card(
+                    Some("pick"),
+                    concat!(
+                        "title: Rollout Option\n",
+                        "| Option | Rationale | Impact |\n",
+                        "| --- | --- | --- |\n",
+                        "| Keep Pre-release | Safest for mobile users | Blocks Desktop >= v0.1.15 updates while AUR, Nix, and Docker tags stay published |\n",
+                    ),
+                    true,
+                );
+                let params_card = parse_reply_card(
+                    Some("params"),
+                    concat!(
+                        "title: Endpoint Params\n",
+                        "| Param | Value | Unit |\n",
+                        "| --- | --- | --- |\n",
+                        "| Release Feed URL | https://github.com/example/vibex/releases/latest/download/releases.atom | atom |\n",
+                    ),
+                    true,
+                );
+
+                v_flex()
+                    .id("trailing-layout-host")
+                    .debug_selector(|| "trailing-layout-host".into())
+                    .w(px(560.0))
+                    .gap_3()
+                    .p_4()
+                    .child(render_reply_card_frame(
+                        &summary_card,
+                        "card-summary-long-trailing",
+                        false,
+                        false,
+                        ResolvedLocale::ZhCn,
+                        Some(&self.callbacks),
+                        window,
+                        cx,
+                    ))
+                    .child(render_reply_card_frame(
+                        &status_card,
+                        "card-status-long-trailing",
+                        false,
+                        false,
+                        ResolvedLocale::En,
+                        Some(&self.callbacks),
+                        window,
+                        cx,
+                    ))
+                    .child(render_reply_card_frame(
+                        &pick_card,
+                        "card-pick-long-trailing",
+                        false,
+                        false,
+                        ResolvedLocale::En,
+                        Some(&self.callbacks),
+                        window,
+                        cx,
+                    ))
+                    .child(render_reply_card_frame(
+                        &params_card,
+                        "card-params-long-trailing",
+                        false,
+                        false,
+                        ResolvedLocale::En,
+                        Some(&self.callbacks),
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let selection_store = cx.new(|_| ReplyCardSelectionStore::default());
+        let memory_store = Arc::new(Mutex::new(ReplyCardStore::default()));
+        let recorded = Arc::new(Mutex::new(RecordedActions::default()));
+        let callbacks = make_test_callbacks(&selection_store, memory_store, recorded);
+
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| TrailingLayoutHost {
+                callbacks: callbacks.clone(),
+            });
+            Root::new(host, window, cx)
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let host_bounds = cx
+            .debug_bounds("trailing-layout-host")
+            .expect("host bounds");
+
+        cx.update(|_, cx| {
+            let store = selection_store.read(cx);
+
+            // 1. Summary points card: long col-3 stacks below primary column without squishing it;
+            //    compact col-3 metric stays inline on the right.
+            let summary_state = store
+                .surfaces
+                .get("inline:card-summary-long-trailing")
+                .expect("summary surface")
+                .painted
+                .borrow();
+            let desktop_point = summary_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("Desktop >= v0.1.15"))
+                .expect("desktop point run")
+                .bounds();
+            let long_mechanism = summary_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("HEAD /releases/latest"))
+                .expect("long mechanism run")
+                .bounds();
+            let startup_point = summary_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("Startup benchmark"))
+                .expect("startup point run")
+                .bounds();
+            let short_metric = summary_state
+                .runs
+                .iter()
+                .find(|r| r.text().as_ref() == "42 ms")
+                .expect("short metric run")
+                .bounds();
+
+            assert!(
+                desktop_point.size.width > px(200.0),
+                "primary point must keep full readable width, got {:?}",
+                desktop_point
+            );
+            assert!(
+                desktop_point.size.height < px(48.0),
+                "primary point must not wrap into a vertical column, got {:?}",
+                desktop_point
+            );
+            assert!(
+                long_mechanism.top() >= desktop_point.bottom() - px(1.0),
+                "long 3rd column must stack below primary column: point={desktop_point:?}, mechanism={long_mechanism:?}"
+            );
+            assert!(
+                long_mechanism.right() <= host_bounds.right(),
+                "long 3rd column must stay inside card right edge: mechanism={long_mechanism:?}, host={host_bounds:?}"
+            );
+            assert!(
+                short_metric.top() < startup_point.bottom()
+                    && short_metric.left() > startup_point.left() + px(150.0),
+                "compact metric must stay side-by-side on the right: point={startup_point:?}, metric={short_metric:?}"
+            );
+
+            // 2. Status card: long status text must not crush item title.
+            let status_state = store
+                .surfaces
+                .get("inline:card-status-long-trailing")
+                .expect("status surface")
+                .painted
+                .borrow();
+            let status_title = status_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("Desktop auto updater"))
+                .expect("status title run")
+                .bounds();
+            let status_badge = status_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("Blocked until upstream"))
+                .expect("status badge run")
+                .bounds();
+            assert!(
+                status_title.size.width > px(180.0) && status_title.size.height < px(44.0),
+                "status item title must not be squished: {status_title:?}"
+            );
+            assert!(
+                status_badge.right() <= host_bounds.right(),
+                "status badge must stay within card bounds: {status_badge:?}, host={host_bounds:?}"
+            );
+
+            // 3. Pick card: long impact text must not crush option title.
+            let pick_state = store
+                .surfaces
+                .get("inline:card-pick-long-trailing")
+                .expect("pick surface")
+                .painted
+                .borrow();
+            let pick_title = pick_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("Keep Pre-release"))
+                .expect("pick title run")
+                .bounds();
+            let pick_impact = pick_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("Blocks Desktop >= v0.1.15"))
+                .expect("pick impact run")
+                .bounds();
+            assert!(
+                pick_title.size.width > px(80.0) && pick_title.size.height < px(40.0),
+                "pick option title must not be squished: {pick_title:?}"
+            );
+            assert!(
+                pick_impact.top() >= pick_title.bottom() - px(1.0)
+                    && pick_impact.right() <= host_bounds.right(),
+                "long pick impact must stack inside card bounds: title={pick_title:?}, impact={pick_impact:?}, host={host_bounds:?}"
+            );
+
+            // 4. Params card: long value must not crush parameter name.
+            let params_state = store
+                .surfaces
+                .get("inline:card-params-long-trailing")
+                .expect("params surface")
+                .painted
+                .borrow();
+            let param_name = params_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("Release Feed URL"))
+                .expect("param name run")
+                .bounds();
+            let param_val = params_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("releases.atom"))
+                .expect("param value run")
+                .bounds();
+            assert!(
+                param_name.size.width > px(180.0) && param_name.size.height < px(40.0),
+                "param name must not be squished: {param_name:?}"
+            );
+            assert!(
+                param_val.top() >= param_name.bottom() - px(1.0)
+                    && param_val.right() <= host_bounds.right(),
+                "long param value must stack inside card bounds: name={param_name:?}, val={param_val:?}, host={host_bounds:?}"
+            );
+        });
     }
 }
