@@ -10,7 +10,8 @@ use nsh_base::button;
 use nsh_core::{
     AccessibilityRole, TouchEvent, TouchPhase,
     element::{
-        ClaimRequest, ImageSrc, PointerEvents, PressEvent, ResponderEvent, Spring, TouchClaim,
+        ClaimRequest, ImageSrc, PointerEvents, PressEvent, ResponderEvent, ScrollEvent, Spring,
+        TouchClaim,
     },
     prelude::*,
 };
@@ -27,7 +28,7 @@ use crate::{
     },
     theme,
     ui::{
-        action,
+        action, compose, markdown,
         sheet::{bottom_sheet, sheet_body, sheet_card, sheet_header},
         surface,
     },
@@ -6414,7 +6415,13 @@ pub fn bot_group_members_sheet(
                         .map(|g| (g.id.clone(), g.name.clone()))
                         .collect()
                 });
-                let all_bots = bots.get();
+                let all_bots: Vec<BotSidebarRowView> = bots.with(|items| {
+                    items
+                        .iter()
+                        .filter(|row| row.bot_kind == BotSidebarBotKind::Local)
+                        .cloned()
+                        .collect()
+                });
                 if all_bots.is_empty() {
                     return view()
                         .w_full()
@@ -8546,6 +8553,807 @@ pub(crate) fn bot_event_pill(
         )
 }
 
+/// Active Linked (remote peer) Bot direct-chat header metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerDirectChatActiveView {
+    pub row_bot_id: String,
+    pub instance_id: String,
+    pub peer_name: String,
+    pub remote_bot_id: String,
+    pub remote_bot_name: String,
+    pub description: String,
+    pub avatar_svg: Option<String>,
+    pub online: bool,
+    pub is_paused: bool,
+}
+
+/// One persisted or optimistic turn in a mobile direct chat with a linked remote Bot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerDirectChatTurnView {
+    pub id: String,
+    pub prompt_text: String,
+    pub reply_text: Option<String>,
+    pub error_text: Option<String>,
+    pub status_label: Option<String>,
+    pub pending: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Callback invoked to send a direct message to a linked remote Bot (`instance_id, remote_bot_id, text`).
+pub type PeerDirectSendCallback = Rc<dyn Fn(&str, &str, &str)>;
+/// Callback invoked to refresh or clear direct chat history (`instance_id, remote_bot_id`).
+pub type PeerDirectTargetCallback = Rc<dyn Fn(&str, &str)>;
+
+/// Reactive state and actions backing the mobile Linked Bot direct chat screen.
+#[derive(Clone)]
+pub struct PeerDirectChatHost {
+    pub active_peer: Signal<Option<PeerDirectChatActiveView>>,
+    pub turns: Signal<Vec<PeerDirectChatTurnView>>,
+    pub loading: Signal<bool>,
+    pub sending: Signal<bool>,
+    pub error: Signal<Option<SharedString>>,
+    pub render_avatar: Option<BotAvatarRenderer>,
+    pub on_send: PeerDirectSendCallback,
+    pub on_refresh: PeerDirectTargetCallback,
+    pub on_clear: PeerDirectTargetCallback,
+    pub on_close: Rc<dyn Fn()>,
+}
+
+impl PeerDirectChatHost {
+    /// Inert placeholder host used in headless tests or before Bot state connects.
+    pub fn inert() -> Self {
+        Self {
+            active_peer: signal(None),
+            turns: signal(Vec::new()),
+            loading: signal(false),
+            sending: signal(false),
+            error: signal(None),
+            render_avatar: None,
+            on_send: Rc::new(|_, _, _| {}),
+            on_refresh: Rc::new(|_, _| {}),
+            on_clear: Rc::new(|_, _| {}),
+            on_close: Rc::new(|| {}),
+        }
+    }
+}
+
+fn confirm_clear_peer_direct_chat(bot_name: String, run: impl FnOnce() + 'static) {
+    Owner::detached().run(move || {
+        spawn(async move {
+            let answer = nsh_base::alert_dialog()
+                .title(copy::text(
+                    "Clear direct chat?",
+                    "清空直连对话？",
+                    "清空直連對話？",
+                ))
+                .description(copy::fill(
+                    "Clear local direct chat history with “{name}”?",
+                    "清空与「{name}」的本地直连对话记录？",
+                    "清空與「{name}」的本地直連對話紀錄？",
+                    &[("name", bot_name)],
+                ))
+                .cancel("cancel", copy::text("Cancel", "取消", "取消"))
+                .destructive("clear", copy::text("Clear", "清空", "清空"))
+                .show()
+                .await;
+            if matches!(answer, Ok(answer) if answer.action.as_deref() == Some("clear")) {
+                run();
+            }
+        });
+    });
+}
+
+/// Mobile direct chat page for a Linked (remote peer) Bot.
+pub fn peer_direct_chat_page(
+    host: PeerDirectChatHost,
+    on_open_sessions: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    let active_peer = host.active_peer;
+    let turns = host.turns;
+    let loading = host.loading;
+    let sending = host.sending;
+    let error = host.error;
+    let render_avatar = host.render_avatar.clone();
+    let draft: Signal<String> = signal(String::new());
+    let scroll_ref = element_ref();
+    let at_bottom = signal(true);
+    let clock_ms = signal(current_unix_ms());
+
+    spawn(async move {
+        loop {
+            nsh_core::element::timer(std::time::Duration::from_secs(30)).await;
+            clock_ms.set(current_unix_ms());
+        }
+    });
+
+    effect(move || {
+        let count = turns.with(Vec::len);
+        let busy = sending.get();
+        if (count > 0 || busy) && at_bottom.get_untracked() {
+            spawn(async move {
+                nsh_core::element::timer(std::time::Duration::from_millis(16)).await;
+                scroll_ref.scroll_to_end(!crate::motion::reduce_motion());
+            });
+        }
+    });
+
+    effect(move || {
+        let _key = active_peer.with(|p| p.as_ref().map(|v| v.row_bot_id.clone()));
+        at_bottom.set(true);
+        spawn(async move {
+            nsh_core::element::timer(std::time::Duration::from_millis(32)).await;
+            scroll_ref.scroll_to_end(false);
+        });
+    });
+
+    let can_send = computed(move || {
+        active_peer.with(|p| p.as_ref().is_some_and(|v| v.online && !v.is_paused))
+            && draft.with(|d| !d.trim().is_empty())
+            && !sending.get()
+    });
+
+    let on_send_msg = host.on_send.clone();
+    let on_refresh = host.on_refresh.clone();
+    let on_clear = host.on_clear.clone();
+    {
+        let on_send_hotkey = on_send_msg.clone();
+        on_key_with(
+            "mod+enter",
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                over_focused: nsh_core::keymap::OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| {
+                if !can_send.get_untracked() {
+                    return;
+                }
+                let body = draft.get_untracked();
+                let trimmed = body.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let Some((iid, rbid)) = active_peer.with_untracked(|p| {
+                    p.as_ref()
+                        .map(|v| (v.instance_id.clone(), v.remote_bot_id.clone()))
+                }) else {
+                    return;
+                };
+                crate::motion::tick();
+                draft.set(String::new());
+                at_bottom.set(true);
+                on_send_hotkey(&iid, &rbid, trimmed);
+            },
+        );
+    }
+
+    view()
+        .test_id("mobile-peer-direct-chat-page")
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .relative()
+        .flex_col()
+        .bg(theme::block_page_adaptive())
+        .px_safe_area()
+        .pb_keyboard()
+        // 1. Floating top header
+        .child(
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .pt_safe_area()
+                .z_index(2)
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(theme::HEADER_HEIGHT + 4.0))
+                        .px(px(theme::SPACING_MD))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(theme::SPACING_SM))
+                        .child(
+                            surface::round_button(
+                                icon!("menu"),
+                                copy::text("Sessions", "会话", "工作階段"),
+                                move || {
+                                    dismiss_keyboard();
+                                    on_open_sessions();
+                                },
+                            )
+                            .bg(theme::header_pane)
+                            .shadow(theme::floating_pane_shadow()),
+                        )
+                        .child({
+                            let render_avatar_hdr = render_avatar.clone();
+                            view()
+                                .test_id("mobile-peer-direct-header-title")
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(8.0))
+                                .child(dynamic(move || {
+                                    let Some(peer) = active_peer.get() else {
+                                        return view().into_element();
+                                    };
+                                    render_bot_avatar(
+                                        &render_avatar_hdr,
+                                        &peer.row_bot_id,
+                                        peer.avatar_svg.as_deref(),
+                                        28.0,
+                                        false,
+                                    )
+                                }))
+                                .child(
+                                    view()
+                                        .min_w(px(0.0))
+                                        .flex_col()
+                                        .items_start()
+                                        .child(
+                                            text(move || {
+                                                active_peer.with(|p| {
+                                                    p.as_ref()
+                                                        .map(|v| v.remote_bot_name.clone())
+                                                        .unwrap_or_default()
+                                                })
+                                            })
+                                            .truncate()
+                                            .text_size(px(theme::font_detail()))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::foreground),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                active_peer.with(|p| {
+                                                    let Some(v) = p.as_ref() else {
+                                                        return String::new();
+                                                    };
+                                                    let status = if !v.online {
+                                                        copy::text("Offline", "离线", "離線")
+                                                    } else if v.is_paused {
+                                                        copy::text("Paused", "已暂停", "已暫停")
+                                                    } else {
+                                                        copy::text("Online", "在线", "在線")
+                                                    };
+                                                    format!("{} · {status}", v.peer_name)
+                                                })
+                                            })
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .text_color(theme::text_muted),
+                                        ),
+                                )
+                        })
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    surface::round_button(
+                                        icon!("rotate-ccw"),
+                                        copy::text("Refresh", "刷新", "重新整理"),
+                                        {
+                                            let on_refresh = on_refresh.clone();
+                                            move || {
+                                                if let Some((iid, rbid)) =
+                                                    active_peer.with_untracked(|p| {
+                                                        p.as_ref().map(|v| {
+                                                            (
+                                                                v.instance_id.clone(),
+                                                                v.remote_bot_id.clone(),
+                                                            )
+                                                        })
+                                                    })
+                                                {
+                                                    on_refresh(&iid, &rbid);
+                                                }
+                                            }
+                                        },
+                                    )
+                                    .test_id("mobile-peer-direct-refresh")
+                                    .bg(theme::header_pane)
+                                    .shadow(theme::floating_pane_shadow()),
+                                )
+                                .child(when(
+                                    move || !turns.with(Vec::is_empty),
+                                    {
+                                        let on_clear = on_clear.clone();
+                                        move || {
+                                            let on_clear = on_clear.clone();
+                                            surface::round_button(
+                                                icon!("trash-2"),
+                                                copy::text("Clear chat", "清空对话", "清空對話"),
+                                                move || {
+                                                    let Some((iid, rbid, name)) =
+                                                        active_peer.with_untracked(|p| {
+                                                            p.as_ref().map(|v| {
+                                                                (
+                                                                    v.instance_id.clone(),
+                                                                    v.remote_bot_id.clone(),
+                                                                    v.remote_bot_name.clone(),
+                                                                )
+                                                            })
+                                                        })
+                                                    else {
+                                                        return;
+                                                    };
+                                                    let on_clear = on_clear.clone();
+                                                    confirm_clear_peer_direct_chat(name, move || {
+                                                        on_clear(&iid, &rbid);
+                                                    });
+                                                },
+                                            )
+                                            .test_id("mobile-peer-direct-clear")
+                                            .bg(theme::header_pane)
+                                            .shadow(theme::floating_pane_shadow())
+                                        }
+                                    },
+                                )),
+                        ),
+                ),
+        )
+        // 2. Scrollable message timeline
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .relative()
+                .child(
+                    scroll()
+                        .test_id("mobile-peer-direct-transcript")
+                        .element_ref(&scroll_ref)
+                        .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
+                        .flex_1()
+                        .size_full()
+                        .on_scroll(move |ev: &ScrollEvent| {
+                            let dist =
+                                (ev.content_size.height.0 - ev.size.height.0 - ev.offset.y.0)
+                                    .max(0.0);
+                            at_bottom.set(dist <= 56.0);
+                        })
+                        .child(
+                            crate::layout::centered_column(crate::layout::PROSE_MAX_WIDTH)
+                                .px(px(theme::SPACING_MD))
+                                .pt(px(theme::SPACING_SM))
+                                .pb(px(theme::SPACING_LG))
+                                .gap(px(14.0))
+                                .child(when(
+                                    move || loading.get() && turns.with(Vec::is_empty),
+                                    move || {
+                                        view()
+                                            .w_full()
+                                            .py(px(36.0))
+                                            .items_center()
+                                            .child(
+                                                text(copy::text(
+                                                    "Loading direct chat…",
+                                                    "正在加载直连对话…",
+                                                    "正在載入直連對話…",
+                                                ))
+                                                .text_size(px(theme::font_caption()))
+                                                .text_color(theme::text_muted),
+                                            )
+                                    },
+                                ))
+                                .child(when(
+                                    move || !loading.get() && turns.with(Vec::is_empty),
+                                    {
+                                        let render_avatar_empty = render_avatar.clone();
+                                        move || {
+                                            let render_avatar_empty = render_avatar_empty.clone();
+                                            view()
+                                                .test_id("mobile-peer-direct-empty")
+                                                .w_full()
+                                                .py(px(40.0))
+                                                .flex_col()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .child(dynamic(move || {
+                                                    let Some(peer) = active_peer.get() else {
+                                                        return view().into_element();
+                                                    };
+                                                    render_bot_avatar(
+                                                        &render_avatar_empty,
+                                                        &peer.row_bot_id,
+                                                        peer.avatar_svg.as_deref(),
+                                                        56.0,
+                                                        true,
+                                                    )
+                                                }))
+                                                .child(
+                                                    text(move || {
+                                                        active_peer.with(|p| {
+                                                            p.as_ref()
+                                                                .map(|v| v.remote_bot_name.clone())
+                                                                .unwrap_or_default()
+                                                        })
+                                                    })
+                                                    .text_size(px(theme::font_title()))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::foreground),
+                                                )
+                                                .child(
+                                                    view()
+                                                        .px(px(10.0))
+                                                        .py(px(3.0))
+                                                        .rounded_full()
+                                                        .bg(theme::fill)
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .child(
+                                                            svg(icon!("plug-zap"))
+                                                                .size(px(11.0))
+                                                                .text_color(theme::primary),
+                                                        )
+                                                        .child(
+                                                            text(move || {
+                                                                active_peer.with(|p| {
+                                                                    p.as_ref()
+                                                                        .map(|v| {
+                                                                            v.peer_name.clone()
+                                                                        })
+                                                                        .unwrap_or_default()
+                                                                })
+                                                            })
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme::text_secondary),
+                                                        ),
+                                                )
+                                                .child(
+                                                    text(move || {
+                                                        active_peer.with(|p| {
+                                                            p.as_ref()
+                                                                .map(|v| {
+                                                                    if !v.description
+                                                                        .trim()
+                                                                        .is_empty()
+                                                                    {
+                                                                        v.description.clone()
+                                                                    } else {
+                                                                        copy::text(
+                                                                            "Send a direct message to this linked Bot.",
+                                                                            "发送消息直接与该互联 Bot 对话。",
+                                                                            "傳送訊息直接與此互聯 Bot 對話。",
+                                                                        )
+                                                                        .to_owned()
+                                                                    }
+                                                                })
+                                                                .unwrap_or_default()
+                                                        })
+                                                    })
+                                                    .text_center()
+                                                    .max_w(px(280.0))
+                                                    .text_size(px(theme::font_caption()))
+                                                    .text_color(theme::text_muted),
+                                                )
+                                        }
+                                    },
+                                ))
+                                .child(each(
+                                    move || turns.get(),
+                                    |turn| turn.id.clone(),
+                                    {
+                                        let render_avatar_turn = render_avatar.clone();
+                                        move |turn: ReadSignal<PeerDirectChatTurnView>, _| {
+                                            let snapshot = turn.get_untracked();
+                                            let peer_now = active_peer.get_untracked();
+                                            let row_bot_id = peer_now
+                                                .as_ref()
+                                                .map(|p| p.row_bot_id.clone())
+                                                .unwrap_or_default();
+                                            let bot_name = peer_now
+                                                .as_ref()
+                                                .map(|p| p.remote_bot_name.clone())
+                                                .unwrap_or_default();
+                                            let avatar_svg = peer_now
+                                                .as_ref()
+                                                .and_then(|p| p.avatar_svg.clone());
+                                            let turn_id = snapshot.id.clone();
+                                            let prompt_text = snapshot.prompt_text.clone();
+                                            let reply_text = snapshot.reply_text.clone();
+                                            let error_text = snapshot.error_text.clone();
+                                            let status_label = snapshot.status_label.clone();
+                                            let pending = snapshot.pending;
+                                            let updated_at_ms = snapshot.updated_at_ms;
+                                            let render_avatar_turn = render_avatar_turn.clone();
+
+                                            view()
+                                                .test_id(&format!(
+                                                    "mobile-peer-direct-turn-{turn_id}"
+                                                ))
+                                                .w_full()
+                                                .flex_col()
+                                                .gap(px(10.0))
+                                                // User prompt bubble
+                                                .child(
+                                                    view()
+                                                        .w_full()
+                                                        .flex_col()
+                                                        .items_end()
+                                                        .child(
+                                                            view()
+                                                                .max_w(relative(0.84))
+                                                                .rounded(px(theme::RADIUS_CARD))
+                                                                .bg(theme::bubble)
+                                                                .px(px(14.0))
+                                                                .py(px(10.0))
+                                                                .child(
+                                                                    text(prompt_text)
+                                                                        .text_size(px(
+                                                                            theme::font_body(),
+                                                                        ))
+                                                                        .line_height(
+                                                                            theme::line_height_for(
+                                                                                theme::font_body(),
+                                                                            ),
+                                                                        )
+                                                                        .text_color(
+                                                                            theme::foreground,
+                                                                        ),
+                                                                ),
+                                                        ),
+                                                )
+                                                // Remote Bot response / status / error
+                                                .child(
+                                                    view()
+                                                        .w_full()
+                                                        .flex_col()
+                                                        .items_start()
+                                                        .gap(px(4.0))
+                                                        .child(
+                                                            view()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(6.0))
+                                                                .child(render_bot_avatar(
+                                                                    &render_avatar_turn,
+                                                                    &row_bot_id,
+                                                                    avatar_svg.as_deref(),
+                                                                    22.0,
+                                                                    false,
+                                                                ))
+                                                                .child(
+                                                                    text(bot_name)
+                                                                        .text_size(px(
+                                                                            theme::font_caption(),
+                                                                        ))
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(
+                                                                            theme::foreground,
+                                                                        ),
+                                                                )
+                                                                .child(when(
+                                                                    move || updated_at_ms > 0,
+                                                                    move || {
+                                                                        text(move || {
+                                                                            format_short_relative_time(
+                                                                                updated_at_ms,
+                                                                                clock_ms.get(),
+                                                                            )
+                                                                        })
+                                                                        .text_size(px(11.0))
+                                                                        .text_color(
+                                                                            theme::text_muted,
+                                                                        )
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            if let Some(reply) = reply_text {
+                                                                view()
+                                                                    .w_full()
+                                                                    .pl(px(28.0))
+                                                                    .child(markdown::static_block(
+                                                                        reply,
+                                                                        theme::font_body(),
+                                                                        theme::foreground,
+                                                                    ))
+                                                                    .into_element()
+                                                            } else if let Some(err) = error_text {
+                                                                text(err)
+                                                                    .pl(px(28.0))
+                                                                    .text_size(px(
+                                                                        theme::font_caption(),
+                                                                    ))
+                                                                    .text_color(theme::accent_red)
+                                                                    .into_element()
+                                                            } else {
+                                                                let waiting = status_label
+                                                                    .unwrap_or_else(|| {
+                                                                        if pending {
+                                                                            copy::text(
+                                                                                "Waiting for reply…",
+                                                                                "等待对方回复…",
+                                                                                "等待對方回覆…",
+                                                                            )
+                                                                            .to_owned()
+                                                                        } else {
+                                                                            copy::text(
+                                                                                "No reply yet",
+                                                                                "暂无回复",
+                                                                                "暫無回覆",
+                                                                            )
+                                                                            .to_owned()
+                                                                        }
+                                                                    });
+                                                                view()
+                                                                    .pl(px(28.0))
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap(px(6.0))
+                                                                    .child(when(
+                                                                        move || pending,
+                                                                        || {
+                                                                            view()
+                                                                                .size(px(7.0))
+                                                                                .rounded_full()
+                                                                                .bg(theme::accent_green)
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        text(waiting)
+                                                                            .text_size(px(
+                                                                                theme::font_caption(),
+                                                                            ))
+                                                                            .text_color(
+                                                                                theme::text_muted,
+                                                                            ),
+                                                                    )
+                                                                    .into_element()
+                                                            },
+                                                        ),
+                                                )
+                                        }
+                                    },
+                                )),
+                        ),
+                )
+                .child(when(
+                    move || !at_bottom.get(),
+                    move || {
+                        view()
+                            .absolute()
+                            .right(px(theme::SPACING_MD))
+                            .bottom(px(theme::SPACING_SM))
+                            .z_index(4)
+                            .child(
+                                surface::round_button(
+                                    icon!("chevron-down"),
+                                    copy::text("Scroll to bottom", "回到底部", "捲動到底部"),
+                                    move || {
+                                        at_bottom.set(true);
+                                        scroll_ref.scroll_to_end(!crate::motion::reduce_motion());
+                                    },
+                                )
+                                .bg(theme::header_pane)
+                                .shadow(theme::floating_pane_shadow()),
+                            )
+                    },
+                )),
+        )
+        // 3. Bottom composer dock
+        .child(
+            crate::layout::centered_column(crate::layout::PROSE_MAX_WIDTH)
+                .flex_shrink_0()
+                .px(px(theme::SPACING_MD))
+                .pt(px(4.0))
+                .pb(px(theme::SPACING_SM))
+                .gap(px(6.0))
+                .child(when(
+                    move || error.with(Option::is_some),
+                    move || {
+                        text(move || error.get().unwrap_or_default())
+                            .px(px(4.0))
+                            .text_size(px(theme::font_caption()))
+                            .text_color(theme::accent_red)
+                    },
+                ))
+                .child(
+                    compose::card()
+                        .child(
+                            compose::field(
+                                draft,
+                                move || {
+                                    active_peer.with(|p| match p.as_ref() {
+                                        Some(v) if !v.online => copy::fill(
+                                            "{peer} is offline",
+                                            "{peer} 当前离线",
+                                            "{peer} 目前離線",
+                                            &[("peer", v.peer_name.clone())],
+                                        ),
+                                        Some(v) if v.is_paused => copy::fill(
+                                            "{name} is paused",
+                                            "{name} 已暂停",
+                                            "{name} 已暫停",
+                                            &[("name", v.remote_bot_name.clone())],
+                                        ),
+                                        Some(v) => copy::fill(
+                                            "Message {name}…",
+                                            "发消息给 {name}…",
+                                            "傳訊息給 {name}…",
+                                            &[("name", v.remote_bot_name.clone())],
+                                        ),
+                                        None => copy::text("Message…", "发消息…", "傳訊息…")
+                                            .to_owned(),
+                                    })
+                                },
+                                |_| {},
+                            )
+                            .test_id("mobile-peer-direct-composer-input"),
+                        )
+                        .child(
+                            compose::controls()
+                                .child(
+                                    text(move || {
+                                        active_peer.with(|p| {
+                                            p.as_ref()
+                                                .map(|v| {
+                                                    copy::fill(
+                                                        "Linked via {peer}",
+                                                        "通过 {peer} 互联直连",
+                                                        "透過 {peer} 互聯直連",
+                                                        &[("peer", v.peer_name.clone())],
+                                                    )
+                                                })
+                                                .unwrap_or_default()
+                                        })
+                                    })
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .px(px(6.0))
+                                    .text_size(px(12.0))
+                                    .text_color(theme::text_muted),
+                                )
+                                .child(
+                                    compose::send_button(
+                                        icon!("arrow-up"),
+                                        copy::text("Send", "发送", "傳送"),
+                                        move || can_send.get(),
+                                        {
+                                            let on_send_msg = on_send_msg.clone();
+                                            move || {
+                                                let body = draft.get_untracked();
+                                                let trimmed = body.trim();
+                                                if trimmed.is_empty() {
+                                                    return;
+                                                }
+                                                let Some((iid, rbid)) = active_peer.with_untracked(
+                                                    |p| {
+                                                        p.as_ref().map(|v| {
+                                                            (
+                                                                v.instance_id.clone(),
+                                                                v.remote_bot_id.clone(),
+                                                            )
+                                                        })
+                                                    },
+                                                ) else {
+                                                    return;
+                                                };
+                                                crate::motion::tick();
+                                                draft.set(String::new());
+                                                at_bottom.set(true);
+                                                on_send_msg(&iid, &rbid, trimmed);
+                                            }
+                                        },
+                                    )
+                                    .test_id("mobile-peer-direct-send"),
+                                ),
+                        ),
+                ),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9606,5 +10414,140 @@ mod tests {
         app.wait_for("id:mobile-bot-sort-name").unwrap();
         assert!(!app.screen().shows("id:mobile-bot-filter-scope-rooms"));
         assert!(!app.screen().shows("text:范围"));
+    }
+
+    #[test]
+    fn bot_group_members_sheet_lists_only_local_bots_excluding_cloud_and_linked() {
+        use nsh_engine::{EngineConfig, Root};
+        use nsh_testing::Headless;
+
+        #[component]
+        fn GroupMembersHarness() -> impl IntoElement {
+            let group_id = signal(Some("grp-1".to_owned()));
+            let groups = signal(vec![BotCustomGroupView {
+                id: "grp-1".to_owned(),
+                name: "Core".to_owned(),
+                collapsed: false,
+            }]);
+            let bots = signal(vec![
+                make_mobile_bot(
+                    "local-1",
+                    "Local Alpha",
+                    BotSidebarBotKind::Local,
+                    0,
+                    0,
+                    false,
+                ),
+                make_mobile_bot(
+                    "cloud-1",
+                    "Manus",
+                    BotSidebarBotKind::CloudAssistant,
+                    0,
+                    0,
+                    false,
+                ),
+                make_mobile_bot(
+                    "peer:box:bot_1",
+                    "Backend Peer",
+                    BotSidebarBotKind::Linked,
+                    0,
+                    0,
+                    false,
+                ),
+            ]);
+            let assignments = signal(BTreeMap::new());
+            view().size_full().child(bot_group_members_sheet(
+                group_id,
+                groups,
+                bots,
+                assignments,
+                None,
+                Rc::new(|_, _| {}),
+            ))
+        }
+
+        let mut config = EngineConfig::new(Root::of::<GroupMembersHarness>());
+        config.viewport = Size::new(px(390.0), px(844.0));
+        let mut app = Headless::start(config).unwrap();
+
+        app.wait_for("id:mobile-bot-group-members-sheet").unwrap();
+        app.wait_for("id:mobile-bot-group-member-toggle-local-1")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .shows("id:mobile-bot-group-member-toggle-cloud-1")
+        );
+        assert!(
+            !app.screen()
+                .shows("id:mobile-bot-group-member-toggle-peer:box:bot_1")
+        );
+    }
+
+    #[test]
+    fn peer_direct_chat_page_renders_header_turns_and_dispatches_send_action() {
+        use nsh_engine::{EngineConfig, Root};
+        use nsh_testing::Headless;
+
+        #[component]
+        fn PeerDirectHarness() -> impl IntoElement {
+            copy::set_preference(copy::LanguagePreference::SimplifiedChinese);
+            let sent_log = signal(String::new());
+            let active_peer = signal(Some(PeerDirectChatActiveView {
+                row_bot_id: "peer:peer_alice:bot_remote_1".to_owned(),
+                instance_id: "peer_alice".to_owned(),
+                peer_name: "Alice Mac".to_owned(),
+                remote_bot_id: "bot_remote_1".to_owned(),
+                remote_bot_name: "后端架构 Bot".to_owned(),
+                description: "API 评审助手".to_owned(),
+                avatar_svg: None,
+                online: true,
+                is_paused: false,
+            }));
+            let turns = signal(vec![PeerDirectChatTurnView {
+                id: "turn-1".to_owned(),
+                prompt_text: "看下接口兼容吗".to_owned(),
+                reply_text: Some("字段向后兼容，可以直接发布。".to_owned()),
+                error_text: None,
+                status_label: None,
+                pending: false,
+                created_at_ms: 1_000,
+                updated_at_ms: 2_000,
+            }]);
+            let host = PeerDirectChatHost {
+                active_peer,
+                turns,
+                loading: signal(false),
+                sending: signal(false),
+                error: signal(None),
+                render_avatar: None,
+                on_send: Rc::new(move |iid, rbid, text| {
+                    sent_log.set(format!("sent:{iid}:{rbid}:{text}"));
+                }),
+                on_refresh: Rc::new(|_, _| {}),
+                on_clear: Rc::new(|_, _| {}),
+                on_close: Rc::new(|| {}),
+            };
+            view()
+                .size_full()
+                .flex_col()
+                .child(text(move || sent_log.get()).test_id("peer-direct-sent-log"))
+                .child(peer_direct_chat_page(host, Rc::new(|| {})))
+        }
+
+        let mut config = EngineConfig::new(Root::of::<PeerDirectHarness>());
+        config.viewport = Size::new(px(390.0), px(844.0));
+        let mut app = Headless::start(config).unwrap();
+
+        app.wait_for("id:mobile-peer-direct-chat-page").unwrap();
+        app.wait_for("text:后端架构 Bot").unwrap();
+        app.wait_for("text:Alice Mac · 在线").unwrap();
+        app.wait_for("id:mobile-peer-direct-turn-turn-1").unwrap();
+        app.wait_for("text:看下接口兼容吗").unwrap();
+
+        app.type_text("id:mobile-peer-direct-composer-input", "帮我复查下路由")
+            .unwrap();
+        app.press("id:mobile-peer-direct-send").unwrap();
+        app.wait_for("text:sent:peer_alice:bot_remote_1:帮我复查下路由")
+            .unwrap();
     }
 }

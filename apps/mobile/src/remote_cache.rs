@@ -103,9 +103,14 @@ pub(crate) struct PersistedBotOverview {
     pub(crate) session_to_bot: BTreeMap<String, vibex_core::BotId>,
     #[serde(default)]
     pub(crate) session_kinds: BTreeMap<String, vibex_core::BotSessionKind>,
+    #[serde(default)]
+    pub(crate) peer_instances: Vec<vibex_core::PeerInstanceSummary>,
+    #[serde(default)]
+    pub(crate) remote_peer_bots: BTreeMap<String, Vec<vibex_core::DiscoverablePeerBotSummary>>,
 }
 
 impl PersistedBotOverview {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         statuses: Vec<vibex_core::BotStatusSnapshot>,
         rooms: Vec<vibex_core::BotRoomRecord>,
@@ -113,6 +118,8 @@ impl PersistedBotOverview {
         topics_supported: bool,
         session_to_bot: BTreeMap<String, vibex_core::BotId>,
         session_kinds: BTreeMap<String, vibex_core::BotSessionKind>,
+        peer_instances: Vec<vibex_core::PeerInstanceSummary>,
+        remote_peer_bots: BTreeMap<String, Vec<vibex_core::DiscoverablePeerBotSummary>>,
     ) -> Self {
         Self {
             version: BOT_OVERVIEW_VERSION,
@@ -122,6 +129,8 @@ impl PersistedBotOverview {
             topics_supported,
             session_to_bot,
             session_kinds,
+            peer_instances,
+            remote_peer_bots,
         }
     }
 }
@@ -636,9 +645,56 @@ mod tests {
             true,
             BTreeMap::new(),
             BTreeMap::new(),
+            vec![vibex_core::PeerInstanceSummary {
+                instance_id: "peer_mac".to_owned(),
+                server_id: "srv_peer_mac".to_owned(),
+                display_name: "Colleague Mac".to_owned(),
+                transport_kind: vibex_core::PeerTransportKind::Relay,
+                trust_tier: vibex_core::PeerTrustTier::RestrictedPeer,
+                default_peer_link_preset: vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
+                confirm_before_autonomous_ask: true,
+                online: true,
+                capabilities: Vec::new(),
+                last_seen_at_ms: Some(1_700_000_000_000),
+            }],
+            BTreeMap::from([(
+                "peer_mac".to_owned(),
+                vec![vibex_core::DiscoverablePeerBotSummary {
+                    bot_id: vibex_core::BotId::parse("bot_01J000000000000000000000P").unwrap(),
+                    slug: "backend-bot".to_owned(),
+                    name: "Backend Bot".to_owned(),
+                    description: "API specialist".to_owned(),
+                    avatar: None,
+                    avatar_id: Some("clover".to_owned()),
+                    avatar_color: Some("emerald".to_owned()),
+                    paused: false,
+                    autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+                    execution_policy: vibex_core::BotExecutionPolicy::default(),
+                }],
+            )]),
         );
         cache.save_bot_overview(&overview).unwrap();
         assert_eq!(cache.load_bot_overview(), Some(overview.clone()));
+
+        // Legacy persisted JSON without peerInstances/remotePeerBots still loads cleanly.
+        let legacy_json = serde_json::json!({
+            "version": BOT_OVERVIEW_VERSION,
+            "statuses": [],
+            "rooms": [],
+            "topicsByBot": {},
+            "topicsSupported": true,
+            "sessionToBot": {},
+            "sessionKinds": {}
+        });
+        std::fs::write(
+            cache.root.join(BOT_OVERVIEW_FILE),
+            serde_json::to_vec(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        let legacy_loaded = cache.load_bot_overview().expect("legacy overview loads");
+        assert!(legacy_loaded.peer_instances.is_empty());
+        assert!(legacy_loaded.remote_peer_bots.is_empty());
+
         overview.version += 1;
         cache.save_bot_overview(&overview).unwrap();
         assert_eq!(cache.load_bot_overview(), None);
@@ -776,6 +832,8 @@ mod tests {
             BTreeMap::new(),
             false,
             BTreeMap::new(),
+            BTreeMap::new(),
+            Vec::new(),
             BTreeMap::new(),
         );
         cache.save_catalog(&catalog).unwrap();

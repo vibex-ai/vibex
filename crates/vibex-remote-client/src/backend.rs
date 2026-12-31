@@ -14510,9 +14510,9 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
 
     fn list_remote_discoverable_peer_bots(
         &self,
-        _instance_id: String,
+        instance_id: String,
     ) -> BackendFuture<'_, Vec<vibex_core::DiscoverablePeerBotSummary>> {
-        self.bot_rpc(vibex_core::RemoteBotAction::ListDiscoverablePeerBots)
+        self.bot_rpc(vibex_core::RemoteBotAction::ListRemoteDiscoverablePeerBots { instance_id })
     }
 
     fn list_peer_workspaces(

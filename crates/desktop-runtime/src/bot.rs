@@ -2309,6 +2309,7 @@ impl BotHandle {
             | RemoteBotAction::ReceivePeerCollaboration { .. }
             | RemoteBotAction::ReceivePeerCollaborationResult { .. }
             | RemoteBotAction::ExecuteRemoteRoomTurn { .. }
+            | RemoteBotAction::ListRemoteDiscoverablePeerBots { .. }
             | RemoteBotAction::ListPeerWorkspaces { .. }
             | RemoteBotAction::GetPeerCollaborationStatus { .. }
             | RemoteBotAction::SetBotPeerLinkPreset { .. }
@@ -2936,6 +2937,12 @@ impl BotHandle {
                     )
                     .await?,
             )),
+            RemoteBotAction::ListRemoteDiscoverablePeerBots { instance_id } => {
+                encode(serde_json::to_value(
+                    self.list_remote_discoverable_peer_bots(&instance_id)
+                        .await?,
+                ))
+            }
             RemoteBotAction::ListPeerWorkspaces { instance_id } => encode(serde_json::to_value(
                 self.list_peer_workspaces(&instance_id).await?,
             )),

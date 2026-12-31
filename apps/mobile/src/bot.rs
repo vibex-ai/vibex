@@ -26,10 +26,12 @@ use vibex_core::{
     BotNeedsYouEntry, BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
     BotRoomSenderKind, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion,
     BotWait, BotWaitId, BotWorkerSummary, CreateBotRequest, CreateBotRoomRequest,
-    FirstLookStepStatus, ForgetBotMemoryRequest, PermissionResolution, PermissionResponseKind,
-    ProjectId, QualifiedBotRef, RemoteBotSidebarGroup, RemoteSidebarOrganizationMutation,
-    RequestId, ResolvePermissionRequest, ScheduledTask, ScheduledTaskSchedule, ScheduledTaskStatus,
-    SendBotMessageRequest, SessionRuntimeSelection, TimelineItem, TimelinePayload,
+    DiscoverablePeerBotSummary, FirstLookStepStatus, ForgetBotMemoryRequest,
+    PeerCollaborationPhase, PeerDirectChatMessage, PeerInstanceSummary, PeerTrustTier,
+    PermissionResolution, PermissionResponseKind, ProjectId, QualifiedBotRef,
+    RemoteBotSidebarGroup, RemoteSidebarOrganizationMutation, RequestId, ResolvePermissionRequest,
+    ScheduledTask, ScheduledTaskSchedule, ScheduledTaskStatus, SendBotMessageRequest,
+    SendPeerDirectChatRequest, SessionRuntimeSelection, TimelineItem, TimelinePayload,
     UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
 };
 
@@ -46,7 +48,8 @@ use vibex_mobile_ui::{
         bot_chat::{
             BotAvatarRenderer, BotChatBannerHost, BotChatBannerView, BotCustomGroupView,
             BotDirectTopicView, BotSecondLineTone, BotSidebarBotKind, BotSidebarRowView,
-            BotTurnActivityView,
+            BotTurnActivityView, PeerDirectChatActiveView, PeerDirectChatHost,
+            PeerDirectChatTurnView,
         },
         bot_room::{
             BotRoomActiveView, BotRoomHost, BotRoomMemberView, BotRoomMessageView,
@@ -189,6 +192,18 @@ struct BotCache {
     session_kinds: BTreeMap<String, vibex_core::BotSessionKind>,
     /// Maps `BotNeedsYouEntry.id` to the backing entry so approve/snooze/dismiss can dispatch RPCs.
     needs_you_by_id: BTreeMap<String, BotNeedsYouEntry>,
+    /// Paired peer Vibex instances discovered from the host (`list_peer_instances`).
+    peer_instances: Vec<PeerInstanceSummary>,
+    /// Discoverable remote Bots per paired `RestrictedPeer` instance (`list_remote_discoverable_peer_bots`).
+    remote_peer_bots: BTreeMap<String, Vec<DiscoverablePeerBotSummary>>,
+    /// Currently opened Linked Bot direct chat `(instance_id, remote_bot_id)`.
+    active_peer_direct: Option<(String, BotId)>,
+    /// Cached persisted direct chat turns per linked remote Bot.
+    peer_direct_messages_cache: BTreeMap<(String, BotId), Vec<PeerDirectChatMessage>>,
+    /// Optimistic in-flight turns per linked remote Bot while `send_peer_direct_message` runs.
+    peer_direct_optimistic_turns: BTreeMap<(String, BotId), Vec<PeerDirectChatTurnView>>,
+    /// Linked remote Bot targets currently executing an in-flight `send_peer_direct_message` RPC.
+    sending_peer_direct_keys: BTreeSet<(String, BotId)>,
 }
 
 impl Default for BotCache {
@@ -212,6 +227,12 @@ impl Default for BotCache {
             session_to_bot: BTreeMap::new(),
             session_kinds: BTreeMap::new(),
             needs_you_by_id: BTreeMap::new(),
+            peer_instances: Vec::new(),
+            remote_peer_bots: BTreeMap::new(),
+            active_peer_direct: None,
+            peer_direct_messages_cache: BTreeMap::new(),
+            peer_direct_optimistic_turns: BTreeMap::new(),
+            sending_peer_direct_keys: BTreeSet::new(),
         }
     }
 }
@@ -247,6 +268,9 @@ pub(crate) struct BotController {
     room_messages_seq: Rc<RefCell<BTreeMap<String, u64>>>,
     room_send_aborts: Rc<RefCell<BTreeMap<String, tokio::task::AbortHandle>>>,
     room_optimistic_seq: Rc<Cell<u64>>,
+    peer_direct_messages_seq: Rc<RefCell<BTreeMap<(String, BotId), u64>>>,
+    peer_direct_send_aborts: Rc<RefCell<BTreeMap<(String, BotId), tokio::task::AbortHandle>>>,
+    peer_direct_optimistic_seq: Rc<Cell<u64>>,
     feature_enabled: Signal<bool>,
     excluded_ids: Signal<BotExcludedIds>,
     workspaces: Signal<Vec<WorkspaceSummary>>,
@@ -289,6 +313,12 @@ pub(crate) struct BotController {
     room_sending: Signal<bool>,
     room_error: Signal<Option<SharedString>>,
     room_settings_open: Signal<bool>,
+    // Active Linked Bot Direct Chat signals
+    peer_direct_active: Signal<Option<PeerDirectChatActiveView>>,
+    peer_direct_turns: Signal<Vec<PeerDirectChatTurnView>>,
+    peer_direct_loading: Signal<bool>,
+    peer_direct_sending: Signal<bool>,
+    peer_direct_error: Signal<Option<SharedString>>,
     // Mobile New Bot creator signals
     create_preset_id: Signal<String>,
     create_color_id: Signal<String>,
@@ -397,6 +427,9 @@ impl BotController {
             room_messages_seq: Rc::new(RefCell::new(BTreeMap::new())),
             room_send_aborts: Rc::new(RefCell::new(BTreeMap::new())),
             room_optimistic_seq: Rc::new(Cell::new(0)),
+            peer_direct_messages_seq: Rc::new(RefCell::new(BTreeMap::new())),
+            peer_direct_send_aborts: Rc::new(RefCell::new(BTreeMap::new())),
+            peer_direct_optimistic_seq: Rc::new(Cell::new(0)),
             feature_enabled: signal(initial_feature_enabled),
             excluded_ids: signal(BotExcludedIds::default()),
             workspaces,
@@ -437,6 +470,11 @@ impl BotController {
             room_sending: signal(false),
             room_error: signal(None),
             room_settings_open: signal(false),
+            peer_direct_active: signal(None),
+            peer_direct_turns: signal(Vec::new()),
+            peer_direct_loading: signal(false),
+            peer_direct_sending: signal(false),
+            peer_direct_error: signal(None),
             create_preset_id: signal(default_preset_id),
             create_color_id: signal(default_color_id),
             create_name: signal(String::new()),
@@ -563,6 +601,25 @@ impl BotController {
         self.room_active.with_untracked(Option::is_some)
     }
 
+    /// Returns true while a Linked Bot direct chat is currently open on the center surface.
+    pub(crate) fn has_active_peer_direct(&self) -> bool {
+        self.peer_direct_active.with_untracked(Option::is_some)
+    }
+
+    /// Closes any currently open Linked Bot direct chat so a regular session or group room takes focus.
+    pub(crate) fn close_active_peer_direct(&self) {
+        let had = {
+            let mut cache = self.cache.borrow_mut();
+            cache.active_peer_direct.take().is_some()
+        };
+        if had || self.peer_direct_active.with_untracked(Option::is_some) {
+            self.peer_direct_error.set(None);
+            self.peer_direct_loading.set(false);
+            self.peer_direct_sending.set(false);
+            self.reproject_overview();
+        }
+    }
+
     /// Returns the preferred direct session id of the top-ordered cached Bot, if any.
     pub(crate) fn first_preferred_bot_session(&self) -> Option<String> {
         let order = self.bot_order.borrow().clone();
@@ -595,11 +652,21 @@ impl BotController {
         else {
             return false;
         };
-        let has_entries = !persisted.statuses.is_empty() || !persisted.rooms.is_empty();
+        let has_entries = !persisted.statuses.is_empty()
+            || !persisted.rooms.is_empty()
+            || persisted
+                .remote_peer_bots
+                .values()
+                .any(|bots| !bots.is_empty());
         if has_entries && !self.feature_enabled.get_untracked() {
             self.feature_enabled.set(true);
             save_bot_feature_enabled(self.host_id.as_str(), true);
         }
+        let remote_peer_bots: BTreeMap<String, Option<Vec<DiscoverablePeerBotSummary>>> = persisted
+            .remote_peer_bots
+            .into_iter()
+            .map(|(iid, bots)| (iid, Some(bots)))
+            .collect();
         let excluded = {
             let mut cache = self.cache.borrow_mut();
             apply_overview_to_cache(
@@ -611,6 +678,8 @@ impl BotController {
                 persisted.topics_supported,
                 persisted.session_to_bot,
                 persisted.session_kinds,
+                persisted.peer_instances,
+                remote_peer_bots,
             )
         };
         if self.excluded_ids.get_untracked() != excluded {
@@ -633,6 +702,8 @@ impl BotController {
                 cache.topics_supported,
                 cache.session_to_bot.clone(),
                 cache.session_kinds.clone(),
+                cache.peer_instances.clone(),
+                cache.remote_peer_bots.clone(),
             )
         };
         drop(crate::runtime::handle().spawn_blocking(move || {
@@ -1070,6 +1141,12 @@ impl BotController {
             for abort in std::mem::take(&mut *self.room_send_aborts.borrow_mut()).into_values() {
                 abort.abort();
             }
+            self.peer_direct_messages_seq.borrow_mut().clear();
+            for abort in
+                std::mem::take(&mut *self.peer_direct_send_aborts.borrow_mut()).into_values()
+            {
+                abort.abort();
+            }
             self.avatar_clock.set_active(false);
             self.sidebar_bots.set(Vec::new());
             self.sidebar_rooms.set(Vec::new());
@@ -1082,6 +1159,11 @@ impl BotController {
             self.room_sending.set(false);
             self.room_error.set(None);
             self.room_settings_open.set(false);
+            self.peer_direct_active.set(None);
+            self.peer_direct_turns.set(Vec::new());
+            self.peer_direct_loading.set(false);
+            self.peer_direct_sending.set(false);
+            self.peer_direct_error.set(None);
             self.create_room_available_bots.set(Vec::new());
             self.chat_banner.set(None);
             *self.active_turn_activity_source.borrow_mut() = None;
@@ -1245,6 +1327,10 @@ impl BotController {
         for abort in std::mem::take(&mut *self.room_send_aborts.borrow_mut()).into_values() {
             abort.abort();
         }
+        self.peer_direct_messages_seq.borrow_mut().clear();
+        for abort in std::mem::take(&mut *self.peer_direct_send_aborts.borrow_mut()).into_values() {
+            abort.abort();
+        }
         *self.cache.borrow_mut() = BotCache::default();
         self.avatar_clock.set_active(false);
         self.sidebar_bots.set(Vec::new());
@@ -1258,6 +1344,11 @@ impl BotController {
         self.room_sending.set(false);
         self.room_error.set(None);
         self.room_settings_open.set(false);
+        self.peer_direct_active.set(None);
+        self.peer_direct_turns.set(Vec::new());
+        self.peer_direct_loading.set(false);
+        self.peer_direct_sending.set(false);
+        self.peer_direct_error.set(None);
         self.create_busy.set(false);
         self.create_error.set(None);
         self.create_room_available_bots.set(Vec::new());
@@ -1593,6 +1684,8 @@ impl BotController {
                     topics_supported,
                     session_to_bot,
                     session_kinds,
+                    peer_instances,
+                    remote_peer_bots,
                 })) => {
                     let excluded = {
                         let mut cache = controller.cache.borrow_mut();
@@ -1605,6 +1698,8 @@ impl BotController {
                             topics_supported,
                             session_to_bot,
                             session_kinds,
+                            peer_instances,
+                            remote_peer_bots,
                         )
                     };
                     if controller.excluded_ids.get_untracked() != excluded {
@@ -1757,6 +1852,13 @@ impl BotController {
             | BotEvent::ManagedSessionUpdated { .. }
             | BotEvent::NeedsYouUpdated { .. } => {
                 self.schedule_debounced_overview_refresh();
+            }
+            BotEvent::PeerCollaborationUpdated { .. } => {
+                self.schedule_debounced_overview_refresh();
+                let active_peer = self.cache.borrow().active_peer_direct.clone();
+                if let Some((iid, rbid)) = active_peer {
+                    self.refresh_peer_direct_messages(iid, rbid);
+                }
             }
             BotEvent::RoomReplyStreaming {
                 room_id,
@@ -2212,6 +2314,8 @@ impl BotController {
             self.room_active.set(None);
             self.room_messages.set(Vec::new());
             self.room_streaming.set(Vec::new());
+            self.peer_direct_active.set(None);
+            self.peer_direct_turns.set(Vec::new());
             self.create_room_available_bots.set(Vec::new());
             return;
         }
@@ -2256,6 +2360,14 @@ impl BotController {
             &bot_tags,
             locale,
         );
+        let linked_rows = project_linked_sidebar_rows(
+            &cache.peer_instances,
+            &cache.remote_peer_bots,
+            cache.active_peer_direct.as_ref(),
+            locale,
+        );
+        let has_linked_bots = !linked_rows.is_empty();
+        sidebar_rows.extend(linked_rows);
         let mut banner = active_bot_id.as_ref().and_then(|bot_id| {
             cache
                 .statuses
@@ -2314,7 +2426,7 @@ impl BotController {
         }
         let managed_badges = project_managed_session_badges(&ordered_statuses);
         let total_needs_you = cache.needs_you.len();
-        let has_bots = !cache.statuses.is_empty();
+        let has_bots = !cache.statuses.is_empty() || has_linked_bots;
         drop(cache);
 
         self.avatar_clock.set_active(has_bots);
@@ -2326,9 +2438,324 @@ impl BotController {
         self.chat_banner.set(banner);
         self.reproject_turn_activity();
         self.reproject_rooms();
+        self.reproject_peer_direct();
         if self.activity_open.get_untracked() {
             self.reproject_activity_needs_you();
         }
+    }
+
+    fn reproject_peer_direct(&self) {
+        if !self.feature_enabled.get_untracked() {
+            self.peer_direct_active.set(None);
+            self.peer_direct_turns.set(Vec::new());
+            self.peer_direct_sending.set(false);
+            return;
+        }
+        let locale = copy::language().locale();
+        let cache = self.cache.borrow();
+        let (active_view, turns_view, sending_now) =
+            if let Some((ref iid, ref rbid)) = cache.active_peer_direct {
+                let key = (iid.clone(), rbid.clone());
+                let peer = cache.peer_instances.iter().find(|p| p.instance_id == *iid);
+                let remote_bot = cache
+                    .remote_peer_bots
+                    .get(iid)
+                    .and_then(|bots| bots.iter().find(|b| &b.bot_id == rbid));
+                let row_bot_id = encode_linked_bot_row_id(iid, rbid);
+                let online = peer.is_some_and(|p| p.online);
+                let is_paused = remote_bot.is_some_and(|b| b.paused);
+                let expression = if !online || is_paused {
+                    BotExpressionState::Paused
+                } else {
+                    BotExpressionState::Idle
+                };
+                let avatar = resolve_linked_bot_avatar(&row_bot_id, remote_bot);
+                let peer_name = peer
+                    .map(|p| p.display_name.clone())
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| iid.clone());
+                let remote_bot_name = remote_bot
+                    .map(|b| b.name.clone())
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| rbid.as_str().to_owned());
+                let description = remote_bot
+                    .map(|b| b.description.trim().to_owned())
+                    .unwrap_or_default();
+                let active_view = PeerDirectChatActiveView {
+                    row_bot_id,
+                    instance_id: iid.clone(),
+                    peer_name,
+                    remote_bot_id: rbid.as_str().to_owned(),
+                    remote_bot_name,
+                    description,
+                    avatar_svg: Some(bot_avatar_svg(&avatar, expression)),
+                    online,
+                    is_paused,
+                };
+                let mut turns = cache
+                    .peer_direct_messages_cache
+                    .get(&key)
+                    .map(|msgs| project_peer_direct_turns(msgs, locale))
+                    .unwrap_or_default();
+                if let Some(optimistic) = cache.peer_direct_optimistic_turns.get(&key) {
+                    turns.extend(optimistic.iter().cloned());
+                }
+                let sending_now = cache.sending_peer_direct_keys.contains(&key);
+                (Some(active_view), turns, sending_now)
+            } else {
+                (None, Vec::new(), false)
+            };
+        drop(cache);
+
+        self.peer_direct_active.set(active_view);
+        self.peer_direct_turns.set(turns_view);
+        self.peer_direct_sending.set(sending_now);
+    }
+
+    pub(crate) fn open_peer_direct_chat(&self, instance_id: &str, remote_bot_id: &str) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let Ok(parsed_bot) = BotId::parse(remote_bot_id) else {
+            return;
+        };
+        let key = (instance_id.to_owned(), parsed_bot.clone());
+        let has_cache = {
+            let mut cache = self.cache.borrow_mut();
+            cache.active_room_id = None;
+            cache.active_peer_direct = Some(key.clone());
+            cache.peer_direct_messages_cache.contains_key(&key)
+        };
+        self.peer_direct_error.set(None);
+        self.peer_direct_loading.set(!has_cache);
+        self.reproject_overview();
+        self.refresh_peer_direct_messages(instance_id.to_owned(), parsed_bot);
+    }
+
+    pub(crate) fn refresh_peer_direct_messages(&self, instance_id: String, remote_bot_id: BotId) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let req_gen = self.generation.get();
+        let key = (instance_id.clone(), remote_bot_id.clone());
+        let seq = {
+            let mut map = self.peer_direct_messages_seq.borrow_mut();
+            let entry = map.entry(key.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let fetch_iid = instance_id.clone();
+        let fetch_rbid = remote_bot_id.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    backend
+                        .list_peer_direct_messages(fetch_iid, fetch_rbid)
+                        .await
+                })
+                .await;
+            if !controller.alive.get()
+                || controller.generation.get() != req_gen
+                || !controller.feature_enabled.get_untracked()
+                || controller
+                    .peer_direct_messages_seq
+                    .borrow()
+                    .get(&key)
+                    .copied()
+                    != Some(seq)
+            {
+                return;
+            }
+            let is_active = controller.cache.borrow().active_peer_direct.as_ref() == Some(&key);
+            if is_active {
+                controller.peer_direct_loading.set(false);
+            }
+            match result {
+                Ok(Ok(messages)) => {
+                    {
+                        let mut cache = controller.cache.borrow_mut();
+                        cache.peer_direct_messages_cache.insert(key, messages);
+                    }
+                    controller.reproject_peer_direct();
+                }
+                Ok(Err(err)) if is_active => {
+                    controller.peer_direct_error.set(Some(err.message.into()));
+                }
+                Err(err) if is_active => {
+                    controller
+                        .peer_direct_error
+                        .set(Some(err.to_string().into()));
+                }
+                _ => {}
+            }
+        });
+    }
+
+    pub(crate) fn send_peer_direct_message(
+        &self,
+        instance_id: &str,
+        remote_bot_id: &str,
+        text: &str,
+    ) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(parsed_bot) = BotId::parse(remote_bot_id) else {
+            return;
+        };
+        let key = (instance_id.to_owned(), parsed_bot.clone());
+        let remote_bot_name = {
+            let cache = self.cache.borrow();
+            cache
+                .remote_peer_bots
+                .get(instance_id)
+                .and_then(|bots| bots.iter().find(|b| b.bot_id == parsed_bot))
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| parsed_bot.as_str().to_owned())
+        };
+        let req_gen = self.generation.get();
+        let opt_seq = self.peer_direct_optimistic_seq.get().wrapping_add(1);
+        self.peer_direct_optimistic_seq.set(opt_seq);
+        let opt_id = format!("opt-peer-{opt_seq}");
+        let now_ms = now_utc_ms();
+        {
+            let mut cache = self.cache.borrow_mut();
+            cache.sending_peer_direct_keys.insert(key.clone());
+            cache
+                .peer_direct_optimistic_turns
+                .entry(key.clone())
+                .or_default()
+                .push(PeerDirectChatTurnView {
+                    id: opt_id.clone(),
+                    prompt_text: trimmed.to_owned(),
+                    reply_text: None,
+                    error_text: None,
+                    status_label: None,
+                    pending: true,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                });
+        }
+        self.peer_direct_error.set(None);
+        self.reproject_peer_direct();
+
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let request = SendPeerDirectChatRequest {
+            instance_id: instance_id.to_owned(),
+            remote_bot_id: parsed_bot.clone(),
+            remote_bot_name,
+            text: trimmed.to_owned(),
+        };
+        let task = crate::runtime::handle()
+            .spawn(async move { backend.send_peer_direct_message(request).await });
+        if let Some(prev) = self
+            .peer_direct_send_aborts
+            .borrow_mut()
+            .insert(key.clone(), task.abort_handle())
+        {
+            prev.abort();
+        }
+        let iid_owned = instance_id.to_owned();
+        detach(async move {
+            let result = task.await;
+            if !controller.alive.get()
+                || controller.generation.get() != req_gen
+                || !controller.feature_enabled.get_untracked()
+            {
+                return;
+            }
+            controller.peer_direct_send_aborts.borrow_mut().remove(&key);
+            {
+                let mut cache = controller.cache.borrow_mut();
+                cache.sending_peer_direct_keys.remove(&key);
+                if let Some(list) = cache.peer_direct_optimistic_turns.get_mut(&key) {
+                    list.retain(|turn| turn.id != opt_id);
+                    if list.is_empty() {
+                        cache.peer_direct_optimistic_turns.remove(&key);
+                    }
+                }
+                if let Ok(Ok(ref message)) = result {
+                    let entries = cache
+                        .peer_direct_messages_cache
+                        .entry(key.clone())
+                        .or_default();
+                    if let Some(existing) = entries.iter_mut().find(|m| m.id == message.id) {
+                        *existing = message.clone();
+                    } else {
+                        entries.push(message.clone());
+                    }
+                }
+            }
+            match result {
+                Ok(Ok(_)) => {
+                    controller.reproject_peer_direct();
+                    controller.refresh_peer_direct_messages(iid_owned, parsed_bot);
+                }
+                Ok(Err(err)) => {
+                    controller.peer_direct_error.set(Some(err.message.into()));
+                    controller.reproject_peer_direct();
+                }
+                Err(err) => {
+                    controller
+                        .peer_direct_error
+                        .set(Some(err.to_string().into()));
+                    controller.reproject_peer_direct();
+                }
+            }
+        });
+    }
+
+    pub(crate) fn clear_peer_direct_messages(&self, instance_id: &str, remote_bot_id: &str) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let Ok(parsed_bot) = BotId::parse(remote_bot_id) else {
+            return;
+        };
+        let req_gen = self.generation.get();
+        let key = (instance_id.to_owned(), parsed_bot.clone());
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let iid = instance_id.to_owned();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.clear_peer_direct_messages(iid, parsed_bot).await })
+                .await;
+            if !controller.alive.get()
+                || controller.generation.get() != req_gen
+                || !controller.feature_enabled.get_untracked()
+            {
+                return;
+            }
+            match result {
+                Ok(Ok(_)) => {
+                    {
+                        let mut cache = controller.cache.borrow_mut();
+                        cache
+                            .peer_direct_messages_cache
+                            .insert(key.clone(), Vec::new());
+                        cache.peer_direct_optimistic_turns.remove(&key);
+                    }
+                    controller.peer_direct_error.set(None);
+                    controller.reproject_peer_direct();
+                }
+                Ok(Err(err)) => {
+                    controller.peer_direct_error.set(Some(err.message.into()));
+                }
+                Err(err) => {
+                    controller
+                        .peer_direct_error
+                        .set(Some(err.to_string().into()));
+                }
+            }
+        });
     }
 
     fn reproject_rooms(&self) {
@@ -2489,6 +2916,7 @@ impl BotController {
         }
         let has_cache = {
             let mut cache = self.cache.borrow_mut();
+            cache.active_peer_direct = None;
             cache.active_room_id = Some(room_id.to_owned());
             cache.room_unread.remove(room_id);
             let stale: Vec<(String, BotId)> = cache
@@ -2505,7 +2933,7 @@ impl BotController {
         };
         self.room_error.set(None);
         self.room_loading.set(!has_cache);
-        self.reproject_rooms();
+        self.reproject_overview();
         self.refresh_room_messages(room_id.to_owned());
     }
 
@@ -3104,13 +3532,36 @@ impl BotController {
         let cache = self.cache.clone();
         let clock = self.avatar_clock.clone();
         Rc::new(move |bot_id: &str, size_px: f32, interactive: bool| {
-            let lookup = cache.borrow().statuses.iter().find_map(|status| {
-                if status.bot.id.as_str() == bot_id {
-                    Some((status.bot.avatar.clone(), status.expression))
-                } else {
-                    None
-                }
-            });
+            let lookup = {
+                let guard = cache.borrow();
+                guard
+                    .statuses
+                    .iter()
+                    .find_map(|status| {
+                        if status.bot.id.as_str() == bot_id {
+                            Some((status.bot.avatar.clone(), status.expression))
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        let (iid, rbid) = decode_linked_bot_row_id(bot_id)?;
+                        let peer = guard.peer_instances.iter().find(|p| p.instance_id == iid);
+                        let summary = guard
+                            .remote_peer_bots
+                            .get(iid)
+                            .and_then(|bots| bots.iter().find(|b| b.bot_id.as_str() == rbid));
+                        let avatar = resolve_linked_bot_avatar(bot_id, summary);
+                        let online = peer.is_some_and(|p| p.online);
+                        let paused = summary.is_some_and(|b| b.paused);
+                        let expression = if !online || paused {
+                            BotExpressionState::Paused
+                        } else {
+                            BotExpressionState::Idle
+                        };
+                        Some((avatar, expression))
+                    })
+            };
             let (avatar, expression) =
                 lookup.unwrap_or_else(|| (BotAvatar::default(), BotExpressionState::Idle));
             crate::bot_avatar::render_mobile_bot_avatar(
@@ -4510,6 +4961,11 @@ impl BotController {
                 let nav = nav.clone();
                 Rc::new(move |bot_id: &str| {
                     controller.close_active_room();
+                    if let Some((instance_id, remote_bot_id)) = decode_linked_bot_row_id(bot_id) {
+                        controller.open_peer_direct_chat(instance_id, remote_bot_id);
+                        return;
+                    }
+                    controller.close_active_peer_direct();
                     if let Some(session_id) = controller.preferred_session_for_bot(bot_id) {
                         controller.select_topic(bot_id, &session_id, &nav);
                     } else {
@@ -4567,6 +5023,7 @@ impl BotController {
                     let nav = nav.clone();
                     Rc::new(move |bot_id: &str, session_id: &str| {
                         controller.close_active_room();
+                        controller.close_active_peer_direct();
                         controller.select_topic(bot_id, session_id, &nav);
                     })
                 },
@@ -4575,6 +5032,7 @@ impl BotController {
                     let nav = nav.clone();
                     Rc::new(move |bot_id: &str, title: Option<String>| {
                         controller.close_active_room();
+                        controller.close_active_peer_direct();
                         controller.create_direct_topic(bot_id, title, nav.clone());
                     })
                 },
@@ -4663,6 +5121,7 @@ impl BotController {
                     let nav = nav.clone();
                     Rc::new(move |bot_id: &str| {
                         controller.close_active_room();
+                        controller.close_active_peer_direct();
                         if let Some(session_id) = controller.preferred_session_for_bot(bot_id) {
                             controller.select_topic(bot_id, &session_id, &nav);
                         } else {
@@ -4673,6 +5132,38 @@ impl BotController {
                 on_close: {
                     let controller = self.clone();
                     Rc::new(move || controller.close_active_room())
+                },
+            },
+            peer_direct: PeerDirectChatHost {
+                active_peer: self.peer_direct_active,
+                turns: self.peer_direct_turns,
+                loading: self.peer_direct_loading,
+                sending: self.peer_direct_sending,
+                error: self.peer_direct_error,
+                render_avatar: Some(avatar_renderer.clone()),
+                on_send: {
+                    let controller = self.clone();
+                    Rc::new(move |instance_id: &str, remote_bot_id: &str, text: &str| {
+                        controller.send_peer_direct_message(instance_id, remote_bot_id, text);
+                    })
+                },
+                on_refresh: {
+                    let controller = self.clone();
+                    Rc::new(move |instance_id: &str, remote_bot_id: &str| {
+                        if let Ok(parsed) = BotId::parse(remote_bot_id) {
+                            controller.refresh_peer_direct_messages(instance_id.to_owned(), parsed);
+                        }
+                    })
+                },
+                on_clear: {
+                    let controller = self.clone();
+                    Rc::new(move |instance_id: &str, remote_bot_id: &str| {
+                        controller.clear_peer_direct_messages(instance_id, remote_bot_id);
+                    })
+                },
+                on_close: {
+                    let controller = self.clone();
+                    Rc::new(move || controller.close_active_peer_direct())
                 },
             },
             activity: BotActivityHost {
@@ -4885,6 +5376,10 @@ enum OverviewFetch {
         topics_supported: bool,
         session_to_bot: BTreeMap<String, BotId>,
         session_kinds: BTreeMap<String, vibex_core::BotSessionKind>,
+        peer_instances: Vec<PeerInstanceSummary>,
+        /// Per-instance fetch outcome for paired `RestrictedPeer` instances:
+        /// `Some(bots)` replaces cached bots; `None` (offline / transient error) preserves cache.
+        remote_peer_bots: BTreeMap<String, Option<Vec<DiscoverablePeerBotSummary>>>,
     },
 }
 
@@ -4909,6 +5404,15 @@ trait OverviewDataSource {
         &self,
         bot_id: BotId,
     ) -> vibex_backend::BackendFuture<'_, Vec<vibex_core::BotSessionLink>>;
+    fn list_peer_instances(&self) -> vibex_backend::BackendFuture<'_, Vec<PeerInstanceSummary>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn list_remote_discoverable_peer_bots(
+        &self,
+        _instance_id: String,
+    ) -> vibex_backend::BackendFuture<'_, Vec<DiscoverablePeerBotSummary>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 impl OverviewDataSource for dyn BotBackend + '_ {
@@ -4940,6 +5444,17 @@ impl OverviewDataSource for dyn BotBackend + '_ {
     ) -> vibex_backend::BackendFuture<'_, Vec<vibex_core::BotSessionLink>> {
         BotBackend::list_bot_sessions(self, bot_id)
     }
+
+    fn list_peer_instances(&self) -> vibex_backend::BackendFuture<'_, Vec<PeerInstanceSummary>> {
+        BotBackend::list_peer_instances(self)
+    }
+
+    fn list_remote_discoverable_peer_bots(
+        &self,
+        instance_id: String,
+    ) -> vibex_backend::BackendFuture<'_, Vec<DiscoverablePeerBotSummary>> {
+        BotBackend::list_remote_discoverable_peer_bots(self, instance_id)
+    }
 }
 
 async fn fetch_bot_overview(
@@ -4956,10 +5471,18 @@ async fn fetch_bot_overview_with<B: OverviewDataSource + ?Sized>(
         Err(err) if is_bot_unsupported(&err) => return Ok(OverviewFetch::Unsupported),
         Err(err) => return Err(err),
     };
-    let (needs_you_res, rooms_res) =
-        tokio::join!(backend.list_needs_you(None), backend.list_bot_rooms());
+    let (needs_you_res, rooms_res, peers_res) = tokio::join!(
+        backend.list_needs_you(None),
+        backend.list_bot_rooms(),
+        backend.list_peer_instances(),
+    );
     let needs_you = needs_you_res.unwrap_or_default();
     let rooms = rooms_res.unwrap_or_default();
+    let peer_instances: Vec<PeerInstanceSummary> = peers_res
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|peer| peer.trust_tier == PeerTrustTier::RestrictedPeer)
+        .collect();
 
     let mut session_to_bot = BTreeMap::new();
     let mut session_kinds = BTreeMap::new();
@@ -4984,20 +5507,34 @@ async fn fetch_bot_overview_with<B: OverviewDataSource + ?Sized>(
         .map(|status| status.bot.id.clone())
         .collect();
 
-    let per_bot_fetches = join_all(unarchived_ids.into_iter().map(|bot_id| async move {
-        let (topics_res, links_res) = tokio::join!(
-            backend.list_home_sessions(bot_id.clone()),
-            backend.list_bot_sessions(bot_id.clone()),
-        );
-        let topics = match topics_res {
-            Ok(list) => TopicsFetchResult::Loaded(list),
-            Err(err) if is_direct_topics_unsupported(&err) => TopicsFetchResult::Unsupported,
-            Err(_) => TopicsFetchResult::Error,
-        };
-        let links = links_res.unwrap_or_default();
-        (bot_id, topics, links)
-    }))
-    .await;
+    let online_peer_ids: Vec<String> = peer_instances
+        .iter()
+        .filter(|peer| peer.online)
+        .map(|peer| peer.instance_id.clone())
+        .collect();
+
+    let (per_bot_fetches, per_peer_fetches) = tokio::join!(
+        join_all(unarchived_ids.into_iter().map(|bot_id| async move {
+            let (topics_res, links_res) = tokio::join!(
+                backend.list_home_sessions(bot_id.clone()),
+                backend.list_bot_sessions(bot_id.clone()),
+            );
+            let topics = match topics_res {
+                Ok(list) => TopicsFetchResult::Loaded(list),
+                Err(err) if is_direct_topics_unsupported(&err) => TopicsFetchResult::Unsupported,
+                Err(_) => TopicsFetchResult::Error,
+            };
+            let links = links_res.unwrap_or_default();
+            (bot_id, topics, links)
+        })),
+        join_all(online_peer_ids.into_iter().map(|instance_id| async move {
+            let bots = backend
+                .list_remote_discoverable_peer_bots(instance_id.clone())
+                .await
+                .ok();
+            (instance_id, bots)
+        })),
+    );
 
     let mut topics_by_bot = BTreeMap::new();
     let mut any_topics_loaded = false;
@@ -5026,6 +5563,14 @@ async fn fetch_bot_overview_with<B: OverviewDataSource + ?Sized>(
         }
     }
     let topics_supported = any_topics_loaded || !any_topics_unsupported;
+    let mut remote_peer_bots: BTreeMap<String, Option<Vec<DiscoverablePeerBotSummary>>> =
+        BTreeMap::new();
+    for peer in &peer_instances {
+        remote_peer_bots.insert(peer.instance_id.clone(), None);
+    }
+    for (instance_id, bots) in per_peer_fetches {
+        remote_peer_bots.insert(instance_id, bots);
+    }
 
     Ok(OverviewFetch::Loaded {
         statuses,
@@ -5035,6 +5580,8 @@ async fn fetch_bot_overview_with<B: OverviewDataSource + ?Sized>(
         topics_supported,
         session_to_bot,
         session_kinds,
+        peer_instances,
+        remote_peer_bots,
     })
 }
 
@@ -5134,6 +5681,8 @@ fn apply_overview_to_cache(
     topics_supported: bool,
     mut session_to_bot: BTreeMap<String, BotId>,
     mut session_kinds: BTreeMap<String, vibex_core::BotSessionKind>,
+    peer_instances: Vec<PeerInstanceSummary>,
+    remote_peer_bots: BTreeMap<String, Option<Vec<DiscoverablePeerBotSummary>>>,
 ) -> BotExcludedIds {
     let surviving_ids: HashSet<BotId> = statuses.iter().map(|s| s.bot.id.clone()).collect();
     if topics_supported {
@@ -5170,6 +5719,38 @@ fn apply_overview_to_cache(
     cache.topics_supported = topics_supported;
     cache.session_to_bot = session_to_bot;
     cache.session_kinds = session_kinds;
+
+    let surviving_peer_ids: HashSet<String> = peer_instances
+        .iter()
+        .filter(|peer| peer.trust_tier == PeerTrustTier::RestrictedPeer)
+        .map(|peer| peer.instance_id.clone())
+        .collect();
+    let mut merged_peer_bots = BTreeMap::new();
+    for (instance_id, fetched) in remote_peer_bots {
+        if !surviving_peer_ids.contains(&instance_id) {
+            continue;
+        }
+        match fetched {
+            Some(bots) => {
+                merged_peer_bots.insert(instance_id, bots);
+            }
+            None => {
+                if let Some(prev) = cache.remote_peer_bots.get(&instance_id) {
+                    merged_peer_bots.insert(instance_id, prev.clone());
+                }
+            }
+        }
+    }
+    cache.peer_instances = peer_instances
+        .into_iter()
+        .filter(|peer| peer.trust_tier == PeerTrustTier::RestrictedPeer)
+        .collect();
+    cache.remote_peer_bots = merged_peer_bots;
+    if let Some((ref active_iid, _)) = cache.active_peer_direct
+        && !surviving_peer_ids.contains(active_iid)
+    {
+        cache.active_peer_direct = None;
+    }
 
     cache
         .selected_session_by_bot
@@ -6511,6 +7092,257 @@ fn project_sidebar_rows(
         .collect()
 }
 
+const LINKED_BOT_ROW_PREFIX: &str = "peer:";
+
+pub(crate) fn encode_linked_bot_row_id(instance_id: &str, remote_bot_id: &BotId) -> String {
+    format!(
+        "{LINKED_BOT_ROW_PREFIX}{instance_id}:{}",
+        remote_bot_id.as_str()
+    )
+}
+
+pub(crate) fn decode_linked_bot_row_id(row_id: &str) -> Option<(&str, &str)> {
+    let rest = row_id.strip_prefix(LINKED_BOT_ROW_PREFIX)?;
+    let (instance_id, remote_bot_id) = rest.rsplit_once(':')?;
+    if instance_id.trim().is_empty() || remote_bot_id.trim().is_empty() {
+        return None;
+    }
+    Some((instance_id, remote_bot_id))
+}
+
+fn parse_linked_avatar_color(raw: &str) -> Option<BotAvatarColor> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix('#')
+        && hex.len() == 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&hex[0..2], 16),
+            u8::from_str_radix(&hex[2..4], 16),
+            u8::from_str_radix(&hex[4..6], 16),
+        )
+    {
+        return Some(BotAvatarColor::Custom { r, g, b });
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "slate" => Some(BotAvatarColor::Slate),
+        "indigo" => Some(BotAvatarColor::Indigo),
+        "sky" => Some(BotAvatarColor::Sky),
+        "teal" => Some(BotAvatarColor::Teal),
+        "emerald" => Some(BotAvatarColor::Emerald),
+        "amber" => Some(BotAvatarColor::Amber),
+        "coral" => Some(BotAvatarColor::Coral),
+        "rose" => Some(BotAvatarColor::Rose),
+        "plum" => Some(BotAvatarColor::Plum),
+        "obsidian" => Some(BotAvatarColor::Obsidian),
+        "monochrome" => Some(BotAvatarColor::Monochrome),
+        _ => None,
+    }
+}
+
+fn resolve_linked_bot_avatar(
+    seed_key: &str,
+    summary: Option<&DiscoverablePeerBotSummary>,
+) -> BotAvatar {
+    if let Some(avatar) = summary.and_then(|s| s.avatar.clone()) {
+        return avatar;
+    }
+    let presets = vibex_ui::bot_avatar::gallery_presets();
+    let seed = vibex_ui::bot_avatar::hash_seed(seed_key);
+    let preset = summary
+        .and_then(|s| s.avatar_id.as_deref())
+        .and_then(|id| presets.iter().find(|p| p.spec.id == id))
+        .or_else(|| presets.get((seed as usize) % presets.len().max(1)));
+    let (spec, default_color) = match preset {
+        Some(p) => (p.spec.clone(), p.default_color),
+        None => (
+            vibex_ui::bot_avatar::resolve_bot_silhouette(&BotAvatar::default()),
+            BotAvatarColor::Indigo,
+        ),
+    };
+    let tile_color = summary
+        .and_then(|s| s.avatar_color.as_deref())
+        .and_then(parse_linked_avatar_color)
+        .unwrap_or(default_color);
+    BotAvatar {
+        kind: BotAvatarKind::Silhouette { spec },
+        tile_color,
+        outfit: None,
+        revision: 1,
+    }
+}
+
+fn project_linked_sidebar_rows(
+    peer_instances: &[PeerInstanceSummary],
+    remote_peer_bots: &BTreeMap<String, Vec<DiscoverablePeerBotSummary>>,
+    active_peer_direct: Option<&(String, BotId)>,
+    locale: vibex_ui::locale::Locale,
+) -> Vec<BotSidebarRowView> {
+    let mut colleagues: Vec<&PeerInstanceSummary> = peer_instances
+        .iter()
+        .filter(|peer| peer.trust_tier == PeerTrustTier::RestrictedPeer)
+        .collect();
+    colleagues.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.instance_id.cmp(&b.instance_id))
+    });
+
+    let mut rows = Vec::new();
+    for peer in colleagues {
+        let Some(bots) = remote_peer_bots.get(&peer.instance_id) else {
+            continue;
+        };
+        let mut sorted_bots: Vec<&DiscoverablePeerBotSummary> = bots.iter().collect();
+        sorted_bots.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.bot_id.as_str().cmp(b.bot_id.as_str()))
+        });
+        let peer_label = if peer.display_name.trim().is_empty() {
+            peer.instance_id.as_str()
+        } else {
+            peer.display_name.trim()
+        };
+        for remote_bot in sorted_bots {
+            let row_bot_id = encode_linked_bot_row_id(&peer.instance_id, &remote_bot.bot_id);
+            let expression = if !peer.online || remote_bot.paused {
+                BotExpressionState::Paused
+            } else {
+                BotExpressionState::Idle
+            };
+            let avatar = resolve_linked_bot_avatar(&row_bot_id, Some(remote_bot));
+            let expression_label = if !peer.online {
+                locale.text("Offline", "离线", "離線").to_owned()
+            } else if remote_bot.paused {
+                locale.text("Paused", "已暂停", "已暫停").to_owned()
+            } else {
+                locale.text("Online", "在线", "在線").to_owned()
+            };
+            let second_line =
+                if peer.online && !remote_bot.paused && !remote_bot.description.trim().is_empty() {
+                    remote_bot.description.trim().to_owned()
+                } else {
+                    format!("{expression_label} · {peer_label}")
+                };
+            let active = active_peer_direct
+                .is_some_and(|(iid, rbid)| iid == &peer.instance_id && rbid == &remote_bot.bot_id);
+            rows.push(BotSidebarRowView {
+                bot_id: row_bot_id,
+                name: remote_bot.name.clone(),
+                avatar_svg: Some(bot_avatar_svg(&avatar, expression)),
+                accent_hex: bot_avatar_accent_hex(avatar.tile_color),
+                tag: Some(peer_label.to_owned()),
+                expression_label,
+                second_line,
+                second_line_tone: BotSecondLineTone::Muted,
+                activity_ts_ms: peer.last_seen_at_ms.unwrap_or(0),
+                active_workers: 0,
+                managed_session_count: 0,
+                needs_you_count: 0,
+                unread_count: 0,
+                is_running: false,
+                is_paused: remote_bot.paused,
+                is_quota_limited: false,
+                active,
+                bot_kind: BotSidebarBotKind::Linked,
+                topics_supported: false,
+                topics: Vec::new(),
+            });
+        }
+    }
+    rows
+}
+
+fn project_peer_direct_turns(
+    messages: &[PeerDirectChatMessage],
+    locale: vibex_ui::locale::Locale,
+) -> Vec<PeerDirectChatTurnView> {
+    messages
+        .iter()
+        .map(|msg| {
+            let pending = matches!(
+                msg.phase,
+                PeerCollaborationPhase::Dispatching
+                    | PeerCollaborationPhase::Running
+                    | PeerCollaborationPhase::Negotiating
+                    | PeerCollaborationPhase::ClaimedQueued
+                    | PeerCollaborationPhase::ClaimedWorking
+            );
+            let status_label = match msg.phase {
+                PeerCollaborationPhase::Dispatching | PeerCollaborationPhase::ClaimedQueued => {
+                    Some(
+                        locale
+                            .text(
+                                "Sending to linked Bot…",
+                                "正在发送给互联 Bot…",
+                                "正在傳送給互聯 Bot…",
+                            )
+                            .to_owned(),
+                    )
+                }
+                PeerCollaborationPhase::Running
+                | PeerCollaborationPhase::Negotiating
+                | PeerCollaborationPhase::ClaimedWorking => Some(
+                    locale
+                        .text("Thinking…", "正在回复…", "正在回覆…")
+                        .to_owned(),
+                ),
+                PeerCollaborationPhase::AwaitingOwnerReply
+                | PeerCollaborationPhase::AwaitingConsensusApproval
+                | PeerCollaborationPhase::DraftReady => Some(
+                    locale
+                        .text(
+                            "Awaiting review on peer",
+                            "等待对方审核确认",
+                            "等待對方審核確認",
+                        )
+                        .to_owned(),
+                ),
+                PeerCollaborationPhase::Declined => {
+                    Some(locale.text("Declined", "已被拒绝", "已被拒絕").to_owned())
+                }
+                PeerCollaborationPhase::Canceled => {
+                    Some(locale.text("Canceled", "已取消", "已取消").to_owned())
+                }
+                PeerCollaborationPhase::Expired => {
+                    Some(locale.text("Timed out", "已超时", "已逾時").to_owned())
+                }
+                PeerCollaborationPhase::Failed => {
+                    Some(locale.text("Failed", "发送失败", "傳送失敗").to_owned())
+                }
+                PeerCollaborationPhase::Completed => None,
+            };
+            let reply_text = msg
+                .reply_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            let error_text = msg
+                .error_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            PeerDirectChatTurnView {
+                id: msg.id.clone(),
+                prompt_text: msg.prompt_text.clone(),
+                reply_text,
+                error_text,
+                status_label,
+                pending,
+                created_at_ms: msg.created_at_ms,
+                updated_at_ms: msg.updated_at_ms,
+            }
+        })
+        .collect()
+}
+
 fn format_runtime_summary(bot: &BotRecord) -> String {
     let Some(runtime) = bot.default_runtime.as_ref() else {
         return String::new();
@@ -7200,6 +8032,27 @@ mod tests {
         needs_you: Vec<BotNeedsYouEntry>,
         topics_results: BTreeMap<BotId, Result<Vec<BotHomeSessionSummary>, BackendError>>,
         requested_topic_bots: std::sync::Mutex<Vec<BotId>>,
+        peer_instances: Result<Vec<PeerInstanceSummary>, BackendError>,
+        remote_peer_bots: BTreeMap<String, Result<Vec<DiscoverablePeerBotSummary>, BackendError>>,
+        requested_peer_instances: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeOverviewBackend {
+        fn new(
+            statuses: Vec<BotStatusSnapshot>,
+            needs_you: Vec<BotNeedsYouEntry>,
+            topics_results: BTreeMap<BotId, Result<Vec<BotHomeSessionSummary>, BackendError>>,
+        ) -> Self {
+            Self {
+                statuses,
+                needs_you,
+                topics_results,
+                requested_topic_bots: std::sync::Mutex::new(Vec::new()),
+                peer_instances: Ok(Vec::new()),
+                remote_peer_bots: BTreeMap::new(),
+                requested_peer_instances: std::sync::Mutex::new(Vec::new()),
+            }
+        }
     }
 
     impl OverviewDataSource for FakeOverviewBackend {
@@ -7241,6 +8094,29 @@ mod tests {
             _bot_id: BotId,
         ) -> vibex_backend::BackendFuture<'_, Vec<vibex_core::BotSessionLink>> {
             Box::pin(async move { Ok(Vec::new()) })
+        }
+
+        fn list_peer_instances(
+            &self,
+        ) -> vibex_backend::BackendFuture<'_, Vec<PeerInstanceSummary>> {
+            let res = self.peer_instances.clone();
+            Box::pin(async move { res })
+        }
+
+        fn list_remote_discoverable_peer_bots(
+            &self,
+            instance_id: String,
+        ) -> vibex_backend::BackendFuture<'_, Vec<DiscoverablePeerBotSummary>> {
+            self.requested_peer_instances
+                .lock()
+                .expect("lock")
+                .push(instance_id.clone());
+            let res = self
+                .remote_peer_bots
+                .get(&instance_id)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            Box::pin(async move { res })
         }
     }
 
@@ -7414,6 +8290,8 @@ mod tests {
             true,
             session_to_bot,
             session_kinds,
+            Vec::new(),
+            BTreeMap::new(),
         );
 
         assert!(!is_non_notification_bot_session(&cache, &home_sid));
@@ -7470,12 +8348,11 @@ mod tests {
             ]),
         );
 
-        let backend = FakeOverviewBackend {
-            statuses: vec![active_status.clone(), archived_status.clone()],
-            needs_you: Vec::new(),
+        let backend = FakeOverviewBackend::new(
+            vec![active_status.clone(), archived_status.clone()],
+            Vec::new(),
             topics_results,
-            requested_topic_bots: std::sync::Mutex::new(Vec::new()),
-        };
+        );
 
         let fetched = fetch_bot_overview_with(&backend)
             .await
@@ -7519,12 +8396,7 @@ mod tests {
                 "bot.listHomeSessions is not supported by this host",
             )),
         );
-        let backend = FakeOverviewBackend {
-            statuses: vec![status.clone()],
-            needs_you: Vec::new(),
-            topics_results,
-            requested_topic_bots: std::sync::Mutex::new(Vec::new()),
-        };
+        let backend = FakeOverviewBackend::new(vec![status.clone()], Vec::new(), topics_results);
 
         let fetched = fetch_bot_overview_with(&backend)
             .await
@@ -7694,6 +8566,8 @@ mod tests {
             topics_by_bot,
             true,
             session_to_bot,
+            BTreeMap::new(),
+            Vec::new(),
             BTreeMap::new(),
         );
         assert!(excluded.session_ids.contains(side_sid.as_str()));
@@ -8014,5 +8888,321 @@ mod tests {
             nsh_engine::EngineConfig::new(nsh_engine::Root::of::<BotHostStorageIsolationProbe>());
         let mut app = nsh_testing::Headless::start(config).unwrap();
         app.wait_for("bot-host-storage-isolation-ok").unwrap();
+    }
+
+    fn sample_peer_instance(
+        instance_id: &str,
+        display_name: &str,
+        trust_tier: PeerTrustTier,
+        online: bool,
+        last_seen_at_ms: Option<i64>,
+    ) -> PeerInstanceSummary {
+        PeerInstanceSummary {
+            instance_id: instance_id.to_owned(),
+            server_id: format!("srv_{instance_id}"),
+            display_name: display_name.to_owned(),
+            transport_kind: vibex_core::PeerTransportKind::Relay,
+            trust_tier,
+            default_peer_link_preset: vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
+            confirm_before_autonomous_ask: true,
+            online,
+            capabilities: Vec::new(),
+            last_seen_at_ms,
+        }
+    }
+
+    fn sample_remote_peer_bot(
+        bot_id: &str,
+        name: &str,
+        description: &str,
+        paused: bool,
+    ) -> DiscoverablePeerBotSummary {
+        DiscoverablePeerBotSummary {
+            bot_id: BotId::parse(bot_id).expect("valid bot id"),
+            slug: name.to_ascii_lowercase().replace(' ', "-"),
+            name: name.to_owned(),
+            description: description.to_owned(),
+            avatar: None,
+            avatar_id: Some("clover".to_owned()),
+            avatar_color: Some("emerald".to_owned()),
+            paused,
+            autonomy_preset: BotAutonomyPreset::default(),
+            execution_policy: BotExecutionPolicy::default(),
+        }
+    }
+
+    #[test]
+    fn linked_bot_row_id_round_trips_including_colons_in_instance_id() {
+        let bot_id = BotId::parse("bot_01J000000000000000000000R").unwrap();
+        let encoded = encode_linked_bot_row_id("peer:lan:192.168.1.9", &bot_id);
+        assert_eq!(
+            encoded,
+            "peer:peer:lan:192.168.1.9:bot_01J000000000000000000000R"
+        );
+        assert_eq!(
+            decode_linked_bot_row_id(&encoded),
+            Some(("peer:lan:192.168.1.9", "bot_01J000000000000000000000R"))
+        );
+        assert_eq!(
+            decode_linked_bot_row_id("bot_01J000000000000000000000R"),
+            None
+        );
+        assert_eq!(decode_linked_bot_row_id("peer::bot_1"), None);
+    }
+
+    #[tokio::test]
+    async fn fetch_bot_overview_loads_online_restricted_peer_bots_and_preserves_offline_cache() {
+        let local_status = sample_status("bot_01J000000000000000000000A", "Local Bot");
+        let online_peer = sample_peer_instance(
+            "peer_colleague_a",
+            "Alice Mac",
+            PeerTrustTier::RestrictedPeer,
+            true,
+            Some(2_000),
+        );
+        let offline_peer = sample_peer_instance(
+            "peer_colleague_b",
+            "Bob Linux",
+            PeerTrustTier::RestrictedPeer,
+            false,
+            Some(1_000),
+        );
+        let self_peer = sample_peer_instance(
+            "peer_own_box",
+            "My Server",
+            PeerTrustTier::SameOwner,
+            true,
+            Some(3_000),
+        );
+        let alice_bot = sample_remote_peer_bot(
+            "bot_01J000000000000000000001A",
+            "Backend Arch",
+            "Owns API design",
+            false,
+        );
+        let bob_cached_bot = sample_remote_peer_bot(
+            "bot_01J000000000000000000001B",
+            "Infra Guard",
+            "Watches deploys",
+            false,
+        );
+
+        let mut backend =
+            FakeOverviewBackend::new(vec![local_status.clone()], Vec::new(), BTreeMap::new());
+        backend.peer_instances = Ok(vec![
+            online_peer.clone(),
+            offline_peer.clone(),
+            self_peer.clone(),
+        ]);
+        backend
+            .remote_peer_bots
+            .insert(online_peer.instance_id.clone(), Ok(vec![alice_bot.clone()]));
+
+        let fetched = fetch_bot_overview_with(&backend)
+            .await
+            .expect("overview succeeds");
+        let requested_peers = backend
+            .requested_peer_instances
+            .lock()
+            .expect("lock")
+            .clone();
+        // Only online RestrictedPeer instances are queried (SameOwner & offline skipped).
+        assert_eq!(requested_peers, vec![online_peer.instance_id.clone()]);
+
+        let OverviewFetch::Loaded {
+            statuses,
+            needs_you,
+            rooms,
+            topics_by_bot,
+            topics_supported,
+            session_to_bot,
+            session_kinds,
+            peer_instances,
+            remote_peer_bots,
+        } = fetched
+        else {
+            panic!("expected loaded overview");
+        };
+        assert_eq!(peer_instances.len(), 2);
+        assert!(
+            peer_instances
+                .iter()
+                .all(|peer| peer.trust_tier == PeerTrustTier::RestrictedPeer)
+        );
+
+        // Pre-seed cache with a previously discovered bot on the now-offline peer + a stale removed peer.
+        let mut cache = BotCache::default();
+        cache.remote_peer_bots.insert(
+            offline_peer.instance_id.clone(),
+            vec![bob_cached_bot.clone()],
+        );
+        cache.remote_peer_bots.insert(
+            "peer_removed".to_owned(),
+            vec![sample_remote_peer_bot(
+                "bot_01J000000000000000000001Z",
+                "Old",
+                "",
+                false,
+            )],
+        );
+
+        apply_overview_to_cache(
+            &mut cache,
+            statuses,
+            needs_you,
+            rooms,
+            topics_by_bot,
+            topics_supported,
+            session_to_bot,
+            session_kinds,
+            peer_instances,
+            remote_peer_bots,
+        );
+
+        assert_eq!(
+            cache.remote_peer_bots.get(&online_peer.instance_id),
+            Some(&vec![alice_bot])
+        );
+        assert_eq!(
+            cache.remote_peer_bots.get(&offline_peer.instance_id),
+            Some(&vec![bob_cached_bot])
+        );
+        assert!(!cache.remote_peer_bots.contains_key("peer_removed"));
+    }
+
+    #[test]
+    fn project_linked_sidebar_rows_sorts_deterministically_and_maps_status_and_active_state() {
+        let offline_peer = sample_peer_instance(
+            "peer_b",
+            "Bob Mac",
+            PeerTrustTier::RestrictedPeer,
+            false,
+            Some(1_000),
+        );
+        let online_peer = sample_peer_instance(
+            "peer_a",
+            "Alice Mac",
+            PeerTrustTier::RestrictedPeer,
+            true,
+            Some(5_000),
+        );
+        let zeta_bot = sample_remote_peer_bot("bot_01J000000000000000000002Z", "Zeta", "", true);
+        let alpha_bot = sample_remote_peer_bot(
+            "bot_01J000000000000000000002A",
+            "Alpha",
+            "Architecture reviews",
+            false,
+        );
+        let bob_bot = sample_remote_peer_bot(
+            "bot_01J000000000000000000002B",
+            "Deploy Bot",
+            "CI assistant",
+            false,
+        );
+
+        let remote_peer_bots = BTreeMap::from([
+            (
+                online_peer.instance_id.clone(),
+                vec![zeta_bot.clone(), alpha_bot.clone()],
+            ),
+            (offline_peer.instance_id.clone(), vec![bob_bot.clone()]),
+        ]);
+        let active_target = (online_peer.instance_id.clone(), alpha_bot.bot_id.clone());
+
+        let rows = project_linked_sidebar_rows(
+            &[offline_peer, online_peer],
+            &remote_peer_bots,
+            Some(&active_target),
+            vibex_ui::locale::Locale::ZhCn,
+        );
+
+        assert_eq!(rows.len(), 3);
+        // Online peer comes first, with bots sorted alphabetically (Alpha before Zeta).
+        assert_eq!(rows[0].name, "Alpha");
+        assert_eq!(rows[0].bot_kind, BotSidebarBotKind::Linked);
+        assert_eq!(rows[0].tag.as_deref(), Some("Alice Mac"));
+        assert_eq!(rows[0].expression_label, "在线");
+        assert_eq!(rows[0].second_line, "Architecture reviews");
+        assert!(rows[0].active);
+        assert!(!rows[0].is_paused);
+        assert!(!rows[0].topics_supported);
+        assert!(rows[0].avatar_svg.is_some());
+
+        assert_eq!(rows[1].name, "Zeta");
+        assert_eq!(rows[1].expression_label, "已暂停");
+        assert_eq!(rows[1].second_line, "已暂停 · Alice Mac");
+        assert!(rows[1].is_paused);
+        assert!(!rows[1].active);
+
+        assert_eq!(rows[2].name, "Deploy Bot");
+        assert_eq!(rows[2].tag.as_deref(), Some("Bob Mac"));
+        assert_eq!(rows[2].expression_label, "离线");
+        assert_eq!(rows[2].second_line, "离线 · Bob Mac");
+        assert!(!rows[2].is_paused);
+    }
+
+    #[test]
+    fn project_peer_direct_turns_maps_phases_replies_and_errors() {
+        let remote_bot_id = BotId::parse("bot_01J000000000000000000003A").unwrap();
+        let messages = vec![
+            PeerDirectChatMessage {
+                id: "m1".to_owned(),
+                instance_id: "peer_a".to_owned(),
+                remote_bot_id: remote_bot_id.clone(),
+                remote_bot_name: "Alpha".to_owned(),
+                trace_id: "t1".to_owned(),
+                idempotency_key: "k1".to_owned(),
+                prompt_text: "Check API schema".to_owned(),
+                phase: PeerCollaborationPhase::Completed,
+                reply_text: Some("Schema looks consistent.".to_owned()),
+                error_text: None,
+                created_at_ms: 100,
+                updated_at_ms: 200,
+            },
+            PeerDirectChatMessage {
+                id: "m2".to_owned(),
+                instance_id: "peer_a".to_owned(),
+                remote_bot_id: remote_bot_id.clone(),
+                remote_bot_name: "Alpha".to_owned(),
+                trace_id: "t2".to_owned(),
+                idempotency_key: "k2".to_owned(),
+                prompt_text: "Run bench".to_owned(),
+                phase: PeerCollaborationPhase::Running,
+                reply_text: None,
+                error_text: None,
+                created_at_ms: 300,
+                updated_at_ms: 310,
+            },
+            PeerDirectChatMessage {
+                id: "m3".to_owned(),
+                instance_id: "peer_a".to_owned(),
+                remote_bot_id,
+                remote_bot_name: "Alpha".to_owned(),
+                trace_id: "t3".to_owned(),
+                idempotency_key: "k3".to_owned(),
+                prompt_text: "Push tag".to_owned(),
+                phase: PeerCollaborationPhase::Failed,
+                reply_text: None,
+                error_text: Some("Peer unreachable".to_owned()),
+                created_at_ms: 400,
+                updated_at_ms: 410,
+            },
+        ];
+
+        let turns = project_peer_direct_turns(&messages, vibex_ui::locale::Locale::ZhCn);
+        assert_eq!(turns.len(), 3);
+        assert_eq!(
+            turns[0].reply_text.as_deref(),
+            Some("Schema looks consistent.")
+        );
+        assert!(!turns[0].pending);
+        assert!(turns[0].status_label.is_none());
+
+        assert!(turns[1].pending);
+        assert_eq!(turns[1].status_label.as_deref(), Some("正在回复…"));
+
+        assert!(!turns[2].pending);
+        assert_eq!(turns[2].error_text.as_deref(), Some("Peer unreachable"));
+        assert_eq!(turns[2].status_label.as_deref(), Some("发送失败"));
     }
 }
