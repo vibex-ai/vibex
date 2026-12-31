@@ -1694,6 +1694,7 @@ impl VibexWorkbench {
         theme.background.l.to_bits().hash(&mut hasher);
         theme.foreground.l.to_bits().hash(&mut hasher);
         theme.primary.h.to_bits().hash(&mut hasher);
+        self.workspace_file_index_fingerprint().hash(&mut hasher);
         if is_last && let Some(status) = self.code_git_status_snapshot.borrow().as_ref() {
             (std::sync::Arc::as_ptr(status) as usize).hash(&mut hasher);
             status.workspace_id.as_str().hash(&mut hasher);
@@ -2054,6 +2055,7 @@ impl VibexWorkbench {
         let theme = cx.theme();
         f32::from(theme.font_size).to_bits().hash(&mut hasher);
         f32::from(theme.mono_font_size).to_bits().hash(&mut hasher);
+        self.workspace_file_index_fingerprint().hash(&mut hasher);
         if is_last && let Some(status) = self.code_git_status_snapshot.borrow().as_ref() {
             status.workspace_id.as_str().hash(&mut hasher);
             status.changes.len().hash(&mut hasher);

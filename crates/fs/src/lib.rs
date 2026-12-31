@@ -21,6 +21,11 @@ const MAX_SEARCH_DEPTH: usize = 64;
 const MAX_SEARCH_SNIPPET_CHARS: usize = 240;
 const MAX_TREE_ENTRIES: usize = 2000;
 pub const MAX_NATIVE_TREE_ENTRIES: usize = 100_000;
+/// Entry budget for multi-level recursive native file-tree prefetches
+/// (`max_depth > 1`). Breadth-first traversal fills shallow workspace folders
+/// first while preventing giant unignored cache/asset directories from pulling
+/// 100k unexpanded descendants into memory at once.
+pub const MAX_NATIVE_TREE_PREFETCH_ENTRIES: usize = 10_000;
 pub const MAX_MENTION_INDEX_ENTRIES: usize = 10_000;
 const FILE_READ_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_COPY_DEPTH: usize = 64;
@@ -1090,58 +1095,120 @@ impl WorkspaceFileService {
         if depth > max_depth || entries.len() >= max_entries {
             return Ok(());
         }
-        let read_dir = fs::read_dir(dir).map_err(|err| {
-            VibexError::storage("file_tree_read_failed", "failed to read directory")
-                .with_diagnostic("path", dir.display().to_string())
-                .with_diagnostic("error", err.to_string())
-        })?;
-        let mut directories = Vec::new();
-        for entry in read_dir {
-            if entries.len() >= max_entries {
+
+        // Traverse breadth-first, draining non-ignored directories before
+        // ignored ones so shallow source folders are always populated before
+        // deep cache/build subtrees can exhaust `max_entries`.
+        let mut normal_queue = VecDeque::new();
+        let mut ignored_queue = VecDeque::new();
+        normal_queue.push_back((dir.to_path_buf(), parent_path.map(ToOwned::to_owned), depth));
+
+        while entries.len() < max_entries {
+            let Some((cur_dir, cur_parent, cur_depth)) = normal_queue
+                .pop_front()
+                .or_else(|| ignored_queue.pop_front())
+            else {
                 break;
-            }
-            let entry = entry.map_err(|err| {
-                VibexError::storage("file_tree_entry_failed", "failed to read directory entry")
-                    .with_diagnostic("error", err.to_string())
-            })?;
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == ".git" {
+            };
+            if cur_depth > max_depth {
                 continue;
             }
-            if !include_hidden && is_hidden_name(&name) {
-                continue;
+            let read_dir = match fs::read_dir(&cur_dir) {
+                Ok(read_dir) => read_dir,
+                Err(_) if cur_depth > depth => continue,
+                Err(err) => {
+                    return Err(VibexError::storage(
+                        "file_tree_read_failed",
+                        "failed to read directory",
+                    )
+                    .with_diagnostic("path", cur_dir.display().to_string())
+                    .with_diagnostic("error", err.to_string()));
+                }
+            };
+            let mut local_normal_dirs = Vec::new();
+            let mut local_ignored_dirs = Vec::new();
+            for entry in read_dir {
+                if entries.len() >= max_entries {
+                    break;
+                }
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(_) if cur_depth > depth => continue,
+                    Err(err) => {
+                        return Err(VibexError::storage(
+                            "file_tree_entry_failed",
+                            "failed to read directory entry",
+                        )
+                        .with_diagnostic("error", err.to_string()));
+                    }
+                };
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name == ".git" {
+                    continue;
+                }
+                if !include_hidden && is_hidden_name(&name) {
+                    continue;
+                }
+                let path = entry.path();
+                // `DirEntry::metadata()` does not follow symlinks and reuses
+                // `WIN32_FIND_DATA` on Windows instead of opening a second
+                // handle per file.
+                let metadata = match entry.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(_) if cur_depth > depth => continue,
+                    Err(err) => {
+                        return Err(VibexError::storage(
+                            "file_metadata_failed",
+                            "failed to read file metadata",
+                        )
+                        .with_diagnostic("path", path.display().to_string())
+                        .with_diagnostic("error", err.to_string()));
+                    }
+                };
+                let relative_path = match cur_parent.as_deref() {
+                    Some(parent) if !parent.is_empty() => format!("{parent}/{name}"),
+                    _ => name.clone(),
+                };
+                let kind = kind_for_entry(&path, metadata.file_type());
+                let is_dir = kind == FileEntryKind::Directory;
+                let ignored = is_git_internal_path(&relative_path)
+                    || self.is_gitignored(&relative_path, kind);
+                let item = FileTreeEntry {
+                    workspace_id: self.workspace_id.clone(),
+                    path: relative_path.clone(),
+                    name: name.clone(),
+                    parent_path: cur_parent.clone(),
+                    kind,
+                    size_bytes: if metadata.is_file() {
+                        Some(metadata.len())
+                    } else {
+                        None
+                    },
+                    modified_at_ms: modified_at_ms(&metadata),
+                    hidden: is_hidden_name(&name),
+                    ignored,
+                };
+                entries.push(item);
+                if is_dir && cur_depth < max_depth {
+                    let sort_key = relative_path.to_lowercase();
+                    if ignored {
+                        local_ignored_dirs.push((path, relative_path, sort_key));
+                    } else {
+                        local_normal_dirs.push((path, relative_path, sort_key));
+                    }
+                }
             }
-            let item =
-                self.entry_for_path_with_parent(&path, parent_path.map(ToOwned::to_owned))?;
-            let is_dir = item.kind == FileEntryKind::Directory;
-            let ignored = item.ignored;
-            let rel = item.path.clone();
-            entries.push(item);
-            if is_dir {
-                directories.push((path, rel, ignored));
+
+            if cur_depth < max_depth && entries.len() < max_entries {
+                local_normal_dirs.sort_by(|left, right| left.2.cmp(&right.2));
+                for (path, rel, _) in local_normal_dirs {
+                    normal_queue.push_back((path, Some(rel), cur_depth + 1));
+                }
+                local_ignored_dirs.sort_by(|left, right| left.2.cmp(&right.2));
+                for (path, rel, _) in local_ignored_dirs {
+                    ignored_queue.push_back((path, Some(rel), cur_depth + 1));
+                }
             }
-        }
-
-        if depth >= max_depth {
-            return Ok(());
-        }
-
-        directories.sort_by_cached_key(|(_, rel, ignored)| (*ignored, rel.to_lowercase()));
-
-        for (path, rel, _) in directories {
-            if entries.len() >= max_entries {
-                break;
-            }
-            self.collect_tree(
-                &path,
-                Some(&rel),
-                depth + 1,
-                max_depth,
-                include_hidden,
-                max_entries,
-                entries,
-            )?;
         }
         Ok(())
     }
@@ -3689,6 +3756,41 @@ mod tests {
             subtree_entries
                 .iter()
                 .any(|entry| entry.path == "zzz-late/child.rs")
+        );
+        cleanup(root);
+    }
+
+    #[test]
+    fn tree_scan_uses_breadth_first_order_before_deep_blob_subtrees() {
+        let root = temp_root("tree-bfs-order");
+        let deep_cache = root.join("aaa-cache").join("blobs").join("00");
+        let source_dir = root.join("zzz-src");
+        fs::create_dir_all(&deep_cache).unwrap();
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(source_dir.join("main.rs"), "fn main() {}\n").unwrap();
+        for index in 0..120 {
+            fs::write(deep_cache.join(format!("blob-{index:04}.bin")), "x").unwrap();
+        }
+
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+        let entries = service
+            .list_tree_with_limit(
+                &FileTreeRequest {
+                    workspace_id,
+                    path: None,
+                    max_depth: Some(4),
+                    include_hidden: true,
+                },
+                32,
+            )
+            .unwrap();
+
+        assert!(entries.len() <= 32);
+        assert!(entries.iter().any(|entry| entry.path == "zzz-src"));
+        assert!(
+            entries.iter().any(|entry| entry.path == "zzz-src/main.rs"),
+            "shallow sibling file must be discovered before deep cache blobs exhaust the budget"
         );
         cleanup(root);
     }

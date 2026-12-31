@@ -1464,6 +1464,14 @@ pub struct VibexWorkbench {
     /// so `ComposerView::render_agent_generation_status` does not read
     /// `Entity<CodeWorkbench>` into `ComposerView::own_dependencies`.
     code_git_status_snapshot: crate::code_workbench::SharedGitStatusSnapshot,
+    /// Shared cached `WorkspaceFileIndex` maintained by `code_workbench` so
+    /// timeline turns and inline file chips reuse one `Arc` in O(1) without
+    /// pulling `Entity<CodeWorkbench>` into render dependencies.
+    code_workspace_file_index_snapshot: crate::code_workbench::SharedWorkspaceFileIndex,
+    /// Last observed fingerprint of `code_workspace_file_index_snapshot`'s
+    /// active index, used to refresh settled timeline turns once when a
+    /// workspace's file tree lands or mutates.
+    workspace_file_index_fingerprint: u64,
     /// Shared read-only mirror of active Side Chat tab session IDs in
     /// `code_workbench` so `VibexWorkbench::render_right_rail_activity_bar`
     /// never calls `code_workbench.read(cx)`.

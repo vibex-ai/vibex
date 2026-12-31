@@ -1447,24 +1447,34 @@ impl VibexWorkbench {
 
     pub(in crate::app) fn workspace_file_index(
         &self,
-        cx: &App,
+        _cx: &App,
     ) -> Arc<vibex_ui::file_preview::WorkspaceFileIndex> {
-        let workspace_root = self
-            .view_session()
+        let session = self.view_session();
+        let workspace_id = session.map(|session| &session.workspace_id);
+        let workspace_root = session
             .map(|session| session.workspace_root.clone())
             .or_else(|| self.composer_attachment_workspace_root());
-        let entries = self.code_workbench.read(cx).known_file_entries();
-        Arc::new(vibex_ui::file_preview::WorkspaceFileIndex::new(
-            workspace_root,
-            entries,
-        ))
+        self.code_workspace_file_index_snapshot
+            .borrow_mut()
+            .index_for(workspace_id, workspace_root.as_deref())
+    }
+
+    pub(in crate::app) fn workspace_file_index_fingerprint(&self) -> u64 {
+        let session = self.view_session();
+        let workspace_id = session.map(|session| &session.workspace_id);
+        let workspace_root = session
+            .map(|session| session.workspace_root.clone())
+            .or_else(|| self.composer_attachment_workspace_root());
+        self.code_workspace_file_index_snapshot
+            .borrow_mut()
+            .fingerprint_for(workspace_id, workspace_root.as_deref())
     }
 
     pub(in crate::app) fn file_hover_workspace_scope_for(
         &self,
         workspace_id: Option<&vibex_core::WorkspaceId>,
         workspace_root: Option<&str>,
-        cx: &App,
+        _cx: &App,
     ) -> String {
         if let Some(workspace_id) = workspace_id
             .cloned()
@@ -1472,7 +1482,12 @@ impl VibexWorkbench {
                 self.view_session()
                     .map(|session| session.workspace_id.clone())
             })
-            .or_else(|| self.code_workbench.read(cx).workspace_id())
+            .or_else(|| {
+                self.code_workspace_file_index_snapshot
+                    .borrow()
+                    .workspace_id
+                    .clone()
+            })
         {
             return format!("ws:{}", workspace_id.as_str());
         }
@@ -1810,7 +1825,12 @@ impl VibexWorkbench {
         let session_workspace_id = self
             .view_session()
             .map(|session| session.workspace_id.clone())
-            .or_else(|| self.code_workbench.read(cx).workspace_id());
+            .or_else(|| {
+                self.code_workspace_file_index_snapshot
+                    .borrow()
+                    .workspace_id
+                    .clone()
+            });
         let session_workspace_root = workspace_index.workspace_root.clone();
         let hover_enabled = self.ui_state.session.file_hover_preview_enabled;
 

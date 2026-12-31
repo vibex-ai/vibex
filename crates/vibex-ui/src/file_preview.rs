@@ -1,8 +1,9 @@
 //! Pure file-reference parsing, line-range slicing, and workspace path
 //! resolution shared by desktop file hover previews and inline file chips.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Maximum rendered lines inside a hover preview popover.
 pub const FILE_HOVER_MAX_LINES: usize = 400;
@@ -14,6 +15,10 @@ pub const FILE_HOVER_MAX_LINE_CHARS: usize = 2_000;
 pub const FILE_HOVER_CONTEXT_BEFORE: usize = 120;
 /// Maximum entries shown in a folder hover preview.
 pub const FILE_HOVER_MAX_FOLDER_ITEMS: usize = 100;
+/// Maximum workspace entries retained in [`WorkspaceFileIndex`] so giant
+/// non-source workspaces (e.g. shader/asset caches) cannot bloat memory or
+/// stall indexing. Shallower entries are prioritized first when capped.
+pub const WORKSPACE_FILE_INDEX_MAX_ENTRIES: usize = 20_000;
 
 /// Inclusive 1-based line range within a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -340,13 +345,60 @@ fn clip_line_chars(line: &str, max_chars: usize) -> (String, bool) {
 pub struct WorkspaceFileIndex {
     pub workspace_root: Option<String>,
     /// Exact workspace-relative file paths (`/`-separated).
-    files: BTreeSet<String>,
+    files: HashSet<Arc<str>>,
     /// Exact workspace-relative directory paths (`/`-separated, no trailing `/`).
-    directories: BTreeSet<String>,
-    /// Basename -> matching relative file paths (for unambiguous short mentions).
-    by_basename: BTreeMap<String, Vec<String>>,
-    /// Compact fingerprint for plugin parser-revision invalidation.
+    directories: HashSet<Arc<str>>,
+    /// Basename -> matching relative file paths (for unambiguous short mentions
+    /// and O(k) suffix lookup without scanning every indexed file).
+    by_basename: HashMap<Arc<str>, Vec<Arc<str>>>,
+    /// Compact deterministic fingerprint for plugin parser-revision invalidation.
     fingerprint: u64,
+}
+
+fn deterministic_str_hash(value: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn path_slash_depth(path: &str) -> usize {
+    path.bytes().filter(|&b| b == b'/').count()
+}
+
+fn retain_shallowest_entries(entries: &mut Vec<(String, bool)>, cap: usize) {
+    if entries.len() <= cap {
+        return;
+    }
+    const MAX_DEPTH_BUCKET: usize = 32;
+    let mut counts = [0usize; MAX_DEPTH_BUCKET + 1];
+    for (path, _) in entries.iter() {
+        let depth = path_slash_depth(path).min(MAX_DEPTH_BUCKET);
+        counts[depth] += 1;
+    }
+    let mut remaining = cap;
+    let mut cutoff_depth = MAX_DEPTH_BUCKET;
+    for (depth, &count) in counts.iter().enumerate() {
+        if count <= remaining {
+            remaining -= count;
+        } else {
+            cutoff_depth = depth;
+            break;
+        }
+    }
+    let mut cutoff_budget = remaining;
+    entries.retain(|(path, _)| {
+        let depth = path_slash_depth(path).min(MAX_DEPTH_BUCKET);
+        if depth < cutoff_depth {
+            true
+        } else if depth == cutoff_depth && cutoff_budget > 0 {
+            cutoff_budget -= 1;
+            true
+        } else {
+            false
+        }
+    });
 }
 
 impl WorkspaceFileIndex {
@@ -356,37 +408,76 @@ impl WorkspaceFileIndex {
     ) -> Self {
         use std::hash::{Hash, Hasher};
 
-        let mut files = BTreeSet::new();
-        let mut directories = BTreeSet::new();
-        let mut by_basename: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut normalized: Vec<(String, bool)> = entries
+            .into_iter()
+            .filter_map(|(raw_path, is_dir)| {
+                let norm = normalize_relative_slash_path(&raw_path);
+                (!norm.is_empty()).then_some((norm, is_dir))
+            })
+            .collect();
+        retain_shallowest_entries(&mut normalized, WORKSPACE_FILE_INDEX_MAX_ENTRIES);
 
-        for (raw_path, is_dir) in entries {
-            let norm = normalize_relative_slash_path(&raw_path);
-            if norm.is_empty() {
-                continue;
-            }
+        let estimated_files = normalized.iter().filter(|(_, is_dir)| !*is_dir).count();
+        let estimated_dirs = normalized.len().saturating_sub(estimated_files);
+        let mut files: HashSet<Arc<str>> = HashSet::with_capacity(estimated_files);
+        let mut directories: HashSet<Arc<str>> = HashSet::with_capacity(estimated_dirs);
+        let mut by_basename: HashMap<Arc<str>, Vec<Arc<str>>> =
+            HashMap::with_capacity(estimated_files);
+        let mut files_mix: u64 = 0;
+        let mut dirs_mix: u64 = 0;
+
+        for (norm, is_dir) in normalized {
             if is_dir {
-                directories.insert(norm.clone());
+                let path_arc = if directories.contains(norm.as_str()) {
+                    None
+                } else {
+                    let arc: Arc<str> = Arc::from(norm.as_str());
+                    dirs_mix = dirs_mix.wrapping_add(deterministic_str_hash(&arc));
+                    directories.insert(arc.clone());
+                    Some(arc)
+                };
+                let mut cursor = path_arc.as_deref().unwrap_or(norm.as_str());
+                while let Some((parent, _)) = cursor.rsplit_once('/') {
+                    if parent.is_empty() || directories.contains(parent) {
+                        break;
+                    }
+                    let parent_arc: Arc<str> = Arc::from(parent);
+                    dirs_mix = dirs_mix.wrapping_add(deterministic_str_hash(&parent_arc));
+                    directories.insert(parent_arc);
+                    cursor = parent;
+                }
             } else {
-                files.insert(norm.clone());
-                if let Some(base) = norm.rsplit('/').next() {
-                    by_basename
-                        .entry(base.to_string())
-                        .or_default()
-                        .push(norm.clone());
+                let inserted_arc = if files.contains(norm.as_str()) {
+                    None
+                } else {
+                    let arc: Arc<str> = Arc::from(norm.as_str());
+                    files_mix = files_mix.wrapping_add(deterministic_str_hash(&arc));
+                    files.insert(arc.clone());
+                    if let Some(base) = arc.rsplit('/').next().filter(|s| !s.is_empty()) {
+                        if let Some(bucket) = by_basename.get_mut(base) {
+                            bucket.push(arc.clone());
+                        } else {
+                            by_basename.insert(Arc::from(base), vec![arc.clone()]);
+                        }
+                    }
+                    Some(arc)
+                };
+                let mut cursor = inserted_arc.as_deref().unwrap_or(norm.as_str());
+                while let Some((parent, _)) = cursor.rsplit_once('/') {
+                    if parent.is_empty() || directories.contains(parent) {
+                        break;
+                    }
+                    let parent_arc: Arc<str> = Arc::from(parent);
+                    dirs_mix = dirs_mix.wrapping_add(deterministic_str_hash(&parent_arc));
+                    directories.insert(parent_arc);
+                    cursor = parent;
                 }
             }
-            // Record ancestor directories so folder mentions resolve even if
-            // the tree only loaded deeper files.
-            let mut cursor = norm.as_str();
-            while let Some((parent, _)) = cursor.rsplit_once('/') {
-                if parent.is_empty() {
-                    break;
-                }
-                if !directories.insert(parent.to_string()) {
-                    break;
-                }
-                cursor = parent;
+        }
+
+        for bucket in by_basename.values_mut() {
+            if bucket.len() > 1 {
+                bucket.sort_unstable();
             }
         }
 
@@ -394,9 +485,8 @@ impl WorkspaceFileIndex {
         workspace_root.hash(&mut hasher);
         files.len().hash(&mut hasher);
         directories.len().hash(&mut hasher);
-        for path in files.iter().take(64) {
-            path.hash(&mut hasher);
-        }
+        files_mix.hash(&mut hasher);
+        dirs_mix.hash(&mut hasher);
         Self {
             workspace_root,
             files,
@@ -408,6 +498,14 @@ impl WorkspaceFileIndex {
 
     pub fn fingerprint(&self) -> u64 {
         self.fingerprint
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn directory_count(&self) -> usize {
+        self.directories.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -422,6 +520,28 @@ impl WorkspaceFileIndex {
         self.directories.contains(relative)
     }
 
+    /// Resolves an unambiguous `/`-delimited path suffix by indexing into
+    /// `by_basename` on the trailing filename segment, avoiding an O(N) scan
+    /// over all indexed workspace files.
+    fn resolve_unique_suffix(&self, norm: &str) -> Option<&str> {
+        let base = norm.rsplit('/').next()?;
+        if base.is_empty() {
+            return None;
+        }
+        let candidates = self.by_basename.get(base)?;
+        let suffix = format!("/{norm}");
+        let mut matched: Option<&str> = None;
+        for file in candidates {
+            if file.ends_with(&suffix) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(file.as_ref());
+            }
+        }
+        matched
+    }
+
     /// Resolves a normalized workspace-relative path, unambiguous suffix, or
     /// unique filename basename against the indexed workspace tree.
     ///
@@ -431,33 +551,21 @@ impl WorkspaceFileIndex {
         if norm.is_empty() {
             return None;
         }
-        if self.files.contains(&norm) {
+        if self.files.contains(norm.as_str()) {
             return Some((norm, false));
         }
-        if self.directories.contains(&norm) {
+        if self.directories.contains(norm.as_str()) {
             return Some((norm, true));
         }
         if norm.contains('/') {
-            let suffix = format!("/{norm}");
-            let mut matched: Option<&String> = None;
-            let mut ambiguous = false;
-            for file in &self.files {
-                if file.ends_with(&suffix) {
-                    if matched.is_some() {
-                        ambiguous = true;
-                        break;
-                    }
-                    matched = Some(file);
-                }
-            }
-            if !ambiguous && let Some(found) = matched {
-                return Some((found.clone(), false));
+            if let Some(found) = self.resolve_unique_suffix(&norm) {
+                return Some((found.to_string(), false));
             }
         } else if looks_like_filename(&norm)
-            && let Some(matches) = self.by_basename.get(&norm)
+            && let Some(matches) = self.by_basename.get(norm.as_str())
             && matches.len() == 1
         {
-            return Some((matches[0].clone(), false));
+            return Some((matches[0].to_string(), false));
         }
         None
     }
@@ -541,7 +649,7 @@ pub fn resolve_inline_code_file_ref(
     }
 
     // 2. Exact file match in workspace index.
-    if index.files.contains(&relative_candidate) {
+    if index.files.contains(relative_candidate.as_str()) {
         return Some(ResolvedInlineFileRef {
             display_name: basename_of(&relative_candidate).to_string(),
             path: relative_candidate,
@@ -554,7 +662,7 @@ pub fn resolve_inline_code_file_ref(
     //    separator, trailing slash, or no line range, to avoid matching plain
     //    words like `src` unless written with `/` or known project dir).
     if range.is_none()
-        && index.directories.contains(&relative_candidate)
+        && index.directories.contains(relative_candidate.as_str())
         && (cleaned.contains('/') || cleaned.contains('\\') || relative_candidate.contains('-'))
     {
         return Some(ResolvedInlineFileRef {
@@ -567,40 +675,28 @@ pub fn resolve_inline_code_file_ref(
 
     // 4. Suffix path match (e.g. `src/lib.rs` or `android/app/build.gradle`)
     //    when unambiguous in the workspace index.
-    if relative_candidate.contains('/') {
-        let suffix = format!("/{relative_candidate}");
-        let mut matched: Option<&String> = None;
-        let mut ambiguous = false;
-        for file in &index.files {
-            if file.ends_with(&suffix) {
-                if matched.is_some() {
-                    ambiguous = true;
-                    break;
-                }
-                matched = Some(file);
-            }
-        }
-        if !ambiguous && let Some(found) = matched {
-            return Some(ResolvedInlineFileRef {
-                display_name: basename_of(found).to_string(),
-                path: found.clone(),
-                range,
-                is_directory: false,
-            });
-        }
+    if relative_candidate.contains('/')
+        && let Some(found) = index.resolve_unique_suffix(&relative_candidate)
+    {
+        return Some(ResolvedInlineFileRef {
+            display_name: basename_of(found).to_string(),
+            path: found.to_string(),
+            range,
+            is_directory: false,
+        });
     }
 
     // 5. Unique basename match for filename-shaped tokens (e.g.
     //    `ConnectionService.java:170-185`, `Cargo.toml`, `build.gradle:1-4`).
     if !relative_candidate.contains('/')
         && looks_like_filename(&relative_candidate)
-        && let Some(matches) = index.by_basename.get(&relative_candidate)
+        && let Some(matches) = index.by_basename.get(relative_candidate.as_str())
         && matches.len() == 1
     {
         let found = &matches[0];
         return Some(ResolvedInlineFileRef {
             display_name: relative_candidate,
-            path: found.clone(),
+            path: found.to_string(),
             range,
             is_directory: false,
         });
@@ -934,5 +1030,73 @@ mod tests {
                 Some(FileLineRange { start: 10, end: 24 })
             )
         );
+    }
+
+    #[test]
+    fn suffix_lookup_uses_basename_bucket_and_rejects_ambiguous_matches() {
+        let index = WorkspaceFileIndex::new(
+            None,
+            [
+                ("apps/mobile/src/lib.rs".to_string(), false),
+                ("apps/server/src/lib.rs".to_string(), false),
+                ("crates/fs/src/watcher.rs".to_string(), false),
+            ],
+        );
+
+        assert_eq!(
+            index.resolve_relative_entry("mobile/src/lib.rs"),
+            Some(("apps/mobile/src/lib.rs".to_string(), false))
+        );
+        assert_eq!(
+            resolve_inline_code_file_ref("fs/src/watcher.rs:12", &index).map(|r| (r.path, r.range)),
+            Some((
+                "crates/fs/src/watcher.rs".to_string(),
+                Some(FileLineRange { start: 12, end: 12 })
+            ))
+        );
+        // `src/lib.rs` matches two files and must stay unresolved.
+        assert_eq!(index.resolve_relative_entry("src/lib.rs"), None);
+        assert!(resolve_inline_code_file_ref("src/lib.rs", &index).is_none());
+        // Unknown basename exits in O(1) without false matches.
+        assert_eq!(index.resolve_relative_entry("foo/nonexistent.rs"), None);
+    }
+
+    #[test]
+    fn workspace_file_index_fingerprint_is_order_independent_and_depth_capped() {
+        let forward = WorkspaceFileIndex::new(
+            Some("/repo".to_string()),
+            [
+                ("Cargo.toml".to_string(), false),
+                ("src/main.rs".to_string(), false),
+                ("src/lib.rs".to_string(), false),
+                ("docs".to_string(), true),
+            ],
+        );
+        let reverse = WorkspaceFileIndex::new(
+            Some("/repo".to_string()),
+            [
+                ("docs".to_string(), true),
+                ("src/lib.rs".to_string(), false),
+                ("src/main.rs".to_string(), false),
+                ("Cargo.toml".to_string(), false),
+            ],
+        );
+        assert_eq!(forward, reverse);
+        assert_eq!(forward.fingerprint(), reverse.fingerprint());
+
+        let mut huge = Vec::with_capacity(WORKSPACE_FILE_INDEX_MAX_ENTRIES + 500);
+        for i in 0..(WORKSPACE_FILE_INDEX_MAX_ENTRIES + 498) {
+            huge.push((
+                format!("cache/pipelines/blobs/{:02}/blob_{i:06}", i % 256),
+                false,
+            ));
+        }
+        huge.push(("series-s.cmd".to_string(), false));
+        huge.push(("larp/options.ini".to_string(), false));
+
+        let capped = WorkspaceFileIndex::new(None, huge);
+        assert!(capped.file_count() <= WORKSPACE_FILE_INDEX_MAX_ENTRIES);
+        assert!(capped.contains_file("series-s.cmd"));
+        assert!(capped.contains_file("larp/options.ini"));
     }
 }

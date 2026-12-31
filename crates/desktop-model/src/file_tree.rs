@@ -245,6 +245,8 @@ pub struct FileTreeProjection {
     visible_rows: Arc<Vec<FileExplorerRow>>,
     #[serde(skip)]
     presentation_revision: u64,
+    #[serde(skip)]
+    entries_revision: u64,
 }
 
 impl Default for FileTreeProjection {
@@ -271,6 +273,7 @@ impl Default for FileTreeProjection {
             show_ignored: true,
             visible_rows: Arc::default(),
             presentation_revision: 0,
+            entries_revision: 0,
         }
     }
 }
@@ -303,6 +306,7 @@ impl FileTreeProjection {
         self.query.clear();
         self.visible_rows = Arc::default();
         self.presentation_revision = self.presentation_revision.saturating_add(1).max(1);
+        self.entries_revision = self.entries_revision.wrapping_add(1).max(1);
         self.generation
     }
 
@@ -322,6 +326,13 @@ impl FileTreeProjection {
 
     pub fn presentation_revision(&self) -> u64 {
         self.presentation_revision
+    }
+
+    /// Monotonic revision bumped only when the set of indexed node paths or
+    /// entry kinds changes, leaving UI-only toggles (expand, select, sort,
+    /// filter, git status) free of downstream index rebuilds.
+    pub fn entries_revision(&self) -> u64 {
+        self.entries_revision
     }
 
     pub fn visible_rows_snapshot(&self) -> Arc<Vec<FileExplorerRow>> {
@@ -413,12 +424,17 @@ impl FileTreeProjection {
         // expanded grandchild whenever the shallower parent's answer arrived
         // last, which is exactly what a compacted chain (`aur/vibex-bin`) and
         // a second-level folder do.
+        let mut entries_changed = false;
+        let before_retain_len = self.nodes.len();
         self.nodes.retain(|path, _| {
             path == &base_path
                 || !path_is_equal_or_descendant(path, &base_path)
                 || incoming.contains_key(path)
                 || parent_path(path).as_deref().unwrap_or("") != base_path.as_str()
         });
+        if self.nodes.len() != before_retain_len {
+            entries_changed = true;
+        }
         for (path, entry) in incoming {
             let load_state = if entry.kind == FileEntryKind::Directory {
                 if self.load_generations.contains_key(&path) {
@@ -440,6 +456,13 @@ impl FileTreeProjection {
             } else {
                 FileTreeLoadState::Loaded
             };
+            if self
+                .nodes
+                .get(&path)
+                .is_none_or(|existing| existing.entry.kind != entry.kind)
+            {
+                entries_changed = true;
+            }
             self.nodes
                 .insert(path, FileTreeNode::new(entry, load_state));
         }
@@ -447,6 +470,9 @@ impl FileTreeProjection {
             self.root_load_state = FileTreeLoadState::Loaded;
         } else if let Some(node) = self.nodes.get_mut(&base_path) {
             node.load_state = FileTreeLoadState::Loaded;
+        }
+        if entries_changed {
+            self.entries_revision = self.entries_revision.wrapping_add(1).max(1);
         }
         self.selected_paths
             .retain(|path| self.nodes.contains_key(path));
@@ -512,6 +538,15 @@ impl FileTreeProjection {
                 (path, FileTreeNode::new(entry, load_state))
             })
             .collect();
+        let entries_changed = previous_nodes.len() != self.nodes.len()
+            || previous_nodes.iter().zip(self.nodes.iter()).any(
+                |((old_path, old_node), (new_path, new_node))| {
+                    old_path != new_path || old_node.entry.kind != new_node.entry.kind
+                },
+            );
+        if entries_changed {
+            self.entries_revision = self.entries_revision.wrapping_add(1).max(1);
+        }
         self.root_load_state = FileTreeLoadState::Loaded;
         self.load_generations
             .retain(|path, _| path.is_empty() || self.nodes.contains_key(path));
@@ -948,14 +983,21 @@ impl FileTreeProjection {
         for node in self.nodes.values_mut() {
             node.refresh_search_keys();
         }
+        if !replacements.is_empty() {
+            self.entries_revision = self.entries_revision.wrapping_add(1).max(1);
+        }
         self.rebuild_children_index();
         self.rebuild_visible_rows();
     }
 
     pub fn delete_path(&mut self, path: &str) {
         let path = normalize_relative_path(path);
+        let before_len = self.nodes.len();
         self.nodes
             .retain(|candidate, _| !path_is_equal_or_descendant(candidate, &path));
+        if self.nodes.len() != before_len {
+            self.entries_revision = self.entries_revision.wrapping_add(1).max(1);
+        }
         self.expanded_paths
             .retain(|candidate| !path_is_equal_or_descendant(candidate, &path));
         self.selected_paths
@@ -2495,5 +2537,65 @@ mod tests {
         ));
         assert!(tree.contains_path("keep.rs"));
         assert!(!tree.contains_path("removed.rs"));
+    }
+
+    #[test]
+    fn entries_revision_tracks_only_path_and_kind_changes() {
+        let workspace_id = WorkspaceId::new();
+        let mut tree = FileTreeProjection::default();
+        assert_eq!(tree.entries_revision(), 0);
+
+        tree.reset_workspace(workspace_id.clone());
+        let rev_after_reset = tree.entries_revision();
+        assert!(rev_after_reset > 0);
+
+        let initial_entries = vec![
+            entry(&workspace_id, "src", FileEntryKind::Directory),
+            entry(&workspace_id, "src/lib.rs", FileEntryKind::File),
+            entry(&workspace_id, "README.md", FileEntryKind::File),
+        ];
+        let gen1 = tree.begin_load("");
+        assert!(tree.apply_entries(&workspace_id, gen1, "", initial_entries.clone()));
+        let rev_after_load = tree.entries_revision();
+        assert!(rev_after_load > rev_after_reset);
+
+        // UI-only presentation mutations must not bump entries_revision.
+        assert!(tree.toggle_expanded("src"));
+        tree.select("src/lib.rs", false, false);
+        tree.set_sort_mode(FileTreeSortMode::NameDesc);
+        tree.set_query("lib");
+        tree.set_query("");
+        tree.set_git_changes(&[GitChange {
+            path: "src/lib.rs".to_string(),
+            original_path: None,
+            kind: GitChangeKind::Modified,
+            staged: false,
+            unstaged: true,
+            additions: 2,
+            deletions: 1,
+        }]);
+        assert_eq!(tree.entries_revision(), rev_after_load);
+
+        // Refreshing with identical entries applies the refresh but must not
+        // bump entries_revision.
+        let refresh1 = tree.begin_refresh();
+        assert!(tree.apply_refresh_entries(&workspace_id, refresh1, initial_entries.clone(), &[]));
+        assert_eq!(tree.entries_revision(), rev_after_load);
+
+        // Refreshing with an added file bumps entries_revision.
+        let mut updated_entries = initial_entries;
+        updated_entries.push(entry(&workspace_id, "src/main.rs", FileEntryKind::File));
+        let refresh2 = tree.begin_refresh();
+        assert!(tree.apply_refresh_entries(&workspace_id, refresh2, updated_entries, &[]));
+        let rev_after_add = tree.entries_revision();
+        assert!(rev_after_add > rev_after_load);
+
+        // Moving and deleting paths bump entries_revision.
+        tree.move_path("src/main.rs", "src/app.rs");
+        let rev_after_move = tree.entries_revision();
+        assert!(rev_after_move > rev_after_add);
+
+        tree.delete_path("src/app.rs");
+        assert!(tree.entries_revision() > rev_after_move);
     }
 }

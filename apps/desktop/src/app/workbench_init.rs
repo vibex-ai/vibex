@@ -331,6 +331,12 @@ impl VibexWorkbench {
         });
         let browser_texture_orphans = code_workbench.read(cx).browser_texture_orphans();
         let code_git_status_snapshot = code_workbench.read(cx).git_status_snapshot();
+        let code_workspace_file_index_snapshot =
+            code_workbench.read(cx).workspace_file_index_snapshot();
+        let workspace_file_index_fingerprint = code_workspace_file_index_snapshot
+            .borrow()
+            .index
+            .fingerprint();
         let code_active_side_chat_session_ids =
             code_workbench.read(cx).active_side_chat_session_ids();
         let code_active_right_rail_tool_ids = code_workbench.read(cx).active_right_rail_tool_ids();
@@ -790,6 +796,8 @@ impl VibexWorkbench {
                 USER_MESSAGE_THUMBNAIL_CACHE_LIMIT,
             ),
             code_git_status_snapshot,
+            code_workspace_file_index_snapshot,
+            workspace_file_index_fingerprint,
             code_active_side_chat_session_ids,
             code_active_right_rail_tool_ids,
             unified_right_workbench_snapshot,
@@ -1424,11 +1432,25 @@ impl VibexWorkbench {
             window,
             |this, workbench, _, cx| {
                 let next_count = workbench.read(cx).git_pending_commit_count();
-                if this.git_pending_commit_count == next_count {
+                let next_index_fp = this
+                    .code_workspace_file_index_snapshot
+                    .borrow()
+                    .index
+                    .fingerprint();
+                let count_changed = this.git_pending_commit_count != next_count;
+                let index_changed = this.workspace_file_index_fingerprint != next_index_fp;
+                if !count_changed && !index_changed {
                     return;
                 }
                 this.git_pending_commit_count = next_count;
-                cx.notify();
+                if index_changed {
+                    this.workspace_file_index_fingerprint = next_index_fp;
+                    this.timeline_turn_views.clear();
+                    this.notify_timeline_surface_views_only(cx);
+                }
+                if count_changed {
+                    cx.notify();
+                }
             },
         ));
         self._agent_subscriptions.push(cx.subscribe_in(

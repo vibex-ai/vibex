@@ -19,7 +19,8 @@ use vibex_core::{
 };
 use vibex_db::{GitSnapshotRepository, WorkspaceRepository};
 use vibex_fs::{
-    MAX_MENTION_INDEX_ENTRIES, MAX_NATIVE_TREE_ENTRIES, MentionFileEntry, WorkspaceFileService,
+    MAX_MENTION_INDEX_ENTRIES, MAX_NATIVE_TREE_ENTRIES, MAX_NATIVE_TREE_PREFETCH_ENTRIES,
+    MentionFileEntry, WorkspaceFileService,
 };
 
 use crate::{FileHandle, GitHandle};
@@ -143,8 +144,14 @@ impl FileHandle {
     }
 
     pub fn list_native_tree(&self, request: &FileTreeRequest) -> VibexResult<Vec<FileTreeEntry>> {
+        let max_depth = request.max_depth.unwrap_or(2);
+        let limit = if max_depth <= 1 {
+            MAX_NATIVE_TREE_ENTRIES
+        } else {
+            MAX_NATIVE_TREE_PREFETCH_ENTRIES
+        };
         self.service(&request.workspace_id)?
-            .list_tree_with_limit(request, MAX_NATIVE_TREE_ENTRIES)
+            .list_tree_with_limit(request, limit)
     }
 
     /// Returns a cached breadth-first workspace file index for composer `@` mentions.

@@ -2441,6 +2441,205 @@ struct GitMutationOutcome {
 pub(crate) type SharedGitStatusSnapshot =
     std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<GitStatusSummary>>>>;
 
+const WORKSPACE_FILE_INDEX_CACHE_LIMIT: usize = 6;
+const EMPTY_WORKSPACE_FILE_INDEX_CACHE_LIMIT: usize = 8;
+
+#[derive(Clone)]
+struct CachedWorkspaceFileIndexEntry {
+    workspace_id: Option<WorkspaceId>,
+    workspace_root: Option<String>,
+    entries_revision: u64,
+    index: std::sync::Arc<vibex_ui::file_preview::WorkspaceFileIndex>,
+}
+
+/// Shared read-only cache of the active workspace's [`WorkspaceFileIndex`]
+/// plus a small LRU of recently visited workspaces so timeline turns, hover
+/// previews, and markdown renderers can share one `Arc` in O(1) without
+/// calling `code_workbench.read(cx)`.
+pub(crate) struct WorkspaceFileIndexSnapshot {
+    pub workspace_id: Option<WorkspaceId>,
+    pub workspace_root: Option<String>,
+    pub entries_revision: u64,
+    pub index: std::sync::Arc<vibex_ui::file_preview::WorkspaceFileIndex>,
+    recent: Vec<CachedWorkspaceFileIndexEntry>,
+    empty_by_root: Vec<(
+        Option<String>,
+        std::sync::Arc<vibex_ui::file_preview::WorkspaceFileIndex>,
+    )>,
+}
+
+impl Default for WorkspaceFileIndexSnapshot {
+    fn default() -> Self {
+        let empty = std::sync::Arc::new(vibex_ui::file_preview::WorkspaceFileIndex::new(
+            None,
+            std::iter::empty::<(String, bool)>(),
+        ));
+        Self {
+            workspace_id: None,
+            workspace_root: None,
+            entries_revision: 0,
+            index: empty.clone(),
+            recent: Vec::new(),
+            empty_by_root: vec![(None, empty)],
+        }
+    }
+}
+
+impl WorkspaceFileIndexSnapshot {
+    fn empty_index_for(
+        &mut self,
+        workspace_root: Option<&str>,
+    ) -> std::sync::Arc<vibex_ui::file_preview::WorkspaceFileIndex> {
+        if let Some((_, existing)) = self
+            .empty_by_root
+            .iter()
+            .find(|(root, _)| root.as_deref() == workspace_root)
+        {
+            return existing.clone();
+        }
+        let created = std::sync::Arc::new(vibex_ui::file_preview::WorkspaceFileIndex::new(
+            workspace_root.map(str::to_string),
+            std::iter::empty::<(String, bool)>(),
+        ));
+        if self.empty_by_root.len() >= EMPTY_WORKSPACE_FILE_INDEX_CACHE_LIMIT {
+            self.empty_by_root.remove(0);
+        }
+        self.empty_by_root
+            .push((workspace_root.map(str::to_string), created.clone()));
+        created
+    }
+
+    fn remember_recent(&mut self, entry: CachedWorkspaceFileIndexEntry) {
+        if entry.workspace_id.is_none() {
+            return;
+        }
+        self.recent
+            .retain(|existing| existing.workspace_id != entry.workspace_id);
+        if self.recent.len() >= WORKSPACE_FILE_INDEX_CACHE_LIMIT {
+            self.recent.remove(0);
+        }
+        self.recent.push(entry);
+    }
+
+    pub(crate) fn sync_from_tree(
+        &mut self,
+        workspace_id: Option<WorkspaceId>,
+        workspace_root: Option<String>,
+        file_tree: &FileTreeProjection,
+    ) {
+        let entries_revision = file_tree.entries_revision();
+        if self.workspace_id == workspace_id
+            && self.workspace_root == workspace_root
+            && self.entries_revision == entries_revision
+        {
+            return;
+        }
+
+        if workspace_id.is_some()
+            && let Some(pos) = self.recent.iter().position(|entry| {
+                entry.workspace_id == workspace_id
+                    && entry.workspace_root == workspace_root
+                    && entry.entries_revision == entries_revision
+            })
+        {
+            let reused = self.recent.remove(pos);
+            let outgoing = CachedWorkspaceFileIndexEntry {
+                workspace_id: self.workspace_id.clone(),
+                workspace_root: self.workspace_root.clone(),
+                entries_revision: self.entries_revision,
+                index: self.index.clone(),
+            };
+            self.remember_recent(outgoing);
+            self.workspace_id = reused.workspace_id.clone();
+            self.workspace_root = reused.workspace_root.clone();
+            self.entries_revision = reused.entries_revision;
+            self.index = reused.index.clone();
+            self.remember_recent(reused);
+            return;
+        }
+
+        if self.workspace_id != workspace_id {
+            let outgoing = CachedWorkspaceFileIndexEntry {
+                workspace_id: self.workspace_id.clone(),
+                workspace_root: self.workspace_root.clone(),
+                entries_revision: self.entries_revision,
+                index: self.index.clone(),
+            };
+            self.remember_recent(outgoing);
+        }
+
+        let next_index = if file_tree.all_entries().next().is_none() {
+            self.empty_index_for(workspace_root.as_deref())
+        } else {
+            std::sync::Arc::new(vibex_ui::file_preview::WorkspaceFileIndex::new(
+                workspace_root.clone(),
+                file_tree
+                    .all_entries()
+                    .map(|entry| (entry.path.clone(), entry.kind == FileEntryKind::Directory)),
+            ))
+        };
+
+        self.workspace_id = workspace_id.clone();
+        self.workspace_root = workspace_root.clone();
+        self.entries_revision = entries_revision;
+        self.index = next_index.clone();
+        self.remember_recent(CachedWorkspaceFileIndexEntry {
+            workspace_id,
+            workspace_root,
+            entries_revision,
+            index: next_index,
+        });
+    }
+
+    pub(crate) fn index_for(
+        &mut self,
+        workspace_id: Option<&WorkspaceId>,
+        workspace_root: Option<&str>,
+    ) -> std::sync::Arc<vibex_ui::file_preview::WorkspaceFileIndex> {
+        if let Some(ws_id) = workspace_id {
+            if self.workspace_id.as_ref() == Some(ws_id) {
+                return self.index.clone();
+            }
+            if let Some(cached) = self
+                .recent
+                .iter()
+                .find(|entry| entry.workspace_id.as_ref() == Some(ws_id))
+            {
+                return cached.index.clone();
+            }
+            return self.empty_index_for(workspace_root);
+        }
+        if let Some(root) = workspace_root {
+            if self.workspace_root.as_deref() == Some(root) {
+                return self.index.clone();
+            }
+            if let Some(cached) = self
+                .recent
+                .iter()
+                .find(|entry| entry.workspace_root.as_deref() == Some(root))
+            {
+                return cached.index.clone();
+            }
+            return self.empty_index_for(Some(root));
+        }
+        if self.workspace_id.is_none() {
+            return self.index.clone();
+        }
+        self.empty_index_for(None)
+    }
+
+    pub(crate) fn fingerprint_for(
+        &mut self,
+        workspace_id: Option<&WorkspaceId>,
+        workspace_root: Option<&str>,
+    ) -> u64 {
+        self.index_for(workspace_id, workspace_root).fingerprint()
+    }
+}
+
+pub(crate) type SharedWorkspaceFileIndex =
+    std::rc::Rc<std::cell::RefCell<WorkspaceFileIndexSnapshot>>;
+
 pub(crate) type SharedActiveSideChatSessionIds = std::rc::Rc<std::cell::RefCell<BTreeSet<String>>>;
 
 pub(crate) type SharedActiveRightRailToolIds = std::rc::Rc<std::cell::RefCell<BTreeSet<String>>>;
@@ -2623,6 +2822,11 @@ pub struct CodeWorkbench {
     /// `code_workbench.read(cx)` (which would add `CodeWorkbench` to
     /// `ComposerView::own_dependencies`).
     git_status_snapshot: SharedGitStatusSnapshot,
+    /// Shared cached [`WorkspaceFileIndex`] updated only when workspace
+    /// selection or `file_tree.entries_revision()` changes, so timeline turns
+    /// and markdown inline tokens reuse one `Arc` without reading
+    /// `Entity<CodeWorkbench>`.
+    workspace_file_index_snapshot: SharedWorkspaceFileIndex,
     /// Shared read-only mirror of active Side Chat tab session IDs so
     /// `VibexWorkbench::render_right_rail_activity_bar` can highlight the
     /// active Side Chat button without calling `code_workbench.read(cx)`
@@ -2964,6 +3168,7 @@ impl CodeWorkbench {
             browser_surfaces: BTreeMap::new(),
             browser_texture_orphans: OrphanTextures::default(),
             git_status_snapshot: SharedGitStatusSnapshot::default(),
+            workspace_file_index_snapshot: SharedWorkspaceFileIndex::default(),
             active_side_chat_session_ids: SharedActiveSideChatSessionIds::default(),
             active_right_rail_tool_ids: SharedActiveRightRailToolIds::default(),
             unified_right_workbench_snapshot: SharedUnifiedRightWorkbenchSnapshot::default(),
@@ -3155,6 +3360,7 @@ impl CodeWorkbench {
             this.file_tree
                 .apply_entries(&workspace_id, generation, "", tree_entries)
         );
+        this.sync_workspace_file_index_snapshot();
         assert!(this.file_tree.toggle_expanded("src"));
         assert!(this.file_tree.toggle_expanded("docs"));
 
@@ -5578,6 +5784,7 @@ impl CodeWorkbench {
         self.file_tree = FileTreeProjection::default();
         self.git = GitWorkbenchState::default();
         self.sync_git_status_snapshot();
+        self.sync_workspace_file_index_snapshot();
         self.git_repository_available = true;
         self.workspace_root_available = true;
         // The watcher describes files on *this* machine. Once the panel is
@@ -5828,6 +6035,7 @@ impl CodeWorkbench {
             self.git.reset_workspace(workspace_id);
         }
         self.sync_git_status_snapshot();
+        self.sync_workspace_file_index_snapshot();
         // The incoming workspace starts out unprobed: the first status read
         // settles whether it is a repository at all. A folder that is not one
         // keeps its Files panel and simply never arms the Git surface.
@@ -5847,10 +6055,13 @@ impl CodeWorkbench {
             .map(|panel| self.apply_panel_presentation(panel))
             .unwrap_or((None, None));
         self.load_tree(cx);
-        // A restored expansion needs its own listing; the root load only walks
-        // the first few levels.
-        for path in restored_expanded_paths {
-            self.load_tree_path(path, cx);
+        // Only eagerly expand restored deep subtrees when the Files rail is
+        // actually visible; when hidden, `apply_panel_presentation` keeps the
+        // expanded paths and opening the panel triggers `refresh_file_tree`.
+        if self.files_surface_visible {
+            for path in restored_expanded_paths {
+                self.load_tree_path(path, cx);
+            }
         }
         self.refresh_git(cx);
         if let Some(hash) = restored_commit {
@@ -6568,6 +6779,7 @@ impl CodeWorkbench {
         }
         let ticket = self.file_tree.begin_refresh();
         self.tree_refreshing = true;
+        let root_max_depth = self.root_tree_max_depth();
         let request_workspace_id = workspace.id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             use futures_util::StreamExt as _;
@@ -6580,7 +6792,7 @@ impl CodeWorkbench {
                         let request = FileTreeRequest {
                             workspace_id: ws_id,
                             path: (!path.is_empty()).then_some(path.clone()),
-                            max_depth: Some(if path.is_empty() { 4 } else { 8 }),
+                            max_depth: Some(if path.is_empty() { root_max_depth } else { 8 }),
                             include_hidden: true,
                         };
                         let result = backend.file().file_tree(request).await;
@@ -6632,6 +6844,7 @@ impl CodeWorkbench {
                     entries,
                     &failed_subtrees,
                 ) {
+                    this.sync_workspace_file_index_snapshot();
                     this.remote_unchanged_tree_polls = 0;
                     this.reconcile_file_selection();
                     this.continue_file_search_directory_reveal(cx);
@@ -6800,10 +7013,15 @@ impl CodeWorkbench {
         };
         let path = normalized_relative_path(&path).unwrap_or_default();
         let ticket = self.file_tree.begin_load(&path);
+        let requested_depth = if path.is_empty() {
+            self.root_tree_max_depth()
+        } else {
+            8
+        };
         let request = FileTreeRequest {
             workspace_id: workspace.id.clone(),
             path: (!path.is_empty()).then_some(path.clone()),
-            max_depth: Some(if path.is_empty() { 4 } else { 8 }),
+            max_depth: Some(requested_depth),
             include_hidden: true,
         };
         if path.is_empty() {
@@ -6830,10 +7048,17 @@ impl CodeWorkbench {
                             .file_tree
                             .apply_entries(&workspace.id, ticket, &task_path, entries)
                         {
+                            this.sync_workspace_file_index_snapshot();
                             this.reconcile_file_selection();
                             this.continue_file_search_directory_reveal(cx);
                             this.continue_file_tree_reveal(cx);
                             this.sync_directory_watch(cx);
+                        }
+                        if task_path.is_empty()
+                            && this.files_surface_visible
+                            && requested_depth < this.root_tree_max_depth()
+                        {
+                            this.refresh_file_tree(cx);
                         }
                     }
                     Ok(Err(error)) => {
@@ -7172,6 +7397,10 @@ impl CodeWorkbench {
         self.git_status_snapshot.clone()
     }
 
+    pub(crate) fn workspace_file_index_snapshot(&self) -> SharedWorkspaceFileIndex {
+        self.workspace_file_index_snapshot.clone()
+    }
+
     pub(crate) fn active_side_chat_session_ids(&self) -> SharedActiveSideChatSessionIds {
         self.active_side_chat_session_ids.clone()
     }
@@ -7290,6 +7519,28 @@ impl CodeWorkbench {
 
     fn sync_git_status_snapshot(&self) {
         *self.git_status_snapshot.borrow_mut() = self.git.status.clone().map(std::sync::Arc::new);
+    }
+
+    fn root_tree_max_depth_for(files_surface_visible: bool) -> u32 {
+        if files_surface_visible { 4 } else { 2 }
+    }
+
+    fn root_tree_max_depth(&self) -> u32 {
+        Self::root_tree_max_depth_for(self.files_surface_visible)
+    }
+
+    fn sync_workspace_file_index_snapshot(&self) {
+        let workspace_id = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.id.clone());
+        let workspace_root = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.root.to_string_lossy().into_owned());
+        self.workspace_file_index_snapshot
+            .borrow_mut()
+            .sync_from_tree(workspace_id, workspace_root, &self.file_tree);
     }
 
     pub(crate) fn git_pending_commit_count(&self) -> u32 {
@@ -8681,13 +8932,6 @@ impl CodeWorkbench {
         self.workspace
             .as_ref()
             .map(|workspace| workspace.id.clone())
-    }
-
-    pub(crate) fn known_file_entries(&self) -> Vec<(String, bool)> {
-        self.file_tree
-            .all_entries()
-            .map(|entry| (entry.path.clone(), entry.kind == FileEntryKind::Directory))
-            .collect()
     }
 
     pub(crate) fn open_file(
@@ -13921,6 +14165,7 @@ impl CodeWorkbench {
             },
             move |this, _cx| {
                 this.file_tree.move_path(&apply_source, &apply_destination);
+                this.sync_workspace_file_index_snapshot();
                 this.preview.move_path(&apply_source, &apply_destination);
                 this.update_parked_previews_of_current_workspace(|layout| {
                     layout.move_path(&apply_source, &apply_destination)
@@ -13973,6 +14218,7 @@ impl CodeWorkbench {
                     .map(|(tab_id, _)| tab_id.clone())
                     .collect::<Vec<_>>();
                 this.file_tree.delete_path(&apply_path);
+                this.sync_workspace_file_index_snapshot();
                 this.preview.delete_path_guarded(&apply_path, &protected);
                 this.update_parked_previews_of_current_workspace(|layout| {
                     layout.delete_path_guarded(&apply_path, &protected);
@@ -14130,6 +14376,7 @@ impl CodeWorkbench {
                         this.editor_bindings
                             .retain(|path, _| !path_is_equal_or_descendant(path, apply_path));
                     }
+                    this.sync_workspace_file_index_snapshot();
                 },
                 cx,
             );
@@ -14185,6 +14432,7 @@ impl CodeWorkbench {
                     this.editor_bindings
                         .retain(|path, _| !path_is_equal_or_descendant(path, apply_path));
                 }
+                this.sync_workspace_file_index_snapshot();
             },
             cx,
         );
@@ -14258,6 +14506,7 @@ impl CodeWorkbench {
                     this.editor_bindings
                         .retain(|path, _| !path_is_equal_or_descendant(path, apply_path));
                 }
+                this.sync_workspace_file_index_snapshot();
             },
             cx,
         );
@@ -14401,6 +14650,7 @@ impl CodeWorkbench {
                     this.git.move_path(source, destination);
                     this.remap_editor_bindings(source, destination);
                 }
+                this.sync_workspace_file_index_snapshot();
                 if !expand_target.is_empty() {
                     this.file_tree.expand_directory(&expand_target);
                 }
@@ -48205,5 +48455,108 @@ mod tests {
             reconstructed.push_str(&old[range.end..]);
             assert_eq!(reconstructed, new);
         }
+    }
+
+    #[test]
+    fn workspace_file_index_snapshot_reuses_arc_and_isolates_workspaces() {
+        let ws_a = WorkspaceId::new();
+        let ws_b = WorkspaceId::new();
+        let mut tree_a = FileTreeProjection::default();
+        tree_a.reset_workspace(ws_a.clone());
+        let gen_a = tree_a.begin_load("");
+        assert!(tree_a.apply_entries(
+            &ws_a,
+            gen_a,
+            "",
+            vec![
+                FileTreeEntry {
+                    workspace_id: ws_a.clone(),
+                    path: "src".to_string(),
+                    name: "src".to_string(),
+                    parent_path: None,
+                    kind: FileEntryKind::Directory,
+                    size_bytes: None,
+                    modified_at_ms: Some(1),
+                    hidden: false,
+                    ignored: false,
+                },
+                FileTreeEntry {
+                    workspace_id: ws_a.clone(),
+                    path: "src/lib.rs".to_string(),
+                    name: "lib.rs".to_string(),
+                    parent_path: Some("src".to_string()),
+                    kind: FileEntryKind::File,
+                    size_bytes: Some(12),
+                    modified_at_ms: Some(1),
+                    hidden: false,
+                    ignored: false,
+                },
+            ],
+        ));
+
+        let mut snapshot = WorkspaceFileIndexSnapshot::default();
+        snapshot.sync_from_tree(Some(ws_a.clone()), Some("/ws-a".to_string()), &tree_a);
+        let idx_a1 = snapshot.index_for(Some(&ws_a), Some("/ws-a"));
+        assert!(idx_a1.contains_file("src/lib.rs"));
+
+        // UI-only mutations do not change `entries_revision`, so syncing keeps
+        // the exact same `Arc` pointer.
+        assert!(tree_a.toggle_expanded("src"));
+        snapshot.sync_from_tree(Some(ws_a.clone()), Some("/ws-a".to_string()), &tree_a);
+        let idx_a2 = snapshot.index_for(Some(&ws_a), Some("/ws-a"));
+        assert!(std::sync::Arc::ptr_eq(&idx_a1, &idx_a2));
+
+        // Asking for an unrelated workspace never leaks workspace A's files.
+        let idx_b_missing = snapshot.index_for(Some(&ws_b), Some("/ws-b"));
+        assert!(!idx_b_missing.contains_file("src/lib.rs"));
+        assert_eq!(idx_b_missing.workspace_root.as_deref(), Some("/ws-b"));
+
+        // Switching to workspace B and back to workspace A reuses the cached Arc.
+        let mut tree_b = FileTreeProjection::default();
+        tree_b.reset_workspace(ws_b.clone());
+        let gen_b = tree_b.begin_load("");
+        assert!(tree_b.apply_entries(
+            &ws_b,
+            gen_b,
+            "",
+            vec![FileTreeEntry {
+                workspace_id: ws_b.clone(),
+                path: "README.md".to_string(),
+                name: "README.md".to_string(),
+                parent_path: None,
+                kind: FileEntryKind::File,
+                size_bytes: Some(5),
+                modified_at_ms: Some(1),
+                hidden: false,
+                ignored: false,
+            }],
+        ));
+        snapshot.sync_from_tree(Some(ws_b.clone()), Some("/ws-b".to_string()), &tree_b);
+        assert!(
+            snapshot
+                .index_for(Some(&ws_b), Some("/ws-b"))
+                .contains_file("README.md")
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &idx_a1,
+            &snapshot.index_for(Some(&ws_a), Some("/ws-a"))
+        ));
+
+        snapshot.sync_from_tree(Some(ws_a.clone()), Some("/ws-a".to_string()), &tree_a);
+        let idx_a3 = snapshot.index_for(Some(&ws_a), Some("/ws-a"));
+        assert!(std::sync::Arc::ptr_eq(&idx_a1, &idx_a3));
+
+        // Deleting a file bumps `entries_revision` and produces a fresh index.
+        tree_a.delete_path("src/lib.rs");
+        snapshot.sync_from_tree(Some(ws_a.clone()), Some("/ws-a".to_string()), &tree_a);
+        let idx_a4 = snapshot.index_for(Some(&ws_a), Some("/ws-a"));
+        assert!(!std::sync::Arc::ptr_eq(&idx_a1, &idx_a4));
+        assert!(!idx_a4.contains_file("src/lib.rs"));
+    }
+
+    #[test]
+    fn root_tree_max_depth_scales_with_files_surface_visibility() {
+        assert_eq!(CodeWorkbench::root_tree_max_depth_for(false), 2);
+        assert_eq!(CodeWorkbench::root_tree_max_depth_for(true), 4);
     }
 }
