@@ -264,6 +264,16 @@ fn run(raw_arguments: Vec<String>) {
         }
         return;
     }
+    if let Some(code) = vibex_office::try_run_office_worker_from_env_args() {
+        std::process::exit(code);
+    }
+    if arguments.len() == 1 && arguments[0] == "--office-mcp" {
+        if let Err(error) = vibex_office::run_office_mcp_stdio() {
+            eprintln!("Office MCP sidecar failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if arguments.len() == 1 && arguments[0] == "--computer-mcp" {
         if let Err(error) = vibex_computer::stdio::run_computer_mcp_stdio() {
             eprintln!("Computer MCP sidecar failed: {error}");

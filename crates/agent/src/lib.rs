@@ -48,9 +48,9 @@ pub use local_history::{
 };
 pub use manager::{
     AgentDelegationToolConfig, AgentManager, AgentSessionTitleOutcome, BrowserMcpToolConfig,
-    ComputerMcpToolConfig, DEFAULT_USER_INPUT_EXPIRY_INTERVAL, PROVIDER_SELECTED_MODE_METADATA_KEY,
-    PROVIDER_SELECTED_MODEL_METADATA_KEY, PROVIDER_SELECTED_REASONING_EFFORT_METADATA_KEY,
-    PhoneMcpToolConfig, PluginMcpProxyConfig,
+    ComputerMcpToolConfig, DEFAULT_USER_INPUT_EXPIRY_INTERVAL, OfficeMcpToolConfig,
+    PROVIDER_SELECTED_MODE_METADATA_KEY, PROVIDER_SELECTED_MODEL_METADATA_KEY,
+    PROVIDER_SELECTED_REASONING_EFFORT_METADATA_KEY, PhoneMcpToolConfig, PluginMcpProxyConfig,
 };
 pub use mcp_apps::{
     MCP_APP_HTML_MIME_TYPE, MCP_APPS_EXTENSION_ID, McpAppClient, McpAppInitializeOutcome,

@@ -183,6 +183,7 @@ struct RemoteRouterState {
     browser_source: Option<Arc<dyn RemoteBrowserSource>>,
     phone_source: Option<Arc<dyn RemotePhoneSource>>,
     computer_source: Option<Arc<dyn RemoteComputerSource>>,
+    office_source: Option<Arc<dyn RemoteOfficeSource>>,
     plugin_home_dir: Option<PathBuf>,
     plugin_change_observer: Option<Arc<dyn RemotePluginChangeObserver>>,
     workbench: Option<RemoteWorkbenchRuntime>,
@@ -240,6 +241,15 @@ pub trait RemoteComputerSource: Send + Sync {
         &self,
         session_id: Option<vibex_core::ComputerSessionId>,
     ) -> VibexResult<tokio::sync::mpsc::Receiver<vibex_core::ComputerFrame>>;
+}
+
+/// Authority-hosted native Office document engine RPC source.
+#[async_trait]
+pub trait RemoteOfficeSource: Send + Sync {
+    async fn execute(
+        &self,
+        action: vibex_core::RemoteOfficeAction,
+    ) -> VibexResult<serde_json::Value>;
 }
 
 #[async_trait]
@@ -1760,6 +1770,7 @@ impl RemoteRouterState {
             browser_source: None,
             phone_source: None,
             computer_source: None,
+            office_source: None,
             plugin_home_dir: None,
             plugin_change_observer: None,
             workbench: None,
@@ -1798,6 +1809,7 @@ impl RemoteRouterState {
             browser_source: None,
             phone_source: None,
             computer_source: None,
+            office_source: None,
             plugin_home_dir: None,
             plugin_change_observer: None,
             workbench: None,
@@ -1841,6 +1853,7 @@ impl RemoteRouterState {
             browser_source: None,
             phone_source: None,
             computer_source: None,
+            office_source: None,
             plugin_home_dir: None,
             plugin_change_observer: None,
             workbench: Some(workbench),
@@ -1886,6 +1899,7 @@ impl RemoteRouterState {
             browser_source: None,
             phone_source: None,
             computer_source: None,
+            office_source: None,
             plugin_home_dir: None,
             plugin_change_observer: None,
             workbench: Some(workbench),
@@ -2106,6 +2120,19 @@ impl RemoteDispatcher {
 
     pub fn computer_source(&self) -> Option<&Arc<dyn RemoteComputerSource>> {
         self.state.computer_source.as_ref()
+    }
+
+    pub fn with_office_source(mut self, source: Arc<dyn RemoteOfficeSource>) -> Self {
+        self.state.office_source = Some(source);
+        self
+    }
+
+    pub fn has_office_source(&self) -> bool {
+        self.state.office_source.is_some()
+    }
+
+    pub fn office_source(&self) -> Option<&Arc<dyn RemoteOfficeSource>> {
+        self.state.office_source.as_ref()
     }
 
     /// Sets the explicit runtime home directory used by remote plugin RPCs
@@ -10745,7 +10772,8 @@ async fn dispatch_workbench_request(
         | RemoteWorkbenchRequest::ProjectPortRelease(..)
         | RemoteWorkbenchRequest::TerminalKill(..)
         | RemoteWorkbenchRequest::BrowserRpc(..)
-        | RemoteWorkbenchRequest::ComputerRpc(..)) => {
+        | RemoteWorkbenchRequest::ComputerRpc(..)
+        | RemoteWorkbenchRequest::OfficeRpc(..)) => {
             Box::pin(dispatch_workbench_request_part_3(
                 state,
                 runtime,
@@ -12157,6 +12185,43 @@ async fn dispatch_workbench_request_part_3(
                     RemoteAuditTargetKind::System,
                     "computer_rpc",
                     format!("Remote computer action: {action_name}"),
+                    result.is_ok(),
+                    Some(request_id),
+                    correlation_id,
+                )?;
+            }
+            result
+        }
+        RemoteWorkbenchRequest::OfficeRpc(request) => {
+            let is_read = request.action.is_read_only();
+            let requires_mutation_grant = request.action.requires_file_mutation_grant();
+            let action_name = request.action.action_name();
+            let action_class = if requires_mutation_grant {
+                RemoteActionClass::MutateFile
+            } else {
+                RemoteActionClass::ReadProject
+            };
+            let auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                action_class,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let source = state.office_source.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "office_unavailable",
+                    "Office document runtime is not available on this service",
+                )
+            })?;
+            let result = source.execute(request.action).await;
+            if !is_read {
+                audit_workbench_mutation(
+                    runtime,
+                    &auth,
+                    RemoteAuditTargetKind::System,
+                    "office_rpc",
+                    format!("Remote office action: {action_name}"),
                     result.is_ok(),
                     Some(request_id),
                     correlation_id,
@@ -17738,6 +17803,7 @@ mod tests {
                 browser_source: None,
                 phone_source: None,
                 computer_source: None,
+                office_source: None,
                 plugin_home_dir: None,
                 plugin_change_observer: None,
                 workbench: None,

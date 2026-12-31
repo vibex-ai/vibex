@@ -550,6 +550,73 @@ impl PptxEngineSession {
     pub fn save_bytes(&self) -> VibexResult<Vec<u8>> {
         self.presentation.save().map_err(|e| map_pptx_error(&e))
     }
+
+    pub fn read_anchor(&self, anchor: &str) -> VibexResult<String> {
+        let trimmed = anchor.trim();
+        let Some(rest) = trimmed.strip_prefix("slide-") else {
+            return Err(VibexError::validation(
+                office_codes::TARGET_OUT_OF_BOUNDS,
+                "Unrecognized PPTX anchor format (expected slide-<N>, slide-<N>/shape-<id>, or slide-<N>/notes)",
+            ));
+        };
+        let (slide_num_str, sub_target) = match rest.split_once('/') {
+            Some((num, sub)) => (num, Some(sub)),
+            None => (rest, None),
+        };
+        let slide_num = slide_num_str.parse::<usize>().map_err(|_| {
+            VibexError::validation(
+                office_codes::TARGET_OUT_OF_BOUNDS,
+                "Invalid PPTX slide number in anchor",
+            )
+        })?;
+        if slide_num == 0 {
+            return Err(VibexError::validation(
+                office_codes::TARGET_OUT_OF_BOUNDS,
+                "PPTX slide anchors are 1-indexed",
+            ));
+        }
+        let snap = self
+            .presentation
+            .snapshot()
+            .map_err(|e| map_pptx_error(&e))?;
+        let slide = snap.slides.get(slide_num - 1).ok_or_else(|| {
+            VibexError::validation(
+                office_codes::TARGET_OUT_OF_BOUNDS,
+                "PPTX slide index is out of bounds",
+            )
+        })?;
+
+        match sub_target {
+            None => {
+                let mut out = Vec::new();
+                for shape in &slide.shapes {
+                    let text = collect_shape_text(shape);
+                    if !text.is_empty() {
+                        out.push(format!("[shape-{} · {}] {text}", shape.id, shape.name));
+                    }
+                }
+                if !slide.notes.trim().is_empty() {
+                    out.push(format!("[notes] {}", slide.notes.trim()));
+                }
+                Ok(out.join("\n"))
+            }
+            Some("notes") => Ok(slide.notes.trim().to_owned()),
+            Some(shape_part) => {
+                let target_id = shape_part.strip_prefix("shape-").unwrap_or(shape_part);
+                let shape = slide
+                    .shapes
+                    .iter()
+                    .find(|s| s.id == target_id || s.name == target_id)
+                    .ok_or_else(|| {
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Requested PPTX shape id was not found on slide",
+                        )
+                    })?;
+                Ok(collect_shape_text(shape))
+            }
+        }
+    }
 }
 
 fn extract_slide_title(slide: &betteroffice_pptx::SlideSnapshot) -> Option<String> {

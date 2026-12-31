@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{VibexError, VibexResult};
 use crate::ids::{OfficeProposalId, OfficeSessionId, WorkspaceId};
+use crate::remote::RemoteAuthProof;
 
 pub const OFFICE_MCP_SERVER_ID: &str = "Office";
-pub const OFFICE_MCP_TOKEN_PREFIX: &str = "office_mcp_";
+pub const OFFICE_MCP_TOKEN_PREFIX: &str = "otok";
 
 pub const OFFICE_MAX_OOXML_SOURCE_BYTES: usize = 128 * 1024 * 1024;
 pub const OFFICE_MAX_COMPACT_SOURCE_BYTES: usize = 32 * 1024 * 1024;
@@ -841,6 +842,194 @@ impl OfficeContextAnchor {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficeReadContentRequest {
+    pub session_id: OfficeSessionId,
+    pub anchor: Option<String>,
+    pub max_chars: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficeReadContentResponse {
+    pub doc_version: String,
+    pub anchor: Option<String>,
+    pub content: String,
+    pub truncated: bool,
+}
+
+/// Mints the Office MCP bearer token for one Agent or Bot session.
+pub fn office_mcp_session_token(global_secret: &str, session_id: &str) -> String {
+    format!(
+        "{OFFICE_MCP_TOKEN_PREFIX}_{session_id}_{}",
+        office_mcp_session_mac(global_secret, session_id)
+    )
+}
+
+/// Verifies an Office MCP bearer token and returns the session id it authenticates.
+pub fn verify_office_mcp_session_token(global_secret: &str, token: &str) -> Option<String> {
+    let rest = token
+        .strip_prefix(OFFICE_MCP_TOKEN_PREFIX)?
+        .strip_prefix('_')?;
+    let (session_id, presented_mac) = rest.rsplit_once('_')?;
+    if session_id.is_empty() || presented_mac.is_empty() {
+        return None;
+    }
+    let expected = office_mcp_session_mac(global_secret, session_id);
+    if !constant_time_eq_bytes(expected.as_bytes(), presented_mac.as_bytes()) {
+        return None;
+    }
+    Some(session_id.to_owned())
+}
+
+fn office_mcp_session_mac(global_secret: &str, session_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"vibex-office-mcp-v1\0");
+    hasher.update(global_secret.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(session_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn constant_time_eq_bytes(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Typed Remote Protocol v2 Office operations routed over `RemoteWorkbenchRequest::OfficeRpc`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum RemoteOfficeAction {
+    OpenSession(OpenOfficeSessionRequest),
+    GetSession { session_id: OfficeSessionId },
+    CreateDocument(CreateOfficeDocumentRequest),
+    UnlockTemplate(UnlockOfficeTemplateRequest),
+    CloseSession { session_id: OfficeSessionId },
+    ReadOutline(ReadOfficeOutlineRequest),
+    ReadContent(OfficeReadContentRequest),
+    ReadXlsxViewport(ReadXlsxViewportRequest),
+    RenderPage(RenderOfficePageRequest),
+    ReadMetafile(ReadOfficeMetafileRequest),
+    RenderProposalDiff(RenderOfficeProposalDiffRequest),
+    DiffGitFile(DiffOfficeGitFileRequest),
+    SearchDocument(SearchOfficeDocumentRequest),
+    VerifySession { session_id: OfficeSessionId },
+    ApplyEdits(ApplyOfficeEditsRequest),
+    ProposeEdits(ProposeOfficeEditsRequest),
+    DecideProposal(DecideOfficeProposalRequest),
+    StepHistory(StepOfficeHistoryRequest),
+    SaveDocument(SaveOfficeDocumentRequest),
+    ExportArtifact(ExportOfficeArtifactRequest),
+}
+
+impl RemoteOfficeAction {
+    pub const fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::GetSession { .. }
+                | Self::ReadOutline(_)
+                | Self::ReadContent(_)
+                | Self::ReadXlsxViewport(_)
+                | Self::RenderPage(_)
+                | Self::ReadMetafile(_)
+                | Self::RenderProposalDiff(_)
+                | Self::DiffGitFile(_)
+                | Self::SearchDocument(_)
+                | Self::VerifySession { .. }
+        )
+    }
+
+    pub const fn requires_file_mutation_grant(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateDocument(_)
+                | Self::UnlockTemplate(_)
+                | Self::ApplyEdits(_)
+                | Self::ProposeEdits(_)
+                | Self::DecideProposal(_)
+                | Self::StepHistory(_)
+                | Self::SaveDocument(_)
+                | Self::ExportArtifact(_)
+        )
+    }
+
+    pub const fn requires_mutation_idempotency(&self) -> bool {
+        matches!(
+            self,
+            Self::UnlockTemplate(_)
+                | Self::ApplyEdits(_)
+                | Self::ProposeEdits(_)
+                | Self::DecideProposal(_)
+                | Self::StepHistory(_)
+                | Self::SaveDocument(_)
+        )
+    }
+
+    pub const fn action_name(&self) -> &'static str {
+        match self {
+            Self::OpenSession(_) => "open_session",
+            Self::GetSession { .. } => "get_session",
+            Self::CreateDocument(_) => "create_document",
+            Self::UnlockTemplate(_) => "unlock_template",
+            Self::CloseSession { .. } => "close_session",
+            Self::ReadOutline(_) => "read_outline",
+            Self::ReadContent(_) => "read_content",
+            Self::ReadXlsxViewport(_) => "read_xlsx_viewport",
+            Self::RenderPage(_) => "render_page",
+            Self::ReadMetafile(_) => "read_metafile",
+            Self::RenderProposalDiff(_) => "render_proposal_diff",
+            Self::DiffGitFile(_) => "diff_git_file",
+            Self::SearchDocument(_) => "search_document",
+            Self::VerifySession { .. } => "verify_session",
+            Self::ApplyEdits(_) => "apply_edits",
+            Self::ProposeEdits(_) => "propose_edits",
+            Self::DecideProposal(_) => "decide_proposal",
+            Self::StepHistory(_) => "step_history",
+            Self::SaveDocument(_) => "save_document",
+            Self::ExportArtifact(_) => "export_artifact",
+        }
+    }
+}
+
+impl fmt::Debug for RemoteOfficeAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteOfficeAction")
+            .field("kind", &self.action_name())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOfficeRpcRequest {
+    pub auth: RemoteAuthProof,
+    pub action: RemoteOfficeAction,
+}
+
+impl fmt::Debug for RemoteOfficeRpcRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteOfficeRpcRequest")
+            .field("auth", &self.auth)
+            .field("action", &self.action.action_name())
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,5 +1122,25 @@ mod tests {
         let decoded: OfficeDocumentSnapshot = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, snapshot);
         assert!(!decoded.access_mode.allows_in_place_save());
+    }
+
+    #[test]
+    fn office_mcp_session_token_verifies_and_rejects_tampering() {
+        let secret = "runtime_secret_123";
+        let session_id = "session_abcdef012345";
+        let token = office_mcp_session_token(secret, session_id);
+        assert!(token.starts_with("otok_session_abcdef012345_"));
+        assert_eq!(
+            verify_office_mcp_session_token(secret, &token).as_deref(),
+            Some(session_id)
+        );
+        assert!(verify_office_mcp_session_token("wrong_secret", &token).is_none());
+        assert!(
+            verify_office_mcp_session_token(
+                secret,
+                &token.replace("session_abcdef012345", "session_other")
+            )
+            .is_none()
+        );
     }
 }

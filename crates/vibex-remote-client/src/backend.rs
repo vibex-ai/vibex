@@ -991,6 +991,7 @@ impl WebRemoteBackend {
                 &mut degraded.file,
                 &mut degraded.git,
                 &mut degraded.terminal,
+                &mut degraded.office,
                 &mut degraded.management,
                 &mut degraded.device,
             ] {
@@ -1411,6 +1412,7 @@ impl WebRemoteBackend {
         .with_plugin(self.clone())
         .with_phone(self.clone())
         .with_computer(self.clone())
+        .with_office(self.clone())
     }
 }
 
@@ -5802,6 +5804,75 @@ impl WebRemoteBackend {
             .await?;
         Ok(())
     }
+
+    async fn office_rpc<T: DeserializeOwned>(
+        &self,
+        action: vibex_core::RemoteOfficeAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<T> {
+        let payload = RemoteWorkbenchRequest::OfficeRpc(vibex_core::RemoteOfficeRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let value = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        decode(value)
+    }
+
+    async fn office_rpc_unit(
+        &self,
+        action: vibex_core::RemoteOfficeAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<()> {
+        let payload = RemoteWorkbenchRequest::OfficeRpc(vibex_core::RemoteOfficeRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let _ = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn office_mutation_rpc<R, T: DeserializeOwned>(
+        &self,
+        request: MutationRequest<R>,
+        build_action: impl FnOnce(R) -> vibex_core::RemoteOfficeAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<T> {
+        request.validate()?;
+        let key = Self::mutation_key(&request);
+        let expected_revision = request.expected_revision.clone();
+        let request_id = request.request_id;
+        let action = build_action(request.payload);
+        let payload = RemoteWorkbenchRequest::OfficeRpc(vibex_core::RemoteOfficeRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let value = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                Some(request_id),
+                Some((&key, expected_revision.as_deref(), None)),
+                timeout,
+            )
+            .await?;
+        decode(value)
+    }
 }
 
 struct RemoteBrowserFrameSubscription {
@@ -6784,6 +6855,300 @@ impl vibex_backend::ComputerFrameSubscription for RemoteComputerFrameSubscriptio
                     Some(_) => {}
                 }
             }
+        })
+    }
+}
+
+impl vibex_backend::OfficeBackend for WebRemoteBackend {
+    fn open_office_session(
+        &self,
+        req: vibex_core::OpenOfficeSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_rpc(
+                vibex_core::RemoteOfficeAction::OpenSession(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn get_office_session(
+        &self,
+        session_id: vibex_core::OfficeSessionId,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_rpc(
+                vibex_core::RemoteOfficeAction::GetSession { session_id },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn create_office_document(
+        &self,
+        req: vibex_core::CreateOfficeDocumentRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_rpc(
+                vibex_core::RemoteOfficeAction::CreateDocument(req),
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn unlock_office_template(
+        &self,
+        req: MutationRequest<vibex_core::UnlockOfficeTemplateRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_mutation_rpc(
+                req,
+                vibex_core::RemoteOfficeAction::UnlockTemplate,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn close_office_session(
+        &self,
+        session_id: vibex_core::OfficeSessionId,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_rpc_unit(
+                vibex_core::RemoteOfficeAction::CloseSession { session_id },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn read_office_outline(
+        &self,
+        req: vibex_core::ReadOfficeOutlineRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeOutlinePage> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_rpc(
+                vibex_core::RemoteOfficeAction::ReadOutline(req),
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn read_office_content(
+        &self,
+        req: vibex_core::OfficeReadContentRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeReadContentResponse> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_rpc(
+                vibex_core::RemoteOfficeAction::ReadContent(req),
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn read_xlsx_viewport(
+        &self,
+        req: vibex_core::ReadXlsxViewportRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeSheetViewport> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_rpc(
+                vibex_core::RemoteOfficeAction::ReadXlsxViewport(req),
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn render_office_page(
+        &self,
+        req: vibex_core::RenderOfficePageRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeRenderedImage> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_rpc(
+                vibex_core::RemoteOfficeAction::RenderPage(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn read_office_metafile(
+        &self,
+        req: vibex_core::ReadOfficeMetafileRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeMetafilePayload> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_rpc(
+                vibex_core::RemoteOfficeAction::ReadMetafile(req),
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn render_office_proposal_diff(
+        &self,
+        req: vibex_core::RenderOfficeProposalDiffRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeProposalDiffRender> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_rpc(
+                vibex_core::RemoteOfficeAction::RenderProposalDiff(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn diff_office_git_file(
+        &self,
+        req: vibex_core::DiffOfficeGitFileRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeGitDiffSummary> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_rpc(
+                vibex_core::RemoteOfficeAction::DiffGitFile(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn search_office_document(
+        &self,
+        req: vibex_core::SearchOfficeDocumentRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeSearchPage> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_rpc(
+                vibex_core::RemoteOfficeAction::SearchDocument(req),
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn verify_office_session(
+        &self,
+        session_id: vibex_core::OfficeSessionId,
+    ) -> BackendFuture<'_, vibex_core::OfficeVerifyReport> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_rpc(
+                vibex_core::RemoteOfficeAction::VerifySession { session_id },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn apply_office_edits(
+        &self,
+        req: MutationRequest<vibex_core::ApplyOfficeEditsRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeEditOutcome> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_mutation_rpc(
+                req,
+                vibex_core::RemoteOfficeAction::ApplyEdits,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn propose_office_edits(
+        &self,
+        req: MutationRequest<vibex_core::ProposeOfficeEditsRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeProposalSummary> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_mutation_rpc(
+                req,
+                vibex_core::RemoteOfficeAction::ProposeEdits,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn decide_office_proposal(
+        &self,
+        req: MutationRequest<vibex_core::DecideOfficeProposalRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_mutation_rpc(
+                req,
+                vibex_core::RemoteOfficeAction::DecideProposal,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn step_office_history(
+        &self,
+        req: MutationRequest<vibex_core::StepOfficeHistoryRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_mutation_rpc(
+                req,
+                vibex_core::RemoteOfficeAction::StepHistory,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn save_office_document(
+        &self,
+        req: MutationRequest<vibex_core::SaveOfficeDocumentRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeSaveReceipt> {
+        let this = self.clone();
+        let fallback_revision = req.expected_revision.clone();
+        Box::pin(async move {
+            this.office_mutation_rpc(
+                req,
+                move |mut payload| {
+                    if payload.expected_fs_revision.is_none() {
+                        payload.expected_fs_revision = fallback_revision;
+                    }
+                    vibex_core::RemoteOfficeAction::SaveDocument(payload)
+                },
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn export_office_artifact(
+        &self,
+        req: vibex_core::ExportOfficeArtifactRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeExportReceipt> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.office_rpc(
+                vibex_core::RemoteOfficeAction::ExportArtifact(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
         })
     }
 }
@@ -13163,6 +13528,7 @@ fn remote_capabilities_for_grant(
     let has_phone_frames = has_phone_control && features.contains("phone_frames");
     let has_computer_use = features.contains("computer_use");
     let has_computer_frames = has_computer_use && features.contains("computer_frames");
+    let has_office = features.contains("office");
     let permits = |action: RemoteActionClass| {
         if assume_permitted {
             return true;
@@ -13231,6 +13597,14 @@ fn remote_capabilities_for_grant(
                     ComputerStream,
                     has_computer_frames && permits(RemoteActionClass::ReadProject),
                 ),
+            ])
+        } else {
+            unavailable()
+        },
+        office: if has_office {
+            available_filtered([
+                (OfficeRead, permits(RemoteActionClass::ReadProject)),
+                (OfficeMutate, permits(RemoteActionClass::MutateFile)),
             ])
         } else {
             unavailable()
@@ -19470,5 +19844,67 @@ mod tests {
             Some(vibex_core::McpMarketSearchNotice::TranslatedKeywords)
         );
         assert_eq!(transport.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn office_backend_advertises_capabilities_and_attaches_idempotency_keys_on_mutations() {
+        use vibex_backend::OfficeBackend as _;
+
+        let info = full_control_server_info(&["office"]);
+        let caps = remote_capabilities(Some(&info));
+        assert!(caps.office.supports(BackendOperation::OfficeRead));
+        assert!(caps.office.supports(BackendOperation::OfficeMutate));
+
+        let session_id = vibex_core::OfficeSessionId::new();
+        let outcome = vibex_core::OfficeEditOutcome {
+            applied: true,
+            doc_version: "v2".to_string(),
+            recalculated_cells: 1,
+            cycle_cells: 0,
+            unevaluated_cells: 0,
+            refusal: None,
+        };
+
+        let transport = Arc::new(MockTransport::with_responses(vec![
+            vibex_core::RemoteRpcResponseV2 {
+                request_id: vibex_core::RequestId::new(),
+                correlation_id: None,
+                payload: Some(serde_json::to_value(&outcome).unwrap()),
+                error: None,
+                metadata: Default::default(),
+                completed_at_ms: unix_timestamp_ms(),
+            },
+        ]));
+        let backend = WebRemoteBackend::new(transport.clone(), test_auth());
+
+        let returned = backend
+            .apply_office_edits(
+                MutationRequest::new(vibex_core::ApplyOfficeEditsRequest {
+                    session_id: session_id.clone(),
+                    edit: vibex_core::OfficeEditRequest {
+                        expect_version: "v1".to_string(),
+                        operations: vec![vibex_core::OfficeEditOperation::XlsxSetCellInput {
+                            sheet_index: 0,
+                            cell_a1: "A1".to_string(),
+                            input: "99".to_string(),
+                        }],
+                    },
+                })
+                .with_idempotency_key("office-edit-key-1")
+                .with_expected_revision("fsrev_1"),
+            )
+            .await
+            .expect("remote office mutation succeeds");
+        assert_eq!(returned.doc_version, "v2");
+
+        let sent = transport.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].operation, "workspace_file");
+        let contract = sent[0]
+            .mutation
+            .as_ref()
+            .expect("office mutation must include RemoteMutationContract");
+        assert_eq!(contract.idempotency_key, "office-edit-key-1");
+        assert_eq!(contract.expected_revision.as_deref(), Some("fsrev_1"));
     }
 }

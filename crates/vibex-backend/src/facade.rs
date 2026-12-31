@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use crate::{
     AgentBackend, BackendCapabilitySnapshot, BotBackend, BrowserBackend, ComputerBackend,
     DeviceBackend, DisconnectedBackend, FileBackend, ForgeBackend, GitBackend, ManagementBackend,
-    PhoneBackend, PluginBackend, SidebarBackend, TerminalBackend, WorkspaceBackend,
+    OfficeBackend, PhoneBackend, PluginBackend, SidebarBackend, TerminalBackend, WorkspaceBackend,
 };
 
 #[derive(Clone)]
@@ -17,6 +17,7 @@ pub struct BackendFacade {
     browser: Arc<dyn BrowserBackend>,
     phone: Arc<dyn PhoneBackend>,
     computer: Arc<dyn ComputerBackend>,
+    office: Arc<dyn OfficeBackend>,
     management: Arc<dyn ManagementBackend>,
     device: Arc<dyn DeviceBackend>,
     sidebar: Arc<dyn SidebarBackend>,
@@ -76,6 +77,7 @@ impl BackendFacade {
             browser,
             phone: Arc::new(DisconnectedBackend),
             computer: Arc::new(DisconnectedBackend),
+            office: Arc::new(DisconnectedBackend),
             management,
             device,
             sidebar,
@@ -92,6 +94,11 @@ impl BackendFacade {
 
     pub fn with_computer(mut self, computer: Arc<dyn ComputerBackend>) -> Self {
         self.computer = computer;
+        self
+    }
+
+    pub fn with_office(mut self, office: Arc<dyn OfficeBackend>) -> Self {
+        self.office = office;
         self
     }
 
@@ -154,6 +161,10 @@ impl BackendFacade {
 
     pub fn computer(&self) -> &Arc<dyn ComputerBackend> {
         &self.computer
+    }
+
+    pub fn office(&self) -> &Arc<dyn OfficeBackend> {
+        &self.office
     }
 
     pub fn management(&self) -> &Arc<dyn ManagementBackend> {

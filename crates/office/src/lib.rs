@@ -1,5 +1,6 @@
 //! Native Office document engine, format-sniffing security guards, externalized
-//! font resolution, metafile SVG conversion, and supervised worker isolation.
+//! font resolution, metafile SVG conversion, supervised worker isolation,
+//! multi-session runtime service, and built-in loopback MCP server.
 
 pub mod blank;
 pub mod diff;
@@ -7,9 +8,12 @@ pub mod docx;
 pub mod error;
 pub mod fonts;
 pub mod limits;
+pub mod mcp;
 pub mod metafile;
 pub mod ods_fallback;
 pub mod pptx;
+pub mod proposals;
+pub mod service;
 pub mod session;
 pub mod variants;
 pub mod verify;
@@ -23,10 +27,20 @@ pub use limits::{
     ArchiveBudget, normalize_archive_security_path, preflight_and_extract_zip_parts,
     read_office_source_file, validate_render_dimensions, validate_render_scale,
 };
+pub use mcp::{
+    MAX_OFFICE_MCP_BODY_BYTES, OFFICE_MCP_ENDPOINT_ENV, OFFICE_MCP_TOKEN_ENV, OfficeMcpEndpoint,
+    OfficeMcpHandler, OfficeMcpHost, OfficeMcpSession, OfficeOverwriteDecision,
+    run_office_mcp_stdio,
+};
 pub use metafile::{
     convert_metafile_to_svg, is_supported_metafile, verify_script_free_self_contained_svg,
 };
 pub use ods_fallback::OdsReadOnlyWorkbook;
+pub use proposals::StagedOfficeProposal;
+pub use service::{
+    OfficeLeaseOwner, OfficeService, WorkspaceRootResolver, compute_fs_revision,
+    resolve_confined_office_path,
+};
 pub use session::OfficeDocumentSession;
 pub use variants::{
     DetectedOfficeFormat, DetectedOoxmlPackage, export_macro_free_copy_bytes,

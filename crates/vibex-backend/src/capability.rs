@@ -99,6 +99,8 @@ pub enum BackendOperation {
     ComputerRead,
     ComputerControl,
     ComputerStream,
+    OfficeRead,
+    OfficeMutate,
     ManagementAgents,
     ManagementProfiles,
     ManagementProfileSelect,
@@ -254,6 +256,8 @@ pub struct BackendCapabilitySnapshot {
     pub phone: DomainCapabilities,
     #[serde(default)]
     pub computer: DomainCapabilities,
+    #[serde(default)]
+    pub office: DomainCapabilities,
     pub management: DomainCapabilities,
     pub device: DomainCapabilities,
 }
@@ -276,6 +280,7 @@ impl BackendCapabilitySnapshot {
         snapshot.browser = DomainCapabilities::unavailable();
         snapshot.phone = DomainCapabilities::unavailable();
         snapshot.computer = DomainCapabilities::unavailable();
+        snapshot.office = DomainCapabilities::unavailable();
         snapshot
     }
 
@@ -374,6 +379,7 @@ impl BackendCapabilitySnapshot {
                 ComputerControl,
                 ComputerStream,
             ]),
+            office: DomainCapabilities::available([OfficeRead, OfficeMutate]),
             management: DomainCapabilities::available([
                 ManagementAgents,
                 ManagementProfiles,

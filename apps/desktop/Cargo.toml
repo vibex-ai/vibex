@@ -105,6 +105,7 @@ vibex-bot = { path = "../../crates/bot" }
 vibex-speech = { path = "../../crates/speech", features = ["native-capture"] }
 vibex-browser = { path = "../../crates/browser" }
 vibex-computer = { path = "../../crates/computer" }
+vibex-office = { path = "../../crates/office" }
 vibex-phone = { path = "../../crates/phone" }
 vibex-realtime = { path = "../../crates/realtime" }
 vibex-agent-acp = { path = "../../crates/agent-acp" }

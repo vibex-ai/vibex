@@ -389,6 +389,65 @@ impl DocxEngineSession {
         Ok(md.markdown)
     }
 
+    pub fn read_anchor(&self, anchor: &str) -> VibexResult<String> {
+        let trimmed = anchor.trim();
+        if let Some(para_id) = trimmed.strip_prefix("para:") {
+            let paragraph = self.document.paragraph(para_id).ok_or_else(|| {
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Requested DOCX paragraph id was not found",
+                )
+            })?;
+            return Ok(get_paragraph_text(paragraph));
+        }
+        if let Some(rest) = trimmed.strip_prefix('p') {
+            if let Some((start_s, end_s)) = rest.split_once("..") {
+                let start = start_s.parse::<usize>().map_err(|_| {
+                    VibexError::validation(
+                        office_codes::TARGET_OUT_OF_BOUNDS,
+                        "Invalid DOCX paragraph range start",
+                    )
+                })?;
+                let end = end_s
+                    .strip_prefix('p')
+                    .unwrap_or(end_s)
+                    .parse::<usize>()
+                    .map_err(|_| {
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Invalid DOCX paragraph range end",
+                        )
+                    })?;
+                let paragraphs = self.document.paragraphs();
+                if start > end || end >= paragraphs.len() {
+                    return Err(VibexError::validation(
+                        office_codes::TARGET_OUT_OF_BOUNDS,
+                        "DOCX paragraph range is out of bounds",
+                    ));
+                }
+                let lines: Vec<String> = paragraphs[start..=end]
+                    .iter()
+                    .map(|p| get_paragraph_text(p))
+                    .collect();
+                return Ok(lines.join("\n\n"));
+            }
+            if let Ok(index) = rest.parse::<usize>() {
+                let paragraphs = self.document.paragraphs();
+                let paragraph = paragraphs.get(index).ok_or_else(|| {
+                    VibexError::validation(
+                        office_codes::TARGET_OUT_OF_BOUNDS,
+                        "DOCX paragraph index is out of bounds",
+                    )
+                })?;
+                return Ok(get_paragraph_text(paragraph));
+            }
+        }
+        Err(VibexError::validation(
+            office_codes::TARGET_OUT_OF_BOUNDS,
+            "Unrecognized DOCX anchor format (expected p<index>, p<start>..p<end>, or para:<id>)",
+        ))
+    }
+
     pub fn save_bytes(&self) -> VibexResult<Vec<u8>> {
         self.document.save().map_err(|e| map_docx_error(&e))
     }

@@ -1241,6 +1241,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:ar_archive_writer@0.5.5:c19b7c6f923b580a",
+      "name": "ar_archive_writer",
+      "version": "0.5.5",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 WITH LLVM-exception"
+        }
+      ],
+      "purl": "pkg:cargo/ar_archive_writer@0.5.5",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0 WITH LLVM-exception"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/rust-lang/ar_archive_writer"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:arbitrary@1.4.2:c19b7c6f923b580a",
       "name": "arbitrary",
       "version": "1.4.2",
@@ -2892,6 +2928,942 @@
         {
           "type": "vcs",
           "url": "https://github.com/Nugine/simd"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-base-latin@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-base-latin",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-base-latin@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-docx@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-docx",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-docx@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-docx-edit@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-docx-edit",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-docx-edit@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-docx-layout@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-docx-layout",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-docx-layout@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-docx-parse@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-docx-parse",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-docx-parse@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-docx-raster@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-docx-raster",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-docx-raster@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-drawingml",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-drawingml@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-fonts@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-fonts",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 AND BSD-3-Clause"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-fonts@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "(Apache-2.0 AND BSD-3-Clause)"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-metafile@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-metafile",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-metafile@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-ooxml-diff@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-ooxml-diff",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-ooxml-diff@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-ooxml-pdf@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-ooxml-pdf",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-ooxml-pdf@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-ooxml-raster@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-ooxml-raster",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-ooxml-raster@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-ooxml-text@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-ooxml-text",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-ooxml-text@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-opc@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-opc",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-opc@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-pptx@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-pptx",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-pptx@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-pptx-edit@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-pptx-edit",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-pptx-edit@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-pptx-parse@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-pptx-parse",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-pptx-parse@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-pptx-raster@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-pptx-raster",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-pptx-raster@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-pptx-render@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-pptx-render",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-pptx-render@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-xlsx@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-xlsx",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-xlsx@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-xlsx-calc@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-xlsx-calc",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-xlsx-calc@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-xlsx-model@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-xlsx-model",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-xlsx-model@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-xlsx-ops@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-xlsx-ops",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-xlsx-ops@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-xlsx-parse@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-xlsx-parse",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-xlsx-parse@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-xlsx-raster@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-xlsx-raster",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-xlsx-raster@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:betteroffice-xlsx-render@0.8.1:c19b7c6f923b580a",
+      "name": "betteroffice-xlsx-render",
+      "version": "0.8.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/betteroffice-xlsx-render@0.8.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/openooxml/betteroffice"
         }
       ]
     },
@@ -7212,6 +8184,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/TedDriggs/darling"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:dashmap@6.2.1:c19b7c6f923b580a",
+      "name": "dashmap",
+      "version": "6.2.1",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/dashmap@6.2.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/xacrimon/dashmap"
         }
       ]
     },
@@ -14093,6 +15101,186 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:i_float@5.1.0:c19b7c6f923b580a",
+      "name": "i_float",
+      "version": "5.1.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/i_float@5.1.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/iShape-Rust/iFloat"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:i_key_sort@0.12.0:c19b7c6f923b580a",
+      "name": "i_key_sort",
+      "version": "0.12.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/i_key_sort@0.12.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/iShape-Rust/iKeySort"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:i_overlay@9.5.0:c19b7c6f923b580a",
+      "name": "i_overlay",
+      "version": "9.5.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/i_overlay@9.5.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/iShape-Rust/iOverlay"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:i_shape@5.0.0:c19b7c6f923b580a",
+      "name": "i_shape",
+      "version": "5.0.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/i_shape@5.0.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/iShape-Rust/i_shape"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:i_tree@0.20.0:c19b7c6f923b580a",
+      "name": "i_tree",
+      "version": "0.20.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/i_tree@0.20.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/iShape-Rust/iTree"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:iana-time-zone@0.1.65:c19b7c6f923b580a",
       "name": "iana-time-zone",
       "version": "0.1.65",
@@ -16104,6 +17292,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/rust-lang/jobserver-rs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:jpeg-decoder@0.3.2:c19b7c6f923b580a",
+      "name": "jpeg-decoder",
+      "version": "0.3.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/jpeg-decoder@0.3.2",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/image-rs/jpeg-decoder"
         }
       ]
     },
@@ -21293,6 +22517,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:object@0.39.1:c19b7c6f923b580a",
+      "name": "object",
+      "version": "0.39.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "purl": "pkg:cargo/object@0.39.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/gimli-rs/object"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:oid-registry@0.8.1:c19b7c6f923b580a",
       "name": "oid-registry",
       "version": "0.8.1",
@@ -22368,6 +23628,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/RustCrypto/password-hashes"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:pdf-writer@0.15.0:c19b7c6f923b580a",
+      "name": "pdf-writer",
+      "version": "0.15.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/pdf-writer@0.15.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/typst/pdf-writer"
         }
       ]
     },
@@ -23988,6 +25284,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/proptest-rs/proptest"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:psm@0.1.32:c19b7c6f923b580a",
+      "name": "psm",
+      "version": "0.1.32",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/psm@0.1.32",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/rust-lang/stacker/"
         }
       ]
     },
@@ -25721,6 +27053,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:read-fonts@0.42.1:c19b7c6f923b580a",
+      "name": "read-fonts",
+      "version": "0.42.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/read-fonts@0.42.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/googlefonts/fontations"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:read-fonts@0.47.0:c19b7c6f923b580a",
       "name": "read-fonts",
       "version": "0.47.0",
@@ -26256,6 +27624,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/seanmonstar/reqwest"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:resvg@0.48.1:c19b7c6f923b580a",
+      "name": "resvg",
+      "version": "0.48.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "purl": "pkg:cargo/resvg@0.48.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/linebender/resvg"
         }
       ]
     },
@@ -27449,6 +28853,78 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:rustybuzz@0.20.1:c19b7c6f923b580a",
+      "name": "rustybuzz",
+      "version": "0.20.1",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/rustybuzz@0.20.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/harfbuzz/rustybuzz"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:ruzstd@0.9.1:c19b7c6f923b580a",
+      "name": "ruzstd",
+      "version": "0.9.1",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/ruzstd@0.9.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/KillingSpark/zstd-rs"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:ryu@1.0.23:c19b7c6f923b580a",
       "name": "ryu",
       "version": "1.0.23",
@@ -27480,6 +28956,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/dtolnay/ryu"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:ryu-js@1.0.4:c19b7c6f923b580a",
+      "name": "ryu-js",
+      "version": "1.0.4",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR BSL-1.0"
+        }
+      ],
+      "purl": "pkg:cargo/ryu-js@1.0.4",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/boa-dev/ryu-js"
         }
       ]
     },
@@ -29357,6 +30869,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:skrifa@0.45.1:c19b7c6f923b580a",
+      "name": "skrifa",
+      "version": "0.45.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/skrifa@0.45.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/googlefonts/fontations"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:skrifa@0.50.0:c19b7c6f923b580a",
       "name": "skrifa",
       "version": "0.50.0",
@@ -29460,6 +31008,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/orlp/slotmap"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:smallstr@0.3.1:c19b7c6f923b580a",
+      "name": "smallstr",
+      "version": "0.3.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/smallstr@0.3.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/murarth/smallstr"
         }
       ]
     },
@@ -29820,6 +31404,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/storyyeller/stable_deref_trait"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:stacker@0.1.25:c19b7c6f923b580a",
+      "name": "stacker",
+      "version": "0.1.25",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/stacker@0.1.25",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/rust-lang/stacker"
         }
       ]
     },
@@ -34001,6 +35621,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:twox-hash@2.1.5:c19b7c6f923b580a",
+      "name": "twox-hash",
+      "version": "2.1.5",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/twox-hash@2.1.5",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/shepmaster/twox-hash"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:typed-path@0.13.0:c19b7c6f923b580a",
       "name": "typed-path",
       "version": "0.13.0",
@@ -34212,6 +35868,78 @@
         {
           "type": "vcs",
           "url": "https://github.com/servo/unicode-bidi"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:unicode-bidi-mirroring@0.4.0:c19b7c6f923b580a",
+      "name": "unicode-bidi-mirroring",
+      "version": "0.4.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/unicode-bidi-mirroring@0.4.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/RazrFalcon/unicode-bidi-mirroring"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:unicode-ccc@0.4.0:c19b7c6f923b580a",
+      "name": "unicode-ccc",
+      "version": "0.4.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/unicode-ccc@0.4.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/RazrFalcon/unicode-ccc"
         }
       ]
     },
@@ -34824,6 +36552,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/servo/rust-url"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:usvg@0.48.1:c19b7c6f923b580a",
+      "name": "usvg",
+      "version": "0.48.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "purl": "pkg:cargo/usvg@0.48.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/linebender/resvg"
         }
       ]
     },
@@ -36318,6 +38082,42 @@
         {
           "name": "vibex:cargo-source",
           "value": "path:crates/vibex-nsh-ui"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:vibex-office@0.2.3:52ce050d1f2f6d04",
+      "name": "vibex-office",
+      "version": "0.2.3",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-office@0.2.3",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/office"
         },
         {
           "name": "vibex:selected-license",
@@ -41813,6 +43613,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:yrs@0.27.4:c19b7c6f923b580a",
+      "name": "yrs",
+      "version": "0.27.4",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/yrs@0.27.4",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/y-crdt/y-crdt/"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:zbus@4.4.0:c19b7c6f923b580a",
       "name": "zbus",
       "version": "4.4.0",
@@ -44324,6 +46160,12 @@
       ]
     },
     {
+      "ref": "cargo:ar_archive_writer@0.5.5:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:object@0.39.1:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:arbitrary@1.4.2:c19b7c6f923b580a",
       "dependsOn": []
     },
@@ -44739,6 +46581,332 @@
     {
       "ref": "cargo:base64@0.23.1:c19b7c6f923b580a",
       "dependsOn": []
+    },
+    {
+      "ref": "cargo:betteroffice-base-latin@0.8.1:c19b7c6f923b580a",
+      "dependsOn": []
+    },
+    {
+      "ref": "cargo:betteroffice-docx-edit@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:betteroffice-docx-layout@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-docx-parse@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-diff@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-text@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-opc@0.8.1:c19b7c6f923b580a",
+        "cargo:foldhash@0.2.0:c19b7c6f923b580a",
+        "cargo:libm@0.2.16:c19b7c6f923b580a",
+        "cargo:memchr@2.8.2:c19b7c6f923b580a",
+        "cargo:ryu-js@1.0.4:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:sha2@0.10.9:c19b7c6f923b580a",
+        "cargo:unicode-segmentation@1.13.3:c19b7c6f923b580a",
+        "cargo:wuff@0.2.10:c19b7c6f923b580a",
+        "cargo:yrs@0.27.4:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-docx-layout@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-pdf@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-text@0.8.1:c19b7c6f923b580a",
+        "cargo:foldhash@0.2.0:c19b7c6f923b580a",
+        "cargo:image@0.25.10:c19b7c6f923b580a",
+        "cargo:js-sys@0.3.106:c19b7c6f923b580a",
+        "cargo:libm@0.2.16:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:sha2@0.10.9:c19b7c6f923b580a",
+        "cargo:unicode-segmentation@1.13.3:c19b7c6f923b580a",
+        "cargo:wasm-bindgen@0.2.129:c19b7c6f923b580a",
+        "cargo:zmij@1.0.21:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-docx-parse@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-opc@0.8.1:c19b7c6f923b580a",
+        "cargo:indexmap@2.14.0:c19b7c6f923b580a",
+        "cargo:libm@0.2.16:c19b7c6f923b580a",
+        "cargo:memchr@2.8.2:c19b7c6f923b580a",
+        "cargo:quick-xml@0.41.0:c19b7c6f923b580a",
+        "cargo:ryu-js@1.0.4:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:sha2@0.10.9:c19b7c6f923b580a",
+        "cargo:stacker@0.1.25:c19b7c6f923b580a",
+        "cargo:thiserror@2.0.18:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-docx-raster@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:betteroffice-docx-layout@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-fonts@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-metafile@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-pdf@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-raster@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-text@0.8.1:c19b7c6f923b580a",
+        "cargo:image@0.25.10:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:tiny-skia@0.12.0:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-docx@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:betteroffice-docx-edit@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-docx-layout@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-docx-parse@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-docx-raster@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-fonts@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-metafile@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-pdf@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-raster@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-text@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-opc@0.8.1:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:sha2@0.10.9:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:crc32fast@1.5.0:c19b7c6f923b580a",
+        "cargo:flate2@1.1.9:c19b7c6f923b580a",
+        "cargo:indexmap@2.14.0:c19b7c6f923b580a",
+        "cargo:libm@0.2.16:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:tiff@0.11.3:c19b7c6f923b580a",
+        "cargo:weezl@0.1.12:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-fonts@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:cc@1.11.2:c19b7c6f923b580a",
+        "cargo:quick-xml@0.41.0:c19b7c6f923b580a",
+        "cargo:ruzstd@0.9.1:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:wuff@0.2.10:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-metafile@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+        "cargo:libm@0.2.16:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-ooxml-diff@0.8.1:c19b7c6f923b580a",
+      "dependsOn": []
+    },
+    {
+      "ref": "cargo:betteroffice-ooxml-pdf@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:flate2@1.1.9:c19b7c6f923b580a",
+        "cargo:image@0.25.10:c19b7c6f923b580a",
+        "cargo:pdf-writer@0.15.0:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-ooxml-raster@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-text@0.8.1:c19b7c6f923b580a",
+        "cargo:image@0.25.10:c19b7c6f923b580a",
+        "cargo:jpeg-decoder@0.3.2:c19b7c6f923b580a",
+        "cargo:png@0.18.1:c19b7c6f923b580a",
+        "cargo:resvg@0.48.1:c19b7c6f923b580a",
+        "cargo:simplecss@0.2.2:c19b7c6f923b580a",
+        "cargo:svgtypes@0.16.2:c19b7c6f923b580a",
+        "cargo:tiny-skia@0.12.0:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-ooxml-text@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:betteroffice-base-latin@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+        "cargo:i_overlay@9.5.0:c19b7c6f923b580a",
+        "cargo:rustybuzz@0.20.1:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:skrifa@0.45.1:c19b7c6f923b580a",
+        "cargo:unicode-bidi@0.3.18:c19b7c6f923b580a",
+        "cargo:unicode-linebreak@0.1.5:c19b7c6f923b580a",
+        "cargo:unicode-script@0.5.8:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-opc@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:js-sys@0.3.106:c19b7c6f923b580a",
+        "cargo:quick-xml@0.41.0:c19b7c6f923b580a",
+        "cargo:zip@9.1.3:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-pptx-edit@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-metafile@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-diff@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-text@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-pptx-parse@0.8.1:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:sha2@0.10.9:c19b7c6f923b580a",
+        "cargo:thiserror@2.0.18:c19b7c6f923b580a",
+        "cargo:yrs@0.27.4:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-pptx-parse@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-opc@0.8.1:c19b7c6f923b580a",
+        "cargo:libm@0.2.16:c19b7c6f923b580a",
+        "cargo:quick-xml@0.41.0:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:thiserror@2.0.18:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-pptx-raster@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-fonts@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-metafile@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-raster@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-text@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-pptx-edit@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-pptx-render@0.8.1:c19b7c6f923b580a",
+        "cargo:image@0.25.10:c19b7c6f923b580a",
+        "cargo:tiny-skia@0.12.0:c19b7c6f923b580a",
+        "cargo:unicode-properties@0.1.5:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-pptx-render@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-metafile@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-text@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-pptx-edit@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-pptx-parse@0.8.1:c19b7c6f923b580a",
+        "cargo:libm@0.2.16:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:thiserror@2.0.18:c19b7c6f923b580a",
+        "cargo:unicode-properties@0.1.5:c19b7c6f923b580a",
+        "cargo:unicode-segmentation@1.13.3:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-pptx@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:betteroffice-base-latin@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-fonts@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-pptx-edit@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-pptx-parse@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-pptx-raster@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-pptx-render@0.8.1:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-xlsx-calc@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:betteroffice-xlsx-model@0.8.1:c19b7c6f923b580a",
+        "cargo:hashbrown@0.17.1:c19b7c6f923b580a",
+        "cargo:libm@0.2.16:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-xlsx-model@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:libm@0.2.16:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-xlsx-ops@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:betteroffice-xlsx-calc@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-xlsx-model@0.8.1:c19b7c6f923b580a",
+        "cargo:quick-xml@0.41.0:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-xlsx-parse@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-xlsx-calc@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-xlsx-model@0.8.1:c19b7c6f923b580a",
+        "cargo:memchr@2.8.2:c19b7c6f923b580a",
+        "cargo:quick-xml@0.41.0:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-xlsx-raster@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:betteroffice-ooxml-raster@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-text@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-xlsx-render@0.8.1:c19b7c6f923b580a",
+        "cargo:image@0.25.10:c19b7c6f923b580a",
+        "cargo:libm@0.2.16:c19b7c6f923b580a",
+        "cargo:rustybuzz@0.20.1:c19b7c6f923b580a",
+        "cargo:tiny-skia@0.12.0:c19b7c6f923b580a",
+        "cargo:unicode-segmentation@1.13.3:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-xlsx-render@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-xlsx-model@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-xlsx-parse@0.8.1:c19b7c6f923b580a",
+        "cargo:hashbrown@0.17.1:c19b7c6f923b580a",
+        "cargo:libm@0.2.16:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:unicode-segmentation@1.13.3:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:betteroffice-xlsx@0.8.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:betteroffice-drawingml@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-fonts@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-ooxml-text@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-opc@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-xlsx-calc@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-xlsx-model@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-xlsx-ops@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-xlsx-parse@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-xlsx-raster@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-xlsx-render@0.8.1:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:sha2@0.10.9:c19b7c6f923b580a",
+        "cargo:yrs@0.27.4:c19b7c6f923b580a"
+      ]
     },
     {
       "ref": "cargo:bincode@1.3.3:c19b7c6f923b580a",
@@ -45622,6 +47790,17 @@
         "cargo:darling_core@0.24.1:c19b7c6f923b580a",
         "cargo:quote@1.0.46:c19b7c6f923b580a",
         "cargo:syn@3.0.6:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:dashmap@6.2.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:cfg-if@1.0.4:c19b7c6f923b580a",
+        "cargo:crossbeam-utils@0.8.21:c19b7c6f923b580a",
+        "cargo:hashbrown@0.14.5:c19b7c6f923b580a",
+        "cargo:lock_api@0.4.14:c19b7c6f923b580a",
+        "cargo:once_cell@1.21.4:c19b7c6f923b580a",
+        "cargo:parking_lot_core@0.9.12:c19b7c6f923b580a"
       ]
     },
     {
@@ -47434,6 +49613,35 @@
       ]
     },
     {
+      "ref": "cargo:i_float@5.1.0:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:libm@0.2.16:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:i_key_sort@0.12.0:c19b7c6f923b580a",
+      "dependsOn": []
+    },
+    {
+      "ref": "cargo:i_overlay@9.5.0:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:i_float@5.1.0:c19b7c6f923b580a",
+        "cargo:i_key_sort@0.12.0:c19b7c6f923b580a",
+        "cargo:i_shape@5.0.0:c19b7c6f923b580a",
+        "cargo:i_tree@0.20.0:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:i_shape@5.0.0:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:i_float@5.1.0:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:i_tree@0.20.0:c19b7c6f923b580a",
+      "dependsOn": []
+    },
+    {
       "ref": "cargo:iana-time-zone-haiku@0.1.2:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:cc@1.11.2:c19b7c6f923b580a"
@@ -47858,6 +50066,10 @@
         "cargo:getrandom@0.3.4:c19b7c6f923b580a",
         "cargo:libc@0.2.191:c19b7c6f923b580a"
       ]
+    },
+    {
+      "ref": "cargo:jpeg-decoder@0.3.2:c19b7c6f923b580a",
+      "dependsOn": []
     },
     {
       "ref": "cargo:js-sys@0.3.106:c19b7c6f923b580a",
@@ -49111,6 +51323,12 @@
       ]
     },
     {
+      "ref": "cargo:object@0.39.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:memchr@2.8.2:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:oid-registry@0.8.1:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:asn1-rs@0.7.2:c19b7c6f923b580a"
@@ -49318,6 +51536,15 @@
       "dependsOn": [
         "cargo:digest@0.11.3:c19b7c6f923b580a",
         "cargo:hmac@0.13.0:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:pdf-writer@0.15.0:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:bitflags@2.13.2:c19b7c6f923b580a",
+        "cargo:itoa@1.0.18:c19b7c6f923b580a",
+        "cargo:memchr@2.8.2:c19b7c6f923b580a",
+        "cargo:ryu@1.0.23:c19b7c6f923b580a"
       ]
     },
     {
@@ -49639,6 +51866,13 @@
         "cargo:rusty-fork@0.3.1:c19b7c6f923b580a",
         "cargo:tempfile@3.27.0:c19b7c6f923b580a",
         "cargo:unarray@0.1.4:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:psm@0.1.32:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:ar_archive_writer@0.5.5:c19b7c6f923b580a",
+        "cargo:cc@1.11.2:c19b7c6f923b580a"
       ]
     },
     {
@@ -50056,6 +52290,14 @@
       ]
     },
     {
+      "ref": "cargo:read-fonts@0.42.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:bytemuck@1.25.0:c19b7c6f923b580a",
+        "cargo:font-types@0.12.7:c19b7c6f923b580a",
+        "cargo:once_cell@1.21.4:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:read-fonts@0.47.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:bytemuck@1.25.0:c19b7c6f923b580a",
@@ -50228,6 +52470,21 @@
         "cargo:wasm-bindgen@0.2.129:c19b7c6f923b580a",
         "cargo:wasm-streams@0.5.0:c19b7c6f923b580a",
         "cargo:web-sys@0.3.106:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:resvg@0.48.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:bytemuck@1.25.0:c19b7c6f923b580a",
+        "cargo:gif@0.14.2:c19b7c6f923b580a",
+        "cargo:image-webp@0.2.4:c19b7c6f923b580a",
+        "cargo:log@0.4.33:c19b7c6f923b580a",
+        "cargo:pico-args@0.5.0:c19b7c6f923b580a",
+        "cargo:rgb@0.8.53:c19b7c6f923b580a",
+        "cargo:svgtypes@0.16.2:c19b7c6f923b580a",
+        "cargo:tiny-skia@0.12.0:c19b7c6f923b580a",
+        "cargo:usvg@0.48.1:c19b7c6f923b580a",
+        "cargo:zune-jpeg@0.5.15:c19b7c6f923b580a"
       ]
     },
     {
@@ -50535,6 +52792,31 @@
         "cargo:rand@0.8.6:c19b7c6f923b580a",
         "cargo:snap@1.1.2:c19b7c6f923b580a"
       ]
+    },
+    {
+      "ref": "cargo:rustybuzz@0.20.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:bitflags@2.13.2:c19b7c6f923b580a",
+        "cargo:bytemuck@1.25.0:c19b7c6f923b580a",
+        "cargo:core_maths@0.1.1:c19b7c6f923b580a",
+        "cargo:log@0.4.33:c19b7c6f923b580a",
+        "cargo:smallvec@1.15.2:c19b7c6f923b580a",
+        "cargo:ttf-parser@0.25.1:c19b7c6f923b580a",
+        "cargo:unicode-bidi-mirroring@0.4.0:c19b7c6f923b580a",
+        "cargo:unicode-ccc@0.4.0:c19b7c6f923b580a",
+        "cargo:unicode-properties@0.1.5:c19b7c6f923b580a",
+        "cargo:unicode-script@0.5.8:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:ruzstd@0.9.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:twox-hash@2.1.5:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:ryu-js@1.0.4:c19b7c6f923b580a",
+      "dependsOn": []
     },
     {
       "ref": "cargo:ryu@1.0.23:c19b7c6f923b580a",
@@ -50920,6 +53202,13 @@
       ]
     },
     {
+      "ref": "cargo:skrifa@0.45.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:bytemuck@1.25.0:c19b7c6f923b580a",
+        "cargo:read-fonts@0.42.1:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:skrifa@0.50.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:bytemuck@1.25.0:c19b7c6f923b580a",
@@ -50937,6 +53226,12 @@
       "ref": "cargo:slotmap@1.1.1:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:version_check@0.9.5:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:smallstr@0.3.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:smallvec@1.15.2:c19b7c6f923b580a"
       ]
     },
     {
@@ -51003,6 +53298,16 @@
     {
       "ref": "cargo:stable_deref_trait@1.2.1:c19b7c6f923b580a",
       "dependsOn": []
+    },
+    {
+      "ref": "cargo:stacker@0.1.25:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:cc@1.11.2:c19b7c6f923b580a",
+        "cargo:cfg-if@1.0.4:c19b7c6f923b580a",
+        "cargo:libc@0.2.191:c19b7c6f923b580a",
+        "cargo:psm@0.1.32:c19b7c6f923b580a",
+        "cargo:windows-sys@0.61.2:c19b7c6f923b580a"
+      ]
     },
     {
       "ref": "cargo:static_assertions@1.1.0:c19b7c6f923b580a",
@@ -51912,6 +54217,10 @@
       ]
     },
     {
+      "ref": "cargo:twox-hash@2.1.5:c19b7c6f923b580a",
+      "dependsOn": []
+    },
+    {
       "ref": "cargo:typed-path@0.13.0:c19b7c6f923b580a",
       "dependsOn": []
     },
@@ -51936,7 +54245,15 @@
       "dependsOn": []
     },
     {
+      "ref": "cargo:unicode-bidi-mirroring@0.4.0:c19b7c6f923b580a",
+      "dependsOn": []
+    },
+    {
       "ref": "cargo:unicode-bidi@0.3.18:c19b7c6f923b580a",
+      "dependsOn": []
+    },
+    {
+      "ref": "cargo:unicode-ccc@0.4.0:c19b7c6f923b580a",
       "dependsOn": []
     },
     {
@@ -52034,6 +54351,30 @@
         "cargo:percent-encoding@2.3.2:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_derive@1.0.228:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:usvg@0.48.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:base64@0.23.1:c19b7c6f923b580a",
+        "cargo:data-url@0.3.2:c19b7c6f923b580a",
+        "cargo:fontdb@0.24.0:c19b7c6f923b580a",
+        "cargo:harfrust@0.12.0:c19b7c6f923b580a",
+        "cargo:imagesize@0.15.0:c19b7c6f923b580a",
+        "cargo:kurbo@0.13.1:c19b7c6f923b580a",
+        "cargo:log@0.4.33:c19b7c6f923b580a",
+        "cargo:pico-args@0.5.0:c19b7c6f923b580a",
+        "cargo:roxmltree@0.21.3:c19b7c6f923b580a",
+        "cargo:simplecss@0.2.2:c19b7c6f923b580a",
+        "cargo:siphasher@1.0.3:c19b7c6f923b580a",
+        "cargo:skrifa@0.44.0:c19b7c6f923b580a",
+        "cargo:strict-num@0.1.1:c19b7c6f923b580a",
+        "cargo:svgtypes@0.16.2:c19b7c6f923b580a",
+        "cargo:tiny-skia-path@0.12.0:c19b7c6f923b580a",
+        "cargo:unicode-bidi@0.3.18:c19b7c6f923b580a",
+        "cargo:unicode-script@0.5.8:c19b7c6f923b580a",
+        "cargo:unicode-vo@0.1.0:c19b7c6f923b580a",
+        "cargo:xmlwriter@0.1.0:c19b7c6f923b580a"
       ]
     },
     {
@@ -52465,6 +54806,7 @@
         "cargo:vibex-im-channel@0.2.3:d789618ce93dd90b",
         "cargo:vibex-model-catalog@0.2.3:1bc02d71b534700b",
         "cargo:vibex-model-gateway@0.2.3:5811db0c4b687e85",
+        "cargo:vibex-office@0.2.3:52ce050d1f2f6d04",
         "cargo:vibex-operator@0.2.3:00a27b49ec568a47",
         "cargo:vibex-phone@0.2.3:450e50912b64b981",
         "cargo:vibex-realtime@0.2.3:e680f73b41889ebc",
@@ -52550,6 +54892,7 @@
         "cargo:vibex-forge-ui@0.2.3:09f4cde5616a5327",
         "cargo:vibex-management-ui@0.2.3:8724af42ff3ea205",
         "cargo:vibex-nsh-ui@0.2.3:64ec2b2dcd3d53ef",
+        "cargo:vibex-office@0.2.3:52ce050d1f2f6d04",
         "cargo:vibex-phone@0.2.3:450e50912b64b981",
         "cargo:vibex-realtime@0.2.3:e680f73b41889ebc",
         "cargo:vibex-remote-client@0.2.3:fbf177affd133cad",
@@ -52725,6 +55068,30 @@
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:vibex-brands@0.2.3:ce284250f9f249a9",
         "cargo:vibex-ui@0.2.3:5b03b27578a01810"
+      ]
+    },
+    {
+      "ref": "cargo:vibex-office@0.2.3:52ce050d1f2f6d04",
+      "dependsOn": [
+        "cargo:async-trait@0.1.92:c19b7c6f923b580a",
+        "cargo:axum@0.8.9:c19b7c6f923b580a",
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:betteroffice-docx@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-fonts@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-metafile@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-opc@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-pptx@0.8.1:c19b7c6f923b580a",
+        "cargo:betteroffice-xlsx@0.8.1:c19b7c6f923b580a",
+        "cargo:libc@0.2.191:c19b7c6f923b580a",
+        "cargo:quick-xml@0.41.0:c19b7c6f923b580a",
+        "cargo:reqwest@0.13.4:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:sha2@0.10.9:c19b7c6f923b580a",
+        "cargo:tokio@1.54.2:c19b7c6f923b580a",
+        "cargo:tracing@0.1.44:c19b7c6f923b580a",
+        "cargo:vibex-core@0.2.3:a1f32ad3e304847a",
+        "cargo:zip@9.1.3:c19b7c6f923b580a"
       ]
     },
     {
@@ -54114,6 +56481,21 @@
         "cargo:stable_deref_trait@1.2.1:c19b7c6f923b580a",
         "cargo:yoke-derive@0.8.4:c19b7c6f923b580a",
         "cargo:zerofrom@0.1.8:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:yrs@0.27.4:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:arc-swap@1.9.2:c19b7c6f923b580a",
+        "cargo:async-lock@3.4.2:c19b7c6f923b580a",
+        "cargo:async-trait@0.1.92:c19b7c6f923b580a",
+        "cargo:dashmap@6.2.1:c19b7c6f923b580a",
+        "cargo:fastrand@2.4.1:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:smallstr@0.3.1:c19b7c6f923b580a",
+        "cargo:smallvec@1.15.2:c19b7c6f923b580a",
+        "cargo:thiserror@2.0.18:c19b7c6f923b580a"
       ]
     },
     {

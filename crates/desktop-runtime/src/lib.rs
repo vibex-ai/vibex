@@ -42,6 +42,7 @@ mod management;
 pub mod mcp_app_bridge;
 mod native_config_watch;
 pub mod network_proxy;
+mod office;
 mod operator;
 pub mod peer_pool;
 mod phone;
@@ -137,6 +138,8 @@ pub use forge_webhook::{
     ForgeWebhookOutcome, ForgeWebhookProvider, ForgeWebhookRequest, ForgeWebhookSecrets,
     ForgeWebhookStatus, handle_forge_webhook, hmac_sha256_hex,
 };
+pub use office::OfficeRuntime;
+use office::OfficeSource;
 pub use peer_pool::{
     NoopPeerRuntimePool, PeerBotEventSubscription, PeerEventSubscription, PeerFuture,
     PeerLiveEvent, PeerPoolHandle, PeerPumpCallbacks, PeerRuntimeClient, PeerRuntimePool,
@@ -5646,6 +5649,8 @@ pub struct DesktopRuntime {
     browser: Arc<BrowserRuntime>,
     /// Android virtual-screen phone control runtime over `RemoteGateway`.
     phone: Arc<PhoneRuntime>,
+    /// Native Office document engine plus its built-in loopback MCP endpoint.
+    office: Arc<OfficeRuntime>,
     /// Compute-worker jobs (`vibex_remote_exec`) over `RemoteGateway`.
     compute: Arc<ComputeRuntime>,
     /// The local model gateway. It owns one loopback listener and the
@@ -5994,6 +5999,7 @@ impl DesktopRuntime {
         let browser_source_cell;
         let phone_source_cell;
         let computer_source_cell;
+        let office_source_cell;
         let sidebar_organization = SidebarOrganizationBridge::with_paths_and_pool(
             config.home_dir.join(DESKTOP_UI_STATE_FILE),
             db_pool.clone(),
@@ -6177,6 +6183,11 @@ impl DesktopRuntime {
                 computer_source_cell = cell;
                 Arc::new(source)
             })
+            .with_office_source({
+                let (source, cell) = OfficeSource::new();
+                office_source_cell = cell;
+                Arc::new(source)
+            })
             .with_automation_source(Arc::new(AutomationSource::new(automation_handle.clone())))
             .with_agent_runtime_probe_source(Arc::new(providers.clone()))
             .with_agent_usage_source(Arc::new(AgentUsageSource {
@@ -6333,6 +6344,7 @@ impl DesktopRuntime {
             agent.clone(),
             remote.gateway.clone(),
         );
+        let office = OfficeRuntime::new(config.home_dir.clone(), db_pool.clone(), agent.clone());
         // Compute-worker jobs ride the same reverse device RPCs. Jobs a
         // previous run left unfinished are settled as lost (the worker wipes
         // them on its own); a ledger failure only disables the tools.
@@ -6456,6 +6468,7 @@ impl DesktopRuntime {
             browser: browser.clone(),
             computer: computer.clone(),
             phone: phone.clone(),
+            office: office.clone(),
             compute,
             model_gateway: model_gateway.clone(),
             model_catalog: Arc::clone(&model_catalog),
@@ -6608,6 +6621,18 @@ impl DesktopRuntime {
                     "the browser MCP endpoint could not be started; browser tools will not reach \
                      Agents"
                 ),
+            }
+            Ok(())
+        })
+        .await?;
+        startup_stage_async("office_mcp_endpoint_start", async {
+            let command = runtime.config.delegation_sidecar_command.clone();
+            if let Err(error) = runtime.office.start(command).await {
+                tracing::warn!(
+                    target: "vibex_office",
+                    error_code = %error.code,
+                    "the Office MCP endpoint could not be started; Office tools will not reach Agents"
+                );
             }
             Ok(())
         })
@@ -6787,6 +6812,7 @@ impl DesktopRuntime {
         let _ = browser_source_cell.set(Arc::clone(&runtime.browser));
         let _ = phone_source_cell.set((Arc::clone(&runtime.phone), Arc::downgrade(&runtime)));
         let _ = computer_source_cell.set(Arc::clone(&runtime.computer));
+        let _ = office_source_cell.set(Arc::clone(&runtime.office));
         startup_stage("phone_lease_consumer_start", || {
             runtime.spawn_phone_lease_consumer()
         })?;
@@ -9190,6 +9216,12 @@ impl DesktopRuntime {
         Arc::clone(&self.browser)
     }
 
+    /// The native Office document runtime: the shared session service and its
+    /// loopback `Office` MCP endpoint.
+    pub fn office(&self) -> Arc<OfficeRuntime> {
+        Arc::clone(&self.office)
+    }
+
     /// Verifies and dispatches an inbound plugin webhook delivery
     /// (`POST /webhooks/plugins/<slug>/<hook_id>`, P2-1).
     pub async fn ingest_plugin_webhook(
@@ -10053,6 +10085,7 @@ impl DesktopRuntime {
         // before the runtime exits.
         self.computer.shutdown().await;
         self.phone.shutdown().await;
+        self.office.shutdown().await;
         if let Err(error) = self.agent.runtime_lifecycle.stop().await {
             record_shutdown_error(&mut first_error, error);
         }

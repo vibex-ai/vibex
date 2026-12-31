@@ -242,6 +242,8 @@ pub struct AgentManager {
     computer_mcp_tool: StdMutex<Option<ComputerMcpToolConfig>>,
     /// The installed Android virtual-screen phone MCP launch configuration.
     phone_mcp_tool: StdMutex<Option<PhoneMcpToolConfig>>,
+    /// The installed built-in Office document engine MCP launch configuration.
+    office_mcp_tool: StdMutex<Option<OfficeMcpToolConfig>>,
     /// Loopback auth proxy rewriting plugin-owned HTTP/SSE MCP servers so
     /// OAuth tokens refresh dynamically and secrets never persist in SQLite.
     plugin_mcp_proxy: OnceLock<PluginMcpProxyConfig>,
@@ -488,6 +490,57 @@ fn computer_mcp_descriptors(
 pub struct PhoneMcpToolConfig {
     pub endpoint: String,
     pub capability_token: String,
+}
+
+/// Per-runtime launch metadata for the built-in Office document engine MCP
+/// server (`OFFICE_MCP_SERVER_ID = "Office"`).
+#[derive(Debug, Clone)]
+pub struct OfficeMcpToolConfig {
+    pub command: Option<PathBuf>,
+    pub endpoint: String,
+    pub capability_token: String,
+}
+
+fn office_mcp_descriptors(
+    tool: &OfficeMcpToolConfig,
+    session_id: &VibexSessionId,
+) -> Vec<ProviderRuntimeMcpServer> {
+    let session_token =
+        vibex_core::office_mcp_session_token(&tool.capability_token, session_id.as_str());
+    let mut servers = vec![ProviderRuntimeMcpServer {
+        id: vibex_core::OFFICE_MCP_SERVER_ID.to_string(),
+        display_name: "Office".to_string(),
+        transport: ProviderRuntimeMcpTransport::Http,
+        command: None,
+        args: Vec::new(),
+        env: Vec::new(),
+        url: Some(tool.endpoint.clone()),
+        headers: vec![(
+            "Authorization".to_string(),
+            format!("Bearer {session_token}"),
+        )],
+    }];
+    if let Some(command) = &tool.command
+        && !command.as_os_str().is_empty()
+    {
+        servers.push(ProviderRuntimeMcpServer {
+            id: vibex_core::OFFICE_MCP_SERVER_ID.to_string(),
+            display_name: "Office (sidecar)".to_string(),
+            transport: ProviderRuntimeMcpTransport::Stdio,
+            command: Some(command.to_string_lossy().to_string()),
+            args: vec!["--office-mcp".to_string()],
+            env: vec![
+                (
+                    "VIBEX_OFFICE_MCP_ENDPOINT".to_string(),
+                    tool.endpoint.clone(),
+                ),
+                ("VIBEX_OFFICE_MCP_TOKEN".to_string(), session_token),
+            ],
+            url: None,
+            headers: Vec::new(),
+        });
+    }
+    servers
 }
 
 fn phone_mcp_descriptors(
@@ -885,6 +938,7 @@ impl AgentManager {
             browser_mcp_tool: OnceLock::new(),
             computer_mcp_tool: StdMutex::new(None),
             phone_mcp_tool: StdMutex::new(None),
+            office_mcp_tool: StdMutex::new(None),
             plugin_mcp_proxy: OnceLock::new(),
             timeline_compaction_sweep: StdMutex::new(TimelineCompactionSweep::default()),
             agent_tool_preferences: StdMutex::new(persisted_tool_preferences),
@@ -1360,6 +1414,35 @@ impl AgentManager {
             .and_then(|slot| slot.clone())
     }
 
+    /// Installs the built-in Office document engine MCP launch configuration.
+    pub fn install_office_mcp_tool(&self, config: OfficeMcpToolConfig) -> VibexResult<()> {
+        if !config.endpoint.starts_with("http://")
+            || config.capability_token.len() < 24
+            || config.capability_token.chars().any(char::is_whitespace)
+        {
+            return Err(VibexError::validation(
+                "office_mcp_tool_config_invalid",
+                "Office MCP tool launch configuration is invalid",
+            ));
+        }
+        let mut slot = self.office_mcp_tool.lock().map_err(|_| {
+            VibexError::process(
+                "office_mcp_tool_lock_failed",
+                "the Office MCP tool configuration is unavailable",
+            )
+        })?;
+        *slot = Some(config);
+        Ok(())
+    }
+
+    /// The installed built-in Office document engine MCP launch configuration, if any.
+    pub fn office_mcp_tool(&self) -> Option<OfficeMcpToolConfig> {
+        self.office_mcp_tool
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
     /// Records one Agent's answer for one built-in tool panel.
     ///
     /// Takes effect when the next session's runtime resources are assembled;
@@ -1578,6 +1661,13 @@ impl AgentManager {
             resources
                 .mcp_servers
                 .extend(phone_mcp_descriptors(&tool, session_id));
+        }
+        if provider_kind == ProviderKind::Acp
+            && let Some(tool) = self.office_mcp_tool()
+        {
+            resources
+                .mcp_servers
+                .extend(office_mcp_descriptors(&tool, session_id));
         }
         Ok(resources)
     }
@@ -7221,11 +7311,11 @@ impl AgentManager {
                     .with_diagnostic("requestId", request.resolution.request_id.as_str())
                 },
             )?;
-        let is_automation_approval_gate = existing_permission
+        let is_runtime_approval_gate = existing_permission
             .provider_request_id
             .as_deref()
-            .is_some_and(|id| id.starts_with("automation:"));
-        let provider_dispatch = if is_automation_approval_gate {
+            .is_some_and(|id| id.starts_with("automation:") || id.starts_with("office:"));
+        let provider_dispatch = if is_runtime_approval_gate {
             None
         } else {
             let (selection, binding, _identity, route_key) =
@@ -20756,6 +20846,46 @@ mod tests {
             .map(|(_, value)| value.trim_start_matches("Bearer ").to_string())
             .unwrap();
         assert_ne!(http_token, other_token);
+    }
+
+    #[test]
+    fn the_office_descriptors_carry_a_token_the_endpoint_accepts() {
+        let secret = "cap_office_test_secret_0123456789";
+        let tool = OfficeMcpToolConfig {
+            command: Some(PathBuf::from("/usr/bin/vibex")),
+            endpoint: "http://127.0.0.1:43219/mcp".to_string(),
+            capability_token: secret.to_string(),
+        };
+        let session_id = VibexSessionId::new();
+        let descriptors = office_mcp_descriptors(&tool, &session_id);
+        assert_eq!(descriptors.len(), 2);
+        assert_eq!(descriptors[0].id, vibex_core::OFFICE_MCP_SERVER_ID);
+        assert_eq!(descriptors[0].transport, ProviderRuntimeMcpTransport::Http);
+        assert_eq!(descriptors[1].transport, ProviderRuntimeMcpTransport::Stdio);
+        assert_eq!(descriptors[1].args, vec!["--office-mcp".to_string()]);
+        let http_token = descriptors[0]
+            .headers
+            .iter()
+            .find(|(name, _)| name == "Authorization")
+            .map(|(_, value)| value.trim_start_matches("Bearer ").to_string())
+            .unwrap();
+        assert_eq!(
+            vibex_core::verify_office_mcp_session_token(secret, &http_token).as_deref(),
+            Some(session_id.as_str())
+        );
+        let stdio_token = descriptors[1]
+            .env
+            .iter()
+            .find(|(name, _)| name == "VIBEX_OFFICE_MCP_TOKEN")
+            .map(|(_, value)| value.clone())
+            .unwrap();
+        assert_eq!(http_token, stdio_token);
+
+        let http_only = OfficeMcpToolConfig {
+            command: None,
+            ..tool
+        };
+        assert_eq!(office_mcp_descriptors(&http_only, &session_id).len(), 1);
     }
 
     #[test]

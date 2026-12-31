@@ -2287,6 +2287,7 @@ pub enum RemoteWorkbenchOperationKind {
     ProjectPortRelease,
     BrowserRpc,
     ComputerRpc,
+    OfficeRpc,
     TerminalSwitchShell,
 }
 
@@ -3122,6 +3123,7 @@ pub enum RemoteWorkbenchRequest {
     ProjectPortRelease(RemoteProjectPortTransferRequest),
     BrowserRpc(crate::browser::RemoteBrowserRpcRequest),
     ComputerRpc(crate::computer::RemoteComputerRpcRequest),
+    OfficeRpc(crate::office::RemoteOfficeRpcRequest),
 }
 
 impl RemoteWorkbenchRequest {
@@ -3161,6 +3163,7 @@ impl RemoteWorkbenchRequest {
             Self::GitStash(request) => matches!(request.request.action, GitStashAction::List),
             Self::BrowserRpc(request) => request.action.is_read_only(),
             Self::ComputerRpc(request) => request.action.is_read_only(),
+            Self::OfficeRpc(request) => request.action.is_read_only(),
             Self::OpenWorkspace(_)
             | Self::EnsureTemporarySessionRoot(_)
             | Self::DeleteWorkspace(_)
@@ -3288,6 +3291,7 @@ impl RemoteWorkbenchRequest {
             Self::ProjectPortRelease(_) => RemoteWorkbenchOperationKind::ProjectPortRelease,
             Self::BrowserRpc(_) => RemoteWorkbenchOperationKind::BrowserRpc,
             Self::ComputerRpc(_) => RemoteWorkbenchOperationKind::ComputerRpc,
+            Self::OfficeRpc(_) => RemoteWorkbenchOperationKind::OfficeRpc,
         }
     }
 }

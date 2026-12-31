@@ -170,6 +170,7 @@ impl NativeBackend {
         .with_plugin(self.clone())
         .with_phone(self.clone())
         .with_computer(self.clone())
+        .with_office(self.clone())
     }
 }
 
@@ -3955,6 +3956,319 @@ impl crate::ComputerFrameSubscription for NativeComputerFrameSubscription {
                 }
             }
         })
+    }
+}
+
+struct NativeOfficeUpdateSubscription {
+    rx: tokio::sync::broadcast::Receiver<vibex_core::OfficeDocumentSnapshot>,
+}
+
+impl crate::OfficeUpdateSubscription for NativeOfficeUpdateSubscription {
+    fn next(&mut self) -> BackendFuture<'_, Option<vibex_core::OfficeDocumentSnapshot>> {
+        Box::pin(async move {
+            loop {
+                match self.rx.recv().await {
+                    Ok(snapshot) => return Ok(Some(snapshot)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(None),
+                }
+            }
+        })
+    }
+}
+
+impl crate::OfficeBackend for NativeBackend {
+    fn open_office_session(
+        &self,
+        req: vibex_core::OpenOfficeSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.office().service().open_session_async(req).await?)
+        })
+    }
+
+    fn get_office_session(
+        &self,
+        session_id: vibex_core::OfficeSessionId,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .office()
+                .service()
+                .get_session_snapshot_async(session_id)
+                .await?)
+        })
+    }
+
+    fn create_office_document(
+        &self,
+        req: vibex_core::CreateOfficeDocumentRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .office()
+                .service()
+                .create_document_async(req)
+                .await?)
+        })
+    }
+
+    fn unlock_office_template(
+        &self,
+        req: MutationRequest<vibex_core::UnlockOfficeTemplateRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            req.validate()?;
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .office()
+                .service()
+                .unlock_template_async(req.payload)
+                .await?)
+        })
+    }
+
+    fn close_office_session(
+        &self,
+        session_id: vibex_core::OfficeSessionId,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .office()
+                .service()
+                .close_session_async(session_id)
+                .await?)
+        })
+    }
+
+    fn read_office_outline(
+        &self,
+        req: vibex_core::ReadOfficeOutlineRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeOutlinePage> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.office().service().read_outline_async(req).await?)
+        })
+    }
+
+    fn read_office_content(
+        &self,
+        req: vibex_core::OfficeReadContentRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeReadContentResponse> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.office().service().read_content_async(req).await?)
+        })
+    }
+
+    fn read_xlsx_viewport(
+        &self,
+        req: vibex_core::ReadXlsxViewportRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeSheetViewport> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .office()
+                .service()
+                .read_xlsx_viewport_async(req)
+                .await?)
+        })
+    }
+
+    fn render_office_page(
+        &self,
+        req: vibex_core::RenderOfficePageRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeRenderedImage> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.office().service().render_page_async(req).await?)
+        })
+    }
+
+    fn read_office_metafile(
+        &self,
+        req: vibex_core::ReadOfficeMetafileRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeMetafilePayload> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.office().service().read_metafile_async(req).await?)
+        })
+    }
+
+    fn render_office_proposal_diff(
+        &self,
+        req: vibex_core::RenderOfficeProposalDiffRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeProposalDiffRender> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .office()
+                .service()
+                .render_proposal_diff_async(req)
+                .await?)
+        })
+    }
+
+    fn diff_office_git_file(
+        &self,
+        req: vibex_core::DiffOfficeGitFileRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeGitDiffSummary> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.office().service().diff_git_file_async(req).await?)
+        })
+    }
+
+    fn search_office_document(
+        &self,
+        req: vibex_core::SearchOfficeDocumentRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeSearchPage> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .office()
+                .service()
+                .search_document_async(req)
+                .await?)
+        })
+    }
+
+    fn verify_office_session(
+        &self,
+        session_id: vibex_core::OfficeSessionId,
+    ) -> BackendFuture<'_, vibex_core::OfficeVerifyReport> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .office()
+                .service()
+                .verify_session_async(session_id)
+                .await?)
+        })
+    }
+
+    fn apply_office_edits(
+        &self,
+        req: MutationRequest<vibex_core::ApplyOfficeEditsRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeEditOutcome> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            req.validate()?;
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .office()
+                .service()
+                .apply_edits_async(req.payload)
+                .await?)
+        })
+    }
+
+    fn propose_office_edits(
+        &self,
+        req: MutationRequest<vibex_core::ProposeOfficeEditsRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeProposalSummary> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            req.validate()?;
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .office()
+                .service()
+                .propose_edits_async(req.payload)
+                .await?)
+        })
+    }
+
+    fn decide_office_proposal(
+        &self,
+        req: MutationRequest<vibex_core::DecideOfficeProposalRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            req.validate()?;
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .office()
+                .service()
+                .decide_proposal_async(req.payload)
+                .await?)
+        })
+    }
+
+    fn step_office_history(
+        &self,
+        req: MutationRequest<vibex_core::StepOfficeHistoryRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            req.validate()?;
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .office()
+                .service()
+                .step_history_async(req.payload)
+                .await?)
+        })
+    }
+
+    fn save_office_document(
+        &self,
+        req: MutationRequest<vibex_core::SaveOfficeDocumentRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeSaveReceipt> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            req.validate()?;
+            let mut payload = req.payload;
+            if payload.expected_fs_revision.is_none() {
+                payload.expected_fs_revision = req.expected_revision;
+            }
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .office()
+                .service()
+                .save_document_async(payload)
+                .await?)
+        })
+    }
+
+    fn export_office_artifact(
+        &self,
+        req: vibex_core::ExportOfficeArtifactRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeExportReceipt> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .office()
+                .service()
+                .export_artifact_async(req)
+                .await?)
+        })
+    }
+
+    fn subscribe_office_updates(&self) -> BackendResult<Box<dyn crate::OfficeUpdateSubscription>> {
+        self.runtime.ensure_accepting_actions()?;
+        Ok(Box::new(NativeOfficeUpdateSubscription {
+            rx: self.runtime.office().service().subscribe_updates(),
+        }))
     }
 }
 

@@ -46,6 +46,7 @@ pub const BUILTIN_MCP_SERVER_IDS: &[&str] = &[
     AGENT_DELEGATION_MCP_SERVER_ID,
     BROWSER_MCP_SERVER_ID,
     crate::computer::COMPUTER_MCP_SERVER_ID,
+    crate::office::OFFICE_MCP_SERVER_ID,
     PHONE_MCP_SERVER_ID,
 ];
 
@@ -1668,6 +1669,9 @@ mod tests {
         assert!(is_builtin_mcp_server_id(BROWSER_MCP_SERVER_ID));
         assert!(is_builtin_mcp_server_id(
             crate::computer::COMPUTER_MCP_SERVER_ID
+        ));
+        assert!(is_builtin_mcp_server_id(
+            crate::office::OFFICE_MCP_SERVER_ID
         ));
         assert!(!is_builtin_mcp_server_id("user-configured-server"));
         assert!(!is_builtin_mcp_server_id(""));

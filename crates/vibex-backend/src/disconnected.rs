@@ -3401,6 +3401,152 @@ impl crate::ComputerBackend for DisconnectedBackend {
     }
 }
 
+impl crate::OfficeBackend for DisconnectedBackend {
+    fn open_office_session(
+        &self,
+        _req: vibex_core::OpenOfficeSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn get_office_session(
+        &self,
+        _session_id: vibex_core::OfficeSessionId,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn create_office_document(
+        &self,
+        _req: vibex_core::CreateOfficeDocumentRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn unlock_office_template(
+        &self,
+        _req: MutationRequest<vibex_core::UnlockOfficeTemplateRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn close_office_session(
+        &self,
+        _session_id: vibex_core::OfficeSessionId,
+    ) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+
+    fn read_office_outline(
+        &self,
+        _req: vibex_core::ReadOfficeOutlineRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeOutlinePage> {
+        disconnected_future!()
+    }
+
+    fn read_office_content(
+        &self,
+        _req: vibex_core::OfficeReadContentRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeReadContentResponse> {
+        disconnected_future!()
+    }
+
+    fn read_xlsx_viewport(
+        &self,
+        _req: vibex_core::ReadXlsxViewportRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeSheetViewport> {
+        disconnected_future!()
+    }
+
+    fn render_office_page(
+        &self,
+        _req: vibex_core::RenderOfficePageRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeRenderedImage> {
+        disconnected_future!()
+    }
+
+    fn read_office_metafile(
+        &self,
+        _req: vibex_core::ReadOfficeMetafileRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeMetafilePayload> {
+        disconnected_future!()
+    }
+
+    fn render_office_proposal_diff(
+        &self,
+        _req: vibex_core::RenderOfficeProposalDiffRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeProposalDiffRender> {
+        disconnected_future!()
+    }
+
+    fn diff_office_git_file(
+        &self,
+        _req: vibex_core::DiffOfficeGitFileRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeGitDiffSummary> {
+        disconnected_future!()
+    }
+
+    fn search_office_document(
+        &self,
+        _req: vibex_core::SearchOfficeDocumentRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeSearchPage> {
+        disconnected_future!()
+    }
+
+    fn verify_office_session(
+        &self,
+        _session_id: vibex_core::OfficeSessionId,
+    ) -> BackendFuture<'_, vibex_core::OfficeVerifyReport> {
+        disconnected_future!()
+    }
+
+    fn apply_office_edits(
+        &self,
+        _req: MutationRequest<vibex_core::ApplyOfficeEditsRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeEditOutcome> {
+        disconnected_future!()
+    }
+
+    fn propose_office_edits(
+        &self,
+        _req: MutationRequest<vibex_core::ProposeOfficeEditsRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeProposalSummary> {
+        disconnected_future!()
+    }
+
+    fn decide_office_proposal(
+        &self,
+        _req: MutationRequest<vibex_core::DecideOfficeProposalRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn step_office_history(
+        &self,
+        _req: MutationRequest<vibex_core::StepOfficeHistoryRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn save_office_document(
+        &self,
+        _req: MutationRequest<vibex_core::SaveOfficeDocumentRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeSaveReceipt> {
+        disconnected_future!()
+    }
+
+    fn export_office_artifact(
+        &self,
+        _req: vibex_core::ExportOfficeArtifactRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeExportReceipt> {
+        disconnected_future!()
+    }
+
+    fn subscribe_office_updates(&self) -> BackendResult<Box<dyn crate::OfficeUpdateSubscription>> {
+        Err(Self::error())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

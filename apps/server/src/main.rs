@@ -483,6 +483,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         return Ok(());
     }
+    if let Some(code) = vibex_office::try_run_office_worker_from_env_args() {
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+    if arguments.len() == 1 && arguments[0] == "--office-mcp" {
+        if let Err(error) = vibex_office::run_office_mcp_stdio() {
+            eprintln!("Office MCP sidecar failed: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if arguments.len() == 1 && arguments[0] == "--computer-mcp" {
         if let Err(error) = vibex_computer::stdio::run_computer_mcp_stdio() {
             eprintln!("Computer MCP sidecar failed: {error}");
@@ -2416,6 +2429,7 @@ fn print_help() {
         "  --computer-helper                     run the computer-use engine helper (spawned by the runtime)"
     );
     println!("  --computer-mcp                        run the computer-use MCP stdio sidecar");
+    println!("  --office-mcp                          run the Office document MCP stdio sidecar");
     println!("  computer <command>                    drive the desktop of a running runtime");
     println!("  serve [--no-pairing] [--webhook-bind ADDR]");
     println!("                                       run the authoritative headless runtime");

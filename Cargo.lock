@@ -12162,6 +12162,7 @@ dependencies = [
  "vibex-forge-ui",
  "vibex-management-ui",
  "vibex-nsh-ui",
+ "vibex-office",
  "vibex-phone",
  "vibex-realtime",
  "vibex-relay-server",
@@ -12242,6 +12243,7 @@ dependencies = [
  "vibex-im-channel",
  "vibex-model-catalog",
  "vibex-model-gateway",
+ "vibex-office",
  "vibex-operator",
  "vibex-phone",
  "vibex-realtime",
@@ -12504,6 +12506,9 @@ dependencies = [
 name = "vibex-office"
 version = "0.2.3"
 dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
  "betteroffice-docx",
  "betteroffice-fonts",
  "betteroffice-metafile",
@@ -12512,9 +12517,13 @@ dependencies = [
  "betteroffice-xlsx",
  "libc",
  "quick-xml 0.41.0",
+ "reqwest 0.13.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
  "vibex-core",
  "zip",
 ]
@@ -12720,6 +12729,7 @@ dependencies = [
  "vibex-db",
  "vibex-desktop-runtime",
  "vibex-im-channel",
+ "vibex-office",
  "vibex-operator",
  "vibex-remote",
  "vibex-remote-client",
