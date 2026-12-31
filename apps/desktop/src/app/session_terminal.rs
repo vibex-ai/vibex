@@ -1664,9 +1664,18 @@ impl VibexWorkbench {
                 .copied()
                 .hash(&mut hasher);
         }
-        self.timeline_layout_width
-            .map(f32::to_bits)
+        self.timeline_layout_width.is_some().hash(&mut hasher);
+        self.estimated_timeline_content_width()
+            .round()
+            .to_bits()
             .hash(&mut hasher);
+        let content_insets = self.session_content_insets();
+        content_insets
+            .horizontal
+            .round()
+            .to_bits()
+            .hash(&mut hasher);
+        content_insets.rail_pinned.hash(&mut hasher);
         std::mem::discriminant(&self.ui_state.session.content_width).hash(&mut hasher);
         std::mem::discriminant(&self.ui_state.appearance.locale).hash(&mut hasher);
         self.ui_state.appearance.reduced_motion.hash(&mut hasher);
@@ -2141,6 +2150,18 @@ impl VibexWorkbench {
         }
     }
 
+    /// Repaints the timeline surfaces and visible composers when only the
+    /// conversation pane's content width or insets changed, leaving the
+    /// sidebar, title bar, code workbench, and child agent rail retained.
+    pub(in crate::app) fn notify_timeline_and_composer_surfaces(&self, cx: &mut Context<Self>) {
+        self.notify_timeline_surfaces(cx);
+        for key in self.visible_timeline_surface_keys() {
+            if let Some(view) = self.composer_views.get(&key) {
+                view.update(cx, |_, cx| cx.notify());
+            }
+        }
+    }
+
     /// Repaints the sidebar surface alone.
     pub(in crate::app) fn notify_sidebar_surface(&self, cx: &mut Context<Self>) {
         if let Some(view) = self.sidebar_view.as_ref() {
@@ -2285,6 +2306,7 @@ impl VibexWorkbench {
             .detach();
         }
         let animation_state = *animation_state.read(cx);
+        self.last_inline_sidebar_animation = animation_state;
         let panel = if animation_state.render_child && !floating_active {
             let is_dark = cx.theme().is_dark();
             let floating_sheets = self.is_floating_sheets_style();
@@ -2379,37 +2401,39 @@ impl VibexWorkbench {
         } else {
             None
         };
-        let wrapper = div()
+        let travelling = animate && animation_state.is_travelling();
+        // Collapse/expand is a pure width clip driven by an isolated spacer
+        // view so 120Hz transition frames never notify `VibexWorkbench` or its
+        // observers. The inner panel stays left-anchored at `sidebar_width`.
+        div()
             .id("agent-inline-sidebar-frame")
+            .relative()
             .flex()
             .h_full()
             .flex_none()
             .overflow_hidden()
-            .when_some(panel, |this, panel| this.child(panel));
-
-        if !animate
-            || (animation_state.from_value == animation_state.target_value
-                && animation_state.from_opacity == animation_state.target_opacity)
-        {
-            wrapper
-                .w(px(animation_state.target_value))
-                .opacity(animation_state.target_opacity)
-                .into_any_element()
-        } else {
-            // Collapse/expand is a pure width clip: the panel keeps its target
-            // width (pinned to the window edge) and the seam sweeps across it.
-            Transition::new(SIDEBAR_INLINE_TRANSITION_DURATION)
-                .ease(motion::EASE_OUT.easing())
-                .width(
-                    px(animation_state.from_value),
-                    px(animation_state.target_value),
+            .when(!travelling, |this| {
+                this.opacity(animation_state.target_opacity)
+            })
+            .child(render_docked_panel_width_spacer(
+                "sidebar-inline-animation",
+                animation_state,
+                animate,
+                window,
+                cx,
+            ))
+            .when_some(panel, |this, panel| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h_full()
+                        .w(px(sidebar_width))
+                        .child(panel),
                 )
-                .apply(
-                    wrapper,
-                    sidebar_animation_id("sidebar-inline-animation", animation_state),
-                )
-                .into_any_element()
-        }
+            })
+            .into_any_element()
     }
 
     pub(in crate::app) fn render_floating_sidebar(
@@ -3356,22 +3380,31 @@ impl VibexWorkbench {
         *animation_state.read(cx)
     }
 
-    /// Animated container for a docked right panel: the outer width tweens and
-    /// clips while the inner content keeps the larger endpoint's width,
-    /// right-anchored, so it never reflows mid-transition (the sidebar's clip
-    /// idiom mirrored for the right edge).
+    /// Animated container for a docked right panel: an isolated spacer view
+    /// tweens the outer width while the inner content keeps the larger
+    /// endpoint's width, right-anchored, so neither the panel nor the workbench
+    /// observers rebuild mid-transition.
     pub(in crate::app) fn render_docked_side_panel(
         scope: &'static str,
         animation_state: SidebarAnimationState,
         panel: Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut App,
     ) -> AnyElement {
         let content_width = animation_state.from_value.max(animation_state.target_value);
-        let container = div()
+        div()
             .id(SharedString::from(format!("{scope}-panel-dock")))
             .relative()
             .h_full()
             .flex_none()
             .overflow_hidden()
+            .child(render_docked_panel_width_spacer(
+                scope,
+                animation_state,
+                true,
+                window,
+                cx,
+            ))
             .when_some(panel, |this, panel| {
                 this.child(
                     div()
@@ -3382,23 +3415,8 @@ impl VibexWorkbench {
                         .w(px(content_width))
                         .child(panel),
                 )
-            });
-        if animation_state.from_value == animation_state.target_value
-            && animation_state.from_opacity == animation_state.target_opacity
-        {
-            container
-                .w(px(animation_state.target_value))
-                .into_any_element()
-        } else {
-            Transition::new(SIDEBAR_INLINE_TRANSITION_DURATION)
-                .ease(motion::EASE_OUT.easing())
-                .width(
-                    px(animation_state.from_value),
-                    px(animation_state.target_value),
-                )
-                .apply(container, sidebar_animation_id(scope, animation_state))
-                .into_any_element()
-        }
+            })
+            .into_any_element()
     }
 
     /// Full screen host for a docked panel.
@@ -3811,6 +3829,152 @@ impl VibexWorkbench {
             window,
             cx,
         );
+        let sidebar_animation = self.last_inline_sidebar_animation;
+        let floating_right_rail_open = !unified_right_style
+            && agent_open
+            && !visibility.right_rail_docked
+            && self.right_rail_panel_open();
+        let right_rail_animation = self.update_docked_panel_animation(
+            "right-rail",
+            right_rail_docked,
+            right_rail_content_width,
+            false,
+            floating_right_rail_open,
+            window,
+            cx,
+        );
+        if !right_rail_animation.render_child && !floating_right_rail_open {
+            self.plugin_slots.finish_right_rail_close(cx);
+        }
+        let page_in_panel_slot = preview_fullscreen && preview_docked;
+        let multi_pane_split_sheets = floating_sheets
+            && agent_open
+            && !new_session_open
+            && self
+                .active_pane_host()
+                .and_then(|host| self.pane_layout(&host))
+                .is_some_and(|layout| {
+                    layout.tree.pane_count() > 1 && layout.maximized_pane_id.is_none()
+                });
+        let any_right_docked =
+            preview_docked || right_rail_docked || (agent_open && !unified_right_style);
+        let center_left_pad = if floating_sheets && !sidebar_docked {
+            FLOATING_SHEET_OUTER_MARGIN
+        } else {
+            0.0
+        };
+        let center_right_pad = if floating_sheets && !any_right_docked {
+            FLOATING_SHEET_OUTER_MARGIN
+        } else {
+            0.0
+        };
+        // While a docked side panel animates open or closed, lock the centered
+        // single-session conversation column to the narrower endpoint of the
+        // transition (`min(start_inner, end_inner)`). The outer sheet card and
+        // pinned scrollbar glide continuously along the panel seam, while prose
+        // reflows at most once (at `t = 0` on open, or `t = 200ms` on close)
+        // instead of rewrapping through 12–24 discrete widths mid-slide.
+        let single_session_timeline_active = agent_open
+            && !new_session_open
+            && !page_in_panel_slot
+            && self.active_pane_host().is_none()
+            && !self
+                .selected_session()
+                .is_some_and(AgentSession::is_terminal);
+        let any_dock_travelling = sidebar_animation.is_travelling()
+            || preview_travelling
+            || right_rail_animation.is_travelling();
+        let plugin_wb_pane_width =
+            if agent_open && !self.plugin_slots.open_workbench_tabs.is_empty() {
+                420.0
+            } else {
+                0.0
+            };
+        let sheet_chrome_x = center_left_pad
+            + center_right_pad
+            + if floating_sheets && !multi_pane_split_sheets {
+                2.0
+            } else {
+                0.0
+            };
+        let center_inner_at = |sidebar_w: f32, preview_w: f32, rail_w: f32| -> f32 {
+            let left_w = (if activity_rail_docked {
+                LEFT_ACTIVITY_RAIL_WIDTH
+            } else {
+                0.0
+            }) + sidebar_w;
+            let col = (workbench_column_width(
+                visibility.layout.viewport_width,
+                (left_w > 0.0).then_some(left_w),
+                (preview_w > 0.0).then_some(preview_w),
+                (rail_w > 0.0).then_some(rail_w),
+                agent_open && !unified_right_style,
+            ) - activity_bar_extra
+                - plugin_wb_pane_width)
+                .max(0.0);
+            (col - sheet_chrome_x).max(0.0)
+        };
+        let previous_locked_width = self.timeline_dock_locked_width;
+        let next_locked_width = if single_session_timeline_active
+            && any_dock_travelling
+            && self.sidebar_resize_drag.is_none()
+            && self.right_panel_resize_drag.is_none()
+        {
+            let start_inner = center_inner_at(
+                sidebar_animation.from_value,
+                preview_animation.from_value,
+                right_rail_animation.from_value,
+            );
+            let end_inner = center_inner_at(
+                sidebar_animation.target_value,
+                preview_animation.target_value,
+                right_rail_animation.target_value,
+            );
+            let locked = start_inner.min(end_inner);
+            (locked >= 120.0).then(|| {
+                let content_max = session_content_max_width(self.ui_state.session.content_width);
+                let rail_enabled = self.ui_state.session.turn_preview_rail;
+                let pad_top = self.timeline_list_padding_top_px;
+                let start_insets = session_content_insets(Some(start_inner), pad_top, rail_enabled);
+                let end_insets = session_content_insets(Some(end_inner), pad_top, rail_enabled);
+                let start_prose_w =
+                    timeline_content_width(Some(start_inner), content_max, start_insets.horizontal);
+                let end_prose_w =
+                    timeline_content_width(Some(end_inner), content_max, end_insets.horizontal);
+                let prose_width_changes =
+                    timeline_layout_width_changed(Some(start_prose_w), Some(end_prose_w));
+                let right_travelling = preview_travelling || right_rail_animation.is_travelling();
+                let left_travelling = sidebar_animation.is_travelling();
+                let align = if !prose_width_changes || (right_travelling && left_travelling) {
+                    TimelineDockLockAlign::Center
+                } else if right_travelling {
+                    TimelineDockLockAlign::Start
+                } else {
+                    TimelineDockLockAlign::End
+                };
+                TimelineDockWidthLock {
+                    width: locked,
+                    align,
+                }
+            })
+        } else {
+            None
+        };
+        self.timeline_dock_locked_width = next_locked_width;
+        if single_session_timeline_active {
+            if let Some(lock) = next_locked_width {
+                self.prepare_timeline_layout_width_for_frame(lock.width);
+            } else if previous_locked_width.is_some() {
+                let settled_inner = center_inner_at(
+                    sidebar_animation.target_value,
+                    preview_animation.target_value,
+                    right_rail_animation.target_value,
+                );
+                if settled_inner >= 120.0 {
+                    self.prepare_timeline_layout_width_for_frame(settled_inner);
+                }
+            }
+        }
         // The Composer's terminal panel is composed before the page. A session
         // group renders its panes by borrowing their own views, and the panel
         // belongs to the selected session's Composer — the view the root still
@@ -3839,7 +4003,6 @@ impl VibexWorkbench {
         // columns beside it leave. The page the editor sweeps over travels with
         // that slot, so the column keeps neither the page nor any width while
         // the panel is over it.
-        let page_in_panel_slot = preview_fullscreen && preview_docked;
         let mut swept_page: Option<AnyElement> = None;
         if management_open || usage_open || forge_open || workflows_open || !new_session_open {
             self.new_session_agent_tabs_revealed = None;
@@ -4050,27 +4213,6 @@ impl VibexWorkbench {
         } else {
             self.render_column_page(cx)
         };
-        let multi_pane_split_sheets = floating_sheets
-            && agent_open
-            && !new_session_open
-            && self
-                .active_pane_host()
-                .and_then(|host| self.pane_layout(&host))
-                .is_some_and(|layout| {
-                    layout.tree.pane_count() > 1 && layout.maximized_pane_id.is_none()
-                });
-        let any_right_docked =
-            preview_docked || right_rail_docked || (agent_open && !unified_right_style);
-        let center_left_pad = if floating_sheets && !sidebar_docked {
-            FLOATING_SHEET_OUTER_MARGIN
-        } else {
-            0.0
-        };
-        let center_right_pad = if floating_sheets && !any_right_docked {
-            FLOATING_SHEET_OUTER_MARGIN
-        } else {
-            0.0
-        };
         let has_terminal = terminal_panel.is_some();
         let (center_terminal_panel, terminal_panel) = match terminal_panel {
             Some(panel) if terminal_conversation_only => (
@@ -4212,24 +4354,8 @@ impl VibexWorkbench {
                 preview_panel,
             )
         } else {
-            Self::render_docked_side_panel("preview", preview_animation, preview_panel)
+            Self::render_docked_side_panel("preview", preview_animation, preview_panel, window, cx)
         });
-        let floating_right_rail_open = !unified_right_style
-            && agent_open
-            && !visibility.right_rail_docked
-            && self.right_rail_panel_open();
-        let right_rail_animation = self.update_docked_panel_animation(
-            "right-rail",
-            right_rail_docked,
-            right_rail_content_width,
-            false,
-            floating_right_rail_open,
-            window,
-            cx,
-        );
-        if !right_rail_animation.render_child && !floating_right_rail_open {
-            self.plugin_slots.finish_right_rail_close(cx);
-        }
         let right_rail_panel = (right_rail_animation.render_child && !floating_right_rail_open)
             .then(|| {
                 let resize_handle = self.render_right_panel_resize_handle(
@@ -4271,6 +4397,8 @@ impl VibexWorkbench {
             "right-rail",
             right_rail_animation,
             right_rail_panel,
+            window,
+            cx,
         ));
         if agent_open
             && let Some(plugin_wb_pane) = self.plugin_slots.render_workbench_plugin_pane(cx)

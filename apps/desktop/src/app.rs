@@ -543,6 +543,10 @@ pub struct SessionView {
     timeline_scroll_anchor_pending: bool,
     timeline_list_padding_top_px: f32,
     timeline_scroll_wheel_idle_task: Option<Task<()>>,
+    /// Per-session interior-mutable wheel gesture bridge so repeated wheel
+    /// events and discrete mouse-wheel smoothing advance without calling
+    /// `VibexWorkbench::update`, preserving `gpui-fast` scroll-layer compositing.
+    timeline_wheel_bridge: Rc<RefCell<crate::timeline_motion::TimelineWheelBridge>>,
     timeline_bottom_control: TimelineBottomControlState,
     timeline_duration_tick_task: Option<Task<()>>,
     timeline_scrollbar_interaction_active: bool,
@@ -1281,6 +1285,15 @@ pub struct VibexWorkbench {
     /// render that follows the flip consumes the flag, so every other width
     /// change — a seam drag, a viewport resize — keeps snapping.
     preview_fullscreen_sweep: bool,
+    /// Last sampled animation state of the inline left sidebar so `render_shell`
+    /// can lock the centered conversation column width across sidebar, preview,
+    /// and right-rail width transitions alike.
+    last_inline_sidebar_animation: SidebarAnimationState,
+    /// Fixed inner width and alignment held by the single-session conversation
+    /// column while a docked side panel is animating open or closed, preventing
+    /// frame-by-frame prose rewrapping while letting the outer sheet card and
+    /// scrollbar glide.
+    timeline_dock_locked_width: Option<TimelineDockWidthLock>,
     /// The window hosting the editor panel while it is popped out of
     /// the workbench. `None` means the panel is hosted inline, and the two are
     /// mutually exclusive so the workbench never draws a second panel.

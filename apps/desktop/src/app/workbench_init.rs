@@ -703,6 +703,8 @@ impl VibexWorkbench {
             code_workbench,
             preview_fullscreen_active: false,
             preview_fullscreen_sweep: false,
+            last_inline_sidebar_animation: SidebarAnimationState::new(0.0, 0.0, false),
+            timeline_dock_locked_width: None,
             preview_window: None,
             preview_window_open_task: None,
             preview_window_closing,

@@ -827,9 +827,214 @@ pub(crate) fn apply_live_row_entrance(element: AnyElement, progress: Option<f32>
         .into_any_element()
 }
 
+// ---------------------------------------------------------------------------
+// Discrete mouse-wheel smoothing & zero-entity-write wheel gesture bridge
+// ---------------------------------------------------------------------------
+
+/// Exponential damping time constant for discrete mouse-wheel line detents
+/// (`ScrollDelta::Lines`).
+///
+/// 42ms (~29ms half-life) turns a 60px wheel click into a crisp ~110ms glide
+/// with immediate first-frame response (~32% on frame 0), removing the choppy
+/// 60px single-frame jump look without feeling floaty. Trackpad pixel deltas
+/// (`ScrollDelta::Pixels`) bypass this completely so OS inertia stays native.
+const WHEEL_SMOOTH_TAU_SECS: f32 = 0.042;
+const WHEEL_SMOOTH_SETTLE_EPSILON_PX: f32 = 0.5;
+const WHEEL_SMOOTH_MIN_STEP_PX: f32 = 0.5;
+const WHEEL_SMOOTH_MAX_BACKLOG_VIEWPORT_RATIO: f32 = 4.0;
+const WHEEL_SMOOTH_MIN_BACKLOG_CAP_PX: f32 = 800.0;
+
+/// Per-session damped smooth scroll state for discrete mouse-wheel detents.
+///
+/// Driven inside `TimelineSurfaceView`'s `window.on_next_frame` via
+/// `ListState::set_offset_from_scrollbar`, so every glide frame stays inside
+/// `gpui-fast`'s scroll-layer compositing path with zero `VibexWorkbench`
+/// writes.
+#[derive(Debug, Default)]
+pub(crate) struct TimelineWheelSmoother {
+    /// Remaining signed pixel delta (`> 0` scrolls upward toward older turns,
+    /// `< 0` scrolls downward toward newer turns, matching `ScrollDelta`).
+    remaining_px: f32,
+    last_tick: Option<Instant>,
+    frame_scheduled: bool,
+}
+
+impl TimelineWheelSmoother {
+    pub(crate) fn is_active(&self) -> bool {
+        self.remaining_px.abs() > WHEEL_SMOOTH_SETTLE_EPSILON_PX
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.remaining_px = 0.0;
+        self.last_tick = None;
+    }
+
+    pub(crate) fn try_mark_frame_scheduled(&mut self) -> bool {
+        if self.frame_scheduled {
+            false
+        } else {
+            self.frame_scheduled = true;
+            true
+        }
+    }
+
+    pub(crate) fn clear_frame_scheduled(&mut self) {
+        self.frame_scheduled = false;
+    }
+
+    /// Queues a discrete wheel detent (`delta_y` in pixels, matching
+    /// `ScrollDelta::pixel_delta`). Reversing direction discards stale opposite
+    /// momentum immediately so direction changes have zero rubber-band lag.
+    pub(crate) fn push(&mut self, delta_y: f32, viewport_height_px: f32) {
+        if !delta_y.is_finite() || delta_y == 0.0 {
+            return;
+        }
+        let max_backlog = (viewport_height_px.max(0.0) * WHEEL_SMOOTH_MAX_BACKLOG_VIEWPORT_RATIO)
+            .max(WHEEL_SMOOTH_MIN_BACKLOG_CAP_PX);
+        if self.remaining_px != 0.0 && self.remaining_px.signum() != delta_y.signum() {
+            self.remaining_px = delta_y.clamp(-max_backlog, max_backlog);
+            self.last_tick = None;
+        } else {
+            self.remaining_px = (self.remaining_px + delta_y).clamp(-max_backlog, max_backlog);
+        }
+    }
+
+    /// Advances one damped frame and returns the signed pixel delta to apply,
+    /// or `None` when settled (or when called twice at the exact same instant).
+    pub(crate) fn step(&mut self, now: Instant, speed_scale: f32) -> Option<f32> {
+        let abs_remaining = self.remaining_px.abs();
+        if !self.remaining_px.is_finite() || abs_remaining <= WHEEL_SMOOTH_SETTLE_EPSILON_PX {
+            if self.remaining_px != 0.0 && self.remaining_px.is_finite() {
+                let tail = self.remaining_px;
+                self.cancel();
+                return Some(tail);
+            }
+            self.cancel();
+            return None;
+        }
+        if self.last_tick == Some(now) {
+            return None;
+        }
+        let dt = self
+            .last_tick
+            .replace(now)
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(FIRST_STEP_DT_SECS)
+            .clamp(DT_MIN_SECS, DT_MAX_SECS);
+        let scale = if speed_scale.is_finite() && speed_scale > 0.0 {
+            speed_scale
+        } else {
+            1.0
+        };
+        let tau = (WHEEL_SMOOTH_TAU_SECS * scale).max(0.001);
+        let alpha = 1.0 - (-dt / tau).exp();
+        let step_mag = (abs_remaining * alpha)
+            .max(WHEEL_SMOOTH_MIN_STEP_PX)
+            .min(abs_remaining);
+        let signed_step = step_mag.copysign(self.remaining_px);
+        self.remaining_px -= signed_step;
+        if self.remaining_px.abs() <= WHEEL_SMOOTH_SETTLE_EPSILON_PX {
+            let total = signed_step + self.remaining_px;
+            self.cancel();
+            return Some(total);
+        }
+        Some(signed_step)
+    }
+}
+
+/// Settled turn height observed during an active wheel gesture, held outside
+/// `VibexWorkbench` so newly scrolled-in turns never write to the workbench
+/// entity mid-scroll and never break `gpui-fast` scroll-layer compositing.
+#[derive(Debug, Clone)]
+pub(crate) struct ParkedTimelineTurnMeasurement {
+    pub(crate) turn_id: String,
+    pub(crate) measured_height: f32,
+    pub(crate) settled_geometry_fingerprint: u64,
+}
+
+/// Per-session interior-mutable wheel gesture bridge shared by the timeline
+/// scroll listeners without mutating `VibexWorkbench` on repeated wheel events.
+///
+/// Calling `workbench.update()` from `.on_scroll(cx.listener(...))` on every
+/// wheel event increments `EntityAccessLog::update_generation` outside draw,
+/// which prevents `gpui-fast`'s `wheel::end_dispatch` from crediting scroll
+/// notifications and invalidates every held row in the list's scroll layer.
+/// Keeping gesture timestamps, discrete wheel smoothing, and mid-scroll height
+/// parks in this lightweight cell restricts `VibexWorkbench` updates to once
+/// at gesture start, near-top history prefetch crossings, and once after the
+/// 160ms inertia-idle delay.
+#[derive(Debug, Default)]
+pub(crate) struct TimelineWheelBridge {
+    pub(crate) last_wheel_at: Option<Instant>,
+    pub(crate) scrolled_toward_bottom: bool,
+    pub(crate) idle_task_active: bool,
+    pub(crate) needs_gesture_start_sync: bool,
+    pub(crate) can_prefetch_older: bool,
+    pub(crate) reduced_motion: bool,
+    pub(crate) padding_top_px: f32,
+    pub(crate) host_view: Option<gpui::EntityId>,
+    pub(crate) smoother: TimelineWheelSmoother,
+    pub(crate) parked_measurements: BTreeMap<usize, ParkedTimelineTurnMeasurement>,
+}
+
+impl TimelineWheelBridge {
+    pub(crate) fn is_scrolling(&self) -> bool {
+        self.idle_task_active || self.smoother.is_active()
+    }
+
+    pub(crate) fn reset_gesture(&mut self) {
+        self.idle_task_active = false;
+        self.last_wheel_at = None;
+        self.smoother.cancel();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_smoother_decays_reverses_instantly_and_conserves_distance() {
+        let mut smoother = TimelineWheelSmoother::default();
+        let t0 = Instant::now();
+        smoother.push(60.0, 600.0);
+        assert!(smoother.is_active());
+
+        let mut total = 0.0_f32;
+        let mut prev_step = f32::INFINITY;
+        let mut frames = 0;
+        let mut now = t0;
+        while let Some(delta) = smoother.step(now, 1.0) {
+            assert!(delta > 0.0);
+            assert!(delta <= prev_step + 0.5);
+            prev_step = delta;
+            total += delta;
+            frames += 1;
+            now += Duration::from_millis(16);
+            assert!(frames < 30, "discrete wheel glide must settle briskly");
+        }
+        assert!(
+            frames >= 3,
+            "60px wheel click should glide over multiple frames, got {frames}"
+        );
+        assert!(
+            (total - 60.0).abs() < 0.01,
+            "glide must conserve total distance (got {total})"
+        );
+        assert!(!smoother.is_active());
+
+        // Opposite detent must discard remaining momentum immediately.
+        smoother.push(120.0, 600.0);
+        let first = smoother.step(now, 1.0).expect("upward step");
+        assert!(first > 0.0);
+        smoother.push(-60.0, 600.0);
+        now += Duration::from_millis(16);
+        let reversed = smoother.step(now, 1.0).expect("reversed downward step");
+        assert!(
+            reversed < 0.0,
+            "direction reversal must move downward on the very next frame"
+        );
+    }
 
     #[test]
     fn bottom_fade_veil_bands_are_pixel_aligned_and_continuous() {

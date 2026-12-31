@@ -4728,6 +4728,9 @@ impl SessionView {
             timeline_scroll_anchor_pending: false,
             timeline_list_padding_top_px: AGENT_TIMELINE_LIST_PADDING_TOP_PX,
             timeline_scroll_wheel_idle_task: None,
+            timeline_wheel_bridge: Rc::new(RefCell::new(
+                crate::timeline_motion::TimelineWheelBridge::default(),
+            )),
             timeline_bottom_control: TimelineBottomControlState::default(),
             timeline_duration_tick_task: None,
             timeline_scrollbar_interaction_active: false,

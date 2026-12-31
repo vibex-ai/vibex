@@ -2,6 +2,243 @@ use super::*;
 
 struct ComposerQueueUndoNotification;
 
+/// Handles a bubbled scroll-wheel event on the timeline container without
+/// touching `VibexWorkbench` on repeated events in an active gesture, keeping
+/// `gpui-fast`'s scroll layer composited and un-demoted.
+pub(in crate::app) fn handle_timeline_wheel_bubble(
+    wheel_bridge: &Rc<RefCell<crate::timeline_motion::TimelineWheelBridge>>,
+    timeline_scroll: &gpui::ListState,
+    wheel_entity: &WeakEntity<VibexWorkbench>,
+    scroll_session_id: Option<&VibexSessionId>,
+    event: &ScrollEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let line_height = window.line_height();
+    let delta_y = f32::from(event.delta.pixel_delta(line_height).y);
+    if delta_y == 0.0 || timeline_scroll.max_offset_for_scrollbar().y <= px(0.0) {
+        return;
+    }
+    let scrolled_toward_bottom = delta_y < 0.0;
+    let needs_workbench_sync = {
+        let mut bridge = wheel_bridge.borrow_mut();
+        bridge.last_wheel_at = Some(cx.background_executor().now());
+        bridge.scrolled_toward_bottom = scrolled_toward_bottom;
+        if matches!(
+            event.delta,
+            gpui::ScrollDelta::Pixels(_) | gpui::ScrollDelta::Pages(_)
+        ) {
+            bridge.smoother.cancel();
+        }
+        let needs_start = bridge.needs_gesture_start_sync || !bridge.idle_task_active;
+        let needs_prefetch = !scrolled_toward_bottom && bridge.can_prefetch_older && {
+            let viewport_h = f32::from(timeline_scroll.viewport_bounds().size.height);
+            let dist_top = -f32::from(timeline_scroll.scroll_px_offset_for_scrollbar().y);
+            viewport_h > 0.0 && dist_top <= viewport_h * 1.6
+        };
+        if needs_start || needs_prefetch {
+            bridge.needs_gesture_start_sync = false;
+            bridge.idle_task_active = true;
+            true
+        } else {
+            false
+        }
+    };
+    if !needs_workbench_sync {
+        return;
+    }
+    if let Some(entity) = wheel_entity.upgrade() {
+        entity.update(cx, |this, cx| {
+            this.with_session_view_for_render(scroll_session_id, |this| {
+                this.handle_timeline_scroll_wheel(event, line_height, cx)
+            });
+        });
+    }
+}
+
+/// Applies one damped step from [`crate::timeline_motion::TimelineWheelSmoother`]
+/// to `timeline_scroll` via `set_offset_from_scrollbar`, preserving `gpui-fast`
+/// scroll-layer compositing with zero `VibexWorkbench` writes.
+fn apply_timeline_wheel_smoother_step(
+    wheel_bridge: &Rc<RefCell<crate::timeline_motion::TimelineWheelBridge>>,
+    timeline_scroll: &gpui::ListState,
+    cx: &App,
+) -> (bool, bool) {
+    let raw_max = f32::from(timeline_scroll.max_offset_for_scrollbar().y);
+    if !raw_max.is_finite() || raw_max <= 0.0 {
+        wheel_bridge.borrow_mut().smoother.cancel();
+        return (false, false);
+    }
+    let now = cx.background_executor().now();
+    let (step_delta_y, padding_top_px) = {
+        let mut bridge = wheel_bridge.borrow_mut();
+        if bridge.reduced_motion || motion::pauses_while_inactive(motion::window_is_inactive()) {
+            bridge.smoother.cancel();
+            return (false, false);
+        }
+        let step = bridge.smoother.step(now, motion::speed_scale());
+        (step, bridge.padding_top_px)
+    };
+    let Some(step_delta_y) = step_delta_y else {
+        let still_active = wheel_bridge.borrow().smoother.is_active();
+        return (false, still_active);
+    };
+    let full_scroll_max = (raw_max + 2.0 * padding_top_px).max(0.0);
+    let current_y =
+        f32::from(timeline_scroll.scroll_px_offset_for_scrollbar().y).clamp(-full_scroll_max, 0.0);
+    let next_y = (current_y + step_delta_y).clamp(-full_scroll_max, 0.0);
+    let moved = (next_y - current_y).abs() >= 0.05;
+    if moved {
+        timeline_scroll.set_offset_from_scrollbar(point(px(0.0), px(next_y)));
+    }
+    let hit_edge = !moved
+        || (step_delta_y > 0.0 && next_y >= -0.05)
+        || (step_delta_y < 0.0 && next_y <= -full_scroll_max + 0.05);
+    if hit_edge {
+        wheel_bridge.borrow_mut().smoother.cancel();
+    }
+    let still_active = wheel_bridge.borrow().smoother.is_active();
+    (moved, still_active)
+}
+
+fn notify_timeline_wheel_host(
+    wheel_bridge: &Rc<RefCell<crate::timeline_motion::TimelineWheelBridge>>,
+    primary_timeline_view: &Option<WeakEntity<TimelineView>>,
+    cx: &mut App,
+) {
+    let Some(host_id) = wheel_bridge.borrow().host_view else {
+        return;
+    };
+    if let Some(timeline_view) = primary_timeline_view
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+        .filter(|view| view.entity_id() == host_id)
+    {
+        timeline_view.update(cx, |view, cx| view.notify_passthrough_only(cx));
+    } else {
+        cx.notify(host_id);
+    }
+}
+
+fn schedule_timeline_wheel_smoother_frame(
+    wheel_bridge: Rc<RefCell<crate::timeline_motion::TimelineWheelBridge>>,
+    timeline_scroll: gpui::ListState,
+    surface_owner: EntityId,
+    primary_timeline_view: Option<WeakEntity<TimelineView>>,
+    window: &mut Window,
+) {
+    if !wheel_bridge
+        .borrow_mut()
+        .smoother
+        .try_mark_frame_scheduled()
+    {
+        return;
+    }
+    window.on_next_frame(move |window, cx| {
+        wheel_bridge.borrow_mut().smoother.clear_frame_scheduled();
+        let (moved, still_active) =
+            apply_timeline_wheel_smoother_step(&wheel_bridge, &timeline_scroll, cx);
+        if moved {
+            cx.notify(surface_owner);
+            notify_timeline_wheel_host(&wheel_bridge, &primary_timeline_view, cx);
+        }
+        if still_active {
+            schedule_timeline_wheel_smoother_frame(
+                wheel_bridge,
+                timeline_scroll,
+                surface_owner,
+                primary_timeline_view,
+                window,
+            );
+        }
+    });
+}
+
+/// Intercepts discrete vertical mouse-wheel line detents (`ScrollDelta::Lines`)
+/// in bubble phase (after nested scrollers inside rows, before `gpui::list`'s
+/// instant 60px jump) and glides smoothly via `set_offset_from_scrollbar`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::app) fn try_smooth_discrete_timeline_wheel(
+    wheel_bridge: &Rc<RefCell<crate::timeline_motion::TimelineWheelBridge>>,
+    timeline_scroll: &gpui::ListState,
+    surface_owner: Option<EntityId>,
+    primary_timeline_view: &Option<WeakEntity<TimelineView>>,
+    wheel_entity: &WeakEntity<VibexWorkbench>,
+    scroll_session_id: Option<&VibexSessionId>,
+    event: &ScrollEvent,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let gpui::ScrollDelta::Lines(lines) = event.delta else {
+        return false;
+    };
+    if lines.y == 0.0
+        || event.modifiers.control
+        || event.modifiers.platform
+        || event.modifiers.shift
+    {
+        return false;
+    }
+    let Some(surface_owner) = surface_owner else {
+        return false;
+    };
+    let raw_max = f32::from(timeline_scroll.max_offset_for_scrollbar().y);
+    if !raw_max.is_finite() || raw_max <= 0.0 {
+        return false;
+    }
+    let (reduced_motion, padding_top_px, has_active_smoother) = {
+        let bridge = wheel_bridge.borrow();
+        (
+            bridge.reduced_motion,
+            bridge.padding_top_px,
+            bridge.smoother.is_active(),
+        )
+    };
+    if reduced_motion || motion::pauses_while_inactive(motion::window_is_inactive()) {
+        return false;
+    }
+    let delta_y = f32::from(event.delta.pixel_delta(px(20.0)).y);
+    if !delta_y.is_finite() || delta_y == 0.0 {
+        return false;
+    }
+    let full_scroll_max = (raw_max + 2.0 * padding_top_px).max(0.0);
+    let current_y =
+        f32::from(timeline_scroll.scroll_px_offset_for_scrollbar().y).clamp(-full_scroll_max, 0.0);
+    let can_move = (delta_y > 0.0 && current_y < -0.5)
+        || (delta_y < 0.0 && -current_y < full_scroll_max - 0.5)
+        || has_active_smoother;
+    if !can_move {
+        return false;
+    }
+    let viewport_h = f32::from(timeline_scroll.viewport_bounds().size.height);
+    wheel_bridge.borrow_mut().smoother.push(delta_y, viewport_h);
+    let (moved, still_active) =
+        apply_timeline_wheel_smoother_step(wheel_bridge, timeline_scroll, cx);
+    if moved {
+        cx.notify(surface_owner);
+        notify_timeline_wheel_host(wheel_bridge, primary_timeline_view, cx);
+    }
+    if still_active {
+        schedule_timeline_wheel_smoother_frame(
+            wheel_bridge.clone(),
+            timeline_scroll.clone(),
+            surface_owner,
+            primary_timeline_view.clone(),
+            window,
+        );
+    }
+    handle_timeline_wheel_bubble(
+        wheel_bridge,
+        timeline_scroll,
+        wheel_entity,
+        scroll_session_id,
+        event,
+        window,
+        cx,
+    );
+    true
+}
+
 impl VibexWorkbench {
     /// Parks a turn height prepaint observed, under the session that painted it.
     ///
@@ -71,6 +308,10 @@ impl VibexWorkbench {
                 && !view.timeline_disclosure_animating
                 && view.timeline_disclosure_settle_frames == 0
         });
+        let wheel_scrolling = view.is_some_and(|view| {
+            view.timeline_scroll_wheel_idle_task.is_some()
+                || view.timeline_wheel_bridge.borrow().is_scrolling()
+        });
         self.pending_timeline_turn_measurements
             .entry(session_id.to_string())
             .or_default()
@@ -82,6 +323,9 @@ impl VibexWorkbench {
                     settled_geometry_fingerprint,
                 },
             );
+        if wheel_scrolling && settled_geometry_fingerprint.is_some() {
+            return;
+        }
         // Idle history has no stream tick to flush the measurement batch.
         if needs_frame {
             if surface_only_height
@@ -168,7 +412,11 @@ impl VibexWorkbench {
         let had_deferred = self.timeline.session_id.as_ref().is_some_and(|sid| {
             self.pending_timeline_turn_measurements
                 .contains_key(sid.as_str())
-        });
+        }) || !self
+            .timeline_wheel_bridge
+            .borrow()
+            .parked_measurements
+            .is_empty();
         let previous_suppress = self.suppress_timeline_height_workbench_notify;
         self.suppress_timeline_height_workbench_notify = true;
         self.flush_deferred_timeline_turn_heights(cx);
@@ -189,12 +437,21 @@ impl VibexWorkbench {
         let Some(session_id) = self.timeline.session_id.clone() else {
             return;
         };
-        let Some(measurements) = self
+        let mut measurements = self
             .pending_timeline_turn_measurements
             .remove(session_id.as_str())
-        else {
-            return;
-        };
+            .unwrap_or_default();
+        let wheel_parked =
+            std::mem::take(&mut self.timeline_wheel_bridge.borrow_mut().parked_measurements);
+        for (turn_index, parked) in wheel_parked {
+            measurements
+                .entry(turn_index)
+                .or_insert(PendingTimelineTurnMeasurement {
+                    turn_id: parked.turn_id,
+                    measured_height: parked.measured_height,
+                    settled_geometry_fingerprint: Some(parked.settled_geometry_fingerprint),
+                });
+        }
         if measurements.is_empty() {
             return;
         }
@@ -240,6 +497,10 @@ impl VibexWorkbench {
             .remove(session_id.as_str());
         self.pending_timeline_surface_flush_sessions
             .remove(session_id.as_str());
+        self.timeline_wheel_bridge
+            .borrow_mut()
+            .parked_measurements
+            .clear();
     }
 
     pub(in crate::app) fn record_timeline_turn_height(
@@ -440,11 +701,18 @@ impl VibexWorkbench {
             }
             changed
         };
-        // Smoothly glide the live edge when the trailing turn grows while the
-        // reader is following the bottom: pause `FollowMode::Tail` before layout
-        // so the newly added height sits cleanly below the fold for one frame
-        // instead of snapping the viewport upward, then chase it via `scroll_by`.
+        // Smoothly glide the live edge when an active streaming trailing turn
+        // grows while the reader is following the bottom: pause
+        // `FollowMode::Tail` before layout so the newly added height sits
+        // cleanly below the fold for one frame instead of snapping the
+        // viewport upward, then chase it via `scroll_by`. Never arm
+        // `LiveChase` when a finished turn wraps taller during a pane resize.
+        let trailing_is_live = self
+            .conversation_turns_cache
+            .last()
+            .is_some_and(|turn| !timeline_turn_finished(turn));
         if trailing_grew
+            && trailing_is_live
             && self.timeline_follow.following_bottom
             && self.timeline_smooth_scroll_allowed()
             && self.timeline_viewport.size.height > px(0.0)
@@ -743,6 +1011,7 @@ impl VibexWorkbench {
     /// with a smooth damped glide (or an immediate snap under reduced motion).
     pub(in crate::app) fn request_timeline_smooth_jump_to_latest(&mut self) {
         self.timeline_scroll_wheel_idle_task = None;
+        self.reset_timeline_wheel_bridge();
         self.timeline_scroll_anchor_pending = false;
         self.timeline_follow.set_following_bottom(true);
         self.request_timeline_scroll_to_latest();
@@ -770,6 +1039,7 @@ impl VibexWorkbench {
     /// decision made before the send and would restore it the moment it fires.
     pub(in crate::app) fn focus_timeline_on_sent_message(&mut self) {
         self.timeline_scroll_wheel_idle_task = None;
+        self.reset_timeline_wheel_bridge();
         self.timeline_scroll_anchor_pending = false;
         self.timeline_follow.set_following_bottom(true);
         self.request_timeline_scroll_to_latest();
@@ -892,6 +1162,7 @@ impl VibexWorkbench {
         if holds_screen {
             // The idle task carries a decision made before this click.
             self.timeline_scroll_wheel_idle_task = None;
+            self.reset_timeline_wheel_bridge();
             self.timeline_follow.set_following_bottom(false);
         }
         self.capture_timeline_scroll_anchor();
@@ -1258,6 +1529,30 @@ impl VibexWorkbench {
             .preserve_anchor_at(turn_id, span, offset_in_row);
     }
 
+    /// Refreshes the per-session interior-mutable wheel bridge snapshot so the
+    /// `.on_scroll` handler can debounce repeated wheel events and drive
+    /// discrete wheel smoothing without calling `VibexWorkbench::update`.
+    pub(in crate::app) fn sync_timeline_wheel_bridge(&self) {
+        let mut bridge = self.timeline_wheel_bridge.borrow_mut();
+        bridge.idle_task_active = self.timeline_scroll_wheel_idle_task.is_some();
+        bridge.needs_gesture_start_sync = self.timeline_follow.following_bottom
+            || self.timeline_smooth_scroll.is_active()
+            || self.timeline_scroll_to_latest_pending
+            || self.timeline_scroll_anchor_pending
+            || self.pending_session_search_reveal_item_id.is_some()
+            || self.pending_permission_reveal_item_id.is_some();
+        bridge.can_prefetch_older = !self.agent_loading
+            && self.timeline_load_updates.upgrade().is_none()
+            && self.timeline_has_older
+            && self.timeline_older_in_flight < AGENT_TIMELINE_OLDER_MAX_IN_FLIGHT;
+        bridge.reduced_motion = self.ui_state.appearance.reduced_motion;
+        bridge.padding_top_px = self.timeline_list_padding_top_px;
+    }
+
+    pub(in crate::app) fn reset_timeline_wheel_bridge(&self) {
+        self.timeline_wheel_bridge.borrow_mut().reset_gesture();
+    }
+
     pub(in crate::app) fn handle_timeline_scroll_wheel(
         &mut self,
         event: &ScrollEvent,
@@ -1291,6 +1586,19 @@ impl VibexWorkbench {
         self.pending_permission_reveal_item_id = None;
         self.timeline_follow.set_following_bottom(false);
         let scrolled_toward_bottom = delta_y < 0.0;
+        {
+            let mut bridge = self.timeline_wheel_bridge.borrow_mut();
+            bridge.last_wheel_at = Some(cx.background_executor().now());
+            bridge.scrolled_toward_bottom = scrolled_toward_bottom;
+            bridge.idle_task_active = true;
+            bridge.needs_gesture_start_sync = false;
+            if matches!(
+                event.delta,
+                gpui::ScrollDelta::Pixels(_) | gpui::ScrollDelta::Pages(_)
+            ) {
+                bridge.smoother.cancel();
+            }
+        }
         if !scrolled_toward_bottom && self.timeline_older_in_flight == 0 {
             // `gpui::list` has already applied this wheel step in bubble phase,
             // and active scroll frames repaint only `TimelineSurfaceView` so
@@ -1306,13 +1614,37 @@ impl VibexWorkbench {
         // the timer fires is what let a pane the reader scrolled away from snap
         // itself back to the bottom as its session kept streaming.
         let session_id = self.view_session_id.clone();
-        // Trackpad inertia emits more wheel events after the gesture; resume only once it is idle.
+        let wheel_bridge = self.timeline_wheel_bridge.clone();
+        // Trackpad inertia and discrete wheel smoothing emit more updates after
+        // the first event; wait until both are idle before resuming follow or
+        // repainting the shell overlays.
         self.timeline_scroll_wheel_idle_task = Some(cx.spawn(async move |entity, cx| {
             cx.background_executor()
                 .timer(AGENT_TIMELINE_SCROLL_IDLE_DELAY)
                 .await;
+            loop {
+                let remaining = {
+                    let now = cx.background_executor().now();
+                    let state = wheel_bridge.borrow();
+                    if state.smoother.is_active() {
+                        Duration::from_millis(32)
+                    } else if let Some(last) = state.last_wheel_at {
+                        AGENT_TIMELINE_SCROLL_IDLE_DELAY
+                            .saturating_sub(now.saturating_duration_since(last))
+                    } else {
+                        Duration::ZERO
+                    }
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                cx.background_executor().timer(remaining).await;
+            }
             let _ = entity.update(cx, |this, cx| {
                 this.with_session_view_for_render(session_id.as_ref(), |this| {
+                    let scrolled_toward_bottom =
+                        this.timeline_wheel_bridge.borrow().scrolled_toward_bottom;
+                    this.timeline_wheel_bridge.borrow_mut().idle_task_active = false;
                     this.timeline_scroll_wheel_idle_task = None;
                     let should_follow = timeline_should_resume_follow_after_scroll_idle(
                         scrolled_toward_bottom,
@@ -1344,6 +1676,7 @@ impl VibexWorkbench {
         }
 
         self.timeline_scroll_wheel_idle_task = None;
+        self.reset_timeline_wheel_bridge();
         self.timeline_scrollbar_interaction_active = true;
         self.timeline_scroll_to_latest_pending = false;
         self.timeline_scroll_anchor_pending = false;

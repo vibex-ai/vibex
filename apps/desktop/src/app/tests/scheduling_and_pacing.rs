@@ -6001,15 +6001,12 @@ fn timeline_scroll_wheel_repaints_follow_state_only_after_inertia_is_idle() {
         .map(|(body, _)| body)
         .expect("the timeline surface should remain inspectable");
     let wheel = timeline
-        .find(".on_scroll(cx.listener({")
+        .find(".on_scroll({")
         .expect("the timeline should handle the wheel");
-    let borrow = timeline[wheel..]
-        .find("this.with_session_view_for_render(")
-        .expect("the wheel handler should borrow the pane's view");
     let call = timeline[wheel..]
-        .find("this.handle_timeline_scroll_wheel(event, line_height, cx)")
-        .expect("the wheel handler should run the follow-state update");
-    assert!(borrow < call);
+        .find("handle_timeline_wheel_bubble(")
+        .expect("the wheel handler should route through the zero-write wheel bridge");
+    assert!(call > 0);
 }
 
 #[test]
