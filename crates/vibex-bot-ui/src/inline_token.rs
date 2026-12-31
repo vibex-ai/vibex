@@ -1816,6 +1816,32 @@ fn handle_bot_markdown_image_press(img: &MarkdownImage, bridge: &Arc<BotSpaceBri
     }
 }
 
+/// Renders compact Markdown content (used inside `Needs you` prompts/previews,
+/// Bot Link visit records, collaboration cards, and Inspector item details) via
+/// `nsh_base::text_view` with normalized autolinks and clickable external links.
+pub(crate) fn render_compact_bot_markdown(
+    markdown: &str,
+    text_size_px: f32,
+    line_height_px: f32,
+    text_color: Hsla,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let normalized = vibex_ui::markdown::normalize_emphasized_autolinks(markdown, false);
+    text_view()
+        .w_full()
+        .min_w(px(0.0))
+        .max_w(relative(1.0))
+        .markdown(normalized)
+        .options(MarkdownOptions::default())
+        .selectable(false)
+        .text_size(px(text_size_px))
+        .line_height(px(line_height_px))
+        .text_color(text_color)
+        .on_link_press(move |ev: &TextViewLinkPressEvent| {
+            bridge.send(BotSpaceCommand::OpenExternalUrl(ev.url.to_string()));
+        })
+}
+
 /// Renders Bot Markdown (final or streaming) with interactive colored inline
 /// reference tokens, inline ```` ```vibex-card <kind> ```` reply cards, bounded inline
 /// image previews with click-to-lightbox support, and clickable external links.

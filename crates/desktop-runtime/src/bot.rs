@@ -19,10 +19,10 @@ use vibex_bot::{
     BotPeerPolicyDecision, BotPromptBuilder, BotPromptContext, BotRoomMember, BotStallTracker,
     BtwContextMessage, DREAM_MAX_SESSIONS, DREAM_MIN_CONFIDENCE, DreamSessionSample,
     DreamSourceTurn, FirstLookTracker, MAX_ROOM_HANDOFF_DEPTH, MemorySaveRequest,
-    PEER_RETURN_PAYLOAD_MAX_BYTES, PeerEgressRedactionDecision, PeerInboundRateLimiter,
-    PeerNegotiationGuardDecision, PrWatchDecision, ProvenanceEnvelope, ProvenancePolicy,
-    VerifiedCheckOutcome, append_bounded_negotiation_turn, bot_template_spec, branch_to_bot_name,
-    build_bot_today_digest, build_btw_fork_seed, build_btw_prompt,
+    PEER_REPLY_MAX_BYTES, PEER_RETURN_PAYLOAD_MAX_BYTES, PeerEgressRedactionDecision,
+    PeerInboundRateLimiter, PeerNegotiationGuardDecision, PrWatchDecision, ProvenanceEnvelope,
+    ProvenancePolicy, VerifiedCheckOutcome, append_bounded_negotiation_turn, bot_template_spec,
+    branch_to_bot_name, build_bot_today_digest, build_btw_fork_seed, build_btw_prompt,
     build_isolated_peer_consult_prompt, build_look_around_history_section,
     clamp_peer_negotiation_max_rounds, distill_dream_candidates, evaluate_peer_collaboration,
     evaluate_peer_egress_redaction, evaluate_peer_negotiation_round, evaluate_pr_watch_signal,
@@ -15158,8 +15158,8 @@ impl BotService {
                     ));
                 }
                 let mut reply_text = trimmed.to_string();
-                if reply_text.len() > PEER_RETURN_PAYLOAD_MAX_BYTES {
-                    let mut end = PEER_RETURN_PAYLOAD_MAX_BYTES;
+                if reply_text.len() > PEER_REPLY_MAX_BYTES {
+                    let mut end = PEER_REPLY_MAX_BYTES;
                     while end > 0 && !reply_text.is_char_boundary(end) {
                         end -= 1;
                     }
@@ -16606,7 +16606,7 @@ impl BotService {
                 )
                 .await
             {
-                let reply = crate::peer_pool::extract_latest_assistant_summary(&items)
+                let reply = crate::peer_pool::extract_latest_assistant_reply(&items)
                     .unwrap_or_else(|| "Negotiation turn completed.".to_string());
                 let current_phase = service
                     .open()
@@ -18450,11 +18450,10 @@ impl BotService {
                         .await
                     {
                         Ok(items) => {
-                            let summary =
-                                crate::peer_pool::extract_latest_assistant_summary(&items)
-                                    .unwrap_or_else(|| {
-                                        "Remote peer Bot consult completed.".to_string()
-                                    });
+                            let summary = crate::peer_pool::extract_latest_assistant_reply(&items)
+                                .unwrap_or_else(|| {
+                                    "Remote peer Bot consult completed.".to_string()
+                                });
                             if enforce_colleague_preset {
                                 // Respect explicit two-stage owner escalation (`vibex_bot_peer_escalate_owner`)
                                 // or terminal state already persisted during the turn.
@@ -18941,11 +18940,10 @@ impl BotService {
                         .await
                     {
                         Ok(items) => {
-                            let summary =
-                                crate::peer_pool::extract_latest_assistant_summary(&items)
-                                    .unwrap_or_else(|| {
-                                        "Remote peer Bot handoff completed.".to_string()
-                                    });
+                            let summary = crate::peer_pool::extract_latest_assistant_reply(&items)
+                                .unwrap_or_else(|| {
+                                    "Remote peer Bot handoff completed.".to_string()
+                                });
                             if let Ok(conn) = service.open() {
                                 let _ = BotPeerInboundCollaborationRepository::update_state(
                                     &conn,
@@ -19048,15 +19046,7 @@ impl BotService {
         status: &str,
         items: &[TimelineItem],
     ) {
-        let summary = items
-            .iter()
-            .rev()
-            .find_map(|item| match &item.payload {
-                TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
-                    Some(msg.text.trim().to_string())
-                }
-                _ => None,
-            })
+        let summary = crate::peer_pool::extract_latest_assistant_reply(items)
             .unwrap_or_else(|| "Remote peer Bot turn completed.".to_string());
         self.send_remote_collaboration_callback_text(
             origin_instance_id,

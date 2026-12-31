@@ -989,6 +989,46 @@ pub fn extract_pending_permissions_from_timeline(items: &[TimelineItem]) -> Vec<
     pending
 }
 
+fn truncate_utf8_bytes_clean(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = text[..end].trim_end().to_string();
+    out.push('…');
+    out
+}
+
+/// Extracts the full text of the newest final (or latest) assistant reply,
+/// bounded only by [`vibex_bot::PEER_REPLY_MAX_BYTES`] so peer replies are not
+/// prematurely truncated to short preview snippets.
+pub fn extract_latest_assistant_reply(items: &[TimelineItem]) -> Option<String> {
+    let raw = items
+        .iter()
+        .rev()
+        .find_map(|item| match &item.payload {
+            TimelinePayload::AgentMessage(msg) if msg.is_final && !msg.text.trim().is_empty() => {
+                Some(msg.text.trim())
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            items.iter().rev().find_map(|item| match &item.payload {
+                TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                    Some(msg.text.trim())
+                }
+                _ => None,
+            })
+        })?;
+    Some(truncate_utf8_bytes_clean(
+        raw,
+        vibex_bot::PEER_REPLY_MAX_BYTES,
+    ))
+}
+
 /// Extracts a concise preview of the newest final (or latest) assistant reply.
 pub fn extract_latest_assistant_summary(items: &[TimelineItem]) -> Option<String> {
     for item in items.iter().rev() {
@@ -1086,14 +1126,9 @@ async fn handle_peer_live_event(
                 )
             {
                 let summary = match &item.payload {
-                    TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
-                        let trimmed = msg.text.trim();
-                        let mut preview: String = trimmed.chars().take(400).collect();
-                        if trimmed.chars().count() > 400 {
-                            preview.push('…');
-                        }
-                        Some(preview)
-                    }
+                    TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => Some(
+                        truncate_utf8_bytes_clean(msg.text.trim(), vibex_bot::PEER_REPLY_MAX_BYTES),
+                    ),
                     _ => None,
                 };
                 let next_seq = delegation.remote_last_sequence.max(sequence);
@@ -1355,7 +1390,7 @@ async fn apply_remote_session_state(
         if let Some(last) = page.items.last() {
             latest_seq = latest_seq.max(last.sequence);
         }
-        if let Some(summary) = extract_latest_assistant_summary(&page.items) {
+        if let Some(summary) = extract_latest_assistant_reply(&page.items) {
             latest_summary = Some(summary);
         }
         if next_status == BotRemoteDelegationStatus::BlockedApproval {
@@ -1778,7 +1813,7 @@ async fn reconcile_peer_delegations(
             if let Some(last) = page.items.last() {
                 latest_seq = latest_seq.max(last.sequence);
             }
-            let summary = extract_latest_assistant_summary(&page.items);
+            let summary = extract_latest_assistant_reply(&page.items);
             if let Ok(conn) = db_pool.open() {
                 let _ = BotRemoteDelegationRepository::update_state(
                     &conn,
@@ -7313,5 +7348,54 @@ mod tests {
         assert_eq!(peers_offline.len(), 1);
         assert!(!peers_offline[0].online);
         assert_eq!(peers_offline[0].transport_kind, PeerTransportKind::Relay);
+    }
+
+    #[test]
+    fn extract_latest_assistant_reply_preserves_long_markdown_without_400_char_truncation() {
+        let sid = VibexSessionId::new();
+        let long_reply = format!(
+            "Hi! 我最近主要在跟进 `vibex` 仓库的专项修复和 PR。\n\n**正在推进**\n{}\n- **PR #146**: Bot 互联回复渲染与完整性修复",
+            (1..=12)
+                .map(|i| format!(
+                    "- **任务 #{i}**: 完整保留 Markdown 列表、行内代码 `crate_{i}` 与详细进度说明，不应在 400 字处被截断。"
+                ))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(
+            long_reply.chars().count() > 600,
+            "fixture must exceed the old 400-char preview cap"
+        );
+        let items = vec![
+            mock_agent_item(sid.clone(), 1, "Intermediate note".into(), false, 100),
+            mock_agent_item(sid.clone(), 2, long_reply.clone(), true, 200),
+            mock_agent_item(
+                sid.clone(),
+                3,
+                "Trailing non-final draft".into(),
+                false,
+                300,
+            ),
+        ];
+
+        let extracted = extract_latest_assistant_reply(&items).expect("full reply");
+        assert_eq!(extracted, long_reply);
+
+        // Falls back to the latest non-empty AgentMessage when no item sets `is_final`.
+        let non_final_only = vec![
+            mock_agent_item(sid.clone(), 1, "First".into(), false, 100),
+            mock_agent_item(sid.clone(), 2, long_reply.clone(), false, 200),
+        ];
+        assert_eq!(
+            extract_latest_assistant_reply(&non_final_only).as_deref(),
+            Some(long_reply.as_str())
+        );
+
+        // Still caps absurdly oversized payloads cleanly on a UTF-8 char boundary.
+        let huge = "中".repeat(vibex_bot::PEER_REPLY_MAX_BYTES / 2);
+        let huge_items = vec![mock_agent_item(sid, 1, huge, true, 400)];
+        let capped = extract_latest_assistant_reply(&huge_items).expect("capped reply");
+        assert!(capped.ends_with('…'));
+        assert!(capped.len() <= vibex_bot::PEER_REPLY_MAX_BYTES + '…'.len_utf8());
     }
 }

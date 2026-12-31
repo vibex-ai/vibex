@@ -26,6 +26,7 @@ use crate::{
         gradient_button, home_session_display_label, icon_btn, pill_button, toggle_switch,
     },
     icons,
+    inline_token::render_compact_bot_markdown,
     theme::{BotPalette, SpaceTheme, bot_palette, with_alpha},
 };
 
@@ -228,8 +229,10 @@ pub(crate) fn render_bot_activity_tab(
 
     // Isolated Colleague Visits drawer (`来访记录`) — strictly separated from main chat history
     if !snap.peer_inbound_collaborations.is_empty() {
-        sections
-            .push(render_colleague_visits_section(snap, now_ms, locale, theme, sig).into_element());
+        sections.push(
+            render_colleague_visits_section(snap, now_ms, locale, theme, bridge.clone(), sig)
+                .into_element(),
+        );
     }
 
     // Topics quick section (collapsible)
@@ -270,6 +273,7 @@ fn render_colleague_visits_section(
     now_ms: i64,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
     sig: BotInspectorSignals,
 ) -> impl IntoElement {
     let collapsed = sig.section_collapsed.get().contains("colleague_visits");
@@ -399,50 +403,60 @@ fn render_colleague_visits_section(
                 );
 
             if is_open {
-                row = row.child(
-                    view()
-                        .w_full()
-                        .pt(px(5.0))
-                        .border_t_1()
-                        .border_color(theme.border_subtle)
-                        .gap(px(4.0))
-                        .child(
-                            text(format!(
-                                "{}: {}",
-                                locale.tr("Question", "来访提问", "來訪提問"),
-                                visit.request_body
-                            ))
-                            .text_size(px(11.0))
-                            .text_color(theme.fg_secondary),
-                        )
-                        .child(when(
-                            {
-                                let has_out = visit
-                                    .final_reply
-                                    .as_deref()
-                                    .or(visit.draft_reply.as_deref())
-                                    .is_some_and(|s| !s.trim().is_empty());
-                                move || has_out
-                            },
-                            {
-                                let reply_text = visit
-                                    .final_reply
-                                    .clone()
-                                    .or_else(|| visit.draft_reply.clone())
-                                    .unwrap_or_default();
-                                let prefix = if visit.final_reply.is_some() {
-                                    locale.tr("Sent reply", "已发回复", "已發回覆")
-                                } else {
-                                    locale.tr("Held draft", "待审草稿", "待審草稿")
-                                };
-                                move || {
-                                    text(format!("{prefix}: {reply_text}"))
-                                        .text_size(px(11.0))
-                                        .text_color(theme.fg_muted)
-                                }
-                            },
-                        )),
-                );
+                let b_visit_q = bridge.clone();
+                let b_visit_r = bridge.clone();
+                let reply_text = visit
+                    .final_reply
+                    .clone()
+                    .or_else(|| visit.draft_reply.clone())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let reply_prefix = if visit.final_reply.is_some() {
+                    locale.tr("Sent reply", "已发回复", "已發回覆")
+                } else {
+                    locale.tr("Held draft", "待审草稿", "待審草稿")
+                };
+                let mut detail_col = view()
+                    .w_full()
+                    .pt(px(5.0))
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .gap(px(5.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .gap(px(2.0))
+                            .child(
+                                text(locale.tr("Question", "来访提问", "來訪提問"))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg_muted),
+                            )
+                            .child(render_compact_bot_markdown(
+                                &visit.request_body,
+                                11.5,
+                                17.5,
+                                theme.fg_secondary,
+                                b_visit_q,
+                            )),
+                    );
+                if let Some(reply_md) = reply_text {
+                    detail_col = detail_col.child(
+                        view()
+                            .w_full()
+                            .gap(px(2.0))
+                            .child(
+                                text(reply_prefix)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg_muted),
+                            )
+                            .child(render_compact_bot_markdown(
+                                &reply_md, 11.5, 17.5, theme.fg, b_visit_r,
+                            )),
+                    );
+                }
+                row = row.child(detail_col);
             }
             sec = sec.child(row);
         }

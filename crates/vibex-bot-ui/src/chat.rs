@@ -70,9 +70,9 @@ use crate::{
     icons,
     inline_token::{
         BotTokenVisual, build_referenced_inline_context, extract_room_user_message_attachments,
-        render_bot_markdown_with_tokens, render_user_message_thumbnail_strip,
-        render_user_message_with_tokens_and_attachments, shift_inline_attachment_offsets,
-        trim_message_preserving_inline_offsets,
+        render_bot_markdown_with_tokens, render_compact_bot_markdown,
+        render_user_message_thumbnail_strip, render_user_message_with_tokens_and_attachments,
+        shift_inline_attachment_offsets, trim_message_preserving_inline_offsets,
     },
     runtime_picker::{
         BotRuntimePickerSignals, BotRuntimeSummary, RuntimePickerViewInput, render_brand_icon,
@@ -4185,8 +4185,7 @@ fn direct_banners_memo(
     })
 }
 
-const NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_CHARS: usize = 280;
-const NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_LINES: usize = 4;
+const NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_CHARS: usize = 4_096;
 
 fn format_needs_you_question_detail(detail: &str, question_detail: Option<&str>) -> Option<String> {
     let detail_trimmed = detail.trim();
@@ -4194,26 +4193,33 @@ fn format_needs_you_question_detail(detail: &str, question_detail: Option<&str>)
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(detail_trimmed) {
         return None;
     }
-    let mut lines_iter = trimmed
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-    let kept_lines: Vec<&str> = lines_iter
-        .by_ref()
-        .take(NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_LINES)
-        .collect();
-    let lines_truncated = lines_iter.next().is_some();
-    let compact = kept_lines.join("\n");
-    if compact.is_empty() || compact.eq_ignore_ascii_case(detail_trimmed) {
+    // Preserve Markdown paragraph breaks and list/code indentation while collapsing
+    // excessive consecutive blank lines. Visual height is bounded by a scrollable
+    // container so Markdown blocks are never sliced mid-syntax.
+    let mut normalized_lines: Vec<&str> = Vec::new();
+    let mut prev_blank = false;
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim_end();
+        if line.trim().is_empty() {
+            if !prev_blank {
+                normalized_lines.push("");
+                prev_blank = true;
+            }
+        } else {
+            normalized_lines.push(line);
+            prev_blank = false;
+        }
+    }
+    let normalized = normalized_lines.join("\n");
+    if normalized.is_empty() || normalized.eq_ignore_ascii_case(detail_trimmed) {
         return None;
     }
-    let mut chars = compact.chars();
+    let mut chars = normalized.chars();
     let bounded: String = chars
         .by_ref()
         .take(NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_CHARS)
         .collect();
-    let chars_truncated = chars.next().is_some();
-    if chars_truncated || lines_truncated {
+    if chars.next().is_some() {
         Some(format!("{}…", bounded.trim_end()))
     } else {
         Some(bounded)
@@ -11325,14 +11331,72 @@ pub fn render_direct_chat_stage(
                                     .child(title_row_right),
                             );
 
-                        if !display_detail.trim().is_empty() {
-                            item_box = item_box.child(
-                                text(display_detail.clone())
-                                    .text_size(px(12.0))
-                                    .text_color(theme.fg_secondary),
-                            );
+                        if let Some(ref peer_collab_id) = entry.peer_collaboration_id
+                            && !peer_needs_you_drafts
+                                .with_untracked(|m| m.contains_key(peer_collab_id))
+                        {
+                            let seed = entry.peer_reply_draft.clone().unwrap_or_default();
+                            peer_needs_you_drafts.update(|m| {
+                                m.insert(peer_collab_id.clone(), seed);
+                            });
                         }
-                        if let Some(q_detail) = format_needs_you_question_detail(
+
+                        if !display_detail.trim().is_empty() {
+                            item_box = item_box.child(render_compact_bot_markdown(
+                                &display_detail,
+                                12.0,
+                                18.0,
+                                theme.fg_secondary,
+                                bridge.clone(),
+                            ));
+                        }
+                        if let Some(ref peer_collab_id) = entry.peer_collaboration_id
+                            && peer_action_kind
+                                == vibex_core::PeerNeedsYouActionKind::ReviewOutboundDraft
+                        {
+                            let cid_preview = peer_collab_id.clone();
+                            let fallback_detail = if entry.peer_reply_draft.is_none() {
+                                format_needs_you_question_detail(
+                                    &display_detail,
+                                    entry.question_detail.as_deref().filter(|qd| {
+                                        entry.peer_redaction_warning.as_deref().is_none_or(|w| {
+                                            !qd.trim().eq_ignore_ascii_case(w.trim())
+                                        })
+                                    }),
+                                )
+                            } else {
+                                None
+                            };
+                            let b_preview = bridge.clone();
+                            item_box = item_box.child(dynamic(move || {
+                                let draft = peer_needs_you_drafts
+                                    .with(|m| m.get(&cid_preview).cloned().unwrap_or_default());
+                                let md_source = if !draft.trim().is_empty() {
+                                    draft
+                                } else if let Some(ref fb) = fallback_detail {
+                                    fb.clone()
+                                } else {
+                                    return view().into_element();
+                                };
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.surface_subtle)
+                                    .child(scroll().w_full().min_w(px(0.0)).max_h(px(180.0)).child(
+                                        render_compact_bot_markdown(
+                                            &md_source,
+                                            12.0,
+                                            18.5,
+                                            theme.fg,
+                                            b_preview.clone(),
+                                        ),
+                                    ))
+                                    .into_element()
+                            }));
+                        } else if let Some(q_detail) = format_needs_you_question_detail(
                             &display_detail,
                             entry.question_detail.as_deref(),
                         ) {
@@ -11340,16 +11404,20 @@ pub fn render_direct_chat_stage(
                                 view()
                                     .w_full()
                                     .min_w(px(0.0))
-                                    .px(px(8.0))
-                                    .py(px(6.0))
+                                    .px(px(10.0))
+                                    .py(px(8.0))
                                     .rounded(px(8.0))
                                     .bg(theme.surface_subtle)
                                     .child(
-                                        text(q_detail)
-                                            .min_w(px(0.0))
-                                            .whitespace_normal()
-                                            .text_size(px(11.5))
-                                            .text_color(theme.fg_muted),
+                                        scroll().w_full().min_w(px(0.0)).max_h(px(180.0)).child(
+                                            render_compact_bot_markdown(
+                                                &q_detail,
+                                                11.5,
+                                                17.5,
+                                                theme.fg_secondary,
+                                                bridge.clone(),
+                                            ),
+                                        ),
                                     ),
                             );
                         }
@@ -11376,14 +11444,6 @@ pub fn render_direct_chat_stage(
                                 locale.tr("Peer Bot", "互联 Bot", "互聯 Bot").to_string()
                             });
                             let action_kind = peer_action_kind;
-                            if !peer_needs_you_drafts
-                                .with_untracked(|m| m.contains_key(&peer_collab_id))
-                            {
-                                let seed = entry.peer_reply_draft.clone().unwrap_or_default();
-                                peer_needs_you_drafts.update(|m| {
-                                    m.insert(peer_collab_id.clone(), seed);
-                                });
-                            }
 
                             let context_banner = locale.tr_fmt(
                                 "From {name} · Reply is sent only after you confirm",
@@ -11475,6 +11535,7 @@ pub fn render_direct_chat_stage(
                                                         .w_full()
                                                         .min_w(px(0.0))
                                                         .min_h(px(48.0))
+                                                        .max_h(px(136.0))
                                                         .multiline(true)
                                                         .submit_behavior(|| SubmitBehavior::Newline)
                                                         .value(move || {
@@ -20567,11 +20628,13 @@ fn render_inline_peer_collaboration_card(
         );
 
     if let Some(summary_text) = summary.map(str::trim).filter(|s| !s.is_empty()) {
-        card = card.child(
-            text(summary_text.to_string())
-                .text_size(px(12.0))
-                .text_color(theme.fg_secondary),
-        );
+        card = card.child(render_compact_bot_markdown(
+            summary_text,
+            12.0,
+            18.5,
+            theme.fg_secondary,
+            bridge.clone(),
+        ));
     }
 
     if let Some(pr_url) = linked_pr_url {
@@ -20608,12 +20671,13 @@ fn render_inline_peer_collaboration_card(
             .border_1()
             .border_color(theme.border_subtle)
             .gap(px(5.0))
-            .child(
-                text(prop.summary.clone())
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg),
-            );
+            .child(render_compact_bot_markdown(
+                &prop.summary,
+                12.0,
+                18.5,
+                theme.fg,
+                bridge.clone(),
+            ));
         if !prop.initiator_actions.is_empty() {
             cons_box = cons_box.child(
                 text(format!(
@@ -20693,11 +20757,13 @@ fn render_inline_peer_collaboration_card(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.fg_muted),
                         )
-                        .child(
-                            text(turn.summary.clone())
-                                .text_size(px(11.5))
-                                .text_color(theme.fg_secondary),
-                        ),
+                        .child(render_compact_bot_markdown(
+                            &turn.summary,
+                            11.5,
+                            17.5,
+                            theme.fg_secondary,
+                            bridge.clone(),
+                        )),
                 );
             }
             card = card.child(trace_col);
@@ -32903,13 +32969,18 @@ mod tests {
             super::format_needs_you_question_detail("Pick a plan", Some("  PICK A PLAN  ")),
             None
         );
+        // Preserves single blank lines and list indentation for Markdown rendering,
+        // while collapsing excessive blank lines.
         assert_eq!(
-            super::format_needs_you_question_detail("Pick a plan", Some("  Line 1\n\n  Line 2  ")),
-            Some("Line 1\nLine 2".to_string())
+            super::format_needs_you_question_detail(
+                "Pick a plan",
+                Some("Line 1\n\n\n**Heading**\n- Item A\n  - Nested B")
+            ),
+            Some("Line 1\n\n**Heading**\n- Item A\n  - Nested B".to_string())
         );
         assert_eq!(
             super::format_needs_you_question_detail("Prompt", Some("l1\nl2\nl3\nl4\nl5\nl6")),
-            Some("l1\nl2\nl3\nl4…".to_string())
+            Some("l1\nl2\nl3\nl4\nl5\nl6".to_string())
         );
 
         let long = "a".repeat(super::NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_CHARS + 20);
@@ -33311,6 +33382,248 @@ mod tests {
             } if *item_id == item_pr && reply_text == "Ship it"
         ));
         assert_eq!(*observed_draft.lock().unwrap(), "unsent composer draft");
+    }
+
+    #[test]
+    fn needs_you_peer_review_card_renders_full_markdown_without_raw_markers_or_truncation() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, NodeId, Points, Size, TextEngine, TextLayout,
+            element::{IntoElement, JsEvent, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotItemId, BotLookAroundConfig, BotMemoryConfig,
+            BotNeedsYouEntry, BotRecord, BotReplyStyle, BotStatusSnapshot, PeerNeedsYouActionKind,
+            SessionToolSettings, VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceSnapshot, BotSpaceViewTarget},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let w = (chars as f32 * 8.0).min(max_width.map_or(f32::INFINITY, |m| m.0));
+                Size {
+                    width: Points(w),
+                    height: Points(18.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::parse("bot_peer_md").unwrap();
+        let sid_main = VibexSessionId::parse("session_peer_md_main").unwrap();
+        let item_id = BotItemId::new();
+        let full_draft = concat!(
+            "Hi! 我最近主要在跟进 `vibex` 仓库的专项修复和 PR：\n\n",
+            "**正在推进**\n",
+            "- **云端助手体验修复** (`vibex` 主仓): 正在修复侧边栏会话列表、标题同步以及旁聊归档这 3 项问题。\n",
+            "- **`muse-assistant` 插件卡片渲染** (`vibex-plugins`): 统一输出为 `vibex-card` 的 pick 卡片。\n\n",
+            "**近期刚合入 `main`**\n",
+            "- **PR #150**: Repo Steward 轮询模式补充 PR 合并检测\n",
+            "- **PR #148**: 修复仓库中心项目与仓库下拉列表按项目去重\n",
+            "- **PR #147**: 修复 `NeedsYou` 跨话题路由串线与 work-item 弹窗隔离\n",
+            "- **PR #146**: Bot 互联完整回复与 Markdown 渲染尾段标记 END_OF_DRAFT"
+        );
+        assert!(full_draft.chars().count() > 280);
+
+        let mut snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            ..Default::default()
+        };
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "expert".into(),
+                name: "vibex专家".into(),
+                description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid_main.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::NeedsYou,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: vec![BotNeedsYouEntry {
+                id: format!("item:{}", item_id.as_str()),
+                bot_id: bot_id.clone(),
+                bot_name: "vibex专家".into(),
+                item_id: Some(item_id),
+                item_number: Some(47),
+                session_id: sid_main.clone(),
+                worker_session_id: None,
+                title: "#47 hi, 你最近在干什么?".into(),
+                detail: "Review drafted reply before sending to 公司".into(),
+                question_detail: Some(full_draft.to_string()),
+                linked_pr_url: None,
+                options: Vec::new(),
+                approval_request_id: None,
+                source_instance_id: Some("peer-company".into()),
+                source_instance_label: Some("公司".into()),
+                peer_collaboration_id: Some("pinb-47".into()),
+                peer_action_kind: Some(PeerNeedsYouActionKind::ReviewOutboundDraft),
+                peer_recipient_label: Some("peatboy (公司)".into()),
+                peer_reply_draft: Some(full_draft.to_string()),
+                peer_redaction_warning: None,
+                cloud_action: None,
+                unread: true,
+                created_at_ms: 2_000,
+            }],
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 1,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+        });
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), sid_main);
+
+        let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+        type PeerMdSetup = (BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>);
+        thread_local! {
+            static PEER_MD_SETUP: RefCell<Option<PeerMdSetup>> = const { RefCell::new(None) };
+        }
+        PEER_MD_SETUP.with(|slot| *slot.borrow_mut() = Some((bot_id, snap, bridge)));
+
+        #[component]
+        fn PeerMdStage() -> impl IntoElement {
+            let (bot_id, snap, bridge) = PEER_MD_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("peer md setup");
+            let snapshot = signal(Arc::new(snap));
+            let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
+            let avatar_clock = use_avatar_clock();
+            super::render_direct_chat_stage(
+                bot_id,
+                snapshot,
+                theme_memo,
+                bridge,
+                signal(String::new()),
+                signal(None),
+                signal(None),
+                signal(false),
+                signal(false),
+                signal(false),
+                signal(false),
+                BotRuntimePickerSignals::new(),
+                signal(false),
+                signal(0usize),
+                avatar_clock,
+            )
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<PeerMdStage>(|| ());
+        core.mount_root(&root);
+
+        let mut texts: HashMap<NodeId, String> = HashMap::new();
+        let mut mounted: HashSet<NodeId> = HashSet::new();
+        for _ in 0..8 {
+            let mut evs = Vec::new();
+            core.take_events(&mut evs);
+            for ev in evs {
+                if let JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } = ev
+                {
+                    core.component_layout(host, id, &listener, frame);
+                }
+            }
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                match item {
+                    MountItem::Create { id, .. } => {
+                        mounted.insert(id);
+                    }
+                    MountItem::Insert { child, .. } => {
+                        mounted.insert(child);
+                    }
+                    MountItem::Remove { id } | MountItem::Delete { id } => {
+                        mounted.remove(&id);
+                        texts.remove(&id);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        texts.insert(id, text.text.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let rendered_texts: Vec<&str> = texts
+            .iter()
+            .filter(|&(&id, _)| mounted.contains(&id))
+            .map(|(_, t)| t.as_str())
+            .collect();
+
+        // Markdown must be parsed into rich text nodes — raw `**` markers must NOT appear in rendered text nodes.
+        assert!(
+            rendered_texts.iter().any(|t| t.contains("正在推进")),
+            "rendered preview should contain heading text"
+        );
+        assert!(
+            rendered_texts.iter().any(|t| t.contains("END_OF_DRAFT")),
+            "rendered preview must include the full tail of the draft without 280-char truncation"
+        );
+        assert!(
+            !rendered_texts.iter().any(|t| t.contains("**正在推进**")),
+            "raw Markdown bold markers must not leak into rendered preview text nodes: {rendered_texts:?}"
+        );
     }
 
     #[test]
