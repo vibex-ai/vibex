@@ -6693,7 +6693,10 @@ impl DesktopRuntime {
             let tasks = Arc::clone(&runtime);
             tokio::spawn(async move {
                 let now = vibex_core::unix_timestamp_ms();
-                if catalog.load(now).is_fresh() {
+                if matches!(
+                    catalog.status(now).availability,
+                    vibex_core::ModelCatalogAvailability::Fresh
+                ) {
                     return;
                 }
                 let client = match model_catalog_http_client() {

@@ -691,7 +691,7 @@ fn render_steward_header_capsule(
 /// typing never remounts the popover or drops input focus.
 pub fn render_header_popover_overlay(
     active: HeaderPopover,
-    snapshot: Signal<ForgeHubSnapshot>,
+    snapshot: Signal<Arc<ForgeHubSnapshot>>,
     locale: ForgeHubLocale,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,

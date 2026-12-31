@@ -1662,7 +1662,8 @@ mod tests {
                 linked_session_ids: vec![],
                 linked_bot_item_ids: vec![],
                 linked_pr_numbers: vec![],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let suggestions = collect_repo_label_suggestions(&snap, &["BUG".to_string()]);

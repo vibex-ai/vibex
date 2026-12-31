@@ -5,11 +5,14 @@
 //! stale file is not an error: it means "no suggestions", and the editor must
 //! work exactly as well without it.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufReader, Read as _, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::{Duration, SystemTime};
 
 use crate::fetch::{CatalogFetchError, catalog_url, parse_catalog};
 use crate::suggest::{Catalog, CatalogModel, SuggestSource};
@@ -80,7 +83,42 @@ const fn unix_o_nofollow_flag() -> i32 {
     }
 }
 
-fn open_regular_cache_file_nofollow(path: &Path, max_bytes: u64) -> Option<(File, u64)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileFingerprint {
+    fn from_metadata(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+fn open_regular_cache_file_nofollow(
+    path: &Path,
+    max_bytes: u64,
+) -> Option<(File, FileFingerprint)> {
     let lstat = std::fs::symlink_metadata(path).ok()?;
     if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
         return None;
@@ -109,31 +147,18 @@ fn open_regular_cache_file_nofollow(path: &Path, max_bytes: u64) -> Option<(File
     if fstat.len() > max_bytes {
         return None;
     }
-    Some((file, fstat.len()))
-}
-
-fn read_regular_cache_bytes_nofollow(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    let (file, len) = open_regular_cache_file_nofollow(path, max_bytes)?;
-    let initial_cap = usize::try_from(len.min(max_bytes).min(1024 * 1024)).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(initial_cap);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if (bytes.len() as u64) > max_bytes {
-        return None;
-    }
-    Some(bytes)
+    Some((file, FileFingerprint::from_metadata(&fstat)))
 }
 
 /// What a cache read produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogState {
     /// A fresh document was read from disk.
-    Fresh(Box<Catalog>),
+    Fresh(Arc<Catalog>),
     /// A document exists but is older than the TTL.
-    Stale(Box<Catalog>),
+    Stale(Arc<Catalog>),
     /// Nothing usable is stored, so the compiled fallback is used.
-    Bundled(Box<Catalog>),
+    Bundled(Arc<Catalog>),
     /// Nothing usable is stored and the fallback did not parse.
     Missing,
 }
@@ -141,7 +166,9 @@ pub enum CatalogState {
 impl CatalogState {
     pub fn catalog(&self) -> Option<&Catalog> {
         match self {
-            Self::Fresh(catalog) | Self::Stale(catalog) | Self::Bundled(catalog) => Some(catalog),
+            Self::Fresh(catalog) | Self::Stale(catalog) | Self::Bundled(catalog) => {
+                Some(catalog.as_ref())
+            }
             Self::Missing => None,
         }
     }
@@ -179,23 +206,41 @@ struct EnvelopeHeader {
     _catalog: serde::de::IgnoredAny,
 }
 
+static BUNDLED_CATALOG: OnceLock<Option<Arc<Catalog>>> = OnceLock::new();
+
 fn bundled_state() -> CatalogState {
-    parse_catalog(include_str!("../assets/models-dev-bundled.json"))
-        .map(|catalog| CatalogState::Bundled(Box::new(catalog)))
-        .unwrap_or(CatalogState::Missing)
+    match BUNDLED_CATALOG.get_or_init(|| {
+        parse_catalog(include_str!("../assets/models-dev-bundled.json"))
+            .ok()
+            .map(Arc::new)
+    }) {
+        Some(catalog) => CatalogState::Bundled(Arc::clone(catalog)),
+        None => CatalogState::Missing,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedDiskCatalog {
+    fingerprint: FileFingerprint,
+    fetched_at_ms: i64,
+    catalog: Arc<Catalog>,
 }
 
 /// A catalogue cache rooted at one directory.
 #[derive(Debug, Clone)]
 pub struct CatalogCache {
     path: PathBuf,
+    cached: Arc<Mutex<Option<CachedDiskCatalog>>>,
 }
 
 impl CatalogCache {
     pub const FILE_NAME: &'static str = "model-catalog.json";
 
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            cached: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn for_home(home: impl AsRef<Path>) -> Self {
@@ -206,38 +251,100 @@ impl CatalogCache {
         &self.path
     }
 
-    /// Reads the cache. Every failure reads as `Missing`.
+    /// Reads the cache. Every failure falls back to the compiled catalogue.
     pub fn load(&self, now_ms: i64) -> CatalogState {
-        let Some(encoded) = read_regular_cache_bytes_nofollow(&self.path, MAX_CATALOG_CACHE_BYTES)
+        let clear_cached = || {
+            *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        };
+        let Some((file, fingerprint)) =
+            open_regular_cache_file_nofollow(&self.path, MAX_CATALOG_CACHE_BYTES)
         else {
+            clear_cached();
             return bundled_state();
         };
+
+        {
+            let guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_ref()
+                && entry.fingerprint == fingerprint
+            {
+                let age = now_ms.saturating_sub(entry.fetched_at_ms);
+                return if age <= CATALOG_TTL_MS {
+                    CatalogState::Fresh(Arc::clone(&entry.catalog))
+                } else {
+                    CatalogState::Stale(Arc::clone(&entry.catalog))
+                };
+            }
+        }
+
+        let initial_cap = usize::try_from(
+            fingerprint
+                .len
+                .min(MAX_CATALOG_CACHE_BYTES)
+                .min(1024 * 1024),
+        )
+        .unwrap_or(0);
+        let mut encoded = Vec::with_capacity(initial_cap);
+        if file
+            .take(MAX_CATALOG_CACHE_BYTES.saturating_add(1))
+            .read_to_end(&mut encoded)
+            .is_err()
+            || (encoded.len() as u64) > MAX_CATALOG_CACHE_BYTES
+        {
+            clear_cached();
+            return bundled_state();
+        }
         let Ok(envelope) = serde_json::from_slice::<Envelope>(&encoded) else {
+            clear_cached();
             return bundled_state();
         };
         if envelope.schema_version != CATALOG_SCHEMA_VERSION {
+            clear_cached();
             return bundled_state();
         }
+        let catalog = Arc::new(envelope.catalog);
+        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedDiskCatalog {
+            fingerprint,
+            fetched_at_ms: envelope.fetched_at_ms,
+            catalog: Arc::clone(&catalog),
+        });
         let age = now_ms.saturating_sub(envelope.fetched_at_ms);
         if age <= CATALOG_TTL_MS {
-            CatalogState::Fresh(Box::new(envelope.catalog))
+            CatalogState::Fresh(catalog)
         } else {
-            CatalogState::Stale(Box::new(envelope.catalog))
+            CatalogState::Stale(catalog)
         }
     }
 
     /// Reports the cache's freshness and fetch time without returning the
     /// document. This is what the Config Center shows beside its refresh
-    /// control; a missing or unreadable cache is `Missing`, not an error.
+    /// control; a missing or unreadable cache is `Bundled`, not an error.
     pub fn status(&self, now_ms: i64) -> vibex_core::ModelCatalogStatus {
         let bundled = || vibex_core::ModelCatalogStatus {
             availability: vibex_core::ModelCatalogAvailability::Bundled,
             fetched_at_ms: None,
         };
-        let Some((file, _)) = open_regular_cache_file_nofollow(&self.path, MAX_CATALOG_CACHE_BYTES)
+        let Some((file, fingerprint)) =
+            open_regular_cache_file_nofollow(&self.path, MAX_CATALOG_CACHE_BYTES)
         else {
             return bundled();
         };
+        {
+            let guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_ref()
+                && entry.fingerprint == fingerprint
+            {
+                let age = now_ms.saturating_sub(entry.fetched_at_ms);
+                return vibex_core::ModelCatalogStatus {
+                    availability: if age <= CATALOG_TTL_MS {
+                        vibex_core::ModelCatalogAvailability::Fresh
+                    } else {
+                        vibex_core::ModelCatalogAvailability::Stale
+                    },
+                    fetched_at_ms: Some(entry.fetched_at_ms),
+                };
+            }
+        }
         let mut limited = file.take(MAX_CATALOG_CACHE_BYTES.saturating_add(1));
         let reader = BufReader::new(&mut limited);
         let Ok(header) = serde_json::from_reader::<_, EnvelopeHeader>(reader) else {
@@ -299,20 +406,29 @@ impl CatalogCache {
             }
         };
 
-        let write_result = (|| -> std::io::Result<()> {
+        let write_result = (|| -> std::io::Result<FileFingerprint> {
             file.write_all(&encoded)?;
             file.sync_all()?;
-            Ok(())
+            let metadata = file.metadata()?;
+            Ok(FileFingerprint::from_metadata(&metadata))
         })();
         drop(file);
-        if let Err(err) = write_result {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(err);
-        }
+        let fingerprint = match write_result {
+            Ok(fp) => fp,
+            Err(err) => {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(err);
+            }
+        };
         if let Err(err) = std::fs::rename(&temporary, &self.path) {
             let _ = std::fs::remove_file(&temporary);
             return Err(err);
         }
+        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedDiskCatalog {
+            fingerprint,
+            fetched_at_ms,
+            catalog: Arc::new(catalog.clone()),
+        });
         Ok(())
     }
 
@@ -777,5 +893,96 @@ mod tests {
             assert_eq!(link_status.fetched_at_ms, None);
             let _ = std::fs::remove_dir_all(link_root);
         }
+    }
+
+    #[test]
+    fn bundled_fallback_shares_memoized_arc_across_loads() {
+        let (directory, cache) = cache();
+        let first = cache.load(1_000);
+        let second = cache.load(2_000);
+        match (first, second) {
+            (CatalogState::Bundled(a), CatalogState::Bundled(b)) => {
+                assert!(
+                    Arc::ptr_eq(&a, &b),
+                    "bundled fallback must reuse the OnceLock Arc<Catalog>"
+                );
+            }
+            other => panic!("expected Bundled states, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn in_memory_disk_memoization_shares_arc_and_invalidates_on_mutations() {
+        let (directory, cache) = cache();
+        let catalog_a = parse_catalog(document()).unwrap();
+        cache.store(&catalog_a, 10_000).unwrap();
+
+        // Repeated loads on unchanged disk file reuse the exact same Arc<Catalog>,
+        // including across fresh -> stale TTL transition without re-parsing.
+        let fresh_1 = match cache.load(10_000) {
+            CatalogState::Fresh(arc) => arc,
+            other => panic!("expected Fresh, got {other:?}"),
+        };
+        let fresh_2 = match cache.load(10_000 + CATALOG_TTL_MS) {
+            CatalogState::Fresh(arc) => arc,
+            other => panic!("expected Fresh at TTL boundary, got {other:?}"),
+        };
+        let stale = match cache.load(10_000 + CATALOG_TTL_MS + 1) {
+            CatalogState::Stale(arc) => arc,
+            other => panic!("expected Stale past TTL, got {other:?}"),
+        };
+        assert!(Arc::ptr_eq(&fresh_1, &fresh_2));
+        assert!(Arc::ptr_eq(&fresh_1, &stale));
+
+        // A second independent CatalogCache pointing at the same file populates its
+        // own in-memory cache on first load and shares across subsequent loads.
+        let reader_cache = CatalogCache::new(cache.path());
+        let read_1 = match reader_cache.load(10_000) {
+            CatalogState::Fresh(arc) => arc,
+            other => panic!("expected Fresh, got {other:?}"),
+        };
+        let read_2 = match reader_cache.load(10_001) {
+            CatalogState::Fresh(arc) => arc,
+            other => panic!("expected Fresh, got {other:?}"),
+        };
+        assert!(Arc::ptr_eq(&read_1, &read_2));
+        assert_eq!(*read_1, catalog_a);
+
+        // Rapid back-to-back store() updates the cache immediately without stale reads.
+        let catalog_b = parse_catalog(
+            r#"{"openai":{"name":"OpenAI","models":{"gpt-5":{"limit":{"context":400000}}}}}"#,
+        )
+        .unwrap();
+        cache.store(&catalog_b, 20_000).unwrap();
+        let after_store = match cache.load(20_000) {
+            CatalogState::Fresh(arc) => arc,
+            other => panic!("expected Fresh after store, got {other:?}"),
+        };
+        assert_eq!(*after_store, catalog_b);
+        assert!(!Arc::ptr_eq(&fresh_1, &after_store));
+
+        // Corruption clears the memoized entry and falls back to bundled.
+        std::fs::write(cache.path(), "{corrupt").unwrap();
+        assert!(matches!(cache.load(20_000), CatalogState::Bundled(_)));
+
+        // Deletion clears the memoized entry and falls back to bundled.
+        cache.store(&catalog_b, 30_000).unwrap();
+        assert!(matches!(cache.load(30_000), CatalogState::Fresh(_)));
+        std::fs::remove_file(cache.path()).unwrap();
+        assert!(matches!(cache.load(30_000), CatalogState::Bundled(_)));
+
+        // Replacing with a symlink is caught by O_NOFOLLOW even after a warm cache.
+        #[cfg(unix)]
+        {
+            cache.store(&catalog_b, 40_000).unwrap();
+            assert!(matches!(cache.load(40_000), CatalogState::Fresh(_)));
+            let target = directory.join("symlink-target.json");
+            std::fs::rename(cache.path(), &target).unwrap();
+            std::os::unix::fs::symlink(&target, cache.path()).unwrap();
+            assert!(matches!(cache.load(40_000), CatalogState::Bundled(_)));
+        }
+
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

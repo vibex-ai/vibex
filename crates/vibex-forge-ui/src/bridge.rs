@@ -263,6 +263,130 @@ pub struct ForgeHubWorkspaceOption {
     pub is_worktree: bool,
 }
 
+/// Shared immutable payload wrapper with O(1) pointer-identity fast-path equality.
+///
+/// Cloning bumps the underlying [`Arc`] refcount instead of deep-copying heavy
+/// collections or detail structs, and [`PartialEq`] short-circuits via
+/// [`Arc::ptr_eq`] before falling back to structural comparison.
+#[repr(transparent)]
+#[derive(Debug)]
+pub struct PtrEqArc<T>(pub Arc<T>);
+
+impl<T> PtrEqArc<T> {
+    #[inline]
+    pub fn new(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+
+    #[inline]
+    pub fn as_arc(&self) -> &Arc<T> {
+        &self.0
+    }
+
+    #[inline]
+    pub fn into_arc(self) -> Arc<T> {
+        self.0
+    }
+
+    #[inline]
+    pub fn ptr_eq(this: &Self, other: &Self) -> bool {
+        Arc::ptr_eq(&this.0, &other.0)
+    }
+
+    /// Copy-on-write mutable access: mutates in place if uniquely owned, or
+    /// clones into a fresh allocation when shared with a previous snapshot so
+    /// subsequent `PartialEq` checks observe the new pointer.
+    #[inline]
+    pub fn make_mut(&mut self) -> &mut T
+    where
+        T: Clone,
+    {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T> PtrEqArc<Vec<T>> {
+    /// Clears the underlying vector without cloning when shared and without
+    /// churning the `Arc` pointer when already empty.
+    #[inline]
+    pub fn clear_cow(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        if let Some(vec) = Arc::get_mut(&mut self.0) {
+            vec.clear();
+        } else {
+            *self = Self(Arc::new(Vec::new()));
+        }
+    }
+}
+
+impl<T> Clone for PtrEqArc<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: Default> Default for PtrEqArc<T> {
+    #[inline]
+    fn default() -> Self {
+        Self(Arc::new(T::default()))
+    }
+}
+
+impl<T> std::ops::Deref for PtrEqArc<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> AsRef<T> for PtrEqArc<T> {
+    #[inline]
+    fn as_ref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> From<T> for PtrEqArc<T> {
+    #[inline]
+    fn from(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+}
+
+impl<T> From<Arc<T>> for PtrEqArc<T> {
+    #[inline]
+    fn from(arc: Arc<T>) -> Self {
+        Self(arc)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a PtrEqArc<T>
+where
+    &'a T: IntoIterator,
+{
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        (&*self.0).into_iter()
+    }
+}
+
+impl<T: PartialEq> PartialEq for PtrEqArc<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl<T: Eq> Eq for PtrEqArc<T> {}
+
 /// Complete immutable snapshot projected from the GPUI desktop host into NSH.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForgeHubSnapshot {
@@ -286,7 +410,7 @@ pub struct ForgeHubSnapshot {
     /// the worktree ID for branch-aware actions while `active_workspace_option_id`
     /// points to that project's canonical entry in `available_workspaces`.
     pub active_workspace_option_id: Option<WorkspaceId>,
-    pub available_workspaces: Vec<ForgeHubWorkspaceOption>,
+    pub available_workspaces: PtrEqArc<Vec<ForgeHubWorkspaceOption>>,
     pub all_projects_scope: bool,
     pub readiness: Option<ForgeReadiness>,
     pub capabilities: ForgeCapabilities,
@@ -310,45 +434,45 @@ pub struct ForgeHubSnapshot {
     pub error_message: Option<String>,
     pub notice_message: Option<String>,
 
-    pub prs: Vec<ChangeRequestSummary>,
+    pub prs: PtrEqArc<Vec<ChangeRequestSummary>>,
     pub open_pr_count: Option<usize>,
     pub pr_next_cursor: Option<String>,
     pub selected_pr_number: Option<u64>,
-    pub selected_pr_detail: Option<ChangeRequestDetail>,
-    pub selected_pr_diff: Vec<ForgeDiffFile>,
-    pub selected_pr_drafts: Vec<ForgeReviewDraft>,
+    pub selected_pr_detail: Option<PtrEqArc<ChangeRequestDetail>>,
+    pub selected_pr_diff: PtrEqArc<Vec<ForgeDiffFile>>,
+    pub selected_pr_drafts: PtrEqArc<Vec<ForgeReviewDraft>>,
     pub pr_sub_tab: PrSubTab,
     pub active_preview: Option<PreviewPrOutcome>,
 
-    pub issues: Vec<ForgeIssueSummary>,
+    pub issues: PtrEqArc<Vec<ForgeIssueSummary>>,
     pub open_issue_count: Option<usize>,
     pub issue_next_cursor: Option<String>,
     pub selected_issue_number: Option<u64>,
-    pub selected_issue_detail: Option<ForgeIssueDetail>,
+    pub selected_issue_detail: Option<PtrEqArc<ForgeIssueDetail>>,
 
-    pub ci_runs: Vec<ForgeWorkflowRun>,
-    pub ci_workflows: Vec<ForgeWorkflowDefinition>,
+    pub ci_runs: PtrEqArc<Vec<ForgeWorkflowRun>>,
+    pub ci_workflows: PtrEqArc<Vec<ForgeWorkflowDefinition>>,
     pub selected_ci_run_id: Option<u64>,
     pub ci_status_filter: CiStatusFilter,
     pub ci_workflow_filter: Option<String>,
-    pub selected_ci_jobs: Vec<ForgeCiJob>,
-    pub selected_log_tail: Option<RedactedLogTail>,
+    pub selected_ci_jobs: PtrEqArc<Vec<ForgeCiJob>>,
+    pub selected_log_tail: Option<PtrEqArc<RedactedLogTail>>,
     pub ci_triage_running: bool,
-    pub selected_ci_triage: Option<CiTriageOutcome>,
+    pub selected_ci_triage: Option<PtrEqArc<CiTriageOutcome>>,
     pub dispatch_workflow_open: bool,
 
-    pub releases: Vec<ForgeReleaseSummary>,
+    pub releases: PtrEqArc<Vec<ForgeReleaseSummary>>,
     pub selected_release_tag: Option<String>,
-    pub selected_release_detail: Option<ForgeReleaseDetail>,
+    pub selected_release_detail: Option<PtrEqArc<ForgeReleaseDetail>>,
     pub create_release_draft_open: bool,
 
-    pub project_boards: Vec<ForgeProjectBoard>,
+    pub project_boards: PtrEqArc<Vec<ForgeProjectBoard>>,
     pub selected_board_id: Option<String>,
 
     pub is_git_repo: bool,
-    pub git_branches: Vec<GitBranchSummary>,
-    pub git_remotes: Vec<GitRemoteSummary>,
-    pub git_history: Vec<GitCommitSummary>,
+    pub git_branches: PtrEqArc<Vec<GitBranchSummary>>,
+    pub git_remotes: PtrEqArc<Vec<GitRemoteSummary>>,
+    pub git_history: PtrEqArc<Vec<GitCommitSummary>>,
     pub git_history_has_more: bool,
     pub git_history_all_branches: bool,
     pub git_history_branch_filter: Option<String>,
@@ -356,17 +480,17 @@ pub struct ForgeHubSnapshot {
     pub git_loading: bool,
     pub git_mutating: bool,
     pub selected_commit_hash: Option<String>,
-    pub selected_commit_detail: Option<GitCommitDetail>,
+    pub selected_commit_detail: Option<PtrEqArc<GitCommitDetail>>,
     pub commit_detail_loading: bool,
 
     pub steward_binding: Option<RepoStewardBinding>,
-    pub steward_runs: Vec<ForgeAutomationRun>,
-    pub steward_workflows: Vec<ForgeStewardWorkflow>,
-    pub steward_pending_offers: Vec<StewardPendingOffer>,
+    pub steward_runs: PtrEqArc<Vec<ForgeAutomationRun>>,
+    pub steward_workflows: PtrEqArc<Vec<ForgeStewardWorkflow>>,
+    pub steward_pending_offers: PtrEqArc<Vec<StewardPendingOffer>>,
     pub steward_active_worker_count: usize,
     pub steward_quota_resume_at_ms: Option<i64>,
-    pub steward_bots: Vec<ForgeStewardBotOption>,
-    pub github_app_profiles: Vec<ForgeGitHubAppProfile>,
+    pub steward_bots: PtrEqArc<Vec<ForgeStewardBotOption>>,
+    pub github_app_profiles: PtrEqArc<Vec<ForgeGitHubAppProfile>>,
     pub pending_steward_auth_identity: Option<StewardAuthIdentity>,
     pub github_app_modal_open: bool,
     pub github_app_saving: bool,
@@ -397,7 +521,7 @@ impl Default for ForgeHubSnapshot {
             now_ms: 0,
             workspace_id: None,
             active_workspace_option_id: None,
-            available_workspaces: Vec::new(),
+            available_workspaces: PtrEqArc::default(),
             all_projects_scope: false,
             readiness: None,
             capabilities: ForgeCapabilities::github(),
@@ -419,40 +543,40 @@ impl Default for ForgeHubSnapshot {
             busy_action: false,
             error_message: None,
             notice_message: None,
-            prs: Vec::new(),
+            prs: PtrEqArc::default(),
             open_pr_count: None,
             pr_next_cursor: None,
             selected_pr_number: None,
             selected_pr_detail: None,
-            selected_pr_diff: Vec::new(),
-            selected_pr_drafts: Vec::new(),
+            selected_pr_diff: PtrEqArc::default(),
+            selected_pr_drafts: PtrEqArc::default(),
             pr_sub_tab: PrSubTab::Overview,
             active_preview: None,
-            issues: Vec::new(),
+            issues: PtrEqArc::default(),
             open_issue_count: None,
             issue_next_cursor: None,
             selected_issue_number: None,
             selected_issue_detail: None,
-            ci_runs: Vec::new(),
-            ci_workflows: Vec::new(),
+            ci_runs: PtrEqArc::default(),
+            ci_workflows: PtrEqArc::default(),
             selected_ci_run_id: None,
             ci_status_filter: CiStatusFilter::All,
             ci_workflow_filter: None,
-            selected_ci_jobs: Vec::new(),
+            selected_ci_jobs: PtrEqArc::default(),
             selected_log_tail: None,
             ci_triage_running: false,
             selected_ci_triage: None,
             dispatch_workflow_open: false,
-            releases: Vec::new(),
+            releases: PtrEqArc::default(),
             selected_release_tag: None,
             selected_release_detail: None,
             create_release_draft_open: false,
-            project_boards: Vec::new(),
+            project_boards: PtrEqArc::default(),
             selected_board_id: None,
             is_git_repo: false,
-            git_branches: Vec::new(),
-            git_remotes: Vec::new(),
-            git_history: Vec::new(),
+            git_branches: PtrEqArc::default(),
+            git_remotes: PtrEqArc::default(),
+            git_history: PtrEqArc::default(),
             git_history_has_more: false,
             git_history_all_branches: true,
             git_history_branch_filter: None,
@@ -463,13 +587,13 @@ impl Default for ForgeHubSnapshot {
             selected_commit_detail: None,
             commit_detail_loading: false,
             steward_binding: None,
-            steward_runs: Vec::new(),
-            steward_workflows: Vec::new(),
-            steward_pending_offers: Vec::new(),
+            steward_runs: PtrEqArc::default(),
+            steward_workflows: PtrEqArc::default(),
+            steward_pending_offers: PtrEqArc::default(),
             steward_active_worker_count: 0,
             steward_quota_resume_at_ms: None,
-            steward_bots: Vec::new(),
-            github_app_profiles: Vec::new(),
+            steward_bots: PtrEqArc::default(),
+            github_app_profiles: PtrEqArc::default(),
             pending_steward_auth_identity: None,
             github_app_modal_open: false,
             github_app_saving: false,
@@ -735,14 +859,17 @@ pub enum ForgeHubCommand {
 
 /// Thread-safe bridge connecting the GPUI `ForgeHubView` host and NSH `ForgeHubRoot`.
 pub struct ForgeHubBridge {
-    latest: Mutex<ForgeHubSnapshot>,
-    snapshot_subs: Mutex<Vec<UnboundedSender<ForgeHubSnapshot>>>,
+    latest: Mutex<Arc<ForgeHubSnapshot>>,
+    snapshot_subs: Mutex<Vec<UnboundedSender<Arc<ForgeHubSnapshot>>>>,
     command_tx: UnboundedSender<ForgeHubCommand>,
     reduced_motion: AtomicBool,
 }
 
 impl ForgeHubBridge {
-    pub fn new(initial: ForgeHubSnapshot) -> (Arc<Self>, UnboundedReceiver<ForgeHubCommand>) {
+    pub fn new(
+        initial: impl Into<Arc<ForgeHubSnapshot>>,
+    ) -> (Arc<Self>, UnboundedReceiver<ForgeHubCommand>) {
+        let initial = initial.into();
         let initial_reduced = initial.appearance.reduced_motion;
         let (command_tx, command_rx) = mpsc::unbounded();
         let bridge = Arc::new(Self {
@@ -762,22 +889,20 @@ impl ForgeHubBridge {
         self.reduced_motion.load(Ordering::Relaxed)
     }
 
-    pub fn push_snapshot(&self, snapshot: ForgeHubSnapshot) {
+    pub fn push_snapshot(&self, snapshot: impl Into<Arc<ForgeHubSnapshot>>) {
+        let shared = snapshot.into();
         self.reduced_motion
-            .store(snapshot.appearance.reduced_motion, Ordering::Relaxed);
-        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = snapshot.clone();
+            .store(shared.appearance.reduced_motion, Ordering::Relaxed);
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&shared);
         let mut subs = self.snapshot_subs.lock().unwrap_or_else(|e| e.into_inner());
-        subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
+        subs.retain(|tx| tx.unbounded_send(Arc::clone(&shared)).is_ok());
     }
 
-    pub fn latest_snapshot(&self) -> ForgeHubSnapshot {
-        self.latest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    pub fn latest_snapshot(&self) -> Arc<ForgeHubSnapshot> {
+        Arc::clone(&self.latest.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    pub fn subscribe_snapshots(&self) -> UnboundedReceiver<ForgeHubSnapshot> {
+    pub fn subscribe_snapshots(&self) -> UnboundedReceiver<Arc<ForgeHubSnapshot>> {
         let (tx, rx) = mpsc::unbounded();
         let mut subs = self.snapshot_subs.lock().unwrap_or_else(|e| e.into_inner());
         subs.retain(|s| !s.is_closed());
@@ -861,5 +986,56 @@ mod tests {
             "subscribe_snapshots must prune closed subscribers before adding a new one"
         );
         drop(live_rx);
+    }
+
+    #[test]
+    fn bridge_delivers_shared_arc_snapshots_without_deep_cloning() {
+        let (bridge, _cmd_rx) = ForgeHubBridge::new(ForgeHubSnapshot::default());
+        let mut sub_a = bridge.subscribe_snapshots();
+        let mut sub_b = bridge.subscribe_snapshots();
+
+        let pushed = Arc::new(ForgeHubSnapshot {
+            revision: 7,
+            notice_message: Some("zero-copy".to_string()),
+            ..Default::default()
+        });
+        bridge.push_snapshot(Arc::clone(&pushed));
+
+        let latest = bridge.latest_snapshot();
+        let got_a = sub_a.try_recv().expect("sub_a should receive snapshot");
+        let got_b = sub_b.try_recv().expect("sub_b should receive snapshot");
+
+        assert!(Arc::ptr_eq(&pushed, &latest));
+        assert!(Arc::ptr_eq(&pushed, &got_a));
+        assert!(Arc::ptr_eq(&pushed, &got_b));
+    }
+
+    #[test]
+    fn ptr_eq_arc_shares_pointer_until_make_mut_copy_on_write_invalidates() {
+        let mut payload = PtrEqArc::new(vec!["file_a.rs".to_string(), "file_b.rs".to_string()]);
+        let snapshot_copy = payload.clone();
+
+        // Identical pointer: O(1) ptr_eq fast-path and structural equality.
+        assert!(PtrEqArc::ptr_eq(&payload, &snapshot_copy));
+        assert_eq!(payload, snapshot_copy);
+
+        // Copy-on-write mutation allocates a new backing Vec, leaving snapshot_copy untouched.
+        payload.make_mut().push("file_c.rs".to_string());
+        assert!(!PtrEqArc::ptr_eq(&payload, &snapshot_copy));
+        assert_ne!(payload, snapshot_copy);
+        assert_eq!(snapshot_copy.len(), 2);
+        assert_eq!(payload.len(), 3);
+
+        // Clearing a shared non-empty PtrEqArc<Vec<_>> drops the shared link cleanly.
+        let before_clear = payload.clone();
+        payload.clear_cow();
+        assert!(!PtrEqArc::ptr_eq(&payload, &before_clear));
+        assert!(payload.is_empty());
+        assert_eq!(before_clear.len(), 3);
+
+        // Clearing an already-empty PtrEqArc<Vec<_>> preserves its Arc pointer.
+        let empty_copy = payload.clone();
+        payload.clear_cow();
+        assert!(PtrEqArc::ptr_eq(&payload, &empty_copy));
     }
 }

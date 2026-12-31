@@ -4,12 +4,13 @@
 use std::{
     collections::HashMap,
     sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
+use futures_channel::mpsc;
 use futures_util::StreamExt as _;
 use nsh_core::{
     canvas::{CanvasGradient, FillRule, LineCap, LineJoin},
@@ -32,8 +33,72 @@ use crate::theme::{bot_palette, with_alpha};
 
 static NEXT_AVATAR_CLOCK_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Consecutive active ticks without any `time_secs()` consumer or reaction
+/// window before the ticker parks at 0 Hz (~132ms grace window at 30fps so
+/// slow 10–15fps frames never drop demand).
+const AVATAR_CLOCK_IDLE_PARK_TICKS: u8 = 4;
+
+/// Lock-free demand & 0 Hz parking coordinator shared between `AvatarLiveClock`
+/// (`Stored<Arc<AvatarClockDemand>>`) and its background ticker task.
+struct AvatarClockDemand {
+    demanded: AtomicBool,
+    parked: AtomicBool,
+    wake_tx: mpsc::UnboundedSender<()>,
+}
+
+impl AvatarClockDemand {
+    fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<()>) {
+        let (wake_tx, wake_rx) = mpsc::unbounded();
+        (
+            Arc::new(Self {
+                demanded: AtomicBool::new(false),
+                parked: AtomicBool::new(false),
+                wake_tx,
+            }),
+            wake_rx,
+        )
+    }
+
+    /// Marks the clock as actively needed and wakes a parked ticker immediately.
+    fn request_tick(&self) {
+        // SeqCst pairs with `record_tick_and_try_park`'s `parked.store(true, SeqCst)` +
+        // `demanded.load(SeqCst)` so a concurrent consumer can never miss a wake.
+        self.demanded.store(true, Ordering::SeqCst);
+        if self.parked.load(Ordering::SeqCst) {
+            let _ = self.wake_tx.unbounded_send(());
+        }
+    }
+
+    /// Evaluates demand for the current tick and returns `true` when the ticker
+    /// should park at 0 Hz (with `parked == true` and no concurrent demand).
+    fn record_tick_and_try_park(&self, reaction_active: bool, idle_ticks: &mut u8) -> bool {
+        if self.demanded.swap(false, Ordering::AcqRel) || reaction_active {
+            *idle_ticks = 0;
+            return false;
+        }
+        *idle_ticks = idle_ticks.saturating_add(1);
+        if *idle_ticks < AVATAR_CLOCK_IDLE_PARK_TICKS {
+            return false;
+        }
+        self.parked.store(true, Ordering::SeqCst);
+        if self.demanded.load(Ordering::SeqCst) {
+            self.parked.store(false, Ordering::Release);
+            *idle_ticks = 0;
+            return false;
+        }
+        true
+    }
+
+    fn exit_park(&self) {
+        self.parked.store(false, Ordering::Release);
+    }
+}
+
 /// Shared lightweight 30fps animation clock owned by an NSH root so focal
 /// volumetric avatars animate smoothly without resetting across snapshot pushes.
+///
+/// Automatically parks at 0 Hz when no reactive consumer reads [`Self::time_secs`]
+/// and no happy/cheering reaction window is active, waking immediately on demand.
 #[derive(Clone, Copy)]
 pub struct AvatarLiveClock {
     clock_id: u64,
@@ -43,11 +108,13 @@ pub struct AvatarLiveClock {
     cheering_until: Signal<f32>,
     cheering_seed: Signal<u32>,
     orbit_bump: Signal<u64>,
+    demand: Stored<Arc<AvatarClockDemand>>,
 }
 
 impl AvatarLiveClock {
     /// Current animation clock timestamp in seconds (subscribes caller to 30fps ticks).
     pub fn time_secs(&self) -> f32 {
+        self.demand.with(|d| d.request_tick());
         self.time_secs.get()
     }
 
@@ -59,6 +126,7 @@ impl AvatarLiveClock {
     /// Forces subscribed live avatar canvases to repaint immediately (e.g. during
     /// interactive 3D drag even between timer ticks or under reduced motion).
     pub fn trigger_repaint(&self) {
+        self.demand.with(|d| d.request_tick());
         let next = self.orbit_bump.with_untracked(|v| v.wrapping_add(1));
         self.orbit_bump.set(next);
     }
@@ -72,6 +140,7 @@ impl AvatarLiveClock {
     pub fn trigger_happy(&self) {
         let now = self.peek_time_secs();
         self.happy_until.set(now + 1.15);
+        self.demand.with(|d| d.request_tick());
     }
 
     /// Triggers a randomized, non-repeating celebratory reaction (e.g. on Bot pick or pet).
@@ -97,12 +166,14 @@ impl AvatarLiveClock {
             .set(dir_bit * CHEER_REACTION_COUNT + next_var);
         self.cheering_started_at.set(now);
         self.cheering_until.set(now + 1.85);
+        self.demand.with(|d| d.request_tick());
     }
 }
 
 /// Spawns a single background 30fps animation ticker scoped to the calling NSH
 /// component (automatically cancelled on unmount, pauses under reduced motion
-/// or when the host marks Bot animations paused).
+/// or when the host marks Bot animations paused, and parks at 0 Hz when no
+/// live animated consumer is reading `time_secs`).
 pub fn use_avatar_clock() -> AvatarLiveClock {
     let time_secs = signal(0.0_f32);
     let happy_until = signal(0.0_f32);
@@ -110,6 +181,9 @@ pub fn use_avatar_clock() -> AvatarLiveClock {
     let cheering_until = signal(0.0_f32);
     let cheering_seed = signal(0_u32);
     let orbit_bump = signal(0_u64);
+    let (demand_arc, mut wake_rx) = AvatarClockDemand::new();
+    let demand_weak = Arc::downgrade(&demand_arc);
+    let demand = stored(demand_arc);
     let bridge =
         engine_context::<std::sync::Arc<crate::bridge::BotSpaceBridge>>().map(|ctx| (*ctx).clone());
     let mut pause_rx = bridge
@@ -118,11 +192,13 @@ pub fn use_avatar_clock() -> AvatarLiveClock {
 
     spawn(async move {
         let mut elapsed = 0.0_f32;
+        let mut idle_ticks: u8 = 0;
         loop {
             let bridge_paused = bridge
                 .as_ref()
                 .is_some_and(|bridge| bridge.animations_paused() || bridge.reduced_motion());
             if bridge_paused {
+                idle_ticks = 0;
                 if let Some(rx) = pause_rx.as_mut() {
                     if rx.next().await.is_none() {
                         break;
@@ -134,6 +210,7 @@ pub fn use_avatar_clock() -> AvatarLiveClock {
                 continue;
             }
             if reduce_motion() {
+                idle_ticks = 0;
                 timer(Duration::from_millis(500)).await;
                 continue;
             }
@@ -145,10 +222,34 @@ pub fn use_avatar_clock() -> AvatarLiveClock {
                 || bridge
                     .as_ref()
                     .is_some_and(|bridge| bridge.animations_paused() || bridge.reduced_motion());
-            if !still_paused {
-                elapsed += 0.033;
-                time_secs.set(elapsed);
+            if still_paused {
+                continue;
             }
+            let Some(demand) = demand_weak.upgrade() else {
+                break;
+            };
+            let reaction_active = elapsed < happy_until.with_untracked(|v| *v)
+                || elapsed < cheering_until.with_untracked(|v| *v);
+            while wake_rx.try_recv().is_ok() {}
+            if demand.record_tick_and_try_park(reaction_active, &mut idle_ticks) {
+                // Drop the strong Arc before parking so unmounting the component
+                // drops the last `wake_tx` in `Stored<Arc<AvatarClockDemand>>`
+                // and terminates `wake_rx` cleanly.
+                drop(demand);
+                if wake_rx.next().await.is_none() {
+                    break;
+                }
+                let Some(demand) = demand_weak.upgrade() else {
+                    break;
+                };
+                demand.exit_park();
+                while wake_rx.try_recv().is_ok() {}
+                idle_ticks = 0;
+                continue;
+            }
+            drop(demand);
+            elapsed += 0.033;
+            time_secs.set(elapsed);
         }
     });
 
@@ -160,6 +261,7 @@ pub fn use_avatar_clock() -> AvatarLiveClock {
         cheering_until,
         cheering_seed,
         orbit_bump,
+        demand,
     }
 }
 
@@ -873,7 +975,7 @@ pub fn bot_avatar_live_passive_reactive_behavior(
                             return p;
                         }
                         let reduced = crate::effective_reduce_motion();
-                        let t = clock.time_secs.get();
+                        let t = clock.time_secs();
                         let center = halo_size * 0.5;
                         let base_r = size_px * 0.5 + 1.0;
                         let wave = if reduced {
@@ -934,7 +1036,7 @@ pub fn bot_avatar_live_passive_reactive_behavior(
     root.child(
         canvas(move || {
             let reduced = crate::effective_reduce_motion();
-            let t = clock.time_secs.get();
+            let t = clock.time_secs();
             clock.observe_repaint();
             let (target_state, base_mood, gaze) = behavior();
             let mood = if !reduced && t < clock.cheering_until.get() {
@@ -1108,7 +1210,7 @@ fn render_bot_avatar_live(
         .child(
             canvas(move || {
                 let reduced = crate::effective_reduce_motion();
-                let t = clock.time_secs.get();
+                let t = clock.time_secs();
                 clock.observe_repaint();
                 let mood = if !reduced && t < clock.cheering_until.get() {
                     AvatarMood::Cheering
@@ -1651,7 +1753,7 @@ pub fn bot_avatar_live_passive_togglable(
         canvas(move || {
             let reduced = crate::effective_reduce_motion();
             let pose = if is_live() && !reduced {
-                let t = clock.time_secs.get();
+                let t = clock.time_secs();
                 compute_pose_with_personality(
                     motion_state,
                     t,
@@ -1994,7 +2096,7 @@ pub fn bot_group_troupe_live_passive_reactive(
         .child(
             canvas(move || {
                 let reduced = crate::effective_reduce_motion();
-                let t = clock.time_secs.get();
+                let t = clock.time_secs();
                 clock.observe_repaint();
                 let beh = behavior();
                 let happy_active = !reduced && t < clock.happy_until.get();
@@ -2597,5 +2699,115 @@ mod tests {
         );
         assert_eq!(prev, Some(super::AvatarMotionState::Idle));
         assert!(blend < 1.0);
+    }
+
+    #[test]
+    fn avatar_live_clock_remains_copy() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<super::AvatarLiveClock>();
+    }
+
+    #[test]
+    fn avatar_clock_demand_parks_after_four_idle_ticks_and_wakes_immediately() {
+        let (demand, mut wake_rx) = super::AvatarClockDemand::new();
+        let mut idle_ticks = 0_u8;
+
+        // First 3 idle ticks stay within the grace window and do not park.
+        for expected in 1..super::AVATAR_CLOCK_IDLE_PARK_TICKS {
+            assert!(
+                !demand.record_tick_and_try_park(false, &mut idle_ticks),
+                "should not park on idle tick {expected}"
+            );
+            assert_eq!(idle_ticks, expected);
+            assert!(!demand.parked.load(super::Ordering::Acquire));
+        }
+
+        // An active reaction window or a fresh demand resets the grace counter.
+        assert!(!demand.record_tick_and_try_park(true, &mut idle_ticks));
+        assert_eq!(idle_ticks, 0);
+
+        demand.request_tick();
+        assert!(
+            wake_rx.try_recv().is_err(),
+            "request_tick while unparked should not enqueue spurious wake signals"
+        );
+        assert!(!demand.record_tick_and_try_park(false, &mut idle_ticks));
+        assert_eq!(idle_ticks, 0);
+
+        // 4 consecutive idle ticks transition cleanly into parked 0 Hz state.
+        for _ in 0..(super::AVATAR_CLOCK_IDLE_PARK_TICKS - 1) {
+            assert!(!demand.record_tick_and_try_park(false, &mut idle_ticks));
+        }
+        assert!(demand.record_tick_and_try_park(false, &mut idle_ticks));
+        assert!(demand.parked.load(super::Ordering::Acquire));
+        assert!(wake_rx.try_recv().is_err());
+
+        // Waking from parked enqueues a wake notification and keeps demand latched.
+        demand.request_tick();
+        assert!(
+            wake_rx.try_recv().is_ok(),
+            "request_tick while parked must wake the receiver immediately"
+        );
+        demand.exit_park();
+        idle_ticks = 0;
+        assert!(!demand.parked.load(super::Ordering::Acquire));
+        assert!(
+            !demand.record_tick_and_try_park(false, &mut idle_ticks),
+            "latched demand must keep the first tick after wake active"
+        );
+        assert_eq!(idle_ticks, 0);
+    }
+
+    #[test]
+    fn avatar_clock_demand_handles_concurrent_request_tick_without_lost_wakeups() {
+        use std::sync::{Arc, Barrier};
+
+        let (demand, mut wake_rx) = super::AvatarClockDemand::new();
+        for _ in 0..200 {
+            demand.demanded.store(false, super::Ordering::SeqCst);
+            demand.parked.store(false, super::Ordering::SeqCst);
+            while wake_rx.try_recv().is_ok() {}
+
+            let barrier = Arc::new(Barrier::new(2));
+            let d_worker = Arc::clone(&demand);
+            let b_worker = Arc::clone(&barrier);
+            let handle = std::thread::spawn(move || {
+                b_worker.wait();
+                d_worker.request_tick();
+            });
+
+            barrier.wait();
+            let mut idle_ticks = super::AVATAR_CLOCK_IDLE_PARK_TICKS - 1;
+            let entered_park = demand.record_tick_and_try_park(false, &mut idle_ticks);
+            handle.join().unwrap();
+
+            if entered_park {
+                // If the ticker committed to parking while `request_tick` raced,
+                // a wakeup MUST be delivered on `wake_rx`.
+                assert!(
+                    wake_rx.try_recv().is_ok(),
+                    "concurrent request_tick must never lose a wakeup when entering park"
+                );
+                demand.exit_park();
+            } else {
+                assert!(!demand.parked.load(super::Ordering::Acquire));
+            }
+        }
+    }
+
+    #[test]
+    fn avatar_clock_demand_dropping_senders_terminates_wake_rx() {
+        let (demand, mut wake_rx) = super::AvatarClockDemand::new();
+        let weak = std::sync::Arc::downgrade(&demand);
+        let mut idle_ticks = super::AVATAR_CLOCK_IDLE_PARK_TICKS - 1;
+        assert!(demand.record_tick_and_try_park(false, &mut idle_ticks));
+
+        // Dropping the last strong Arc drops `wake_tx`, closing `wake_rx` cleanly.
+        drop(demand);
+        assert!(weak.upgrade().is_none());
+        let closed = futures_util::future::FutureExt::now_or_never(futures_util::StreamExt::next(
+            &mut wake_rx,
+        ));
+        assert_eq!(closed, Some(None));
     }
 }
