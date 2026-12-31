@@ -1165,6 +1165,7 @@ pub(crate) fn parse_manus_events(raw_events: &[Value]) -> CloudConversationRead 
     }
 
     CloudConversationRead {
+        title: None,
         messages,
         working,
         approvals: pending_ask.into_iter().collect(),

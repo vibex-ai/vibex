@@ -1408,6 +1408,10 @@ impl BotShellState {
                     topic.state = session.state;
                     changed = true;
                 }
+                if topic.archived_at_ms != session.archived_at_ms {
+                    topic.archived_at_ms = session.archived_at_ms;
+                    changed = true;
+                }
                 if updated_at_ms > topic.updated_at_ms {
                     topic.updated_at_ms = updated_at_ms;
                     changed = true;
@@ -1430,9 +1434,39 @@ impl BotShellState {
                 topic.state = session.state;
                 changed = true;
             }
+            if topic.archived_at_ms != session.archived_at_ms {
+                topic.archived_at_ms = session.archived_at_ms;
+                changed = true;
+            }
             if updated_at_ms > topic.updated_at_ms {
                 topic.updated_at_ms = updated_at_ms;
                 changed = true;
+            }
+        }
+        for convs in self.cloud_assistant_conversations.values_mut() {
+            if session.archived_at_ms.is_some() {
+                let before = convs.len();
+                convs.retain(|c| c.session_id.as_ref() != Some(&session.id));
+                if convs.len() != before {
+                    changed = true;
+                }
+            } else {
+                for conv in convs
+                    .iter_mut()
+                    .filter(|c| c.session_id.as_ref() == Some(&session.id))
+                {
+                    if updated_at_ms >= conv.updated_at_ms.unwrap_or(0)
+                        && !session.title.is_empty()
+                        && conv.title != session.title
+                    {
+                        conv.title = session.title.clone();
+                        changed = true;
+                    }
+                    if updated_at_ms > conv.updated_at_ms.unwrap_or(0) {
+                        conv.updated_at_ms = Some(updated_at_ms);
+                        changed = true;
+                    }
+                }
             }
         }
         changed
@@ -3481,6 +3515,28 @@ impl VibexWorkbench {
             };
             let _ = this.update(cx, |this, cx| {
                 let accounts_for_mgmt = accounts.clone();
+                let mut needs_bots_refresh = false;
+                for acc in &accounts {
+                    if let Some(convs) = conversations.get(&acc.account_id) {
+                        let existing = this.bot_shell.home_sessions_by_bot.get(&acc.bot_id);
+                        let mismatch = convs.iter().any(|conv| {
+                            let Some(sid) = conv.session_id.as_ref() else {
+                                return true;
+                            };
+                            match existing
+                                .and_then(|list| list.iter().find(|t| &t.session_id == sid))
+                            {
+                                None => true,
+                                Some(topic) => {
+                                    !conv.title.trim().is_empty() && topic.title != conv.title
+                                }
+                            }
+                        });
+                        if mismatch {
+                            needs_bots_refresh = true;
+                        }
+                    }
+                }
                 this.bot_shell.cloud_assistant_connectors = connectors;
                 this.bot_shell.cloud_assistant_accounts = accounts;
                 this.bot_shell.cloud_assistant_conversations = conversations;
@@ -3489,6 +3545,9 @@ impl VibexWorkbench {
                 this.management_view.update(cx, |mgmt, cx| {
                     mgmt.set_cloud_assistant_accounts(accounts_for_mgmt, cx);
                 });
+                if needs_bots_refresh {
+                    this.schedule_bot_event_refresh(true, cx);
+                }
                 cx.notify();
             });
         })
@@ -4160,6 +4219,9 @@ impl VibexWorkbench {
             t.archived_at_ms = optimistic_ts;
         }
         if archived {
+            for convs in self.bot_shell.cloud_assistant_conversations.values_mut() {
+                convs.retain(|c| c.session_id.as_ref() != Some(&target_sid));
+            }
             let scope_key = self
                 .bot_shell
                 .direct_scope_key_for_bot(&target_bot_id, Some(&target_sid));
@@ -4233,6 +4295,14 @@ impl VibexWorkbench {
                         }
                         this.bot_shell.invalidate_in_flight_snapshot_sync();
                         this.refresh_bots_snapshot(cx);
+                        let is_cloud_bot = this
+                            .bot_shell
+                            .cloud_assistant_accounts
+                            .iter()
+                            .any(|a| a.bot_id == target_bot_id);
+                        if is_cloud_bot {
+                            this.refresh_cloud_assistant_catalog(cx);
+                        }
                         if this.bot_shell.selected_bot_id.as_ref() == Some(&target_bot_id) {
                             this.refresh_bot_detail(target_bot_id, cx);
                         }
@@ -4241,11 +4311,27 @@ impl VibexWorkbench {
                         this.bot_shell.action_error = Some(err.message);
                         this.bot_shell.invalidate_in_flight_snapshot_sync();
                         this.refresh_bots_snapshot(cx);
+                        let is_cloud_bot = this
+                            .bot_shell
+                            .cloud_assistant_accounts
+                            .iter()
+                            .any(|a| a.bot_id == target_bot_id);
+                        if is_cloud_bot {
+                            this.refresh_cloud_assistant_catalog(cx);
+                        }
                     }
                     Err(err) => {
                         this.bot_shell.action_error = Some(err.to_string());
                         this.bot_shell.invalidate_in_flight_snapshot_sync();
                         this.refresh_bots_snapshot(cx);
+                        let is_cloud_bot = this
+                            .bot_shell
+                            .cloud_assistant_accounts
+                            .iter()
+                            .any(|a| a.bot_id == target_bot_id);
+                        if is_cloud_bot {
+                            this.refresh_cloud_assistant_catalog(cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -5482,11 +5568,19 @@ impl VibexWorkbench {
             let mut topics = self
                 .bot_shell
                 .projected_home_sessions_for(&status.bot.id, status.bot.home_session_id.as_ref());
+            let effective_topic_sort = if status.bot.backing_kind
+                == vibex_core::BotBackingKind::CloudAssistant
+                && topic_sort == vibex_bot_ui::BotTopicSort::Created
+            {
+                vibex_bot_ui::BotTopicSort::Updated
+            } else {
+                topic_sort
+            };
             vibex_bot_ui::sidebar::sort_bot_topics(
                 &mut topics,
                 &status.bot.name,
                 locale,
-                topic_sort,
+                effective_topic_sort,
             );
             if !topics.is_empty() {
                 bot_topics.insert(status.bot.id.clone(), topics);
@@ -5798,9 +5892,23 @@ impl VibexWorkbench {
         }
         self.refresh_bot_detail(bot_id.clone(), cx);
         self.trigger_bot_standby_prewarm(bot_id.clone(), cx);
+        let cloud_acc = self
+            .bot_shell
+            .cloud_assistant_accounts
+            .iter()
+            .find(|a| a.bot_id == bot_id)
+            .map(|a| (a.account_id.clone(), a.capabilities.list_conversations));
+        if let Some((account_id, can_list)) = cloud_acc.as_ref()
+            && *can_list
+        {
+            self.refresh_cloud_assistant_conversations_from_nsh(account_id.clone(), cx);
+        }
         if let Some(session_id) = self.bot_shell.active_session_id_for_bot(&bot_id) {
             self.bot_shell.mark_topic_session_read(&bot_id, &session_id);
-            self.select_session(session_id, cx);
+            self.select_session(session_id.clone(), cx);
+            if let Some((account_id, _)) = cloud_acc {
+                self.sync_cloud_assistant_topic_on_open(account_id, session_id, cx);
+            }
         } else {
             self.bot_shell.unread_bot_counts.remove(&bot_id);
         }
@@ -5813,11 +5921,21 @@ impl VibexWorkbench {
     /// Pure client-side topic view switch: selects `(bot_id, session_id)` in
     /// the desktop shell without modifying the Bot's fixed `home_session_id` in
     /// SQLite, clears unread count for that specific topic, and loads its
-    /// timeline.
+    /// timeline (triggering lazy remote history sync for Cloud Assistant topics).
     pub(super) fn select_bot_space_topic(
         &mut self,
         bot_id: BotId,
         session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_bot_space_topic_with_cloud_sync(bot_id, session_id, true, cx);
+    }
+
+    pub(super) fn select_bot_space_topic_with_cloud_sync(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        sync_cloud_history: bool,
         cx: &mut Context<Self>,
     ) {
         let is_bot_home = self
@@ -5862,6 +5980,15 @@ impl VibexWorkbench {
             host.bridge.clear_active_bubble_selection();
         }
         let bot_id_for_read = bot_id.clone();
+        let cloud_account_id = sync_cloud_history
+            .then(|| {
+                self.bot_shell
+                    .cloud_assistant_accounts
+                    .iter()
+                    .find(|a| a.bot_id == bot_id)
+                    .map(|a| a.account_id.clone())
+            })
+            .flatten();
         if switching_bot {
             self.bot_shell.selected_home_sessions = self
                 .bot_shell
@@ -5881,9 +6008,12 @@ impl VibexWorkbench {
                 && !self.agent_loading
                 && self.timeline_load_updates.upgrade().is_none())
         {
-            self.select_session(session_id, cx);
+            self.select_session(session_id.clone(), cx);
         } else {
             self.dismiss_sidebar_for_navigation();
+        }
+        if let Some(account_id) = cloud_account_id {
+            self.sync_cloud_assistant_topic_on_open(account_id, session_id, cx);
         }
         self.return_to_bot_stage(cx);
         self.auto_mark_visible_needs_you_read(&bot_id_for_read, cx);

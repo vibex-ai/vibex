@@ -301,17 +301,23 @@ pub(crate) fn render_bot_topic_sublist(
     signals: BotSidebarSignals,
 ) -> impl IntoElement {
     let (main_topic, mut active_subtopics, mut archived_subtopics) = partition_bot_topics(topics);
+    let is_cloud_bot = status.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
+    let effective_topic_sort = if is_cloud_bot && snap.topic_sort_mode == BotTopicSort::Created {
+        BotTopicSort::Updated
+    } else {
+        snap.topic_sort_mode
+    };
     sort_bot_topic_refs(
         &mut active_subtopics,
         &status.bot.name,
         locale,
-        snap.topic_sort_mode,
+        effective_topic_sort,
     );
     sort_bot_topic_refs(
         &mut archived_subtopics,
         &status.bot.name,
         locale,
-        snap.topic_sort_mode,
+        effective_topic_sort,
     );
     let fallback_main = main_topic
         .is_none()
@@ -965,7 +971,8 @@ fn render_topic_row(
         .on_mouse_enter(move |_ev: &MouseEvent| signals.set_hovered_row(hover_key_enter.clone()))
         .on_mouse_move(move |_ev: &MouseEvent| signals.set_hovered_row(hover_key_move.clone()))
         .on_mouse_leave(move |_ev: &MouseEvent| signals.clear_hovered_row_if(&hover_key_leave));
-    if !is_cloud_bot {
+    let can_open_topic_menu = !is_cloud_bot || !topic.is_home;
+    if can_open_topic_menu {
         row = row.on_context_menu(move |ev: &ContextMenuEvent| {
             signals.cancel_drag();
             b_ctx.dismiss_overlays(OverlayDismissScope::Main);
@@ -1070,7 +1077,7 @@ fn render_topic_row(
 
     let more_trigger = when(
         move || {
-            !is_cloud_bot
+            can_open_topic_menu
                 && (row_hovered.get()
                     || signals.context_menu.with(|m| {
                         matches!(
@@ -1136,7 +1143,18 @@ pub(crate) fn render_mirrored_topic_sublist(
     signals: BotSidebarSignals,
 ) -> impl IntoElement {
     let (main_topic, mut active_subtopics, _archived) = partition_bot_topics(topics);
-    sort_bot_topic_refs(&mut active_subtopics, &status.bot.name, locale, topic_sort);
+    let is_cloud_bot = status.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
+    let effective_topic_sort = if is_cloud_bot && topic_sort == BotTopicSort::Created {
+        BotTopicSort::Updated
+    } else {
+        topic_sort
+    };
+    sort_bot_topic_refs(
+        &mut active_subtopics,
+        &status.bot.name,
+        locale,
+        effective_topic_sort,
+    );
     let (recent_subtopics, older_subtopics) =
         split_recent_and_older_subtopics(&active_subtopics, active_session_id, now_ms);
     let older_expanded = signals

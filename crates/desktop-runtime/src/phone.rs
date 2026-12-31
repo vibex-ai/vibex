@@ -1643,7 +1643,7 @@ mod frame_tests {
         );
         let driver = RemotePhoneDriver {
             gateway,
-            db_path,
+            db_pool: vibex_db::DbConnectionPool::new(&db_path),
             allowlist: Arc::new(StdMutex::new(HashSet::new())),
             readiness: Arc::new(StdMutex::new(HashMap::new())),
             policy: Arc::new(PhonePolicy::new()),

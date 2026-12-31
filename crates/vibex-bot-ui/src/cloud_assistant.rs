@@ -1372,23 +1372,45 @@ pub fn render_cloud_assistant_connect_dialog(
         .child(dialog_card)
 }
 
-/// Renders the capability-gated status, recovery, and conversation switcher bar
-/// at the top of a Cloud Assistant direct chat.
+/// Filters cached remote conversations for `account_id` against local sidebar
+/// topic archive state so archived Cloud Assistant side-chats are excluded from
+/// active conversation surfaces (Inspector & status controls) immediately.
+pub(crate) fn active_cloud_conversations_for_bot(
+    snap: &BotSpaceSnapshot,
+    bot_id: &BotId,
+    account_id: &CloudAssistantAccountId,
+) -> Vec<vibex_core::CloudAssistantConversationView> {
+    let archived_session_ids: std::collections::HashSet<&vibex_core::VibexSessionId> = snap
+        .topics_for_bot(bot_id)
+        .iter()
+        .filter(|t| t.archived_at_ms.is_some())
+        .map(|t| &t.session_id)
+        .collect();
+    snap.cloud_assistant_conversations
+        .get(account_id)
+        .into_iter()
+        .flatten()
+        .filter(|conv| {
+            conv.session_id
+                .as_ref()
+                .is_none_or(|sid| !archived_session_ids.contains(sid))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Renders the capability-gated status and recovery bar at the top of a Cloud
+/// Assistant direct chat. Remote conversations themselves live in the left Bot
+/// sidebar topic tree (uncapped, with Archived support) and Inspector.
 pub fn render_cloud_chat_status_bar(
     snap: &BotSpaceSnapshot,
     account: &CloudAssistantAccountView,
-    active_session_id: Option<&vibex_core::VibexSessionId>,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let (state_label, state_color) =
         connection_state_badge(account.connection_state, locale, theme);
-    let convs = snap
-        .cloud_assistant_conversations
-        .get(&account.account_id)
-        .cloned()
-        .unwrap_or_default();
 
     let mut root = view()
         .w_full()
@@ -1605,66 +1627,6 @@ pub fn render_cloud_chat_status_bar(
             ));
         }
         root = root.child(banner);
-    }
-
-    // Remote conversation switcher chips (only when capability is true and > 1 conversation)
-    if account.capabilities.list_conversations && convs.len() > 1 {
-        let mut conv_row = view()
-            .w_full()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(5.0));
-        for conv in convs.iter().take(6) {
-            let is_active =
-                active_session_id.is_some() && conv.session_id.as_ref() == active_session_id;
-            let label = if conv.title.trim().is_empty() {
-                conv.remote_conversation_id.clone()
-            } else {
-                conv.title.clone()
-            };
-            let req = CloudAssistantOpenConversationRequest {
-                account_id: account.account_id.clone(),
-                remote_conversation_id: Some(conv.remote_conversation_id.clone()),
-                title: Some(label.clone()),
-            };
-            let b_conv = bridge.clone();
-            conv_row = conv_row.child(
-                button()
-                    .on_press(move || {
-                        b_conv.send(BotSpaceCommand::OpenCloudAssistantConversation(req.clone()));
-                    })
-                    .px(px(9.0))
-                    .py(px(3.5))
-                    .rounded(px(999.0))
-                    .bg(if is_active {
-                        with_alpha(theme.primary, 0.14)
-                    } else {
-                        theme.surface_elevated
-                    })
-                    .border_1()
-                    .border_color(if is_active {
-                        theme.primary
-                    } else {
-                        theme.border_subtle
-                    })
-                    .child(
-                        text(label)
-                            .text_size(px(11.0))
-                            .font_weight(if is_active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if is_active {
-                                theme.primary
-                            } else {
-                                theme.fg_secondary
-                            }),
-                    ),
-            );
-        }
-        root = root.child(conv_row);
     }
 
     root
@@ -2336,11 +2298,7 @@ pub(crate) fn render_cloud_bot_activity_tab(
     if let Some(acc) = account {
         // Remote conversations list (when supported by connector)
         if acc.capabilities.list_conversations {
-            let convs = snap
-                .cloud_assistant_conversations
-                .get(&acc.account_id)
-                .cloned()
-                .unwrap_or_default();
+            let convs = active_cloud_conversations_for_bot(snap, &status.bot.id, &acc.account_id);
             if !convs.is_empty() {
                 let acc_ref = acc.account_id.clone();
                 let b_ref = bridge.clone();
@@ -2365,7 +2323,7 @@ pub(crate) fn render_cloud_bot_activity_tab(
                     theme,
                 ));
                 let mut list = view().w_full().gap(px(4.0));
-                for conv in convs.iter().take(10) {
+                for conv in &convs {
                     let is_active = active_session_id.is_some()
                         && conv.session_id.as_ref() == active_session_id.as_ref();
                     let label = if conv.title.trim().is_empty() {
@@ -2379,7 +2337,9 @@ pub(crate) fn render_cloud_bot_activity_tab(
                     let req = CloudAssistantOpenConversationRequest {
                         account_id: acc.account_id.clone(),
                         remote_conversation_id: Some(conv.remote_conversation_id.clone()),
+                        session_id: conv.session_id.clone(),
                         title: Some(label.clone()),
+                        preserve_archived: false,
                     };
                     let b_open = bridge.clone();
                     let mut row = button()
@@ -3623,6 +3583,73 @@ mod tests {
         assert!(
             canvas_count >= 5,
             "expected at least 5 synchronous 3D Bot avatar canvases across capsules and quota row, got {canvas_count}"
+        );
+    }
+
+    #[test]
+    fn active_cloud_conversations_for_bot_excludes_archived_and_does_not_cap_at_six() {
+        use vibex_core::{
+            AgentSessionState, BotHomeSessionSummary, CloudAssistantConversationView,
+            VibexSessionId,
+        };
+
+        let bot_id = BotId::parse("bot_cloud_filter").unwrap();
+        let account_id = CloudAssistantAccountId::parse("ca_acc_filter").unwrap();
+        let archived_sid = VibexSessionId::parse("session_archived_3").unwrap();
+
+        let mut topics = Vec::new();
+        let mut convs = Vec::new();
+        for idx in 1..=8 {
+            let sid = if idx == 3 {
+                archived_sid.clone()
+            } else {
+                VibexSessionId::parse(format!("session_active_{idx}")).unwrap()
+            };
+            topics.push(BotHomeSessionSummary {
+                bot_id: bot_id.clone(),
+                session_id: sid.clone(),
+                is_home: idx == 1,
+                title: format!("Thread {idx}"),
+                state: if idx == 3 {
+                    AgentSessionState::Archived
+                } else {
+                    AgentSessionState::Idle
+                },
+                unread_count: 0,
+                pending_attention_count: 0,
+                message_count: 0,
+                preview: None,
+                created_at_ms: idx * 1_000,
+                updated_at_ms: idx * 1_000,
+                archived_at_ms: (idx == 3).then_some(99_000),
+                pending_context_reset_at_ms: None,
+            });
+            convs.push(CloudAssistantConversationView {
+                account_id: account_id.clone(),
+                remote_conversation_id: format!("thread_{idx}"),
+                title: format!("Thread {idx}"),
+                is_primary: idx == 1,
+                session_id: Some(sid),
+                updated_at_ms: Some(idx * 1_000),
+            });
+        }
+
+        let mut snap = BotSpaceSnapshot::default();
+        snap.bot_topics.insert(bot_id.clone(), topics);
+        snap.cloud_assistant_conversations
+            .insert(account_id.clone(), convs);
+
+        let active = active_cloud_conversations_for_bot(&snap, &bot_id, &account_id);
+        assert_eq!(
+            active.len(),
+            7,
+            "all 7 non-archived conversations (> 6) must be preserved"
+        );
+        assert!(
+            active
+                .iter()
+                .all(|c| c.remote_conversation_id != "thread_3"),
+            "locally archived conversation must be excluded from active cloud views"
         );
     }
 }

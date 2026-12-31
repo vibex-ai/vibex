@@ -1772,7 +1772,7 @@ mod tests {
             home: home.clone(),
             file_name: format!("settled-{}.png", total_settled - 1),
             blur_percent: (((total_settled - 1) % 100) + 1) as u16,
-            is_dark: (total_settled - 1) % 2 == 0,
+            is_dark: (total_settled - 1).is_multiple_of(2),
         }));
 
         // Settling an in-flight Pending entry keeps settled count bounded at MAX_BLUR_CACHE_ENTRIES.

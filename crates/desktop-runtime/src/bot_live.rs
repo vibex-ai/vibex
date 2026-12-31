@@ -47,8 +47,6 @@ use vibex_core::{
     TimelinePayload, TimelineRedactionState, TimelineSource, VibexError, VibexResult,
     VibexSessionId, bot_live_codes, encode_live_summary_notice, unix_timestamp_ms,
 };
-#[cfg(test)]
-use vibex_db::open_database;
 use vibex_db::{DbConnectionPool, TimelineRepository};
 use vibex_model_gateway::ModelGatewayService;
 use vibex_realtime::{

@@ -536,6 +536,46 @@ pub(crate) fn render_filter_menu_overlay(
         .child(menu)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TopicContextMenuCapabilities {
+    pub can_rename: bool,
+    pub can_archive_or_restore: bool,
+    pub can_delete: bool,
+}
+
+impl TopicContextMenuCapabilities {
+    pub(crate) const fn has_any(self) -> bool {
+        self.can_rename || self.can_archive_or_restore || self.can_delete
+    }
+}
+
+/// Resolves which sidebar context-menu actions are legal for a direct topic row.
+///
+/// - Local Bot topics: home supports rename; active side topics support rename +
+///   archive; archived side topics support rename + restore + delete.
+/// - Cloud Assistant topics: home/primary topic has no context menu (non-archivable,
+///   remote title authoritative); non-home side-chat topics support archive / restore
+///   only (no local rename or hard delete).
+pub(crate) const fn topic_context_menu_capabilities(
+    is_cloud_bot: bool,
+    is_home: bool,
+    is_archived: bool,
+) -> TopicContextMenuCapabilities {
+    if is_cloud_bot {
+        TopicContextMenuCapabilities {
+            can_rename: false,
+            can_archive_or_restore: !is_home,
+            can_delete: false,
+        }
+    } else {
+        TopicContextMenuCapabilities {
+            can_rename: true,
+            can_archive_or_restore: !is_home,
+            can_delete: !is_home && is_archived,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_context_menu_overlay(
     menu_state: &SidebarContextMenuState,
@@ -551,12 +591,27 @@ pub(crate) fn render_context_menu_overlay(
     let estimated_h = match &menu_state.target {
         SidebarContextTarget::Bot(_) => 282.0 + (snap.custom_groups.len() as f32) * 30.0,
         SidebarContextTarget::Topic { bot_id, session_id } => {
-            let is_archived = snap
+            let is_cloud_bot = snap
+                .statuses
+                .iter()
+                .find(|s| &s.bot.id == bot_id)
+                .is_some_and(|s| s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant);
+            let topic = snap
                 .topics_for_bot(bot_id)
                 .iter()
-                .find(|t| &t.session_id == session_id)
-                .is_some_and(|t| t.archived_at_ms.is_some());
-            if is_archived { 126.0 } else { 86.0 }
+                .find(|t| &t.session_id == session_id);
+            let caps = topic_context_menu_capabilities(
+                is_cloud_bot,
+                topic.is_some_and(|t| t.is_home),
+                topic.is_some_and(|t| t.archived_at_ms.is_some()),
+            );
+            if is_cloud_bot {
+                48.0
+            } else if caps.can_delete {
+                126.0
+            } else {
+                86.0
+            }
         }
         SidebarContextTarget::Room(_) => 128.0,
         SidebarContextTarget::Group(gid) => {
@@ -1011,15 +1066,20 @@ pub(crate) fn render_context_menu_overlay(
                 .iter()
                 .find(|s| &s.bot.id == bot_id)
                 .is_some_and(|s| s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant);
-            if is_cloud_bot {
-                return view();
-            }
-            if let Some(topic) = snap
+            let Some(topic) = snap
                 .topics_for_bot(bot_id)
                 .iter()
                 .find(|t| &t.session_id == session_id)
-            {
-                let is_archived = topic.archived_at_ms.is_some();
+            else {
+                return view();
+            };
+            let is_archived = topic.archived_at_ms.is_some();
+            let caps = topic_context_menu_capabilities(is_cloud_bot, topic.is_home, is_archived);
+            if !caps.has_any() {
+                return view();
+            }
+
+            if caps.can_rename {
                 let bot_name = snap
                     .statuses
                     .iter()
@@ -1049,72 +1109,72 @@ pub(crate) fn render_context_menu_overlay(
                         signals.context_menu.set(None);
                     },
                 ));
+            }
 
-                if !topic.is_home {
-                    let bid_arch = bot_id.clone();
-                    let sid_arch = session_id.clone();
-                    let b_arch = bridge.clone();
-                    card = card.child(render_menu_row(
-                        if is_archived {
-                            locale.tr("Restore topic", "恢复话题", "恢復話題")
-                        } else {
-                            locale.tr("Archive topic", "归档话题", "封存話題")
-                        },
-                        Some(if is_archived {
-                            icons::undo_ccw()
-                        } else {
-                            icons::archive()
-                        }),
-                        false,
-                        false,
-                        theme,
-                        move || {
-                            // Keep the Bot's topic tree open after archiving or restoring so
-                            // dropping from 2 -> 1 active topic never auto-collapses the tree.
-                            signals.expand_bot_topics(&bid_arch);
-                            b_arch.send(BotSpaceCommand::ArchiveDirectTopic {
-                                bot_id: bid_arch.clone(),
-                                session_id: sid_arch.clone(),
-                                archived: !is_archived,
+            if caps.can_archive_or_restore {
+                let bid_arch = bot_id.clone();
+                let sid_arch = session_id.clone();
+                let b_arch = bridge.clone();
+                card = card.child(render_menu_row(
+                    if is_archived {
+                        locale.tr("Restore topic", "恢复话题", "恢復話題")
+                    } else {
+                        locale.tr("Archive topic", "归档话题", "封存話題")
+                    },
+                    Some(if is_archived {
+                        icons::undo_ccw()
+                    } else {
+                        icons::archive()
+                    }),
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        // Keep the Bot's topic tree open after archiving or restoring so
+                        // dropping from 2 -> 1 active topic never auto-collapses the tree.
+                        signals.expand_bot_topics(&bid_arch);
+                        b_arch.send(BotSpaceCommand::ArchiveDirectTopic {
+                            bot_id: bid_arch.clone(),
+                            session_id: sid_arch.clone(),
+                            archived: !is_archived,
+                        });
+                        signals.context_menu.set(None);
+                    },
+                ));
+            }
+
+            if caps.can_delete {
+                card = card.child(render_menu_divider(theme));
+                let delete_armed = menu_state.delete_armed;
+                let menu_clone = menu_state.clone();
+                let bid_del = bot_id.clone();
+                let sid_del = session_id.clone();
+                let b_del = bridge;
+                card = card.child(render_menu_row(
+                    if delete_armed {
+                        locale.tr("Confirm delete?", "确认删除话题？", "確認刪除話題？")
+                    } else {
+                        locale.tr("Delete topic", "删除话题", "刪除話題")
+                    },
+                    Some(icons::trash()),
+                    false,
+                    true,
+                    theme,
+                    move || {
+                        if delete_armed {
+                            signals.expand_bot_topics(&bid_del);
+                            b_del.send(BotSpaceCommand::DeleteDirectTopic {
+                                bot_id: bid_del.clone(),
+                                session_id: sid_del.clone(),
                             });
                             signals.context_menu.set(None);
-                        },
-                    ));
-
-                    if is_archived {
-                        card = card.child(render_menu_divider(theme));
-                        let delete_armed = menu_state.delete_armed;
-                        let menu_clone = menu_state.clone();
-                        let bid_del = bot_id.clone();
-                        let sid_del = session_id.clone();
-                        let b_del = bridge;
-                        card = card.child(render_menu_row(
-                            if delete_armed {
-                                locale.tr("Confirm delete?", "确认删除话题？", "確認刪除話題？")
-                            } else {
-                                locale.tr("Delete topic", "删除话题", "刪除話題")
-                            },
-                            Some(icons::trash()),
-                            false,
-                            true,
-                            theme,
-                            move || {
-                                if delete_armed {
-                                    signals.expand_bot_topics(&bid_del);
-                                    b_del.send(BotSpaceCommand::DeleteDirectTopic {
-                                        bot_id: bid_del.clone(),
-                                        session_id: sid_del.clone(),
-                                    });
-                                    signals.context_menu.set(None);
-                                } else {
-                                    let mut next = menu_clone.clone();
-                                    next.delete_armed = true;
-                                    signals.context_menu.set(Some(next));
-                                }
-                            },
-                        ));
-                    }
-                }
+                        } else {
+                            let mut next = menu_clone.clone();
+                            next.delete_armed = true;
+                            signals.context_menu.set(Some(next));
+                        }
+                    },
+                ));
             }
         }
         SidebarContextTarget::Room(room_id) => {
@@ -1965,5 +2025,240 @@ mod tests {
                 .any(|cmd| matches!(cmd, BotSpaceCommand::SetBotTopicSort(BotTopicSort::Updated))),
             "expected Topic sort Updated command, got {updated_cmds:?}"
         );
+    }
+
+    #[test]
+    fn topic_context_menu_capabilities_enforces_cloud_and_local_rules() {
+        // Cloud Assistant home topic has no context menu actions.
+        let cloud_home = topic_context_menu_capabilities(true, true, false);
+        assert!(!cloud_home.has_any());
+        assert!(!cloud_home.can_rename);
+        assert!(!cloud_home.can_archive_or_restore);
+        assert!(!cloud_home.can_delete);
+
+        // Cloud Assistant non-home side topics allow archive / restore only.
+        let cloud_side_active = topic_context_menu_capabilities(true, false, false);
+        assert!(cloud_side_active.has_any());
+        assert!(!cloud_side_active.can_rename);
+        assert!(cloud_side_active.can_archive_or_restore);
+        assert!(!cloud_side_active.can_delete);
+
+        let cloud_side_archived = topic_context_menu_capabilities(true, false, true);
+        assert!(cloud_side_archived.has_any());
+        assert!(!cloud_side_archived.can_rename);
+        assert!(cloud_side_archived.can_archive_or_restore);
+        assert!(!cloud_side_archived.can_delete);
+
+        // Local Bot topics retain full local lifecycle actions.
+        let local_home = topic_context_menu_capabilities(false, true, false);
+        assert!(local_home.can_rename);
+        assert!(!local_home.can_archive_or_restore);
+        assert!(!local_home.can_delete);
+
+        let local_side_active = topic_context_menu_capabilities(false, false, false);
+        assert!(local_side_active.can_rename);
+        assert!(local_side_active.can_archive_or_restore);
+        assert!(!local_side_active.can_delete);
+
+        let local_side_archived = topic_context_menu_capabilities(false, false, true);
+        assert!(local_side_archived.can_rename);
+        assert!(local_side_archived.can_archive_or_restore);
+        assert!(local_side_archived.can_delete);
+    }
+
+    #[test]
+    fn cloud_assistant_topic_context_menu_guards_home_and_supports_archive_and_restore() {
+        use vibex_core::{
+            AgentSessionState, BotBackingKind, BotHomeSessionSummary, CloudAssistantAccountId,
+        };
+
+        let bot_id = BotId::parse("bot_cloud_ctx").unwrap();
+        let home_sid = VibexSessionId::parse("session_cloud_home").unwrap();
+        let active_side_sid = VibexSessionId::parse("session_cloud_side_active").unwrap();
+        let archived_side_sid = VibexSessionId::parse("session_cloud_side_archived").unwrap();
+
+        let mut status = make_status(bot_id.clone());
+        status.bot.backing_kind = BotBackingKind::CloudAssistant;
+        status.bot.cloud_assistant_account_id =
+            Some(CloudAssistantAccountId::parse("ca_acc_ctx").unwrap());
+        status.bot.home_session_id = Some(home_sid.clone());
+
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status);
+        snap.bot_topics.insert(
+            bot_id.clone(),
+            vec![
+                BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: home_sid.clone(),
+                    is_home: true,
+                    title: "Muse".to_string(),
+                    state: AgentSessionState::Idle,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    message_count: 0,
+                    preview: None,
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                    archived_at_ms: None,
+                    pending_context_reset_at_ms: None,
+                },
+                BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: active_side_sid.clone(),
+                    is_home: false,
+                    title: "Active Side Thread".to_string(),
+                    state: AgentSessionState::Idle,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    message_count: 0,
+                    preview: None,
+                    created_at_ms: 2_000,
+                    updated_at_ms: 2_500,
+                    archived_at_ms: None,
+                    pending_context_reset_at_ms: None,
+                },
+                BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: archived_side_sid.clone(),
+                    is_home: false,
+                    title: "Archived Side Thread".to_string(),
+                    state: AgentSessionState::Archived,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    message_count: 0,
+                    preview: None,
+                    created_at_ms: 3_000,
+                    updated_at_ms: 3_500,
+                    archived_at_ms: Some(4_000),
+                    pending_context_reset_at_ms: None,
+                },
+            ],
+        );
+
+        let mount_menu = |target_sid: VibexSessionId| {
+            let (bridge, cmd_rx) = BotSpaceBridge::new(snap.clone());
+            let menu_state = SidebarContextMenuState {
+                target: SidebarContextTarget::Topic {
+                    bot_id: bot_id.clone(),
+                    session_id: target_sid,
+                },
+                x: 100.0,
+                y: 160.0,
+                delete_armed: false,
+            };
+            let snap_clone = snap.clone();
+            let bridge_for_view = bridge.clone();
+            TEST_MENU_FACTORY.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let signals = BotSidebarSignals::new();
+                    signals.context_menu.set(Some(menu_state.clone()));
+                    let theme = SpaceTheme::for_mode(false);
+                    view().size_full().child(render_context_menu_overlay(
+                        &menu_state,
+                        &snap_clone,
+                        &[],
+                        false,
+                        snap_clone.locale,
+                        theme,
+                        bridge_for_view,
+                        signals,
+                    ))
+                }));
+            });
+            let mut core = Core::new(
+                FixedTextEngine,
+                Size {
+                    width: Points(800.0),
+                    height: Points(600.0),
+                },
+            );
+            let root = Root::new::<MenuHarness>(|| ());
+            core.mount_root(&root);
+
+            let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+            let mut pressable: HashSet<NodeId> = HashSet::new();
+            let mut ordered_texts: Vec<(NodeId, String)> = Vec::new();
+            for _ in 0..4 {
+                let Some(batch) = core.commit() else {
+                    break;
+                };
+                for item in batch.items {
+                    match item {
+                        MountItem::Insert { parent, child, .. } => {
+                            parents.insert(child, parent);
+                        }
+                        MountItem::Text { id, text, .. } => {
+                            ordered_texts.push((id, text.text.to_string()));
+                        }
+                        MountItem::Events { id, events } => {
+                            if events.contains(EventKind::Press) {
+                                pressable.insert(id);
+                            } else {
+                                pressable.remove(&id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (core, cmd_rx, parents, pressable, ordered_texts)
+        };
+
+        // 1. Primary/home Cloud Assistant topic renders no menu rows.
+        let (_core_home, _rx_home, _p_home, _pr_home, home_texts) = mount_menu(home_sid);
+        assert!(
+            home_texts.is_empty(),
+            "Cloud Assistant home topic must remain non-archivable with no menu items: {home_texts:?}"
+        );
+
+        // 2. Active Cloud Assistant side topic shows ONLY "归档话题" and emits ArchiveDirectTopic(true).
+        let (mut core_act, mut rx_act, p_act, pr_act, act_texts) =
+            mount_menu(active_side_sid.clone());
+        let act_labels: Vec<&str> = act_texts.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(act_labels, vec!["归档话题"]);
+        let mut cur = act_texts[0].0;
+        while !pr_act.contains(&cur) {
+            cur = *p_act.get(&cur).expect("Archive row inside button");
+        }
+        core_act.component_event(cur, EventKind::Press, &EventPayload::None);
+        let _ = core_act.commit();
+        let cmd = rx_act
+            .try_recv()
+            .expect("clicking Archive topic should emit ArchiveDirectTopic");
+        assert!(matches!(
+            cmd,
+            BotSpaceCommand::ArchiveDirectTopic {
+                bot_id: ref bid,
+                session_id: ref sid,
+                archived: true,
+            } if bid == &bot_id && sid == &active_side_sid
+        ));
+
+        // 3. Archived Cloud Assistant side topic shows ONLY "恢复话题" (no Delete) and emits ArchiveDirectTopic(false).
+        let (mut core_arch, mut rx_arch, p_arch, pr_arch, arch_texts) =
+            mount_menu(archived_side_sid.clone());
+        let arch_labels: Vec<&str> = arch_texts.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(arch_labels, vec!["恢复话题"]);
+        let mut cur = arch_texts[0].0;
+        while !pr_arch.contains(&cur) {
+            cur = *p_arch.get(&cur).expect("Restore row inside button");
+        }
+        core_arch.component_event(cur, EventKind::Press, &EventPayload::None);
+        let _ = core_arch.commit();
+        let cmd = rx_arch
+            .try_recv()
+            .expect("clicking Restore topic should emit ArchiveDirectTopic");
+        assert!(matches!(
+            cmd,
+            BotSpaceCommand::ArchiveDirectTopic {
+                bot_id: ref bid,
+                session_id: ref sid,
+                archived: false,
+            } if bid == &bot_id && sid == &archived_side_sid
+        ));
     }
 }

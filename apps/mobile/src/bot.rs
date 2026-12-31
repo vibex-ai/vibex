@@ -1984,9 +1984,28 @@ impl BotController {
             return;
         }
         self.topics_error.set(None);
+        let mut cloud_open_req: Option<vibex_core::CloudAssistantOpenConversationRequest> = None;
         if let Ok(parsed_bot_id) = BotId::parse(bot_id) {
             let excluded = {
                 let mut cache = self.cache.borrow_mut();
+                if let Some(account_id) = cache
+                    .statuses
+                    .iter()
+                    .find(|s| {
+                        s.bot.id == parsed_bot_id
+                            && s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+                    })
+                    .and_then(|s| s.bot.cloud_assistant_account_id.clone())
+                    && let Ok(parsed_sid) = VibexSessionId::parse(session_id)
+                {
+                    cloud_open_req = Some(vibex_core::CloudAssistantOpenConversationRequest {
+                        account_id,
+                        remote_conversation_id: None,
+                        session_id: Some(parsed_sid),
+                        title: None,
+                        preserve_archived: true,
+                    });
+                }
                 cache
                     .selected_session_by_bot
                     .insert(parsed_bot_id.clone(), session_id.to_owned());
@@ -2004,6 +2023,14 @@ impl BotController {
         }
         self.local_unread_sessions.borrow_mut().remove(session_id);
         (nav.on_open_session)(session_id);
+        if let Some(req) = cloud_open_req {
+            let backend = self.bot_backend.clone();
+            detach(async move {
+                let _ = crate::runtime::handle()
+                    .spawn(async move { backend.open_cloud_assistant_conversation(req).await })
+                    .await;
+            });
+        }
     }
 
     /// Opens the target session for a `Needs you` card. When the target belongs
@@ -7565,6 +7592,7 @@ fn project_chat_banner(
         bot_id: status.bot.id.as_str().to_owned(),
         bot_name: status.bot.name.clone(),
         bot_description: status.bot.description.clone(),
+        is_cloud_assistant: status.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant,
         expression_label: bot_expression_label_for_locale(status.expression, locale).to_owned(),
         is_paused: status.bot.paused,
         authority_host_label: status.authority_host_label.clone(),
