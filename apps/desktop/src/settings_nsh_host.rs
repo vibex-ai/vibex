@@ -96,7 +96,7 @@ pub(crate) fn build_settings_theme_palette<T>(cx: &Context<T>) -> SettingsThemeP
     let sidebar = theme::semantic_color_for(&def, "sidebar").alpha(1.0);
     let card = theme::semantic_color_for(&def, "card").alpha(1.0);
     let muted = theme::semantic_color_for(&def, "muted").alpha(1.0);
-    let popover = theme::semantic_color_for(&def, "popover").alpha(1.0);
+    let popover = theme::settings_popover_surface(is_dark);
     let foreground = theme::semantic_color_for(&def, "foreground");
     let composer_surface = theme::semantic_color_for(&def, "composer-surface").alpha(1.0);
     let module_surface = if is_dark {
@@ -151,7 +151,7 @@ pub(crate) fn build_settings_nsh_theme_overrides_json<T>(
     let card = theme::semantic_color_for(&def, "card").alpha(1.0);
     let muted = theme::semantic_color_for(&def, "muted").alpha(1.0);
     let secondary = theme::semantic_color_for(&def, "secondary").alpha(1.0);
-    let popover = theme::semantic_color_for(&def, "popover").alpha(1.0);
+    let popover = theme::settings_popover_surface(is_dark);
     let sidebar = theme::semantic_color_for(&def, "sidebar").alpha(1.0);
     let composer_surface = theme::semantic_color_for(&def, "composer-surface").alpha(1.0);
     let module_surface = if is_dark {

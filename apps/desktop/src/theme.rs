@@ -97,9 +97,33 @@ static WALLPAPER: AtomicBool = AtomicBool::new(false);
 
 /// Whether the docked left sidebar currently uses a frosted-glass / acrylic
 /// surface. Mirrored here so paint helpers without `VibexWorkbench` access
-/// (selected-row and sidebar button variants) stay aligned with the active
-/// appearance.
+/// (selected-row, sidebar button variants, and frosted secondary surfaces)
+/// stay aligned with the active appearance.
 static SIDEBAR_FROSTED_GLASS: AtomicBool = AtomicBool::new(false);
+
+/// Whether high-contrast mode is currently active. Mirrored alongside
+/// [`SIDEBAR_FROSTED_GLASS`] so paint-time frosted secondary surfaces keep
+/// their elevated contrast floor without needing an `AppearanceUiState` handle.
+static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
+
+/// Fixed frosted-glass tint opacity for secondary floating surfaces
+/// (dropdowns, context menus, popovers, tooltips, and command panels) when
+/// frosted glass is enabled.
+///
+/// Deliberately decoupled from `sidebar_frosted_glass_opacity_percent` so
+/// lowering the sidebar translucency slider never reduces contrast on menus
+/// and overlays painted over underlying text or bright wallpapers.
+pub const FROSTED_POPOVER_OPACITY_DARK: f32 = 0.78;
+pub const FROSTED_POPOVER_OPACITY_LIGHT: f32 = 0.82;
+pub const FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_DARK: f32 = 0.90;
+pub const FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_LIGHT: f32 = 0.92;
+
+/// Fixed frosted-glass tint opacity for floating sidebar overlays (hover-peek
+/// and narrow-window drawer) when frosted glass is enabled.
+pub const FROSTED_FLOATING_SIDEBAR_OPACITY_DARK: f32 = 0.84;
+pub const FROSTED_FLOATING_SIDEBAR_OPACITY_LIGHT: f32 = 0.86;
+pub const FROSTED_FLOATING_SIDEBAR_OPACITY_HIGH_CONTRAST_DARK: f32 = 0.92;
+pub const FROSTED_FLOATING_SIDEBAR_OPACITY_HIGH_CONTRAST_LIGHT: f32 = 0.94;
 
 /// Whether the docked left sidebar currently renders on a frosted-glass surface.
 pub fn sidebar_frosted_glass_enabled() -> bool {
@@ -109,6 +133,69 @@ pub fn sidebar_frosted_glass_enabled() -> bool {
 /// Synchronizes the process-wide frosted-sidebar flag.
 pub fn set_sidebar_frosted_glass_active(enabled: bool) {
     SIDEBAR_FROSTED_GLASS.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether high-contrast mode is currently mirrored for paint-time helpers.
+pub fn high_contrast_enabled() -> bool {
+    HIGH_CONTRAST.load(Ordering::Relaxed)
+}
+
+/// Fixed frosted-glass tint alpha for secondary floating surfaces (dropdowns,
+/// context menus, popovers, tooltips, and command palettes).
+pub fn frosted_popover_opacity(is_dark: bool, high_contrast: bool) -> f32 {
+    match (is_dark, high_contrast) {
+        (true, true) => FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_DARK,
+        (false, true) => FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_LIGHT,
+        (true, false) => FROSTED_POPOVER_OPACITY_DARK,
+        (false, false) => FROSTED_POPOVER_OPACITY_LIGHT,
+    }
+}
+
+/// Secondary floating surface fill (`popover`) resolved for an explicit
+/// [`AppearanceUiState`].
+///
+/// When frosted glass is enabled, applies the fixed high-legibility frosted
+/// glass density regardless of `sidebar_frosted_glass_opacity_percent`.
+pub fn popover_surface(appearance: &AppearanceUiState, is_dark: bool) -> Hsla {
+    let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "popover");
+    if appearance.sidebar_frosted_glass {
+        authored.alpha(frosted_popover_opacity(is_dark, appearance.high_contrast))
+    } else if wallpaper_backdrop() {
+        vibex_ui::wallpaper_surface("popover", authored, is_dark)
+    } else {
+        authored
+    }
+}
+
+/// Popover / dropdown surface fill inside the opaque Settings modal.
+///
+/// Keeps Settings dropdowns and overflow menus aligned with the fixed frosted
+/// glass density when frosted glass is enabled, while staying solid opaque over
+/// wallpapers when frosted glass is off.
+pub fn settings_popover_surface(is_dark: bool) -> Hsla {
+    let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "popover").alpha(1.0);
+    if sidebar_frosted_glass_enabled() {
+        authored.alpha(frosted_popover_opacity(is_dark, high_contrast_enabled()))
+    } else {
+        authored
+    }
+}
+
+/// Surface fill for floating sidebar overlays (hover-preview and drawer) when
+/// frosted glass is enabled, using a fixed readable tint density independent
+/// of the docked sidebar opacity slider.
+pub fn floating_sidebar_surface(appearance: &AppearanceUiState, is_dark: bool) -> Hsla {
+    if !appearance.sidebar_frosted_glass {
+        return semantic_color("sidebar", is_dark);
+    }
+    let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "sidebar");
+    let alpha = match (is_dark, appearance.high_contrast) {
+        (true, true) => FROSTED_FLOATING_SIDEBAR_OPACITY_HIGH_CONTRAST_DARK,
+        (false, true) => FROSTED_FLOATING_SIDEBAR_OPACITY_HIGH_CONTRAST_LIGHT,
+        (true, false) => FROSTED_FLOATING_SIDEBAR_OPACITY_DARK,
+        (false, false) => FROSTED_FLOATING_SIDEBAR_OPACITY_LIGHT,
+    };
+    authored.alpha(alpha)
 }
 
 /// Active unscaled window zoom (`window_scale_percent`, 75–200) and unscaled
@@ -1315,6 +1402,7 @@ fn apply_appearance_inner(
     };
     set_wallpaper_backdrop(effective_backdrop);
     set_sidebar_frosted_glass_active(appearance.sidebar_frosted_glass);
+    HIGH_CONTRAST.store(appearance.high_contrast, Ordering::Relaxed);
     // Keep gpui's global animation flag in step with the user preference: the
     // vendored gpui snaps every `with_animation` element (modal slides, menu
     // fades, entrance lifts) to its end state and schedules no frames while it
@@ -1459,6 +1547,12 @@ fn apply_appearance_inner(
         // `semantic_color`; setting the same alpha again lands on one color.
         if effective_backdrop.is_wallpaper() {
             vibex_ui::let_wallpaper_through(theme, is_dark);
+            // Keep secondary floating surfaces at their fixed frosted-glass
+            // legibility floor rather than dropping to the wallpaper raised
+            // tier when frosted glass is enabled.
+            if appearance.sidebar_frosted_glass {
+                apply_semantic_popover_colors(theme, is_dark);
+            }
         }
         // Unified modal entrance & exit motion: calm 220ms quintic ease-out
         // (quick start, long gentle settle, zero overshoot) with a subtle 6px
@@ -1801,6 +1895,9 @@ pub fn scaled_font_size(size: u16, window_scale_percent: u16) -> gpui::Pixels {
 /// palette authored.
 pub(crate) fn semantic_color(name: &str, dark: bool) -> Hsla {
     let color = semantic_color_for(&active_theme(model_mode(dark)), name);
+    if name == "popover" && sidebar_frosted_glass_enabled() {
+        return color.alpha(frosted_popover_opacity(dark, high_contrast_enabled()));
+    }
     if wallpaper_backdrop() {
         return vibex_ui::wallpaper_surface(name, color, dark);
     }
@@ -1877,6 +1974,7 @@ mod tests {
         dark: usize,
         wallpaper: bool,
         frosted_sidebar: bool,
+        high_contrast: bool,
     }
 
     impl SlotRestore {
@@ -1886,6 +1984,7 @@ mod tests {
                 dark: mode_slot(GpuiThemeMode::Dark).load(Ordering::Relaxed),
                 wallpaper: wallpaper_backdrop(),
                 frosted_sidebar: sidebar_frosted_glass_enabled(),
+                high_contrast: high_contrast_enabled(),
             }
         }
     }
@@ -1896,6 +1995,7 @@ mod tests {
             mode_slot(GpuiThemeMode::Dark).store(self.dark, Ordering::Relaxed);
             WALLPAPER.store(self.wallpaper, Ordering::Relaxed);
             SIDEBAR_FROSTED_GLASS.store(self.frosted_sidebar, Ordering::Relaxed);
+            HIGH_CONTRAST.store(self.high_contrast, Ordering::Relaxed);
         }
     }
 
@@ -2439,6 +2539,8 @@ mod tests {
 
     #[test]
     fn semantic_popover_colors_cover_custom_and_component_menu_paths() {
+        let _guard = slot_guard();
+        let _slots = SlotRestore::capture();
         for is_dark in [false, true] {
             let mut theme = Theme::default();
             apply_semantic_popover_colors(&mut theme, is_dark);
@@ -2657,6 +2759,125 @@ mod tests {
         for is_dark in [true, false] {
             let hc_divider = window_controls_divider_color(&high_contrast, true, is_dark);
             assert!(hc_divider.a > 0.20 && hc_divider.a < 0.35);
+        }
+    }
+
+    #[gpui::test]
+    fn frosted_secondary_surfaces_keep_fixed_legible_opacity(cx: &mut gpui::TestAppContext) {
+        let _guard = slot_guard();
+        let _slots = SlotRestore::capture();
+        let _native = NativeAppearanceRestore::capture();
+        cx.update(gpui_component::init);
+
+        for (mode, is_dark, expected_alpha, expected_hc_alpha, expected_floating_alpha) in [
+            (
+                ThemeMode::Dark,
+                true,
+                FROSTED_POPOVER_OPACITY_DARK,
+                FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_DARK,
+                FROSTED_FLOATING_SIDEBAR_OPACITY_DARK,
+            ),
+            (
+                ThemeMode::Light,
+                false,
+                FROSTED_POPOVER_OPACITY_LIGHT,
+                FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_LIGHT,
+                FROSTED_FLOATING_SIDEBAR_OPACITY_LIGHT,
+            ),
+        ] {
+            // Even when the user drops the sidebar frosted slider all the way
+            // down (20%) or raises it (95%), secondary overlays keep their
+            // fixed calibrated frosted density so text stays legible.
+            for sidebar_opacity in [20_u16, 65_u16, 95_u16] {
+                let appearance = AppearanceUiState {
+                    theme: mode,
+                    sidebar_frosted_glass: true,
+                    sidebar_frosted_glass_opacity_percent: sidebar_opacity,
+                    high_contrast: false,
+                    ..Default::default()
+                };
+                cx.update(|cx| apply_appearance(&appearance, Backdrop::Theme, None, cx));
+                cx.update(|cx| {
+                    let theme = Theme::global(cx);
+                    assert!(
+                        (theme.popover.a - expected_alpha).abs() < 1e-4,
+                        "{mode:?} sidebar={sidebar_opacity}%: theme.popover.a={} expected={expected_alpha}",
+                        theme.popover.a
+                    );
+                    assert!(
+                        (theme.tokens.popover.color.a - expected_alpha).abs() < 1e-4,
+                        "{mode:?} sidebar={sidebar_opacity}%: theme.tokens.popover must match"
+                    );
+                    assert!(
+                        (semantic_color("popover", is_dark).a - expected_alpha).abs() < 1e-4,
+                        "{mode:?}: semantic_color(popover) must match fixed frosted density"
+                    );
+                    assert!(
+                        (popover_surface(&appearance, is_dark).a - expected_alpha).abs() < 1e-4
+                    );
+                    assert!(
+                        (settings_popover_surface(is_dark).a - expected_alpha).abs() < 1e-4
+                    );
+                    assert!(
+                        (floating_sidebar_surface(&appearance, is_dark).a
+                            - expected_floating_alpha)
+                            .abs()
+                            < 1e-4
+                    );
+                    // Foreground text on popovers always stays full opacity.
+                    assert_eq!(theme.popover_foreground.a, 1.0);
+                });
+            }
+
+            // Wallpaper mode with frosted glass on preserves the fixed
+            // legibility floor rather than dropping to wallpaper's lower alpha.
+            let frosted_wp = AppearanceUiState {
+                theme: mode,
+                sidebar_frosted_glass: true,
+                sidebar_frosted_glass_opacity_percent: 25,
+                high_contrast: false,
+                ..Default::default()
+            };
+            cx.update(|cx| apply_appearance(&frosted_wp, Backdrop::Wallpaper, None, cx));
+            cx.update(|cx| {
+                let theme = Theme::global(cx);
+                assert!(
+                    (theme.popover.a - expected_alpha).abs() < 1e-4,
+                    "{mode:?}: frosted popover over wallpaper keeps fixed readable alpha"
+                );
+            });
+
+            // High-contrast raises the fixed secondary density floor.
+            let hc = AppearanceUiState {
+                theme: mode,
+                sidebar_frosted_glass: true,
+                sidebar_frosted_glass_opacity_percent: 20,
+                high_contrast: true,
+                ..Default::default()
+            };
+            cx.update(|cx| apply_appearance(&hc, Backdrop::Theme, None, cx));
+            cx.update(|cx| {
+                let theme = Theme::global(cx);
+                assert!(
+                    (theme.popover.a - expected_hc_alpha).abs() < 1e-4,
+                    "{mode:?}: high-contrast frosted popover must use elevated density"
+                );
+            });
+
+            // Disabling frosted glass restores opaque popovers cleanly.
+            let solid = AppearanceUiState {
+                theme: mode,
+                sidebar_frosted_glass: false,
+                ..Default::default()
+            };
+            cx.update(|cx| apply_appearance(&solid, Backdrop::Theme, None, cx));
+            cx.update(|cx| {
+                let theme = Theme::global(cx);
+                assert_eq!(theme.popover.a, 1.0);
+                assert_eq!(theme.tokens.popover.color.a, 1.0);
+                assert_eq!(settings_popover_surface(is_dark).a, 1.0);
+                assert_eq!(floating_sidebar_surface(&solid, is_dark).a, 1.0);
+            });
         }
     }
 

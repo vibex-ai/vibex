@@ -6721,7 +6721,15 @@ impl VibexWorkbench {
             }
         };
 
-        let popover_bg = crate::topbar_nsh::elevated_popover_surface(cx);
+        let is_dark = cx.theme().is_dark();
+        let border_color = if self.ui_state.appearance.sidebar_frosted_glass {
+            theme::sidebar_frosted_control_border(is_dark)
+        } else {
+            cx.theme().border
+        };
+        // `RuntimeManagerRoot` paints `theme.shell_bg()` full-bleed inside the
+        // embedded NSH view; keep the outer GPUI frame transparent so frosted
+        // glass does not double-composite two translucent popover layers.
         let panel = v_flex()
             .id("runtime-manager-content")
             .role(Role::ListBox)
@@ -6732,8 +6740,8 @@ impl VibexWorkbench {
             .overflow_hidden()
             .rounded(px(12.0))
             .border_1()
-            .border_color(cx.theme().border)
-            .bg(popover_bg)
+            .border_color(border_color)
+            .bg(gpui::transparent_black())
             .shadow_xl()
             .child(div().size_full().child(nsh_view));
         runtime_menu_motion(

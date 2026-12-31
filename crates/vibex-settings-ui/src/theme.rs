@@ -162,6 +162,13 @@ impl SettingsTheme {
     /// Recessed field fill that remains distinct on `surface_card` or `surface_elevated`.
     pub fn field_bg(&self, on_elevated: bool) -> Hsla {
         if on_elevated {
+            if self.surface_elevated.a < 0.99 {
+                return if self.dark {
+                    with_alpha(rgb(0x000000).into(), 0.24)
+                } else {
+                    with_alpha(self.fg, 0.06)
+                };
+            }
             if self.dark {
                 mix_hsla(self.surface_elevated, self.canvas_bg, 0.52)
             } else {

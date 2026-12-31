@@ -5078,7 +5078,7 @@ impl VibexWorkbench {
             if let Some(image_source) = preview_source {
                 chip.tooltip(move |window, cx| {
                     let image_source = image_source.clone();
-                    Tooltip::element(move |_, cx| {
+                    Tooltip::element(move |_, _| {
                         div()
                             .max_w(px(
                                 preview_width - COMPOSER_IMAGE_HOVER_PREVIEW_PADDING * 2.0
@@ -5088,7 +5088,6 @@ impl VibexWorkbench {
                             ))
                             .overflow_hidden()
                             .rounded(px(9.0))
-                            .bg(cx.theme().popover)
                             .child(
                                 img(image_source.clone())
                                     .max_w_full()

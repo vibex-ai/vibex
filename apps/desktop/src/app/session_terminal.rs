@@ -2483,13 +2483,7 @@ impl VibexWorkbench {
         };
         let is_dark = cx.theme().is_dark();
         let peek_bg = if self.ui_state.appearance.sidebar_frosted_glass {
-            let mut glass = theme::inline_sidebar_surface(
-                &self.ui_state.appearance,
-                self.has_effective_wallpaper(cx),
-                is_dark,
-            );
-            glass.a = glass.a.max(if is_dark { 0.86 } else { 0.88 });
-            glass
+            theme::floating_sidebar_surface(&self.ui_state.appearance, is_dark)
         } else {
             cx.theme().sidebar
         };

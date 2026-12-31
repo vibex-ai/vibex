@@ -669,11 +669,15 @@ fn render_list_stage(
     };
 
     // Body
-    let row_hover_fill = mix_hsla(
-        theme.shell_bg(),
-        theme.fg,
-        if theme.dark { 0.055 } else { 0.04 },
-    );
+    let row_hover_fill = if theme.is_frosted_shell() {
+        theme.hover_row_bg()
+    } else {
+        mix_hsla(
+            theme.shell_bg(),
+            theme.fg,
+            if theme.dark { 0.055 } else { 0.04 },
+        )
+    };
     let mut body = view()
         .relative()
         .flex_col()
@@ -906,7 +910,11 @@ fn render_list_stage(
     // Full-bleed footer CTA flush to the popover edges below the hairline.
     let b_add = bridge.clone();
     let footer_bg = theme.footer_bg();
-    let footer_hover = mix_hsla(footer_bg, theme.fg, if theme.dark { 0.08 } else { 0.055 });
+    let footer_hover = if theme.is_frosted_shell() {
+        with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.075 })
+    } else {
+        mix_hsla(footer_bg, theme.fg, if theme.dark { 0.08 } else { 0.055 })
+    };
     let footer = view()
         .flex_col()
         .w_full()
@@ -972,11 +980,15 @@ fn render_runtime_row(
     // Neutral tonal elevation for active rows while the shared sliding hover
     // highlight provides the hover wash behind inactive rows.
     let row_bg = if item.active {
-        mix_hsla(
-            theme.shell_bg(),
-            theme.fg,
-            if theme.dark { 0.09 } else { 0.06 },
-        )
+        if theme.is_frosted_shell() {
+            with_alpha(theme.fg, if theme.dark { 0.10 } else { 0.07 })
+        } else {
+            mix_hsla(
+                theme.shell_bg(),
+                theme.fg,
+                if theme.dark { 0.09 } else { 0.06 },
+            )
+        }
     } else {
         rgba(0x00000000).into()
     };

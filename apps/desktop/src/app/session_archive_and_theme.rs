@@ -9768,6 +9768,8 @@ impl VibexWorkbench {
             );
             let _ = self.resolve_blurred_wallpaper_path(sidebar_blur, cx);
         }
+        let backdrop = self.backdrop();
+        theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
         self.sync_workbench_window_backdrop(window, cx);
         self.queue_ui_state();
         cx.notify();

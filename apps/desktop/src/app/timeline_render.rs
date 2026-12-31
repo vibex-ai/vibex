@@ -9148,7 +9148,7 @@ impl VibexWorkbench {
             .rounded(px(12.0))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().popover.opacity(0.985))
+            .bg(cx.theme().popover)
             .shadow_xl()
             .child(menu_header)
             .child(scroll_content)

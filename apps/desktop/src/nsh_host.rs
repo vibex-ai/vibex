@@ -279,10 +279,13 @@ pub fn current_nsh_appearance<T>(reduced_motion: bool, cx: &Context<T>) -> NshUi
 
 /// Lifted floating popover surface that stays visibly distinct from the sidebar
 /// in dark themes while remaining pure popover surface in light themes.
+///
+/// Preserves `t.popover.a` so fixed frosted-glass popover translucency is never
+/// altered by the dark-mode lift mix.
 pub fn elevated_popover_surface<T>(cx: &Context<T>) -> Hsla {
     let t = cx.theme();
     if t.is_dark() {
-        crate::motion::mix(t.popover, t.foreground, 0.045)
+        crate::motion::mix(t.popover.alpha(1.0), t.foreground, 0.045).alpha(t.popover.a)
     } else {
         t.popover
     }

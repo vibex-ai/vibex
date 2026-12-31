@@ -536,6 +536,8 @@ pub fn tonal_switch(
 ) -> impl IntoElement {
     let track_bg = if checked {
         theme.primary
+    } else if theme.is_frosted_shell() {
+        with_alpha(theme.fg, if theme.dark { 0.24 } else { 0.20 })
     } else if theme.dark {
         mix_hsla(theme.card_bg(), theme.fg, 0.16)
     } else {
