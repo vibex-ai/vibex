@@ -13656,6 +13656,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
     let session_sort = host.sidebar.session_sort;
     let filter_open = signal(false);
     let bot_filter_open = signal(false);
+    let bot_category = signal(crate::screens::bot_chat::BotSidebarCategory::All);
     let bot_filters = signal(crate::screens::bot_chat::BotSidebarFilters::default());
     let query = signal(String::new());
     let select_mode = signal(false);
@@ -15270,6 +15271,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                             query,
                                             bot_expanded_ids,
                                             bot_set_topics_expanded,
+                                            bot_category,
                                             bot_filters,
                                             bot_filter_open,
                                             rows,

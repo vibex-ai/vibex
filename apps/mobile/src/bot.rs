@@ -45,7 +45,8 @@ use vibex_mobile_ui::{
         },
         bot_chat::{
             BotAvatarRenderer, BotChatBannerHost, BotChatBannerView, BotCustomGroupView,
-            BotDirectTopicView, BotSecondLineTone, BotSidebarRowView, BotTurnActivityView,
+            BotDirectTopicView, BotSecondLineTone, BotSidebarBotKind, BotSidebarRowView,
+            BotTurnActivityView,
         },
         bot_room::{
             BotRoomActiveView, BotRoomHost, BotRoomMemberView, BotRoomMessageView,
@@ -6498,6 +6499,11 @@ fn project_sidebar_rows(
                 is_paused: status.bot.paused,
                 is_quota_limited,
                 active,
+                bot_kind: if status.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant {
+                    BotSidebarBotKind::CloudAssistant
+                } else {
+                    BotSidebarBotKind::Local
+                },
                 topics_supported,
                 topics,
             }
