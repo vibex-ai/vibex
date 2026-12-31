@@ -2860,7 +2860,10 @@ mod tests {
         impl TextEngine for RecordingTextEngine {
             type Prepared = usize;
             fn prepare(&self, text: &AttributedText) -> usize {
-                self.seen.lock().unwrap().push(text.text.to_string());
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(text.visible_text().into_owned());
                 text.text.chars().count()
             }
             fn measure(&self, &chars: &usize, _: Option<Points>) -> Size<Points> {
