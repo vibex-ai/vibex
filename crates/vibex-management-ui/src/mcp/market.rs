@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use nsh_base::button;
 use nsh_core::prelude::*;
-use vibex_core::{MarketEnvTarget, McpMarketEntry, McpServerTransportKind};
+use vibex_core::{MarketEnvTarget, McpMarketEntry, McpMarketSearchNotice, McpServerTransportKind};
 use vibex_nsh_ui::{
     NshLocale, NshTheme, accent_cta_btn, bind_card_grid_reveal_slot, callout_banner, card_grid,
     centered_stage, clamp_card_summary, empty_state, ghost_btn, icons, muted_pill,
@@ -15,7 +15,7 @@ use vibex_nsh_ui::{
 
 use crate::{
     bridge::{
-        MARKET_PAGE_SIZE, ManagementBridge, ManagementCommand, ManagementSnapshot,
+        MARKET_PAGE_SIZE, ManagementBridge, ManagementCommand, ManagementSnapshot, McpSlice,
         extract_url_host, format_mcp_market_env_summary, market_timestamp_date,
         mcp_market_command_preview,
     },
@@ -28,6 +28,74 @@ use crate::{
         quiet_installed_indicator, resource_mark_slot, reveal_block,
     },
 };
+
+/// Quiet inline notice shown above the MCP catalog grid when the query was
+/// expanded from Chinese keywords/pinyin or fell back to the default catalog
+/// because it was shorter than the official registry's 3-character minimum.
+pub(crate) fn mcp_market_search_banner_text(
+    notice: Option<McpMarketSearchNotice>,
+    effective_queries: &[String],
+    locale: NshLocale,
+) -> Option<String> {
+    match notice? {
+        McpMarketSearchNotice::TranslatedKeywords if !effective_queries.is_empty() => {
+            let terms = effective_queries.join(", ");
+            Some(locale.tr_fmt(
+                "The official MCP registry indexes ASCII names only — searching via: {terms}",
+                "官方 MCP 注册表仅索引英文服务名，已自动扩展搜索：{terms}",
+                "官方 MCP 註冊表僅索引英文服務名，已自動擴展搜尋：{terms}",
+                &[("terms", terms)],
+            ))
+        }
+        McpMarketSearchNotice::QueryTooShort => Some(
+            locale
+                .tr(
+                    "Enter at least 3 characters to search the official MCP registry (showing the default catalog).",
+                    "官方 MCP 注册表要求至少输入 3 个字符才会触发搜索，当前显示默认目录。",
+                    "官方 MCP 註冊表要求至少輸入 3 個字元才會觸發搜尋，目前顯示預設目錄。",
+                )
+                .to_string(),
+        ),
+        McpMarketSearchNotice::TranslatedKeywords | McpMarketSearchNotice::NonAsciiUnsupported => {
+            None
+        }
+    }
+}
+
+/// Detail copy for the MCP catalog empty state, prioritizing network/upstream
+/// errors and otherwise explaining non-ASCII or mapped-keyword misses.
+pub(crate) fn mcp_market_empty_detail_text(mcp: &McpSlice, locale: NshLocale) -> String {
+    if let Some(err) = &mcp.market_error {
+        return err.clone();
+    }
+    match mcp.market_search_notice {
+        Some(McpMarketSearchNotice::NonAsciiUnsupported) => locale
+            .tr(
+                "The official MCP registry only indexes ASCII server names (at least 3 characters). Try searching with English keywords (e.g. feishu, github, postgres).",
+                "官方 MCP 注册表仅索引英文服务名（至少 3 个字符），暂无法直接匹配当前关键词，请尝试使用英文关键词搜索（如 feishu、github、postgres）。",
+                "官方 MCP 註冊表僅索引英文服務名（至少 3 個字元），暫無法直接比對目前關鍵字，請嘗試使用英文關鍵字搜尋（如 feishu、github、postgres）。",
+            )
+            .to_string(),
+        Some(McpMarketSearchNotice::TranslatedKeywords)
+            if !mcp.market_effective_queries.is_empty() =>
+        {
+            let terms = mcp.market_effective_queries.join(", ");
+            locale.tr_fmt(
+                "Searched the official MCP registry using mapped keywords ({terms}), but no servers matched. Try a different English keyword or adjust the transport filter.",
+                "已按映射后的英文关键词（{terms}）检索官方 MCP 注册表，未找到匹配结果，请尝试更换英文关键词或调整传输方式筛选。",
+                "已按對應後的英文關鍵字（{terms}）檢索官方 MCP 註冊表，未找到符合結果，請嘗試更換英文關鍵字或調整傳輸方式篩選。",
+                &[("terms", terms)],
+            )
+        }
+        _ => locale
+            .tr(
+                "Try a different keyword or adjust the transport filter.",
+                "请尝试更换搜索关键词或调整传输方式筛选。",
+                "請嘗試更換搜尋關鍵字或調整傳輸方式篩選。",
+            )
+            .to_string(),
+    }
+}
 
 /// Embedded MCP registry catalog rendered inside the centered `1120px` stage.
 pub fn render_mcp_market_content(
@@ -60,15 +128,7 @@ pub fn render_mcp_market_content(
                 move || b_clear.send(ManagementCommand::SetMcpMarketTransport { transport: None }),
             )
         });
-        let detail = mcp.market_error.clone().unwrap_or_else(|| {
-            locale
-                .tr(
-                    "Try a different keyword or adjust the transport filter.",
-                    "请尝试更换搜索关键词或调整传输方式筛选。",
-                    "請嘗試更換搜尋關鍵字或調整傳輸方式篩選。",
-                )
-                .to_string()
-        });
+        let detail = mcp_market_empty_detail_text(mcp, locale);
         body_col = body_col.child(reveal_block(
             empty_state(
                 icons::package(),
@@ -84,6 +144,20 @@ pub fn render_mcp_market_content(
             2,
         ));
         return body_col.into_element();
+    }
+
+    if let Some(banner_text) = mcp_market_search_banner_text(
+        mcp.market_search_notice,
+        &mcp.market_effective_queries,
+        locale,
+    ) {
+        body_col = body_col.child(callout_banner(
+            icons::info(),
+            banner_text,
+            theme.primary,
+            None,
+            theme,
+        ));
     }
 
     let cards: Vec<AnyElement> = mcp
@@ -830,5 +904,64 @@ fn mcp_lifecycle_badge(
         Some("deprecated") => Some((locale.tr("Deprecated", "已弃用", "已棄用"), theme.warning)),
         Some("deleted") => Some((locale.tr("Removed", "已下架", "已下架"), theme.danger)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_market_search_banner_covers_translated_and_short_queries() {
+        let translated_zh = mcp_market_search_banner_text(
+            Some(McpMarketSearchNotice::TranslatedKeywords),
+            &["feishu".to_string(), "lark".to_string()],
+            NshLocale::ZhCn,
+        )
+        .expect("translated banner should show in zh-CN");
+        assert!(translated_zh.contains("feishu, lark"));
+        assert!(translated_zh.contains("英文服务名"));
+
+        let short_en = mcp_market_search_banner_text(
+            Some(McpMarketSearchNotice::QueryTooShort),
+            &[],
+            NshLocale::En,
+        )
+        .expect("short-query banner should show in en");
+        assert!(short_en.contains("3 characters"));
+
+        assert_eq!(
+            mcp_market_search_banner_text(
+                Some(McpMarketSearchNotice::NonAsciiUnsupported),
+                &[],
+                NshLocale::ZhCn,
+            ),
+            None
+        );
+        assert_eq!(
+            mcp_market_search_banner_text(None, &[], NshLocale::En),
+            None
+        );
+    }
+
+    #[test]
+    fn mcp_market_empty_detail_explains_non_ascii_and_translated_misses() {
+        let mut mcp = McpSlice {
+            market_search_notice: Some(McpMarketSearchNotice::NonAsciiUnsupported),
+            ..McpSlice::default()
+        };
+        let non_ascii = mcp_market_empty_detail_text(&mcp, NshLocale::ZhCn);
+        assert!(non_ascii.contains("英文关键词"));
+
+        mcp.market_search_notice = Some(McpMarketSearchNotice::TranslatedKeywords);
+        mcp.market_effective_queries = vec!["feiniu".to_string()];
+        let translated_miss = mcp_market_empty_detail_text(&mcp, NshLocale::ZhCn);
+        assert!(translated_miss.contains("feiniu"));
+
+        mcp.market_error = Some("network offline".to_string());
+        assert_eq!(
+            mcp_market_empty_detail_text(&mcp, NshLocale::ZhCn),
+            "network offline"
+        );
     }
 }

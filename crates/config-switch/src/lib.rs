@@ -83,6 +83,7 @@ use vibex_db::{
 pub mod computer_skill;
 mod market;
 pub mod mcp_delivery;
+mod mcp_query;
 mod model_gateway;
 mod model_route;
 mod model_source;

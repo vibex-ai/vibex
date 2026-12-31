@@ -6463,6 +6463,25 @@ fn registry_note(app: &App, shown: usize, strings: Strings) -> Option<String> {
         line.push_str(" · ");
         line.push_str(strings.config_registry_indexing());
     }
+    match note.search_notice {
+        Some(vibex_core::McpMarketSearchNotice::TranslatedKeywords)
+            if !note.effective_queries.is_empty() =>
+        {
+            line.push_str(" · ");
+            line.push_str(strings.config_registry_expanded());
+            line.push_str(": ");
+            line.push_str(&note.effective_queries.join(", "));
+        }
+        Some(vibex_core::McpMarketSearchNotice::QueryTooShort) => {
+            line.push_str(" · ");
+            line.push_str(strings.config_registry_query_too_short());
+        }
+        Some(vibex_core::McpMarketSearchNotice::NonAsciiUnsupported) => {
+            line.push_str(" · ");
+            line.push_str(strings.config_registry_non_ascii_unsupported());
+        }
+        _ => {}
+    }
     Some(line)
 }
 

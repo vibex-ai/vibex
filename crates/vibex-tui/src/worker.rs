@@ -626,6 +626,8 @@ impl Dispatch {
                             // behalf, so the table names the page it wants.
                             cursor: None,
                             error: None,
+                            effective_queries: response.effective_queries,
+                            search_notice: response.search_notice,
                         }),
                         mcp: Ok(response.entries),
                         skill: None,
@@ -637,6 +639,7 @@ impl Dispatch {
                             exhausted: true,
                             cursor: None,
                             error: Some((error.code.clone(), error.message.clone())),
+                            ..Default::default()
                         }),
                         mcp: Err(error.clone()),
                         skill: Some(Err(error)),
@@ -661,6 +664,7 @@ impl Dispatch {
                             exhausted: !response.has_more,
                             cursor: response.next_cursor.clone(),
                             error: None,
+                            ..Default::default()
                         }),
                         mcp: Ok(Vec::new()),
                         skill: Some(Ok(response.entries)),
@@ -672,6 +676,7 @@ impl Dispatch {
                             exhausted: true,
                             cursor: None,
                             error: Some((error.code.clone(), error.message.clone())),
+                            ..Default::default()
                         }),
                         mcp: Err(error.clone()),
                         skill: Some(Err(error)),

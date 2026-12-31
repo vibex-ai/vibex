@@ -890,6 +890,17 @@ strings! {
     config_registry_of => { "of", "/", "/" },
     config_registry_entries => { "registry entries", "条注册表条目", "條註冊表條目" },
     config_registry_indexing => { "more on the registry", "注册表还有更多", "登錄表還有更多" },
+    config_registry_expanded => { "searched via", "已扩展搜索", "已擴展搜尋" },
+    config_registry_query_too_short => {
+        "enter 3+ chars to search (showing default catalog)",
+        "至少输入 3 个字符才会触发搜索（当前显示默认目录）",
+        "至少輸入 3 個字元才會觸發搜尋（目前顯示預設目錄）"
+    },
+    config_registry_non_ascii_unsupported => {
+        "registry indexes ASCII names only — try English keywords",
+        "官方注册表仅索引英文服务名，请尝试英文关键词",
+        "官方註冊表僅索引英文服務名，請嘗試英文關鍵字"
+    },
     // The registry's own controls, drawn above the page they act on. The
     // transport names are the reader's vocabulary rather than the wire's:
     // http and sse are one decision from this side of the screen.

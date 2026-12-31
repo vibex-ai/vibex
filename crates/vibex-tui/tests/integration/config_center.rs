@@ -1275,6 +1275,7 @@ fn a_registry_page_says_how_much_of_the_registry_it_covers() {
         exhausted: false,
         cursor: None,
         error: None,
+        ..Default::default()
     });
     app.show_config_module(ConfigModule::Mcp, Some(ConfigSection::Catalog));
     let screen = text(&mut app, 140, 40);
@@ -1299,6 +1300,50 @@ fn a_registry_page_says_how_much_of_the_registry_it_covers() {
     let screen = text(&mut app, 140, 40);
     assert!(!screen.contains("registry entries"), "{screen}");
     assert!(!screen.contains("1/16"), "{screen}");
+}
+
+#[test]
+fn registry_page_displays_translated_short_and_non_ascii_search_notices() {
+    let mut app = loaded(160, 40);
+    app.management_data.mcp_market = vec![market_entry("feishu_sync")];
+    app.management_data.market_note = Some(vibex_tui::app::MarketNote {
+        matched: Some(5),
+        exhausted: true,
+        effective_queries: vec!["feishu".to_string(), "lark".to_string()],
+        search_notice: Some(vibex_core::McpMarketSearchNotice::TranslatedKeywords),
+        ..Default::default()
+    });
+    app.show_config_module(ConfigModule::Mcp, Some(ConfigSection::Catalog));
+    let screen = text(&mut app, 160, 40);
+    assert!(
+        screen.contains("searched via: feishu, lark"),
+        "expected translated keywords note:\n{screen}"
+    );
+
+    app.management_data.market_note = Some(vibex_tui::app::MarketNote {
+        matched: Some(100),
+        exhausted: false,
+        search_notice: Some(vibex_core::McpMarketSearchNotice::QueryTooShort),
+        ..Default::default()
+    });
+    let screen = text(&mut app, 160, 40);
+    assert!(
+        screen.contains("enter 3+ chars to search"),
+        "expected short-query note:\n{screen}"
+    );
+
+    app.management_data.mcp_market.clear();
+    app.management_data.market_note = Some(vibex_tui::app::MarketNote {
+        matched: Some(0),
+        exhausted: true,
+        search_notice: Some(vibex_core::McpMarketSearchNotice::NonAsciiUnsupported),
+        ..Default::default()
+    });
+    let screen = text(&mut app, 160, 40);
+    assert!(
+        screen.contains("ASCII names only"),
+        "expected non-ASCII unsupported note:\n{screen}"
+    );
 }
 
 /// `t` narrows the MCP page and `s` ranks the Skill one, each from the first
@@ -1352,6 +1397,7 @@ fn the_registry_pages_step_within_what_the_registry_answered() {
         exhausted: false,
         cursor: None,
         error: None,
+        ..Default::default()
     });
     app.show_config_module(ConfigModule::Mcp, Some(ConfigSection::Catalog));
     app.config_center.set_cursor(3);
@@ -1388,6 +1434,7 @@ fn the_skill_registry_pages_the_window_it_was_handed() {
         exhausted: true,
         cursor: None,
         error: None,
+        ..Default::default()
     });
     app.show_config_module(ConfigModule::Skills, Some(ConfigSection::Catalog));
 
@@ -3595,6 +3642,7 @@ fn paging_past_the_last_page_asks_the_registry_for_more() {
         exhausted: false,
         cursor: Some("cursor_two".to_string()),
         error: None,
+        ..Default::default()
     });
     app.show_config_module(ConfigModule::Skills, Some(ConfigSection::Catalog));
     // The last page the client holds.
@@ -3614,6 +3662,7 @@ fn paging_past_the_last_page_asks_the_registry_for_more() {
         exhausted: true,
         cursor: None,
         error: None,
+        ..Default::default()
     });
     let outcome = app.perform(vibex_tui::action::Intent::ConfigRegistryPageNext);
     assert!(

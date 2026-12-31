@@ -892,6 +892,12 @@ pub struct MarketNote {
     /// registry that refused is a state the list is in rather than an event
     /// that happened once.
     pub error: Option<(String, String)>,
+    /// Effective ASCII search terms sent upstream when the reader's query was
+    /// expanded (for example Chinese keyword/pinyin mapping).
+    pub effective_queries: Vec<String>,
+    /// Advisory notice explaining query expansion, minimum-length browse
+    /// fallback, or non-ASCII registry limitations.
+    pub search_notice: Option<vibex_core::McpMarketSearchNotice>,
 }
 
 /// The reader's own arrangement of the session list.

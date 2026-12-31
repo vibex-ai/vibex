@@ -95,11 +95,20 @@ ProviderConfigService::search_skill_market(SkillMarketSearchRequest)
   with `search` (when the query is at least three characters) and `limit` at
   most 100. Nothing is pre-indexed: a catalog walked into memory cannot be
   complete within an interactive wait, and the registry's search answers a
-  single query in about a second.
-- **A browse is the same endpoint without `search`.** The registry rejects a
-  query shorter than three characters with a 422, so a shorter query is a
-  browse rather than a failure; `total_is_exact` is `false` there because the
-  runtime stops walking after a bounded number of cursor pages.
+  single query in about a second. Because the official registry indexes ASCII
+  reverse-DNS `server.name` values only (`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`),
+  non-ASCII (e.g. Chinese) queries are expanded locally via built-in brand /
+  category aliases and GB2312 Level-1 pinyin fallback into up to three ASCII
+  terms queried in parallel, merged, deduplicated, and ranked before paging.
+- **A browse is the same endpoint without `search`, and responses disclose how
+  a query was handled.** Pure ASCII queries shorter than three characters fall
+  back to a browse with `search_notice: query_too_short` (`total_is_exact` is
+  `false` because the runtime stops walking after a bounded number of cursor
+  pages). Expanded Chinese queries carry `effective_queries` and
+  `search_notice: translated_keywords`; non-ASCII queries that cannot map to
+  any searchable ASCII term return an explicit empty response with
+  `search_notice: non_ascii_unsupported` instead of silently showing the
+  default browse list.
 - **The transport filter narrows the window, never the upstream request.**
   Filtering before paging would make a page of twenty depend on how many of a
   hundred happened to match, which skips entries and breaks the pager.
