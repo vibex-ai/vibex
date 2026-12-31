@@ -1039,6 +1039,7 @@ pub struct VibexWorkbench {
     pub(crate) pasted_text_preview: Option<crate::pasted_text_preview::PastedTextPreviewState>,
     pub(crate) pasted_text_preview_cache: crate::pasted_text_preview::PastedTextPreviewCache,
     reply_cards: crate::reply_cards::ReplyCardStore,
+    reply_card_selection_store: Entity<crate::reply_cards::ReplyCardSelectionStore>,
     ui_surface_html_cache: BTreeMap<String, String>,
     ui_surface_measured_heights: BTreeMap<String, u32>,
     ui_surface_inline_loading: BTreeSet<String>,

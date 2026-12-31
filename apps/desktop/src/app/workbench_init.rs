@@ -597,6 +597,8 @@ impl VibexWorkbench {
             pasted_text_preview_cache: crate::pasted_text_preview::PastedTextPreviewCache::default(
             ),
             reply_cards: crate::reply_cards::ReplyCardStore::default(),
+            reply_card_selection_store: cx
+                .new(|_| crate::reply_cards::ReplyCardSelectionStore::default()),
             ui_surface_html_cache: BTreeMap::new(),
             ui_surface_measured_heights: BTreeMap::new(),
             ui_surface_inline_loading: BTreeSet::new(),

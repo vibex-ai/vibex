@@ -4,23 +4,32 @@
 //! Markdown flows (between prose paragraphs, with streaming row placeholders,
 //! hover-revealed tools, and lossless Markdown/table fallback).
 
-use std::collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, FontWeight, HighlightStyle, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledText, Window, div, prelude::FluentBuilder as _, px, relative,
+    AnyElement, App, Bounds, ClipboardItem, Element, ElementId, Entity, FontWeight,
+    GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    InteractiveElement as _, IntoElement, LayoutId, ParentElement as _, Pixels, Point,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, Subscription,
+    WeakEntity, Window, div, fill, prelude::FluentBuilder as _, px, relative,
 };
-use gpui_base::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast};
+use gpui_base::{
+    TextSelection, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun,
+    text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast},
+};
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Rope, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     clipboard::Clipboard,
     h_flex,
     highlighter::SyntaxHighlighter,
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     v_flex,
 };
 use vibex_core::{FileEntryKind, IntelligentUiMode, UiTableColumn};
@@ -36,6 +45,531 @@ use crate::assets::file_icon;
 use crate::locale::{self, ResolvedLocale};
 
 const REPLY_CARD_NODE_NAME: &str = "vibex-reply-card";
+const MAX_REPLY_CARD_SELECTION_SURFACES: usize = 64;
+
+/// How a selectable text run joins with a preceding run on the same visual row
+/// when copied to the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardRunJoin {
+    Tab,
+    Space,
+}
+
+#[derive(Default)]
+struct CardPaintedState {
+    runs: Vec<TextSelectionRun>,
+    joins: Vec<CardRunJoin>,
+    text_bounds: Vec<Bounds<Pixels>>,
+    projected_ranges: Vec<Option<Range<usize>>>,
+}
+
+struct ReplyCardSelectionEntry {
+    handle: TextSelectionHandle,
+    painted: Rc<RefCell<CardPaintedState>>,
+    last_fallback: String,
+    _refresh: Subscription,
+}
+
+impl ReplyCardSelectionEntry {
+    fn new(fallback_text: String, window: &Window, cx: &mut App) -> Self {
+        let handle = TextSelectionHandle::new(fallback_text.clone(), cx);
+        let painted = Rc::new(RefCell::new(CardPaintedState::default()));
+        let copy_handle = handle.clone();
+        let copy_painted = painted.clone();
+        handle.copy_with(
+            move |cx| {
+                let snapshot = copy_handle.snapshot(cx);
+                let (runs, joins) = {
+                    let state = copy_painted.borrow();
+                    (state.runs.clone(), state.joins.clone())
+                };
+                if runs.is_empty() {
+                    return String::new();
+                }
+                if snapshot.is_none() && copy_handle.has_local_selection(cx) {
+                    return format_all_card_runs(&runs, &joins);
+                }
+                let projection = copy_handle.update_runs(&runs, cx);
+                format_selected_card_runs(&runs, &joins, projection.ranges())
+            },
+            cx,
+        );
+        let refresh = handle.refresh_window_on_change(window, cx);
+        Self {
+            handle,
+            painted,
+            last_fallback: fallback_text,
+            _refresh: refresh,
+        }
+    }
+}
+
+/// Bounded registry of per-card [`TextSelectionHandle`]s owned by `VibexWorkbench`.
+///
+/// Storing selection handles on a dedicated entity avoids re-entrant borrows
+/// of `VibexWorkbench` during `MarkdownPlugin::render` and keeps steady-state
+/// frames strictly read-only.
+#[derive(Default)]
+pub struct ReplyCardSelectionStore {
+    surfaces: BTreeMap<String, ReplyCardSelectionEntry>,
+    order: VecDeque<String>,
+}
+
+impl ReplyCardSelectionStore {
+    fn acquire(
+        store: &Entity<Self>,
+        surface_key: &str,
+        fallback_text: &str,
+        window: &Window,
+        cx: &mut App,
+    ) -> (TextSelectionHandle, Rc<RefCell<CardPaintedState>>) {
+        if let Some(existing) = store.read(cx).surfaces.get(surface_key)
+            && existing.last_fallback == fallback_text
+        {
+            return (existing.handle.clone(), existing.painted.clone());
+        }
+        store.update(cx, |this, cx| {
+            if let Some(entry) = this.surfaces.get_mut(surface_key) {
+                if entry.last_fallback != fallback_text {
+                    entry.handle.set_fallback_copy_text(fallback_text, cx);
+                    entry.last_fallback = fallback_text.to_string();
+                }
+                return (entry.handle.clone(), entry.painted.clone());
+            }
+            while this.surfaces.len() >= MAX_REPLY_CARD_SELECTION_SURFACES {
+                let Some(evict) = this.order.pop_front() else {
+                    break;
+                };
+                this.surfaces.remove(&evict);
+            }
+            let entry = ReplyCardSelectionEntry::new(fallback_text.to_string(), window, cx);
+            let out = (entry.handle.clone(), entry.painted.clone());
+            this.order.push_back(surface_key.to_string());
+            this.surfaces.insert(surface_key.to_string(), entry);
+            out
+        })
+    }
+
+    pub fn surface_has_selection(&self, surface_key: &str, cx: &App) -> bool {
+        self.surfaces
+            .get(surface_key)
+            .is_some_and(|entry| card_handle_has_selection(&entry.handle, cx))
+    }
+}
+
+fn card_handle_has_selection(handle: &TextSelectionHandle, cx: &App) -> bool {
+    handle.snapshot(cx).is_some() || handle.has_local_selection(cx)
+}
+
+fn card_selected_text(
+    handle: &TextSelectionHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<String> {
+    if !TextSelection::has_selection(window, cx) || !card_handle_has_selection(handle, cx) {
+        return None;
+    }
+    let text = TextSelection::selected_text(window, cx);
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn acquire_card_selection(
+    callbacks: Option<&ReplyCardCallbacks>,
+    surface_key: &str,
+    fallback_text: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> (TextSelectionHandle, Rc<RefCell<CardPaintedState>>) {
+    if let Some(store) = callbacks
+        .and_then(|cb| cb.selection_store.as_ref())
+        .and_then(WeakEntity::upgrade)
+    {
+        return ReplyCardSelectionStore::acquire(&store, surface_key, fallback_text, window, cx);
+    }
+    let fallback_owned = fallback_text.to_string();
+    let keyed = window.use_keyed_state(
+        SharedString::from(format!("rc-sel:{surface_key}")),
+        cx,
+        |window, cx| ReplyCardSelectionEntry::new(fallback_owned.clone(), window, cx),
+    );
+    if keyed.read(cx).last_fallback != fallback_text {
+        keyed.update(cx, |entry, cx| {
+            entry.handle.set_fallback_copy_text(fallback_text, cx);
+            entry.last_fallback = fallback_text.to_string();
+        });
+    }
+    let entry = keyed.read(cx);
+    (entry.handle.clone(), entry.painted.clone())
+}
+
+thread_local! {
+    static ACTIVE_CARD_PAINTED: RefCell<Vec<Rc<RefCell<CardPaintedState>>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+struct ActiveCardPaintedGuard;
+
+impl ActiveCardPaintedGuard {
+    fn push(painted: Rc<RefCell<CardPaintedState>>) -> Self {
+        ACTIVE_CARD_PAINTED.with(|stack| stack.borrow_mut().push(painted));
+        Self
+    }
+}
+
+impl Drop for ActiveCardPaintedGuard {
+    fn drop(&mut self) {
+        ACTIVE_CARD_PAINTED.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+fn current_active_card_painted() -> Option<Rc<RefCell<CardPaintedState>>> {
+    ACTIVE_CARD_PAINTED.with(|stack| stack.borrow().last().cloned())
+}
+
+fn join_card_runs<'a>(
+    items: impl IntoIterator<Item = (Bounds<Pixels>, CardRunJoin, &'a str)>,
+) -> String {
+    let mut out = String::new();
+    let mut prev_bounds: Option<Bounds<Pixels>> = None;
+    for (bounds, join, piece) in items {
+        if piece.is_empty() {
+            continue;
+        }
+        if let Some(prev) = prev_bounds {
+            let vertically_overlapping =
+                bounds.top() < prev.bottom() - px(2.0) && prev.top() < bounds.bottom() - px(2.0);
+            let visually_right = bounds.left() >= prev.right() - px(2.0);
+            if vertically_overlapping && visually_right {
+                match join {
+                    CardRunJoin::Tab => out.push('\t'),
+                    CardRunJoin::Space => out.push(' '),
+                }
+            } else {
+                out.push('\n');
+            }
+        }
+        out.push_str(piece);
+        prev_bounds = Some(bounds);
+    }
+    out
+}
+
+fn format_all_card_runs(runs: &[TextSelectionRun], joins: &[CardRunJoin]) -> String {
+    join_card_runs(runs.iter().enumerate().map(|(ix, run)| {
+        let join = joins.get(ix).copied().unwrap_or(CardRunJoin::Tab);
+        (run.bounds(), join, run.text().as_ref())
+    }))
+}
+
+fn format_selected_card_runs(
+    runs: &[TextSelectionRun],
+    joins: &[CardRunJoin],
+    ranges: &[Option<Range<usize>>],
+) -> String {
+    join_card_runs(
+        runs.iter()
+            .zip(ranges.iter())
+            .enumerate()
+            .filter_map(|(ix, (run, range))| {
+                let range = range.as_ref()?;
+                if range.is_empty() || range.end > run.text().len() {
+                    return None;
+                }
+                let text = run.text().as_ref();
+                if !text.is_char_boundary(range.start) || !text.is_char_boundary(range.end) {
+                    return None;
+                }
+                let join = joins.get(ix).copied().unwrap_or(CardRunJoin::Tab);
+                Some((run.bounds(), join, &text[range.clone()]))
+            }),
+    )
+}
+
+fn selection_quad_bounds(
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+) -> Vec<Bounds<Pixels>> {
+    if start.y == end.y {
+        return vec![Bounds::from_corners(
+            start,
+            Point::new(end.x, end.y + line_height),
+        )];
+    }
+
+    let mut quads = vec![Bounds::from_corners(
+        start,
+        Point::new(bounds.right(), start.y + line_height),
+    )];
+    if end.y > start.y + line_height {
+        quads.push(Bounds::from_corners(
+            Point::new(bounds.left(), start.y + line_height),
+            Point::new(bounds.right(), end.y),
+        ));
+    }
+    quads.push(Bounds::from_corners(
+        Point::new(bounds.left(), end.y),
+        Point::new(end.x, end.y + line_height),
+    ));
+    quads
+}
+
+/// Wrapper element giving one inline Vibex card a single unified
+/// [`TextSelectionHandle`] across all of its [`CardSelectableText`] runs.
+///
+/// Using one handle per card keeps dragging into interior card padding inside
+/// the card instead of escaping to the enclosing `TextView`, while avoiding
+/// `cx.global_mut` mutations during layout/prepaint/paint.
+struct ReplyCardSelectionFrame {
+    handle: TextSelectionHandle,
+    painted: Rc<RefCell<CardPaintedState>>,
+    content: AnyElement,
+}
+
+impl ReplyCardSelectionFrame {
+    fn new(
+        handle: TextSelectionHandle,
+        painted: Rc<RefCell<CardPaintedState>>,
+        content: impl IntoElement,
+    ) -> Self {
+        Self {
+            handle,
+            painted,
+            content: content.into_any_element(),
+        }
+    }
+}
+
+impl Element for ReplyCardSelectionFrame {
+    type RequestLayoutState = ();
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.content.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        {
+            let mut state = self.painted.borrow_mut();
+            state.runs.clear();
+            state.joins.clear();
+            state.text_bounds.clear();
+            state.projected_ranges.clear();
+        }
+        {
+            let _guard = ActiveCardPaintedGuard::push(self.painted.clone());
+            self.content.prepaint(window, cx);
+        }
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        hitbox: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (runs, text_bounds) = {
+            let state = self.painted.borrow();
+            (state.runs.clone(), state.text_bounds.clone())
+        };
+        let registration = TextSelectionRegistration::new(hitbox.clone(), bounds)
+            .with_text_bounds(text_bounds)
+            .with_rendered_element(&self.handle, window, cx)
+            .in_paint_order();
+        self.handle.register(registration, window, cx);
+
+        let projection = self.handle.update_runs(&runs, cx);
+        let ranges = if projection.is_active() {
+            projection.ranges().to_vec()
+        } else if self.handle.has_local_selection(cx) {
+            runs.iter().map(|run| Some(0..run.text().len())).collect()
+        } else {
+            vec![None; runs.len()]
+        };
+        self.painted.borrow_mut().projected_ranges = ranges;
+
+        let _guard = ActiveCardPaintedGuard::push(self.painted.clone());
+        self.content.paint(window, cx);
+    }
+}
+
+/// Selectable text run inside a [`ReplyCardSelectionFrame`].
+struct CardSelectableText {
+    text: SharedString,
+    styled_text: StyledText,
+    join: CardRunJoin,
+}
+
+impl CardSelectableText {
+    fn new(text: impl Into<SharedString>) -> Self {
+        let text = text.into();
+        let styled_text = StyledText::new(text.clone());
+        Self {
+            text,
+            styled_text,
+            join: CardRunJoin::Tab,
+        }
+    }
+
+    fn space_joined(mut self) -> Self {
+        self.join = CardRunJoin::Space;
+        self
+    }
+
+    fn with_highlights(
+        mut self,
+        highlights: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+    ) -> Self {
+        self.styled_text = self.styled_text.with_highlights(highlights);
+        self
+    }
+}
+
+impl Element for CardSelectableText {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<usize>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.styled_text
+            .request_layout(global_id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.styled_text
+            .prepaint(global_id, inspector_id, bounds, &mut (), window, cx);
+        if self.text.is_empty() {
+            return None;
+        }
+        let active = current_active_card_painted()?;
+        let layout = self.styled_text.layout().clone();
+        let mut state = active.borrow_mut();
+        let run_ix = state.runs.len();
+        state.runs.push(
+            TextSelectionRun::new(self.text.clone(), layout, bounds)
+                .with_document_order(run_ix as u64),
+        );
+        state.joins.push(self.join);
+        let visible = bounds.intersect(&window.content_mask().bounds);
+        if visible.size.width > Pixels::ZERO && visible.size.height > Pixels::ZERO {
+            state.text_bounds.push(visible);
+        }
+        Some(run_ix)
+    }
+
+    fn paint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        run_ix: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let (Some(ix), Some(active)) = (*run_ix, current_active_card_painted())
+            && let Some(range) = active
+                .borrow()
+                .projected_ranges
+                .get(ix)
+                .and_then(Clone::clone)
+            && !range.is_empty()
+            && range.end <= self.text.len()
+            && self.text.is_char_boundary(range.start)
+            && self.text.is_char_boundary(range.end)
+        {
+            let layout = self.styled_text.layout();
+            if let (Some(start), Some(end)) = (
+                layout.position_for_index(range.start),
+                layout.position_for_index(range.end),
+            ) {
+                let color = cx.theme().selection;
+                for quad in selection_quad_bounds(start, end, layout.bounds(), layout.line_height())
+                {
+                    window.paint_quad(fill(quad, color));
+                }
+            }
+        }
+        self.styled_text.paint(
+            global_id,
+            inspector_id,
+            bounds,
+            &mut (),
+            &mut (),
+            window,
+            cx,
+        );
+    }
+}
+
+fn card_text(text: impl Into<SharedString>) -> AnyElement {
+    let text = text.into();
+    if text.is_empty() {
+        return div().into_any_element();
+    }
+    CardSelectableText::new(text).into_any_element()
+}
+
+fn card_text_space(text: impl Into<SharedString>) -> AnyElement {
+    let text = text.into();
+    if text.is_empty() {
+        return div().into_any_element();
+    }
+    CardSelectableText::new(text)
+        .space_joined()
+        .into_any_element()
+}
 
 /// Per-card interaction memory retained across re-renders on `VibexWorkbench`.
 #[derive(Debug, Clone, Default)]
@@ -82,11 +616,14 @@ pub type ReplyCardWindowAction = Arc<dyn Fn(String, &mut Window, &mut App) + Sen
 /// Callbacks wired from `VibexWorkbench` into inline reply cards.
 #[derive(Clone)]
 pub struct ReplyCardCallbacks {
+    pub selection_store: Option<WeakEntity<ReplyCardSelectionStore>>,
     pub read_memory: ReadReplyCardMemory,
     pub mutate_memory: MutateReplyCardMemory,
     pub send_reply: ReplyCardWindowAction,
     pub open_file: ReplyCardWindowAction,
     pub open_link: ReplyCardWindowAction,
+    pub quote_in_composer: ReplyCardWindowAction,
+    pub find_in_conversation: ReplyCardWindowAction,
 }
 
 #[derive(Clone)]
@@ -199,6 +736,435 @@ impl MarkdownPlugin for ReplyCardMarkdownPlugin {
     }
 }
 
+#[derive(Clone)]
+enum ReplyCardRowMenuAction {
+    Link { url: String },
+    File { path: String },
+    Command { command: String },
+}
+
+#[derive(Clone)]
+struct ReplyCardMenuContext {
+    card: ReplyCard,
+    card_key: String,
+    plain: bool,
+    enlarged: bool,
+    locale: ResolvedLocale,
+    callbacks: Option<ReplyCardCallbacks>,
+    handle: TextSelectionHandle,
+    aside: Option<String>,
+    enlarge_title: String,
+}
+
+fn reply_card_kind_label(kind: ReplyCardKind, locale: ResolvedLocale) -> &'static str {
+    match kind {
+        ReplyCardKind::Matrix => locale::text_for(locale, "Comparison", "对比", "對比"),
+        ReplyCardKind::Kpi => locale::text_for(locale, "Metrics", "指标", "指標"),
+        ReplyCardKind::Chart => locale::text_for(locale, "Chart", "图表", "圖表"),
+        ReplyCardKind::Quota => locale::text_for(locale, "Quota", "配额", "配額"),
+        ReplyCardKind::Status => locale::text_for(locale, "Status", "状态", "狀態"),
+        ReplyCardKind::Summary => locale::text_for(locale, "Summary", "摘要", "摘要"),
+        ReplyCardKind::Refs => locale::text_for(locale, "References", "参考链接", "參考連結"),
+        ReplyCardKind::Changeset => locale::text_for(locale, "Changeset", "文件变更", "檔案變更"),
+        ReplyCardKind::Milestones => locale::text_for(locale, "Milestones", "里程碑", "里程碑"),
+        ReplyCardKind::Snippet => locale::text_for(locale, "Snippet", "代码片段", "程式碼片段"),
+        ReplyCardKind::Checklist => locale::text_for(locale, "Checklist", "待办清单", "待辦清單"),
+        ReplyCardKind::Compose => locale::text_for(locale, "Draft", "草稿", "草稿"),
+        ReplyCardKind::Pick => locale::text_for(locale, "Decision", "选择", "選擇"),
+        ReplyCardKind::Survey => locale::text_for(locale, "Survey", "问答", "問答"),
+        ReplyCardKind::Params => locale::text_for(locale, "Parameters", "参数", "參數"),
+        ReplyCardKind::Widget => locale::text_for(locale, "Widget", "微组件", "微元件"),
+        ReplyCardKind::Table => locale::text_for(locale, "Table", "表格", "表格"),
+    }
+}
+
+fn selection_menu_header(locale: ResolvedLocale, count: usize) -> String {
+    match locale {
+        ResolvedLocale::ZhCn => format!("已选 {count} 个字符"),
+        ResolvedLocale::ZhTw => format!("已選 {count} 個字元"),
+        _ => format!("{count} characters selected"),
+    }
+}
+
+fn selection_find_query(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(120).collect())
+        .unwrap_or_default()
+}
+
+fn single_external_url(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    vibex_desktop_runtime::validate_external_open_url(trimmed)
+        .ok()
+        .map(|url| url.url)
+}
+
+fn open_enlarged_reply_card_dialog(
+    context: ReplyCardMenuContext,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let dialog_title = context.enlarge_title.clone();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let content = render_reply_card_frame(
+            &context.card,
+            &context.card_key,
+            context.plain,
+            true,
+            context.locale,
+            context.callbacks.as_ref(),
+            window,
+            cx,
+        );
+        dialog.title(dialog_title.clone()).w(px(820.0)).child(
+            div()
+                .id("rc-dialog-scroll")
+                .max_h(px(560.0))
+                .overflow_y_scroll()
+                .child(content),
+        )
+    });
+}
+
+fn build_reply_card_context_menu(
+    menu: PopupMenu,
+    context: &ReplyCardMenuContext,
+    row_action: Option<&ReplyCardRowMenuAction>,
+    window: &mut Window,
+    cx: &mut App,
+) -> PopupMenu {
+    let locale = context.locale;
+    let full_markdown = context.card.to_markdown();
+
+    if let Some(selected) = card_selected_text(&context.handle, window, cx) {
+        let count = selected.chars().count();
+        let mut menu = menu
+            .min_w(px(220.0))
+            .max_w(px(320.0))
+            .item(PopupMenuItem::label(selection_menu_header(locale, count)))
+            .separator();
+
+        let copy_selected = selected.clone();
+        menu = menu.item(
+            PopupMenuItem::new(locale::text_for(locale, "Copy", "复制", "複製"))
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_selected.clone()));
+                }),
+        );
+
+        if let Some(cb) = context.callbacks.clone() {
+            let quote_cb = cb.quote_in_composer.clone();
+            let quote_text = selected.clone();
+            menu = menu.item(
+                PopupMenuItem::new(locale::text_for(
+                    locale,
+                    "Quote in Composer",
+                    "引用到输入框",
+                    "引用到輸入框",
+                ))
+                .on_click(move |_, window, cx| {
+                    (quote_cb)(quote_text.clone(), window, cx);
+                }),
+            );
+
+            let find_query = selection_find_query(&selected);
+            let find_cb = cb.find_in_conversation.clone();
+            menu = menu.separator().item(
+                PopupMenuItem::new(locale::text_for(
+                    locale,
+                    "Find in Conversation",
+                    "在会话中查找",
+                    "在工作階段中尋找",
+                ))
+                .icon(IconName::Search)
+                .disabled(find_query.is_empty())
+                .on_click(move |_, window, cx| {
+                    (find_cb)(find_query.clone(), window, cx);
+                }),
+            );
+
+            if let Some(url) = single_external_url(&selected) {
+                let open_cb = cb.open_link.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale::text_for(
+                        locale,
+                        "Open Link",
+                        "打开链接",
+                        "開啟連結",
+                    ))
+                    .icon(IconName::ExternalLink)
+                    .on_click(move |_, window, cx| {
+                        (open_cb)(url.clone(), window, cx);
+                    }),
+                );
+            }
+        }
+
+        if !full_markdown.trim().is_empty() {
+            menu = menu.separator().item(
+                PopupMenuItem::new(locale::text_for(
+                    locale,
+                    "Copy Full Content",
+                    "复制完整内容",
+                    "複製完整內容",
+                ))
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(full_markdown.clone()));
+                }),
+            );
+        }
+
+        return menu;
+    }
+
+    let memory = context
+        .callbacks
+        .as_ref()
+        .map(|cb| (cb.read_memory)(&context.card_key, cx))
+        .unwrap_or_default();
+
+    let mut header = reply_card_kind_label(context.card.kind, locale).to_string();
+    if let Some(aside) = context
+        .aside
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        header.push_str(" · ");
+        header.push_str(aside);
+    }
+
+    let mut menu = menu
+        .min_w(px(220.0))
+        .max_w(px(320.0))
+        .item(PopupMenuItem::label(header))
+        .separator();
+
+    if let Some(action) = row_action {
+        match action {
+            ReplyCardRowMenuAction::Link { url } if !url.trim().is_empty() => {
+                if let Some(cb) = context.callbacks.as_ref() {
+                    let open_cb = cb.open_link.clone();
+                    let open_url = url.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(locale::text_for(
+                            locale,
+                            "Open Link",
+                            "打开链接",
+                            "開啟連結",
+                        ))
+                        .icon(IconName::ExternalLink)
+                        .on_click(move |_, window, cx| {
+                            (open_cb)(open_url.clone(), window, cx);
+                        }),
+                    );
+                }
+                let copy_url = url.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(locale::text_for(
+                            locale,
+                            "Copy Link Address",
+                            "复制链接地址",
+                            "複製連結位址",
+                        ))
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                        }),
+                    )
+                    .separator();
+            }
+            ReplyCardRowMenuAction::File { path } if !path.trim().is_empty() => {
+                if let Some(cb) = context.callbacks.as_ref() {
+                    let open_cb = cb.open_file.clone();
+                    let open_path = path.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(locale::text_for(
+                            locale,
+                            "Open File",
+                            "打开文件",
+                            "開啟檔案",
+                        ))
+                        .icon(IconName::File)
+                        .on_click(move |_, window, cx| {
+                            (open_cb)(open_path.clone(), window, cx);
+                        }),
+                    );
+                }
+                let copy_path = path.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(locale::text_for(
+                            locale,
+                            "Copy File Path",
+                            "复制文件路径",
+                            "複製檔案路徑",
+                        ))
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                        }),
+                    )
+                    .separator();
+            }
+            ReplyCardRowMenuAction::Command { command } if !command.trim().is_empty() => {
+                let copy_cmd = command.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(locale::text_for(
+                            locale,
+                            "Copy Command",
+                            "复制命令",
+                            "複製指令",
+                        ))
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_cmd.clone()));
+                        }),
+                    )
+                    .separator();
+            }
+            _ => {}
+        }
+    }
+
+    if !full_markdown.trim().is_empty() {
+        let copy_md = full_markdown.clone();
+        menu = menu.item(
+            PopupMenuItem::new(locale::text_for(locale, "Copy", "复制", "複製"))
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_md.clone()));
+                }),
+        );
+
+        let plain_text = context.card.plain_summary();
+        if !plain_text.trim().is_empty() && plain_text.trim() != full_markdown.trim() {
+            menu = menu.item(
+                PopupMenuItem::new(locale::text_for(
+                    locale,
+                    "Copy as Plain Text",
+                    "复制为纯文本",
+                    "複製為純文字",
+                ))
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(plain_text.clone()));
+                }),
+            );
+        }
+
+        if let Some(cb) = context.callbacks.as_ref() {
+            let quote_cb = cb.quote_in_composer.clone();
+            let quote_md = full_markdown;
+            menu = menu.item(
+                PopupMenuItem::new(locale::text_for(
+                    locale,
+                    "Quote in Composer",
+                    "引用到输入框",
+                    "引用到輸入框",
+                ))
+                .on_click(move |_, window, cx| {
+                    (quote_cb)(quote_md.clone(), window, cx);
+                }),
+            );
+        }
+    }
+
+    let can_toggle_table = !context.plain
+        && context.card.kind.supports_table_toggle()
+        && context.card.headers.is_some()
+        && context.callbacks.is_some();
+    let can_enlarge = !context.enlarged
+        && context.card.done
+        && (context.plain || !context.card.kind.is_interactive_reply());
+    let can_toggle_settled = !context.plain
+        && !context.enlarged
+        && context.card.done
+        && context.card.kind.is_interactive_reply()
+        && memory.sent_answer.is_some()
+        && context.callbacks.is_some();
+
+    if can_toggle_table || can_enlarge || can_toggle_settled {
+        menu = menu.separator();
+    }
+
+    if can_toggle_table && let Some(cb) = context.callbacks.clone() {
+        let toggle_key = context.card_key.clone();
+        menu = menu.item(
+            PopupMenuItem::new(if memory.show_table {
+                locale::text_for(locale, "Show Visual", "切换为图表", "切換為圖表")
+            } else {
+                locale::text_for(locale, "Show Table", "切换为表格", "切換為表格")
+            })
+            .on_click(move |_, _, cx| {
+                (cb.mutate_memory)(
+                    toggle_key.clone(),
+                    Box::new(|mem| mem.show_table = !mem.show_table),
+                    cx,
+                );
+            }),
+        );
+    }
+
+    if can_enlarge {
+        let enlarge_ctx = context.clone();
+        menu = menu.item(
+            PopupMenuItem::new(locale::text_for(locale, "Expand", "放大查看", "放大檢視"))
+                .icon(IconName::Maximize)
+                .on_click(move |_, window, cx| {
+                    open_enlarged_reply_card_dialog(enlarge_ctx.clone(), window, cx);
+                }),
+        );
+    }
+
+    if can_toggle_settled && let Some(cb) = context.callbacks.clone() {
+        let toggle_key = context.card_key.clone();
+        let expanded = memory.expanded_after_settled;
+        menu = menu.item(
+            PopupMenuItem::new(if expanded {
+                locale::text_for(locale, "Collapse Card", "收起卡片", "收起卡片")
+            } else {
+                locale::text_for(locale, "Expand Card", "展开卡片", "展開卡片")
+            })
+            .on_click(move |_, _, cx| {
+                (cb.mutate_memory)(
+                    toggle_key.clone(),
+                    Box::new(move |mem| mem.expanded_after_settled = !expanded),
+                    cx,
+                );
+            }),
+        );
+    }
+
+    menu
+}
+
+fn wrap_reply_card_interactive(
+    surface_key: &str,
+    handle: TextSelectionHandle,
+    painted: Rc<RefCell<CardPaintedState>>,
+    menu_context: ReplyCardMenuContext,
+    content: impl IntoElement,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("rc-card:{surface_key}")))
+        .w_full()
+        .min_w_0()
+        .child(ReplyCardSelectionFrame::new(handle, painted, content))
+        .context_menu(move |menu, window, cx| {
+            build_reply_card_context_menu(menu, &menu_context, None, window, cx)
+        })
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_reply_card_frame(
     card: &ReplyCard,
@@ -207,17 +1173,43 @@ fn render_reply_card_frame(
     enlarged: bool,
     locale: ResolvedLocale,
     callbacks: Option<&ReplyCardCallbacks>,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let theme = cx.theme();
     let memory = callbacks
         .map(|cb| (cb.read_memory)(card_key, cx))
         .unwrap_or_default();
 
+    let surface_key = if enlarged {
+        format!("dialog:{card_key}")
+    } else {
+        format!("inline:{card_key}")
+    };
+    let fallback_summary = card.plain_summary();
+    let (selection_handle, painted) =
+        acquire_card_selection(callbacks, &surface_key, &fallback_summary, window, cx);
+    let theme = cx.theme();
+
+    let title = card_display_title(card, locale);
+    let aside = card_header_aside(card, &memory, plain);
+    let enlarge_title = title.clone().unwrap_or_else(|| {
+        locale::text_for(locale, "Card view", "卡片详情", "卡片詳情").to_string()
+    });
+    let menu_context = ReplyCardMenuContext {
+        card: card.clone(),
+        card_key: card_key.to_string(),
+        plain,
+        enlarged,
+        locale,
+        callbacks: callbacks.cloned(),
+        handle: selection_handle.clone(),
+        aside: aside.clone(),
+        enlarge_title: enlarge_title.clone(),
+    };
+
     // Pure fallback text when card had no rows or raw body.
     if !card.fallback_text.is_empty() && card.rows.is_empty() && card.raw_body.is_none() {
-        return v_flex()
+        let content = v_flex()
             .w_full()
             .min_w_0()
             .rounded(px(12.0))
@@ -233,15 +1225,28 @@ fn render_reply_card_frame(
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child(title.to_string()),
+                        .cursor_text()
+                        .child(card_text(title.to_string())),
                 )
             })
             .children(card.fallback_text.iter().map(|line| {
                 div()
                     .text_xs()
                     .text_color(theme.foreground)
-                    .child(line.clone())
-            }))
+                    .cursor_text()
+                    .child(card_text(line.clone()))
+            }));
+        return div()
+            .w_full()
+            .min_w_0()
+            .my_2()
+            .child(wrap_reply_card_interactive(
+                &surface_key,
+                selection_handle,
+                painted,
+                menu_context,
+                content,
+            ))
             .into_any_element();
     }
 
@@ -255,7 +1260,7 @@ fn render_reply_card_frame(
     {
         let expand_key = card_key.to_string();
         let expand_cb = callbacks.cloned();
-        return h_flex()
+        let content = h_flex()
             .w_full()
             .min_w_0()
             .items_center()
@@ -284,7 +1289,8 @@ fn render_reply_card_frame(
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .truncate()
-                                .child(title.to_string()),
+                                .cursor_text()
+                                .child(card_text_space(title.to_string())),
                         )
                     })
                     .child(
@@ -294,7 +1300,8 @@ fn render_reply_card_frame(
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child(answer.to_string()),
+                            .cursor_text()
+                            .child(card_text_space(answer.to_string())),
                     ),
             )
             .child(
@@ -313,14 +1320,23 @@ fn render_reply_card_frame(
                             );
                         }
                     }),
-            )
+            );
+        return div()
+            .w_full()
+            .min_w_0()
+            .my_2()
+            .child(wrap_reply_card_interactive(
+                &surface_key,
+                selection_handle,
+                painted,
+                menu_context,
+                content,
+            ))
             .into_any_element();
     }
 
     let hover_group: SharedString = format!("rc-group:{card_key}").into();
     let framed = !enlarged && (plain || card.kind != ReplyCardKind::Kpi);
-    let title = card_display_title(card, locale);
-    let aside = card_header_aside(card, &memory, plain);
     let show_tools = !enlarged && card.done && (plain || !card.kind.is_interactive_reply());
     let can_toggle_table = !plain && card.kind.supports_table_toggle() && card.headers.is_some();
 
@@ -329,12 +1345,7 @@ fn render_reply_card_frame(
     let toggle_cb = callbacks.cloned();
     let is_table_view = memory.show_table;
 
-    let enlarge_card = card.clone();
-    let enlarge_key = card_key.to_string();
-    let enlarge_cb = callbacks.cloned();
-    let enlarge_title = title.clone().unwrap_or_else(|| {
-        locale::text_for(locale, "Card view", "卡片详情", "卡片詳情").to_string()
-    });
+    let enlarge_menu_ctx = menu_context.clone();
 
     let fold_button =
         (!plain && !enlarged && memory.sent_answer.is_some() && memory.expanded_after_settled)
@@ -375,7 +1386,8 @@ fn render_reply_card_frame(
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.foreground)
-                    .when_some(title.clone(), |this, title| this.child(title)),
+                    .cursor_text()
+                    .when_some(title.clone(), |this, title| this.child(card_text(title))),
             )
             .child(
                 h_flex()
@@ -387,7 +1399,8 @@ fn render_reply_card_frame(
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(aside),
+                                .cursor_text()
+                                .child(card_text(aside)),
                         )
                     })
                     .when_some(fold_button, |this, btn| this.child(btn))
@@ -452,32 +1465,11 @@ fn render_reply_card_frame(
                                     ))
                                     .on_click(
                                         move |_, window, cx| {
-                                            let dialog_card = enlarge_card.clone();
-                                            let dialog_key = enlarge_key.clone();
-                                            let dialog_cb = enlarge_cb.clone();
-                                            let dialog_title = enlarge_title.clone();
-                                            window.open_dialog(cx, move |dialog, window, cx| {
-                                                let content = render_reply_card_frame(
-                                                    &dialog_card,
-                                                    &dialog_key,
-                                                    plain,
-                                                    true,
-                                                    locale,
-                                                    dialog_cb.as_ref(),
-                                                    window,
-                                                    cx,
-                                                );
-                                                dialog
-                                                    .title(dialog_title.clone())
-                                                    .w(px(820.0))
-                                                    .child(
-                                                        div()
-                                                            .id("rc-dialog-scroll")
-                                                            .max_h(px(560.0))
-                                                            .overflow_y_scroll()
-                                                            .child(content),
-                                                    )
-                                            });
+                                            open_enlarged_reply_card_dialog(
+                                                enlarge_menu_ctx.clone(),
+                                                window,
+                                                cx,
+                                            );
                                         },
                                     ),
                                 ),
@@ -487,12 +1479,12 @@ fn render_reply_card_frame(
     });
 
     let body = if plain || (can_toggle_table && memory.show_table) {
-        render_plain_fallback(card, card_key, locale, cx)
+        render_plain_fallback(card, &surface_key, locale, cx)
     } else {
         match card.kind {
-            ReplyCardKind::Matrix => render_compare_card(card, card_key, locale, cx),
+            ReplyCardKind::Matrix => render_compare_card(card, &surface_key, locale, cx),
             ReplyCardKind::Kpi => render_stats_card(card, cx),
-            ReplyCardKind::Chart => render_chart_card(card, card_key, cx),
+            ReplyCardKind::Chart => render_chart_card(card, &surface_key, cx),
             ReplyCardKind::Quota => render_usage_card(card, cx),
             ReplyCardKind::Status => render_state_list_card(card, cx),
             ReplyCardKind::Summary => {
@@ -502,25 +1494,36 @@ fn render_reply_card_frame(
                     render_facts_card(card, cx)
                 }
             }
-            ReplyCardKind::Refs => render_links_card(card, callbacks, cx),
-            ReplyCardKind::Changeset => render_files_card(card, callbacks, cx),
-            ReplyCardKind::Milestones => render_timeline_card(card, cx),
-            ReplyCardKind::Snippet => render_code_card(card, card_key, cx),
-            ReplyCardKind::Checklist => {
-                render_todo_card(card, card_key, &memory, locale, callbacks, cx)
+            ReplyCardKind::Refs => {
+                render_links_card(card, &surface_key, callbacks, &menu_context, cx)
             }
-            ReplyCardKind::Compose => render_draft_card(card, card_key, locale, cx),
+            ReplyCardKind::Changeset => {
+                render_files_card(card, &surface_key, callbacks, &menu_context, cx)
+            }
+            ReplyCardKind::Milestones => render_timeline_card(card, cx),
+            ReplyCardKind::Snippet => render_code_card(card, &surface_key, cx),
+            ReplyCardKind::Checklist => render_todo_card(
+                card,
+                card_key,
+                &surface_key,
+                &memory,
+                locale,
+                callbacks,
+                &menu_context,
+                cx,
+            ),
+            ReplyCardKind::Compose => render_draft_card(card, &surface_key, locale, cx),
             ReplyCardKind::Pick => {
-                render_choice_card(card, card_key, &memory, locale, callbacks, cx)
+                render_choice_card(card, card_key, &surface_key, &memory, locale, callbacks, cx)
             }
             ReplyCardKind::Survey => {
-                render_ask_card(card, card_key, &memory, locale, callbacks, cx)
+                render_ask_card(card, card_key, &surface_key, &memory, locale, callbacks, cx)
             }
             ReplyCardKind::Params => {
-                render_form_card(card, card_key, &memory, locale, callbacks, cx)
+                render_form_card(card, card_key, &surface_key, &memory, locale, callbacks, cx)
             }
-            ReplyCardKind::Widget => render_app_card(card, card_key, locale, cx),
-            ReplyCardKind::Table => render_data_table(card, card_key, cx),
+            ReplyCardKind::Widget => render_app_card(card, &surface_key, locale, cx),
+            ReplyCardKind::Table => render_data_table(card, &surface_key, cx),
         }
     };
 
@@ -528,10 +1531,9 @@ fn render_reply_card_frame(
         .then(|| card.caption())
         .flatten();
 
-    v_flex()
+    let content = v_flex()
         .w_full()
         .min_w_0()
-        .my_2()
         .group(hover_group)
         .when(framed, |this| {
             this.rounded(px(12.0))
@@ -549,9 +1551,22 @@ fn render_reply_card_frame(
                     .mt_2p5()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(note.to_string()),
+                    .cursor_text()
+                    .child(card_text(note.to_string())),
             )
-        })
+        });
+
+    div()
+        .w_full()
+        .min_w_0()
+        .when(!enlarged, |this| this.my_2())
+        .child(wrap_reply_card_interactive(
+            &surface_key,
+            selection_handle,
+            painted,
+            menu_context,
+            content,
+        ))
         .into_any_element()
 }
 
@@ -736,7 +1751,8 @@ fn render_compare_card(
                             .text_xs()
                             .line_height(relative(1.4))
                             .text_color(theme.muted_foreground)
-                            .child(label),
+                            .cursor_text()
+                            .child(card_text(label)),
                     )
             } else {
                 div()
@@ -769,7 +1785,8 @@ fn render_compare_card(
                                     .line_height(relative(1.4))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child(label),
+                                    .cursor_text()
+                                    .child(card_text(label)),
                             )
                             .when(is_best, |this| {
                                 this.child(
@@ -832,7 +1849,8 @@ fn render_compare_card(
                         .text_xs()
                         .line_height(relative(1.45))
                         .text_color(theme.muted_foreground)
-                        .child(cell_text.to_string())
+                        .cursor_text()
+                        .child(card_text(cell_text.to_string()))
                         .into_any_element()
                 } else if is_yes_token(cell_text) {
                     Icon::new(IconName::Check)
@@ -854,7 +1872,8 @@ fn render_compare_card(
                         .text_xs()
                         .line_height(relative(1.45))
                         .text_color(theme.muted_foreground)
-                        .child(shown)
+                        .cursor_text()
+                        .child(card_text(shown))
                         .into_any_element()
                 } else {
                     div()
@@ -865,7 +1884,8 @@ fn render_compare_card(
                         .line_height(relative(1.45))
                         .text_color(theme.foreground)
                         .when(wins, |this| this.font_weight(FontWeight::SEMIBOLD))
-                        .child(cell_text.to_string())
+                        .cursor_text()
+                        .child(card_text(cell_text.to_string()))
                         .into_any_element()
                 };
 
@@ -1002,7 +2022,8 @@ fn render_stats_card(card: &ReplyCard, cx: &App) -> AnyElement {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .truncate()
-                    .child(name),
+                    .cursor_text()
+                    .child(card_text(name)),
             )
             .child(
                 div()
@@ -1012,7 +2033,8 @@ fn render_stats_card(card: &ReplyCard, cx: &App) -> AnyElement {
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.foreground)
                     .truncate()
-                    .child(value),
+                    .cursor_text()
+                    .child(card_text(value)),
             )
             .when(!change.is_empty(), |this| {
                 this.child(
@@ -1022,7 +2044,8 @@ fn render_stats_card(card: &ReplyCard, cx: &App) -> AnyElement {
                         .text_xs()
                         .text_color(change_color)
                         .truncate()
-                        .child(change),
+                        .cursor_text()
+                        .child(card_text(change)),
                 )
             })
     });
@@ -1108,7 +2131,8 @@ fn render_chart_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(name.clone()),
+                            .cursor_text()
+                            .child(card_text_space(name.clone())),
                     )
             }),
         ));
@@ -1158,7 +2182,8 @@ fn render_chart_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
                                     .text_xs()
                                     .text_color(theme.foreground)
                                     .truncate()
-                                    .child(label),
+                                    .cursor_text()
+                                    .child(card_text(label)),
                             ),
                     )
                     .child(
@@ -1170,7 +2195,8 @@ fn render_chart_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .truncate()
-                            .child(display),
+                            .cursor_text()
+                            .child(card_text(display)),
                     ),
             );
         } else {
@@ -1205,7 +2231,8 @@ fn render_chart_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
                             .text_right()
                             .text_size(px(11.0))
                             .text_color(theme.muted_foreground)
-                            .child(display),
+                            .cursor_text()
+                            .child(card_text(display)),
                     )
             });
             content = content.child(
@@ -1221,7 +2248,8 @@ fn render_chart_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
                             .text_xs()
                             .text_color(theme.foreground)
                             .truncate()
-                            .child(label),
+                            .cursor_text()
+                            .child(card_text(label)),
                     )
                     .child(v_flex().flex_1().gap_1().children(bars)),
             );
@@ -1274,7 +2302,8 @@ fn render_before_after_bars(
                     .text_xs()
                     .text_color(theme.foreground)
                     .truncate()
-                    .child(label),
+                    .cursor_text()
+                    .child(card_text(label)),
             )
             .child(
                 div()
@@ -1307,7 +2336,8 @@ fn render_before_after_bars(
                     .flex_none()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format_chart_value(was_raw, unit)),
+                    .cursor_text()
+                    .child(card_text(format_chart_value(was_raw, unit))),
             )
             .child(
                 div()
@@ -1315,7 +2345,8 @@ fn render_before_after_bars(
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.foreground)
-                    .child(format_chart_value(now_raw, unit)),
+                    .cursor_text()
+                    .child(card_text(format_chart_value(now_raw, unit))),
             )
     });
 
@@ -1352,7 +2383,8 @@ fn render_column_chart(card: &ReplyCard, unit: &str, cx: &App) -> AnyElement {
                     .text_size(px(11.0))
                     .text_color(theme.muted_foreground)
                     .truncate()
-                    .child(format_chart_value(raw, unit)),
+                    .cursor_text()
+                    .child(card_text(format_chart_value(raw, unit))),
             )
             .child(
                 div()
@@ -1377,7 +2409,8 @@ fn render_column_chart(card: &ReplyCard, unit: &str, cx: &App) -> AnyElement {
                     .text_size(px(11.0))
                     .text_color(theme.foreground)
                     .truncate()
-                    .child(label),
+                    .cursor_text()
+                    .child(card_text(label)),
             )
     });
 
@@ -1451,7 +2484,8 @@ fn render_share_chart(card: &ReplyCard, card_key: &str, unit: &str, cx: &App) ->
                                 .truncate()
                                 .text_xs()
                                 .text_color(theme.foreground)
-                                .child(label.clone()),
+                                .cursor_text()
+                                .child(card_text(label.clone())),
                         ),
                 )
                 .child(
@@ -1463,7 +2497,8 @@ fn render_share_chart(card: &ReplyCard, card_key: &str, unit: &str, cx: &App) ->
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(format_chart_value(raw, unit)),
+                                .cursor_text()
+                                .child(card_text(format_chart_value(raw, unit))),
                         )
                         .child(
                             div()
@@ -1472,7 +2507,8 @@ fn render_share_chart(card: &ReplyCard, card_key: &str, unit: &str, cx: &App) ->
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
-                                .child(format!("{pct:.0}%")),
+                                .cursor_text()
+                                .child(card_text(format!("{pct:.0}%"))),
                         ),
                 )
         }));
@@ -1537,14 +2573,16 @@ fn render_usage_card(card: &ReplyCard, cx: &App) -> AnyElement {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child(what),
+                            .cursor_text()
+                            .child(card_text(what)),
                     )
                     .child(
                         div()
                             .flex_none()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(format!("{used_str} / {limit_str}")),
+                            .cursor_text()
+                            .child(card_text(format!("{used_str} / {limit_str}"))),
                     ),
             )
             .child(
@@ -1561,7 +2599,8 @@ fn render_usage_card(card: &ReplyCard, cx: &App) -> AnyElement {
                     div()
                         .text_size(px(11.0))
                         .text_color(theme.muted_foreground)
-                        .child(note),
+                        .cursor_text()
+                        .child(card_text(note)),
                 )
             })
     });
@@ -1611,7 +2650,8 @@ fn render_state_list_card(card: &ReplyCard, cx: &App) -> AnyElement {
                                     .line_height(relative(1.45))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
-                                    .child(name),
+                                    .cursor_text()
+                                    .child(card_text(name)),
                             )
                             .when(!detail.is_empty(), |this| {
                                 this.child(
@@ -1622,7 +2662,8 @@ fn render_state_list_card(card: &ReplyCard, cx: &App) -> AnyElement {
                                         .text_xs()
                                         .line_height(relative(1.45))
                                         .text_color(theme.muted_foreground)
-                                        .child(detail),
+                                        .cursor_text()
+                                        .child(card_text(detail)),
                                 )
                             }),
                     ),
@@ -1639,7 +2680,8 @@ fn render_state_list_card(card: &ReplyCard, cx: &App) -> AnyElement {
                         .text_color(color)
                         .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(state_raw.to_string()),
+                        .cursor_text()
+                        .child(card_text(state_raw.to_string())),
                 )
             })
     });
@@ -1681,7 +2723,8 @@ fn render_points_card(card: &ReplyCard, cx: &App) -> AnyElement {
                             .line_height(relative(1.45))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child(point),
+                            .cursor_text()
+                            .child(card_text(point)),
                     )
                     .when(!why.is_empty(), |this| {
                         this.child(
@@ -1692,7 +2735,8 @@ fn render_points_card(card: &ReplyCard, cx: &App) -> AnyElement {
                                 .text_xs()
                                 .line_height(relative(1.45))
                                 .text_color(theme.muted_foreground)
-                                .child(why),
+                                .cursor_text()
+                                .child(card_text(why)),
                         )
                     }),
             )
@@ -1703,7 +2747,8 @@ fn render_points_card(card: &ReplyCard, cx: &App) -> AnyElement {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.info)
-                        .child(figure),
+                        .cursor_text()
+                        .child(card_text(figure)),
                 )
             })
     });
@@ -1739,7 +2784,8 @@ fn render_facts_card(card: &ReplyCard, cx: &App) -> AnyElement {
                     .text_xs()
                     .line_height(relative(1.45))
                     .text_color(theme.muted_foreground)
-                    .child(key),
+                    .cursor_text()
+                    .child(card_text(key)),
             )
             .child(
                 div()
@@ -1751,7 +2797,8 @@ fn render_facts_card(card: &ReplyCard, cx: &App) -> AnyElement {
                     .line_height(relative(1.45))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
-                    .child(val),
+                    .cursor_text()
+                    .child(card_text(val)),
             )
     });
 
@@ -1760,7 +2807,9 @@ fn render_facts_card(card: &ReplyCard, cx: &App) -> AnyElement {
 
 fn render_links_card(
     card: &ReplyCard,
+    card_key: &str,
     callbacks: Option<&ReplyCardCallbacks>,
+    menu_context: &ReplyCardMenuContext,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -1775,9 +2824,11 @@ fn render_links_card(
         let is_last = idx + 1 == card.rows.len();
         let open_cb = callbacks.map(|cb| cb.open_link.clone());
         let click_url = url.clone();
+        let row_menu_ctx = menu_context.clone();
+        let row_menu_url = url.clone();
 
-        h_flex()
-            .id(SharedString::from(format!("rc-link:{idx}:{name}")))
+        let row_el = h_flex()
+            .id(SharedString::from(format!("rc-link:{card_key}:{idx}")))
             .w_full()
             .items_center()
             .justify_between()
@@ -1793,6 +2844,9 @@ fn render_links_card(
                 this.cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .on_click(move |_, window, cx| {
+                        if TextSelection::has_selection(window, cx) {
+                            return;
+                        }
                         if let Some(cb) = open_cb.as_ref() {
                             cb(click_url.clone(), window, cx);
                         }
@@ -1819,7 +2873,7 @@ fn render_links_card(
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
-                                    .child(name),
+                                    .child(card_text(name)),
                             ),
                     )
                     .when(!note.is_empty(), |this| {
@@ -1828,7 +2882,7 @@ fn render_links_card(
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .truncate()
-                                .child(note),
+                                .child(card_text(note)),
                         )
                     }),
             )
@@ -1843,9 +2897,26 @@ fn render_links_card(
                         .bg(color.opacity(0.12))
                         .text_color(color)
                         .text_size(px(11.0))
-                        .child(state),
+                        .child(card_text(state)),
                 )
-            })
+            });
+
+        if !row_menu_url.trim().is_empty() {
+            let row_action = ReplyCardRowMenuAction::Link { url: row_menu_url };
+            row_el
+                .context_menu(move |menu, window, cx| {
+                    build_reply_card_context_menu(
+                        menu,
+                        &row_menu_ctx,
+                        Some(&row_action),
+                        window,
+                        cx,
+                    )
+                })
+                .into_any_element()
+        } else {
+            row_el.into_any_element()
+        }
     });
 
     v_flex().w_full().children(rows).into_any_element()
@@ -1853,7 +2924,9 @@ fn render_links_card(
 
 fn render_files_card(
     card: &ReplyCard,
+    card_key: &str,
     callbacks: Option<&ReplyCardCallbacks>,
+    menu_context: &ReplyCardMenuContext,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -1868,10 +2941,12 @@ fn render_files_card(
         let kind = file_icon_descriptor(&path, FileEntryKind::File).kind;
         let open_cb = callbacks.map(|cb| cb.open_file.clone());
         let click_path = path.clone();
+        let row_menu_ctx = menu_context.clone();
+        let row_menu_path = path.clone();
         let is_last = idx + 1 == card.rows.len();
 
-        h_flex()
-            .id(SharedString::from(format!("rc-file:{idx}:{path}")))
+        let row_el = h_flex()
+            .id(SharedString::from(format!("rc-file:{card_key}:{idx}")))
             .w_full()
             .items_center()
             .justify_between()
@@ -1887,6 +2962,9 @@ fn render_files_card(
                 this.cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .on_click(move |_, window, cx| {
+                        if TextSelection::has_selection(window, cx) {
+                            return;
+                        }
                         if let Some(cb) = open_cb.as_ref() {
                             cb(click_path.clone(), window, cx);
                         }
@@ -1910,7 +2988,7 @@ fn render_files_card(
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
-                                    .child(path),
+                                    .child(card_text(path)),
                             ),
                     )
                     .when(!note.is_empty(), |this| {
@@ -1919,7 +2997,7 @@ fn render_files_card(
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .truncate()
-                                .child(note),
+                                .child(card_text(note)),
                         )
                     }),
             )
@@ -1931,12 +3009,39 @@ fn render_files_card(
                     .font_family(theme.mono_font_family.clone())
                     .text_xs()
                     .when_some(added, |this, n| {
-                        this.child(div().text_color(theme.success).child(format!("+{n}")))
+                        this.child(
+                            div()
+                                .text_color(theme.success)
+                                .child(card_text_space(format!("+{n}"))),
+                        )
                     })
                     .when_some(removed, |this, n| {
-                        this.child(div().text_color(theme.danger).child(format!("\u{2212}{n}")))
+                        this.child(
+                            div()
+                                .text_color(theme.danger)
+                                .child(card_text_space(format!("\u{2212}{n}"))),
+                        )
                     }),
-            )
+            );
+
+        if !row_menu_path.trim().is_empty() {
+            let row_action = ReplyCardRowMenuAction::File {
+                path: row_menu_path,
+            };
+            row_el
+                .context_menu(move |menu, window, cx| {
+                    build_reply_card_context_menu(
+                        menu,
+                        &row_menu_ctx,
+                        Some(&row_action),
+                        window,
+                        cx,
+                    )
+                })
+                .into_any_element()
+        } else {
+            row_el.into_any_element()
+        }
     });
 
     v_flex().w_full().children(rows).into_any_element()
@@ -1971,7 +3076,8 @@ fn render_timeline_card(card: &ReplyCard, cx: &App) -> AnyElement {
                     .text_size(px(11.0))
                     .text_color(theme.muted_foreground)
                     .truncate()
-                    .child(time),
+                    .cursor_text()
+                    .child(card_text(time)),
             )
             .child(
                 v_flex()
@@ -2000,14 +3106,16 @@ fn render_timeline_card(card: &ReplyCard, cx: &App) -> AnyElement {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child(what),
+                            .cursor_text()
+                            .child(card_text(what)),
                     )
                     .when(!detail.is_empty(), |this| {
                         this.child(
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(detail),
+                                .cursor_text()
+                                .child(card_text(detail)),
                         )
                     }),
             )
@@ -2053,9 +3161,9 @@ fn render_code_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
             (*line).to_string()
         };
         let styled = if line_hl.is_empty() {
-            StyledText::new(text)
+            CardSelectableText::new(text)
         } else {
-            StyledText::new(text).with_highlights(line_hl)
+            CardSelectableText::new(text).with_highlights(line_hl)
         };
         line_rows.push(
             h_flex()
@@ -2079,6 +3187,7 @@ fn render_code_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
                         .font_family(theme.mono_font_family.clone())
                         .text_size(px(12.0))
                         .text_color(theme.foreground)
+                        .cursor_text()
                         .child(styled),
                 ),
         );
@@ -2119,7 +3228,8 @@ fn render_code_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
                                 .font_family(theme.mono_font_family.clone())
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(mark),
+                                .cursor_text()
+                                .child(card_text(mark)),
                         )
                         .child(
                             div()
@@ -2127,7 +3237,8 @@ fn render_code_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
                                 .flex_1()
                                 .text_xs()
                                 .text_color(theme.foreground)
-                                .child(note),
+                                .cursor_text()
+                                .child(card_text(note)),
                         )
                 })),
         );
@@ -2135,12 +3246,15 @@ fn render_code_card(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
     out.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_todo_card(
     card: &ReplyCard,
     card_key: &str,
+    dom_key: &str,
     memory: &ReplyCardMemory,
     locale: ResolvedLocale,
     callbacks: Option<&ReplyCardCallbacks>,
+    menu_context: &ReplyCardMenuContext,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -2159,9 +3273,11 @@ fn render_todo_card(
             .map(str::trim)
             .filter(|cmd| !cmd.is_empty())
             .map(str::to_string);
+        let row_menu_ctx = menu_context.clone();
+        let row_menu_cmd = command.clone();
 
-        h_flex()
-            .id(SharedString::from(format!("rc-todo:{card_key}:{idx}")))
+        let row_el = h_flex()
+            .id(SharedString::from(format!("rc-todo:{dom_key}:{idx}")))
             .w_full()
             .items_start()
             .justify_between()
@@ -2170,14 +3286,17 @@ fn render_todo_card(
             .child(
                 h_flex()
                     .id(SharedString::from(format!(
-                        "rc-todo-toggle:{card_key}:{idx}"
+                        "rc-todo-toggle:{dom_key}:{idx}"
                     )))
                     .min_w_0()
                     .flex_1()
                     .items_start()
                     .gap_2()
                     .cursor_pointer()
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
+                        if TextSelection::has_selection(window, cx) {
+                            return;
+                        }
                         if let Some(cb) = cb_clone.as_ref() {
                             (cb.mutate_memory)(
                                 key_clone.clone(),
@@ -2228,14 +3347,14 @@ fn render_todo_card(
                                     } else {
                                         theme.foreground
                                     })
-                                    .child(what),
+                                    .child(card_text(what)),
                             )
                             .when(!how.is_empty() && command.is_none(), |this| {
                                 this.child(
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child(how.clone()),
+                                        .child(card_text(how.clone())),
                                 )
                             }),
                     ),
@@ -2258,11 +3377,12 @@ fn render_todo_card(
                                 .font_family(theme.mono_font_family.clone())
                                 .text_size(px(11.0))
                                 .text_color(theme.foreground)
-                                .child(cmd),
+                                .cursor_text()
+                                .child(card_text(cmd)),
                         )
                         .child(
                             Clipboard::new(SharedString::from(format!(
-                                "rc-todo-copy:{card_key}:{idx}"
+                                "rc-todo-copy:{dom_key}:{idx}"
                             )))
                             .xsmall()
                             .value(copy_val)
@@ -2274,7 +3394,24 @@ fn render_todo_card(
                             )),
                         ),
                 )
-            })
+            });
+
+        if let Some(cmd) = row_menu_cmd {
+            let row_action = ReplyCardRowMenuAction::Command { command: cmd };
+            row_el
+                .context_menu(move |menu, window, cx| {
+                    build_reply_card_context_menu(
+                        menu,
+                        &row_menu_ctx,
+                        Some(&row_action),
+                        window,
+                        cx,
+                    )
+                })
+                .into_any_element()
+        } else {
+            row_el.into_any_element()
+        }
     });
 
     v_flex().w_full().children(rows).into_any_element()
@@ -2301,9 +3438,20 @@ fn render_draft_card(
                     .child(
                         div()
                             .text_color(theme.muted_foreground)
-                            .child(locale::text_for(locale, "To:", "收件人：", "收件人：")),
+                            .cursor_text()
+                            .child(card_text_space(locale::text_for(
+                                locale,
+                                "To:",
+                                "收件人：",
+                                "收件人：",
+                            ))),
                     )
-                    .child(div().text_color(theme.foreground).child(to.to_string())),
+                    .child(
+                        div()
+                            .text_color(theme.foreground)
+                            .cursor_text()
+                            .child(card_text_space(to.to_string())),
+                    ),
             )
         })
         .when_some(card.subject(), |this, subject| {
@@ -2314,13 +3462,20 @@ fn render_draft_card(
                     .child(
                         div()
                             .text_color(theme.muted_foreground)
-                            .child(locale::text_for(locale, "Subject:", "主题：", "主旨：")),
+                            .cursor_text()
+                            .child(card_text_space(locale::text_for(
+                                locale,
+                                "Subject:",
+                                "主题：",
+                                "主旨：",
+                            ))),
                     )
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child(subject.to_string()),
+                            .cursor_text()
+                            .child(card_text_space(subject.to_string())),
                     ),
             )
         })
@@ -2334,7 +3489,8 @@ fn render_draft_card(
                 .p_3()
                 .text_xs()
                 .text_color(theme.foreground)
-                .child(body),
+                .cursor_text()
+                .child(card_text(body)),
         )
         .child(
             h_flex().w_full().justify_end().child(
@@ -2359,6 +3515,7 @@ fn render_draft_card(
 fn render_choice_card(
     card: &ReplyCard,
     card_key: &str,
+    dom_key: &str,
     memory: &ReplyCardMemory,
     locale: ResolvedLocale,
     callbacks: Option<&ReplyCardCallbacks>,
@@ -2384,7 +3541,7 @@ fn render_choice_card(
         let reply_text = option.clone();
 
         h_flex()
-            .id(SharedString::from(format!("rc-choice:{card_key}:{idx}")))
+            .id(SharedString::from(format!("rc-choice:{dom_key}:{idx}")))
             .w_full()
             .items_center()
             .justify_between()
@@ -2408,6 +3565,9 @@ fn render_choice_card(
                 this.cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .on_click(move |_, window, cx| {
+                        if TextSelection::has_selection(window, cx) {
+                            return;
+                        }
                         if let Some(cb) = cb_clone.as_ref() {
                             let chosen_text = reply_text.clone();
                             (cb.mutate_memory)(
@@ -2442,7 +3602,7 @@ fn render_choice_card(
                                     .line_height(relative(1.45))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child(option),
+                                    .child(card_text(option)),
                             )
                             .when(is_best, |this| {
                                 this.child(
@@ -2468,7 +3628,7 @@ fn render_choice_card(
                                 .text_xs()
                                 .line_height(relative(1.45))
                                 .text_color(theme.muted_foreground)
-                                .child(why),
+                                .child(card_text(why)),
                         )
                     }),
             )
@@ -2478,7 +3638,7 @@ fn render_choice_card(
                         .flex_none()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(cost),
+                        .child(card_text(cost)),
                 )
             })
     });
@@ -2489,6 +3649,7 @@ fn render_choice_card(
 fn render_ask_card(
     card: &ReplyCard,
     card_key: &str,
+    dom_key: &str,
     memory: &ReplyCardMemory,
     locale: ResolvedLocale,
     callbacks: Option<&ReplyCardCallbacks>,
@@ -2526,7 +3687,7 @@ fn render_ask_card(
             let opt_val = opt.clone();
             div()
                 .id(SharedString::from(format!(
-                    "rc-ask-opt:{card_key}:{q_idx}:{o_idx}"
+                    "rc-ask-opt:{dom_key}:{q_idx}:{o_idx}"
                 )))
                 .rounded(px(7.0))
                 .border_1()
@@ -2550,7 +3711,10 @@ fn render_ask_card(
                     theme.foreground
                 })
                 .when(!already_sent && callbacks.is_some(), |this| {
-                    this.cursor_pointer().on_click(move |_, _, cx| {
+                    this.cursor_pointer().on_click(move |_, window, cx| {
+                        if TextSelection::has_selection(window, cx) {
+                            return;
+                        }
                         if let Some(cb) = cb_clone.as_ref() {
                             let val = opt_val.clone();
                             (cb.mutate_memory)(
@@ -2563,7 +3727,7 @@ fn render_ask_card(
                         }
                     })
                 })
-                .child(opt)
+                .child(card_text_space(opt))
         });
 
         question_views.push(
@@ -2575,7 +3739,8 @@ fn render_ask_card(
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child(question),
+                        .cursor_text()
+                        .child(card_text(question)),
                 )
                 .child(h_flex().flex_wrap().gap_1p5().children(pills)),
         );
@@ -2601,7 +3766,7 @@ fn render_ask_card(
         .when(!already_sent && callbacks.is_some(), |this| {
             this.child(
                 h_flex().w_full().justify_end().pt_1().child(
-                    Button::new(SharedString::from(format!("rc-ask-submit:{card_key}")))
+                    Button::new(SharedString::from(format!("rc-ask-submit:{dom_key}")))
                         .small()
                         .primary()
                         .label(locale::text_for(
@@ -2633,6 +3798,7 @@ fn render_ask_card(
 fn render_form_card(
     card: &ReplyCard,
     card_key: &str,
+    dom_key: &str,
     memory: &ReplyCardMemory,
     locale: ResolvedLocale,
     callbacks: Option<&ReplyCardCallbacks>,
@@ -2686,7 +3852,8 @@ fn render_form_card(
                         .text_xs()
                         .line_height(relative(1.45))
                         .text_color(theme.muted_foreground)
-                        .child(name),
+                        .cursor_text()
+                        .child(card_text(name)),
                 )
                 .child(
                     h_flex()
@@ -2698,14 +3865,16 @@ fn render_form_card(
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
-                                .child(val),
+                                .cursor_text()
+                                .child(card_text(val)),
                         )
                         .when(!unit.is_empty(), |this| {
                             this.child(
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(unit),
+                                    .cursor_text()
+                                    .child(card_text_space(unit)),
                             )
                         }),
                 )
@@ -2713,7 +3882,7 @@ fn render_form_card(
         .when(!already_sent && callbacks.is_some(), |this| {
             this.child(
                 h_flex().w_full().justify_end().pt_1().child(
-                    Button::new(SharedString::from(format!("rc-form-submit:{card_key}")))
+                    Button::new(SharedString::from(format!("rc-form-submit:{dom_key}")))
                         .small()
                         .primary()
                         .label(card.action_label().unwrap_or_else(|| {
@@ -2762,11 +3931,12 @@ fn render_app_card(
                 .font_family(theme.mono_font_family.clone())
                 .text_size(px(11.5))
                 .text_color(theme.muted_foreground)
-                .child(if preview_lines.is_empty() {
+                .cursor_text()
+                .child(card_text(if preview_lines.is_empty() {
                     "<html>...</html>".to_string()
                 } else {
                     preview_lines
-                }),
+                })),
         )
         .child(
             h_flex().w_full().justify_end().child(
@@ -2806,7 +3976,8 @@ fn render_data_table(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
                     .text_xs()
                     .line_height(relative(1.45))
                     .text_color(theme.foreground)
-                    .child(row.join(" · "))
+                    .cursor_text()
+                    .child(card_text(row.join(" · ")))
             }))
             .into_any_element();
     };
@@ -2840,7 +4011,8 @@ fn render_data_table(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
                         .line_height(relative(1.4))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.table_head_foreground)
-                        .child(headers.get(c).cloned().unwrap_or_default()),
+                        .cursor_text()
+                        .child(card_text(headers.get(c).cloned().unwrap_or_default())),
                 )
         }));
 
@@ -2871,7 +4043,8 @@ fn render_data_table(card: &ReplyCard, card_key: &str, cx: &App) -> AnyElement {
                             .text_xs()
                             .line_height(relative(1.45))
                             .text_color(theme.foreground)
-                            .child(row.get(c).cloned().unwrap_or_default()),
+                            .cursor_text()
+                            .child(card_text(row.get(c).cloned().unwrap_or_default())),
                     )
             }))
     });
@@ -2962,5 +4135,414 @@ fn render_state_badge_icon(state: ReplyCardState, cx: &App) -> AnyElement {
             .border_1()
             .border_color(theme.muted_foreground.opacity(0.6))
             .into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use gpui::{
+        AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, Modifiers,
+        MouseButton, ParentElement as _, Render, Styled as _, TestAppContext, Window, div, point,
+        px,
+    };
+    use gpui_base::{
+        Root, TextSelection,
+        text::{MarkdownExtensions, TextView, TextViewState},
+    };
+    use gpui_component::{menu::PopupMenu, v_flex};
+    use vibex_core::IntelligentUiMode;
+
+    use super::{
+        ReplyCardCallbacks, ReplyCardMarkdownPlugin, ReplyCardMenuContext, ReplyCardRowMenuAction,
+        ReplyCardSelectionStore, ReplyCardStore, build_reply_card_context_menu,
+        render_reply_card_frame,
+    };
+    use crate::locale::ResolvedLocale;
+    use vibex_ui::reply_cards::parse_reply_card;
+
+    #[derive(Default)]
+    struct RecordedActions {
+        quoted: Vec<String>,
+        found: Vec<String>,
+        links: Vec<String>,
+        files: Vec<String>,
+        replies: Vec<String>,
+    }
+
+    fn make_test_callbacks(
+        selection_store: &Entity<ReplyCardSelectionStore>,
+        memory_store: Arc<Mutex<ReplyCardStore>>,
+        recorded: Arc<Mutex<RecordedActions>>,
+    ) -> ReplyCardCallbacks {
+        let read_mem = memory_store.clone();
+        let mutate_mem = memory_store;
+        let rec_reply = recorded.clone();
+        let rec_file = recorded.clone();
+        let rec_link = recorded.clone();
+        let rec_quote = recorded.clone();
+        let rec_find = recorded;
+        ReplyCardCallbacks {
+            selection_store: Some(selection_store.downgrade()),
+            read_memory: Arc::new(move |key, _| read_mem.lock().unwrap().get(key)),
+            mutate_memory: Arc::new(move |key, mutate, _| {
+                mutate_mem.lock().unwrap().update(&key, mutate);
+            }),
+            send_reply: Arc::new(move |text, _, _| {
+                rec_reply.lock().unwrap().replies.push(text);
+            }),
+            open_file: Arc::new(move |path, _, _| {
+                rec_file.lock().unwrap().files.push(path);
+            }),
+            open_link: Arc::new(move |url, _, _| {
+                rec_link.lock().unwrap().links.push(url);
+            }),
+            quote_in_composer: Arc::new(move |text, _, _| {
+                rec_quote.lock().unwrap().quoted.push(text);
+            }),
+            find_in_conversation: Arc::new(move |query, _, _| {
+                rec_find.lock().unwrap().found.push(query);
+            }),
+        }
+    }
+
+    #[gpui::test]
+    fn summary_card_inside_text_view_supports_pointer_selection_without_leaking_prose(
+        cx: &mut TestAppContext,
+    ) {
+        struct MarkdownCardHost {
+            state: Entity<TextViewState>,
+            callbacks: ReplyCardCallbacks,
+        }
+
+        impl Render for MarkdownCardHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let plugin = ReplyCardMarkdownPlugin::new(
+                    "test-session",
+                    IntelligentUiMode::Full,
+                    false,
+                    ResolvedLocale::ZhCn,
+                    Some(self.callbacks.clone()),
+                );
+                let extensions = MarkdownExtensions::default()
+                    .parser_revision(plugin.parser_revision())
+                    .plugin(plugin);
+                div()
+                    .id("md-card-host")
+                    .debug_selector(|| "md-card-host".into())
+                    .w(px(640.0))
+                    .p_4()
+                    .child(
+                        TextView::new(&self.state)
+                            .selectable(true)
+                            .markdown_extensions(extensions),
+                    )
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let selection_store = cx.new(|_| ReplyCardSelectionStore::default());
+        let memory_store = Arc::new(Mutex::new(ReplyCardStore::default()));
+        let recorded = Arc::new(Mutex::new(RecordedActions::default()));
+        let callbacks = make_test_callbacks(&selection_store, memory_store, recorded);
+
+        let markdown = concat!(
+            "Introductory prose paragraph before the card.\n\n",
+            "```vibex-card summary\n",
+            "title: Upgrade Assessment\n",
+            "| Field | Value |\n",
+            "| --- | --- |\n",
+            "| Target Version | 0.12.0 release ready |\n",
+            "| Risk Level | Low regression risk |\n",
+            "```\n\n",
+            "Trailing prose paragraph after the card.",
+        );
+        let text_state = cx.new(|cx| TextViewState::markdown(markdown, cx));
+
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| MarkdownCardHost {
+                state: text_state.clone(),
+                callbacks: callbacks.clone(),
+            });
+            Root::new(host, window, cx)
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let host_bounds = cx.debug_bounds("md-card-host").expect("host bounds");
+        let card_bounds = cx
+            .update(|_, cx| {
+                selection_store
+                    .read(cx)
+                    .surfaces
+                    .values()
+                    .next()
+                    .and_then(|entry| {
+                        let state = entry.painted.borrow();
+                        let first = state.runs.first()?.bounds();
+                        let last = state.runs.last()?.bounds();
+                        Some((first, last))
+                    })
+            })
+            .expect("card runs painted");
+        let (first_run, last_run) = card_bounds;
+
+        // Drag from the card title across the rows into the right-hand padding of the card.
+        let drag_start = point(first_run.left() + px(2.0), first_run.center().y);
+        let drag_end = point(host_bounds.right() - px(24.0), last_run.center().y);
+        cx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(drag_end, Some(MouseButton::Left), Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let selected = cx.update(TextSelection::selected_text);
+        assert!(
+            selected.contains("Upgrade Assessment")
+                && selected.contains("Target Version\t0.12.0 release ready")
+                && selected.contains("Risk Level\tLow regression risk"),
+            "expected structured card selection with tab/newline separators, got {selected:?}"
+        );
+        assert!(
+            !selected.contains("Introductory prose") && !selected.contains("Trailing prose"),
+            "dragging inside card padding must not leak into surrounding prose, got {selected:?}"
+        );
+
+        // Right-clicking preserves the active selection inside the card.
+        cx.simulate_mouse_down(drag_end, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(drag_end, MouseButton::Right, Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                TextSelection::has_selection(window, cx),
+                "right-clicking a Vibex card must preserve its text selection"
+            );
+            assert_eq!(TextSelection::selected_text(window, cx), selected);
+        });
+    }
+
+    #[gpui::test]
+    fn card_context_menu_isolates_selection_and_guards_clickable_rows(cx: &mut TestAppContext) {
+        struct TwoCardsHost {
+            callbacks: ReplyCardCallbacks,
+        }
+
+        impl Render for TwoCardsHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let status_card = parse_reply_card(
+                    Some("status"),
+                    "title: Release Checks\n| Item | Status | Detail |\n| --- | --- | --- |\n| #9262 Android blur | Warning | Fast fling stalls |\n",
+                    true,
+                );
+                let refs_card = parse_reply_card(
+                    Some("refs"),
+                    "title: Reference Links\n| Label | URL | Status | Detail |\n| --- | --- | --- | --- |\n| Upstream PR | https://example.com/pr/1 | Active | Fix blur |\n",
+                    true,
+                );
+                v_flex()
+                    .w(px(640.0))
+                    .gap_4()
+                    .p_4()
+                    .child(
+                        div()
+                            .id("status-card-wrap")
+                            .debug_selector(|| "status-card-wrap".into())
+                            .w_full()
+                            .child(render_reply_card_frame(
+                                &status_card,
+                                "card-status",
+                                false,
+                                false,
+                                ResolvedLocale::En,
+                                Some(&self.callbacks),
+                                window,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("refs-card-wrap")
+                            .debug_selector(|| "refs-card-wrap".into())
+                            .w_full()
+                            .child(render_reply_card_frame(
+                                &refs_card,
+                                "card-refs",
+                                false,
+                                false,
+                                ResolvedLocale::En,
+                                Some(&self.callbacks),
+                                window,
+                                cx,
+                            )),
+                    )
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let selection_store = cx.new(|_| ReplyCardSelectionStore::default());
+        let memory_store = Arc::new(Mutex::new(ReplyCardStore::default()));
+        let recorded = Arc::new(Mutex::new(RecordedActions::default()));
+        let callbacks = make_test_callbacks(&selection_store, memory_store, recorded.clone());
+
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| TwoCardsHost {
+                callbacks: callbacks.clone(),
+            });
+            Root::new(host, window, cx)
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let (status_first, status_last, refs_link_run) = cx.update(|_, cx| {
+            let store = selection_store.read(cx);
+            let status_entry = store.surfaces.get("inline:card-status").expect("status");
+            let status_state = status_entry.painted.borrow();
+            let refs_entry = store.surfaces.get("inline:card-refs").expect("refs");
+            let refs_state = refs_entry.painted.borrow();
+            let link_run = refs_state
+                .runs
+                .iter()
+                .find(|r| r.text().as_ref() == "Upstream PR")
+                .expect("link run")
+                .bounds();
+            (
+                status_state.runs.first().unwrap().bounds(),
+                status_state.runs.last().unwrap().bounds(),
+                link_run,
+            )
+        });
+
+        // 1. Select text in status card only.
+        let drag_start = point(status_first.left() + px(2.0), status_first.center().y);
+        let drag_end = point(status_last.right() - px(2.0), status_last.center().y);
+        cx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(drag_end, Some(MouseButton::Left), Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        cx.update(|window, cx| {
+            let store = selection_store.read(cx);
+            assert!(
+                store.surface_has_selection("inline:card-status", cx),
+                "status card must report active selection"
+            );
+            assert!(
+                !store.surface_has_selection("inline:card-refs", cx),
+                "unrelated refs card must not report active selection"
+            );
+
+            let status_handle = store
+                .surfaces
+                .get("inline:card-status")
+                .unwrap()
+                .handle
+                .clone();
+            let refs_handle = store
+                .surfaces
+                .get("inline:card-refs")
+                .unwrap()
+                .handle
+                .clone();
+            let status_card = parse_reply_card(
+                Some("status"),
+                "title: Release Checks\n| Item | Status | Detail |\n| --- | --- | --- |\n| #9262 Android blur | Warning | Fast fling stalls |\n",
+                true,
+            );
+            let refs_card = parse_reply_card(
+                Some("refs"),
+                "title: Reference Links\n| Label | URL | Status | Detail |\n| --- | --- | --- | --- |\n| Upstream PR | https://example.com/pr/1 | Active | Fix blur |\n",
+                true,
+            );
+
+            let status_ctx = ReplyCardMenuContext {
+                card: status_card,
+                card_key: "card-status".to_string(),
+                plain: false,
+                enlarged: false,
+                locale: ResolvedLocale::En,
+                callbacks: Some(callbacks.clone()),
+                handle: status_handle,
+                aside: Some("0 / 1".to_string()),
+                enlarge_title: "Release Checks".to_string(),
+            };
+            let refs_ctx = ReplyCardMenuContext {
+                card: refs_card,
+                card_key: "card-refs".to_string(),
+                plain: false,
+                enlarged: false,
+                locale: ResolvedLocale::En,
+                callbacks: Some(callbacks.clone()),
+                handle: refs_handle,
+                aside: None,
+                enlarge_title: "Reference Links".to_string(),
+            };
+
+            let menu_with_sel = PopupMenu::build(window, cx, |menu, window, cx| {
+                build_reply_card_context_menu(menu, &status_ctx, None, window, cx)
+            });
+            assert!(
+                !menu_with_sel.read(cx).is_empty(),
+                "selection context menu on status card must have items"
+            );
+
+            let row_action = ReplyCardRowMenuAction::Link {
+                url: "https://example.com/pr/1".to_string(),
+            };
+            let refs_menu = PopupMenu::build(window, cx, |menu, window, cx| {
+                build_reply_card_context_menu(menu, &refs_ctx, Some(&row_action), window, cx)
+            });
+            assert!(
+                !refs_menu.read(cx).is_empty(),
+                "card context menu on refs link row must have items"
+            );
+        });
+
+        // 2. Drag-selecting across the clickable refs link row selects text without opening the URL.
+        let link_start = point(refs_link_run.left() + px(2.0), refs_link_run.center().y);
+        let link_end = point(refs_link_run.right() - px(2.0), refs_link_run.center().y);
+        cx.simulate_mouse_down(link_start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(link_end, Some(MouseButton::Left), Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_mouse_up(link_end, MouseButton::Left, Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let link_selected = cx.update(TextSelection::selected_text);
+        assert!(
+            link_selected.contains("Upstream") || link_selected.contains("PR"),
+            "dragging across refs link row must select link text, got {link_selected:?}"
+        );
+        assert!(
+            recorded.lock().unwrap().links.is_empty(),
+            "dragging across a refs row must not trigger open_link"
+        );
+
+        // 3. A plain click (no drag) on the refs link row still opens the URL.
+        let click_pt = refs_link_run.center();
+        cx.simulate_mouse_down(click_pt, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(click_pt, MouseButton::Left, Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            recorded.lock().unwrap().links,
+            vec!["https://example.com/pr/1".to_string()],
+            "plain click on refs row must still open the URL"
+        );
     }
 }
