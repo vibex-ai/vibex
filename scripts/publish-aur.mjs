@@ -38,6 +38,7 @@ const DEFAULT_PKGBUILD = "packaging/aur/vibex-bin/PKGBUILD";
 const NIGHTLY_PKGBUILD = "packaging/aur/vibex-nightly-bin/PKGBUILD";
 const ARCHITECTURES = ["x86_64", "aarch64"];
 const AUR_RPC = "https://aur.archlinux.org/rpc/v5/info";
+const AUR_PLAIN_PKGBUILD = "https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD";
 const DEFAULT_REPOSITORY = "vibex-ai/vibex";
 const NIGHTLY_REPOSITORY = "vibex-ai/vibex-nightly";
 const LICENSE_REPOSITORY = "vibex-ai/vibex";
@@ -173,6 +174,41 @@ function compareVersions(left, right) {
     }
   }
   return 0;
+}
+
+export function parsePkgrel(publishedVersion) {
+  const dash = typeof publishedVersion === "string" ? publishedVersion.lastIndexOf("-") : -1;
+  if (dash < 0) return 1;
+  const raw = publishedVersion.slice(dash + 1).trim();
+  if (!/^[1-9]\d*$/u.test(raw)) return 1;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : 1;
+}
+
+function readChecksumArray(source, name) {
+  const opener = `${name}=(`;
+  const start = source.indexOf(opener);
+  if (start < 0) return null;
+  const end = source.indexOf("\n)", start);
+  if (end < 0) return null;
+  const block = source.slice(start + opener.length, end);
+  const values = [];
+  for (const match of block.matchAll(/'([^']+)'/gu)) {
+    values.push(match[1]);
+  }
+  return values;
+}
+
+export function pkgbuildMatchesChecksums(pkgbuildSource, archives, licenseSha) {
+  if (typeof pkgbuildSource !== "string" || pkgbuildSource.length === 0) return false;
+  for (const arch of ARCHITECTURES) {
+    const actual = readChecksumArray(pkgbuildSource, `sha256sums_${arch}`);
+    if (!actual || actual.length !== 2) return false;
+    if (actual[0] !== archives[arch]?.sha256 || actual[1] !== licenseSha) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export async function sha256File(file) {
@@ -404,6 +440,84 @@ export async function currentAurVersion(
 
   const result = payload?.results?.[0];
   return result?.Version ?? null;
+}
+
+export async function currentAurPkgbuild(
+  packageName,
+  {
+    timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    fetchImpl = fetch,
+    maxBytes = DEFAULT_MAX_AUR_RPC_BYTES
+  } = {}
+) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    fail(`invalid maxBytes ceiling: ${maxBytes}`);
+  }
+  const url = `${AUR_PLAIN_PKGBUILD}?h=${encodeURIComponent(packageName)}`;
+  const response = await fetchImpl(url, {
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  await assertNoHttpsDowngrade(url, response);
+  if (response.status === 404) {
+    await response.body?.cancel?.().catch(() => {});
+    return null;
+  }
+  if (!response.ok) {
+    await response.body?.cancel?.().catch(() => {});
+    fail(`AUR PKGBUILD request answered ${response.status}`);
+  }
+  await parseContentLength(url, response, maxBytes);
+
+  if (response.body) {
+    const chunks = [];
+    let bytes = 0;
+    if (typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const data = toBufferChunk(value);
+          bytes += data.byteLength;
+          if (bytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            fail(`AUR PKGBUILD response exceeded maximum allowed ${maxBytes} bytes`);
+          }
+          chunks.push(data);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      let exceeded = false;
+      for await (const chunk of response.body) {
+        const data = toBufferChunk(chunk);
+        bytes += data.byteLength;
+        if (bytes > maxBytes) {
+          exceeded = true;
+          break;
+        }
+        chunks.push(data);
+      }
+      if (exceeded) {
+        await response.body.cancel?.().catch(() => {});
+        fail(`AUR PKGBUILD response exceeded maximum allowed ${maxBytes} bytes`);
+      }
+    }
+    return Buffer.concat(chunks, bytes).toString("utf8");
+  }
+  if (typeof response.arrayBuffer === "function") {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.byteLength > maxBytes) {
+      fail(`AUR PKGBUILD response exceeded maximum allowed ${maxBytes} bytes`);
+    }
+    return buffer.toString("utf8");
+  }
+  const text = await response.text();
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    fail(`AUR PKGBUILD response exceeded maximum allowed ${maxBytes} bytes`);
+  }
+  return text;
 }
 
 function run(command, args, options = {}) {
@@ -735,6 +849,48 @@ async function runSelfTest() {
       /non-HTTPS URL/u
     );
     assert.equal(aurDowngradeCancelled, true);
+
+    assert.equal(parsePkgrel("0.2.3-1"), 1);
+    assert.equal(parsePkgrel("0.2.3-4"), 4);
+    assert.equal(parsePkgrel("0.2.3"), 1);
+    const samplePkgbuild = [
+      "sha256sums_x86_64=(",
+      "  'aaa111'",
+      "  'lic999'",
+      ")",
+      "sha256sums_aarch64=(",
+      "  'bbb222'",
+      "  'lic999'",
+      ")"
+    ].join("\n");
+    assert.equal(
+      pkgbuildMatchesChecksums(
+        samplePkgbuild,
+        { x86_64: { sha256: "aaa111" }, aarch64: { sha256: "bbb222" } },
+        "lic999"
+      ),
+      true
+    );
+    assert.equal(
+      pkgbuildMatchesChecksums(
+        samplePkgbuild,
+        { x86_64: { sha256: "ccc333" }, aarch64: { sha256: "bbb222" } },
+        "lic999"
+      ),
+      false
+    );
+    const fetchedPkgbuild = await currentAurPkgbuild("vibex-bin", {
+      timeoutMs: 5_000,
+      maxBytes: 1024,
+      fetchImpl: async () => new Response(samplePkgbuild, { status: 200 })
+    });
+    assert.equal(fetchedPkgbuild, samplePkgbuild);
+    const missingPkgbuild = await currentAurPkgbuild("vibex-bin", {
+      timeoutMs: 5_000,
+      maxBytes: 1024,
+      fetchImpl: async () => new Response("Not Found", { status: 404 })
+    });
+    assert.equal(missingPkgbuild, null);
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolveClose) => server.close(resolveClose));
@@ -814,17 +970,13 @@ async function main() {
   const licenseRef = args.licenseRef || (args.channel === "nightly" ? "main" : `v${version}`);
 
   const published = await currentAurVersion(args.packageName);
-  if (published && compareVersions(pkgver, published) <= 0) {
+  const versionOrder = published ? compareVersions(pkgver, published) : 1;
+  if (published && versionOrder < 0) {
     console.log(
       `AUR already carries ${args.packageName} ${published}; nothing newer to publish for ${pkgver}.`
     );
     return;
   }
-  console.log(
-    published
-      ? `AUR ${args.packageName} ${published} -> ${pkgver}`
-      : `AUR ${args.packageName} is new at ${pkgver}`
-  );
 
   const archives = {};
   for (const arch of ARCHITECTURES) {
@@ -853,6 +1005,27 @@ async function main() {
     licenseSha = digest;
   }
 
+  let pkgrel = 1;
+  if (published && versionOrder === 0) {
+    const livePkgbuild = await currentAurPkgbuild(args.packageName);
+    if (livePkgbuild && pkgbuildMatchesChecksums(livePkgbuild, archives, licenseSha)) {
+      console.log(
+        `AUR already carries ${args.packageName} ${published} with matching checksums; nothing newer to publish for ${pkgver}.`
+      );
+      return;
+    }
+    pkgrel = parsePkgrel(published) + 1;
+    console.log(
+      `AUR ${args.packageName} ${published} payload checksums changed -> ${pkgver}-${pkgrel}`
+    );
+  } else {
+    console.log(
+      published
+        ? `AUR ${args.packageName} ${published} -> ${pkgver}-${pkgrel}`
+        : `AUR ${args.packageName} is new at ${pkgver}-${pkgrel}`
+    );
+  }
+
   const pkgbuildPath = resolve(ROOT, args.pkgbuild);
   let source = readFileSync(pkgbuildPath, "utf8");
   if (/^_tag=.*$/mu.test(source)) {
@@ -862,12 +1035,12 @@ async function main() {
     source = source.replace(/^_license_ref=.*$/mu, `_license_ref=${licenseRef}`);
   }
   source = source.replace(/^pkgver=.*$/mu, `pkgver=${pkgver}`);
-  source = source.replace(/^pkgrel=.*$/mu, "pkgrel=1");
+  source = source.replace(/^pkgrel=.*$/mu, `pkgrel=${pkgrel}`);
   for (const arch of ARCHITECTURES) {
     source = replaceArray(source, `sha256sums_${arch}`, [archives[arch].sha256, licenseSha]);
   }
   writeFileAtomically(pkgbuildPath, source);
-  console.log(`rewrote ${args.pkgbuild} for ${pkgver}`);
+  console.log(`rewrote ${args.pkgbuild} for ${pkgver}-${pkgrel}`);
 
   // .SRCINFO is what the AUR actually parses; a stale one hides the version
   // bump from every AUR helper.
@@ -908,7 +1081,7 @@ async function main() {
     run("git", ["add", "PKGBUILD", ".SRCINFO"], { cwd: checkout });
     run(
       "git",
-      ["commit", "-m", `upgpkg: ${args.packageName} ${pkgver}-1`, "-m", `Release ${version}`],
+      ["commit", "-m", `upgpkg: ${args.packageName} ${pkgver}-${pkgrel}`, "-m", `Release ${version}`],
       {
         cwd: checkout,
         env: {
@@ -921,7 +1094,7 @@ async function main() {
       }
     );
     run("git", ["push", "origin", "HEAD:master"], { cwd: checkout });
-    console.log(`published ${args.packageName} ${pkgver}-1 to the AUR`);
+    console.log(`published ${args.packageName} ${pkgver}-${pkgrel} to the AUR`);
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
