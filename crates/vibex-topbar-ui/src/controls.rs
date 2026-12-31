@@ -457,6 +457,7 @@ pub fn segmented_control(
             .h(px(inner_h))
             .px(px(10.0))
             .rounded(px(7.0))
+            .overflow_hidden()
             .bg(rgba(0x00000000));
 
         if full_width {
@@ -483,6 +484,8 @@ pub fn segmented_control(
 
         seg = seg.child(
             text(opt.label)
+                .flex_shrink_1()
+                .min_w(px(0.0))
                 .text_size(px(11.5))
                 .font_weight(if selected {
                     FontWeight::MEDIUM
