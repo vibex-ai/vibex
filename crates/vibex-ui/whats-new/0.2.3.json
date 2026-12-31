@@ -17,18 +17,6 @@
         "zh-CN": "桌面端与移动端 Bot 侧栏新增顶部分类切换，移动端可直接发现互联 Bot 并发起私聊。",
         "zh-TW": "桌面端與行動端 Bot 側欄新增頂部分類切換，行動端可直接發現互聯 Bot 並發起私聊。"
       },
-      "detail": {
-        "blocks": [
-          {
-            "type": "text",
-            "content": {
-              "en": "- Switch between **All**, **Bots**, **Groups**, **Cloud**, and **Linked** right from the top of the Bot sidebar (hidden automatically when not needed).\n- Discover online linked Bots on Mobile with live avatars and chat 1-on-1.\n- Read full peer Bot replies with clean Markdown formatting in **Needs you** cards.",
-              "zh-CN": "- 桌面端与移动端 Bot 侧栏顶部新增 **全部 / Bot / 群聊 / 云端 / 互联** 分类切换，无需分类时自动隐藏。\n- 移动端支持发现已连接的对端 Bot、查看动态头像并直接发起一对一私聊。\n- **Needs you** 审批卡片完整保留对端回复并支持 Markdown 排版。",
-              "zh-TW": "- 桌面端與行動端 Bot 側欄頂部新增 **全部 / Bot / 群聊 / 雲端 / 互聯** 分類切換，無需分類時自動隱藏。\n- 行動端支援發現已連線的對端 Bot、檢視動態頭像並直接發起一對一私聊。\n- **Needs you** 審批卡片完整保留對端回覆並支援 Markdown 排版。"
-            }
-          }
-        ]
-      },
       "action": {
         "kind": "open_bot_link",
         "label": {
@@ -52,18 +40,6 @@
         "en": "AI reply cards now format bold, italics, code, and clickable links across Desktop, Mobile, and TUI, with text selection on Desktop.",
         "zh-CN": "桌面端、移动端与 TUI 的回复卡片统一支持加粗、代码与可点击链接，桌面端支持划词复制与右键菜单。",
         "zh-TW": "桌面端、行動端與 TUI 的回覆卡片統一支援粗體、程式碼與可點擊連結，桌面端支援選取複製與右鍵選單。"
-      },
-      "detail": {
-        "blocks": [
-          {
-            "type": "text",
-            "content": {
-              "en": "- Inline bold, italics, code pills, strikethrough, and clickable links now render cleanly inside AI reply cards across **Desktop**, **Mobile**, and **TUI**.\n- Drag-select text directly inside Desktop reply cards and right-click to copy, quote, find, open links, or enlarge the card.",
-              "zh-CN": "- 桌面端、移动端与 TUI 的 AI 回复卡片统一支持粗体、斜体、行内代码、删除线与可点击链接。\n- 桌面端可在卡片内直接划词选中，右键即可复制、引用、查找、打开链接或放大查看。",
-              "zh-TW": "- 桌面端、行動端與 TUI 的 AI 回覆卡片統一支援粗體、斜體、行內程式碼、刪除線與可點擊連結。\n- 桌面端可在卡片內直接拖曳選取文字，右鍵即可複製、引用、尋找、開啟連結或放大檢視。"
-            }
-          }
-        ]
       }
     },
     {
@@ -79,18 +55,6 @@
         "en": "Crisper frosted menus, refined wallpaper contrast, smoother mouse-wheel scrolling, and seamless side-panel animations.",
         "zh-CN": "磨砂菜单与弹层更清晰易读，优化深浅壁纸层次，新增更顺滑的鼠标滚轮滚动与侧栏收展动画。",
         "zh-TW": "毛玻璃選單與彈層更清晰易讀，最佳化深淺桌布層次，新增更順滑的滑鼠滾輪捲動與側欄收展動畫。"
-      },
-      "detail": {
-        "blocks": [
-          {
-            "type": "text",
-            "content": {
-              "en": "- Frosted menus, popovers, and title-bar window controls now blend cleanly without text bleed-through, with balanced wallpaper contrast in Light and Dark modes.\n- Mouse-wheel timeline scrolling feels smoother, and opening or closing side panels glides without text jumping.",
-              "zh-CN": "- 磨砂菜单、右键弹层与标题栏窗口按钮融合更自然，消除底层文字透字干扰，并优化深浅壁纸对比度。\n- 对话时间线的鼠标滚轮滚动更加跟手顺滑，收展侧边面板时内容平滑过渡不再跳动。",
-              "zh-TW": "- 毛玻璃選單、右鍵彈層與標題列視窗按鈕融合更自然，消除底層文字透字干擾，並最佳化深淺桌布對比度。\n- 對話時間軸的滑鼠滾輪捲動更加跟手順滑，收展側邊面板時內容平滑過渡不再跳動。"
-            }
-          }
-        ]
       },
       "action": {
         "kind": "open_settings_section",
@@ -115,18 +79,6 @@
         "en": "Quicker startup, lower idle usage, smaller Windows installers, Allow/Deny actions on iOS notifications, and Chinese MCP Marketplace search.",
         "zh-CN": "启动与日常操作更流畅、后台更省资源、Windows 安装包更小，支持 iOS 通知快捷审批与中文 MCP 搜索。",
         "zh-TW": "啟動與日常操作更流暢、背景更省資源、Windows 安裝包更小，支援 iOS 通知快捷審批與中文 MCP 搜尋。"
-      },
-      "detail": {
-        "blocks": [
-          {
-            "type": "text",
-            "content": {
-              "en": "- Faster, non-blocking startup, lower idle resource usage, smoother Settings scrolling, and smaller Windows installers.\n- iOS notifications now include **Allow** / **Deny** quick actions and Bot/Agent icons.\n- Search the MCP Marketplace in Simplified or Traditional Chinese with helpful inline query notices.",
-              "zh-CN": "- 启动更快且窗口即刻可拖拽，待机资源占用更低，设置与管理页面滚动更流畅，Windows 安装包更轻巧。\n- iOS 通知新增带图标的「允许 / 拒绝」审批快捷按钮。\n- MCP 市场支持简繁体中文搜索，并在需要调整关键词时给出清晰提示。",
-              "zh-TW": "- 啟動更快且視窗即刻可拖曳，待機資源佔用更低，設定與管理頁面捲動更流暢，Windows 安裝包更輕巧。\n- iOS 通知新增帶圖示的「允許 / 拒絕」審批快捷按鈕。\n- MCP 市場支援簡繁體中文搜尋，並在需要調整關鍵字時給出清晰提示。"
-            }
-          }
-        ]
       },
       "action": {
         "kind": "open_release_notes",
