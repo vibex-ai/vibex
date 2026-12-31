@@ -1342,6 +1342,7 @@ impl VibexWorkbench {
             .cached(StyleRefinement::default().size_full())
             .into_any_element();
 
+        let floating_sheets = self.is_floating_sheets_style();
         if pin_file_tree {
             self.code_right_rail
                 .update(cx, |rail, cx| rail.set_mode(RightRailMode::Files, cx));
@@ -1350,7 +1351,7 @@ impl VibexWorkbench {
                 .size_full()
                 .min_w_0()
                 .min_h_0()
-                .bg(cx.theme().background)
+                .when(!floating_sheets, |this| this.bg(cx.theme().background))
                 .child(
                     div()
                         .w(px(UNIFIED_PINNED_FILE_TREE_WIDTH))
@@ -1372,7 +1373,7 @@ impl VibexWorkbench {
                 .size_full()
                 .min_w_0()
                 .min_h_0()
-                .bg(cx.theme().background)
+                .when(!floating_sheets, |this| this.bg(cx.theme().background))
                 .child(main_pane)
                 .into_any_element()
         }

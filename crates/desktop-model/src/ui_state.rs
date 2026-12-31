@@ -665,9 +665,9 @@ pub struct BackgroundImageUiState {
     #[serde(default = "default_background_image_dim_percent")]
     pub dim_percent: u16,
     /// Gaussian blur strength applied to a static wallpaper image, in percent
-    /// (`0..=100`). Zero paints the image sharp; higher values soften detail
-    /// for a frosted backdrop behind translucent surfaces.
-    #[serde(default)]
+    /// (`0..=100`). Defaults to a light frosted pass (`15%`) that softens sharp
+    /// detail behind text; `0` paints the image sharp.
+    #[serde(default = "default_background_image_blur_percent")]
     pub blur_percent: u16,
 }
 
@@ -677,7 +677,7 @@ impl Default for BackgroundImageUiState {
             file: None,
             fit: BackgroundImageFit::default(),
             dim_percent: default_background_image_dim_percent(),
-            blur_percent: BACKGROUND_IMAGE_MIN_BLUR_PERCENT,
+            blur_percent: default_background_image_blur_percent(),
         }
     }
 }
@@ -709,11 +709,16 @@ fn default_background_image_dim_percent() -> u16 {
     40
 }
 
+const fn default_background_image_blur_percent() -> u16 {
+    BACKGROUND_IMAGE_DEFAULT_BLUR_PERCENT
+}
+
 pub const BACKGROUND_IMAGE_MIN_DIM_PERCENT: u16 = 0;
 /// The veil never becomes a full cover: at 100 percent the image would be
 /// invisible while every surface stayed translucent for nothing.
 pub const BACKGROUND_IMAGE_MAX_DIM_PERCENT: u16 = 90;
 pub const BACKGROUND_IMAGE_MIN_BLUR_PERCENT: u16 = 0;
+pub const BACKGROUND_IMAGE_DEFAULT_BLUR_PERCENT: u16 = 15;
 pub const BACKGROUND_IMAGE_MAX_BLUR_PERCENT: u16 = 100;
 
 /// The formats a background image may be stored in.
@@ -7828,6 +7833,10 @@ mod tests {
         assert_eq!(background.file, None);
         assert_eq!(background.fit, BackgroundImageFit::Cover);
         assert_eq!(background.dim_percent, 40);
+        assert_eq!(
+            background.blur_percent,
+            BACKGROUND_IMAGE_DEFAULT_BLUR_PERCENT
+        );
     }
 
     #[test]

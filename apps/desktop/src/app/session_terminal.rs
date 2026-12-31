@@ -960,6 +960,7 @@ impl VibexWorkbench {
                     .when_some(sheet_frame, |this, (sheet_border, _)| {
                         this.rounded(px(FLOATING_SHEET_RADIUS))
                             .border_color(sheet_border)
+                            .when(!floating, |card| card.bg(theme::sheet_surface(is_dark)))
                             .when(!is_dark && !floating, |card| card.shadow_xs())
                     })
                     .when(floating, |this| this.shadow_lg().occlude())
@@ -2314,7 +2315,7 @@ impl VibexWorkbench {
                             return None;
                         }
                         let render_path = if wp_state.file.is_some() {
-                            self.resolve_blurred_wallpaper_path(sidebar_blur_percent, cx)?
+                            self.resolve_blurred_wallpaper_path(sidebar_blur_percent, is_dark, cx)?
                         } else {
                             wp_path.clone()
                         };

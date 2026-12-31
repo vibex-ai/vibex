@@ -7516,7 +7516,7 @@ impl Render for VibexWorkbench {
                     wp_state.blur_percent
                 };
                 let render_path = if wp_state.file.is_some() && effective_blur > 0 {
-                    self.resolve_blurred_wallpaper_path(effective_blur, cx)
+                    self.resolve_blurred_wallpaper_path(effective_blur, is_dark, cx)
                         .unwrap_or(original_path)
                 } else {
                     original_path

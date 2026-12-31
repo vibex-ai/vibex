@@ -3,33 +3,26 @@
 //! The desktop paints a user image behind the workbench and then paints the
 //! theme over it, so an opaque palette would hide the image completely. While a
 //! wallpaper is behind them, the roles that are *containers* take an alpha, in
-//! two tiers: the page and the chrome that frames it, then the panels and plates
-//! that sit on the page.
+//! calibrated tiers: the base chrome/desk, a floating sheet lift step over the
+//! desk, raised panels and controls, and elevated focal plates (cards and the
+//! composer).
 //!
 //! Three rules keep the result predictable:
 //!
 //! - Only containers fade. Ink, lines, status colors, borders, selection plates,
 //!   and the hairline an input is outlined with keep the authored color, so text
-//!   over a wallpaper is exactly as legible as text over the page, a selected
-//!   row never turns into a hole, and a field keeps its edge.
+//!   over a wallpaper stays legible, a selected row keeps distinct structure,
+//!   and a field keeps its edge.
 //! - The fade *sets* an alpha rather than multiplying one, so the pass is
 //!   idempotent: a client that maps a role and a framework bridge that maps the
 //!   same role land on the same color.
-//! - The tiers are tuned per appearance rather than shared. A dark appearance
-//!   veils with a near-black page color, so the image keeps its detail through
-//!   it; the light appearance's veil is white, which at the same alpha reads as
-//!   milk over a bright picture and leaves the wallpaper looking like a faded
-//!   print. Light therefore fades less at every tier, and the reader's own
-//!   dimming control is what buys contrast when a picture needs it. A light
-//!   tier must stay below the dark one at the same level — that is the
-//!   regression this tuning exists to prevent.
-//!
-//! A light appearance also fades the plates that a dark one keeps authored —
-//! cards, the composer, the right rail. There the page, the cards, and the
-//! plates are all the same white, so a plate that kept its color would sit on
-//! the wallpaper as a flat rectangle with no depth at all; a dark appearance
-//! separates them by tone already, and keeping its plates solid is what its
-//! tuning was built around.
+//! - The tiers are tuned per appearance for optical symmetry rather than equal
+//!   numbers. Dark veils pull bright regions down into a readable dark band
+//!   even at moderate alpha, so a dark base stays clearer to preserve luminous
+//!   color and depth. Light veils must lift dark shadows in a wallpaper high
+//!   enough that dark ink clears readability floors without turning muddy grey,
+//!   so light tiers run higher coverage while elevated plates stay crisp and
+//!   anchored in both appearances.
 //!
 //! The legacy component tokens are left alone here, but the framework realigns
 //! them to their colors on any edit that changes a color, so the fade reaches
@@ -45,45 +38,62 @@ use gpui_component::Theme;
 /// The alphas a wallpaper's surfaces take, per appearance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WallpaperSurfaces {
-    /// The page and the chrome that frames it: the window background, the
+    /// The page and the chrome that frames it: the window desk/background, the
     /// sidebar, the title bar, the status bar, an accordion's body.
     pub base: f32,
+    /// Incremental lift alpha painted by a floating `Sheet` card that already
+    /// sits on top of the `Desk` baseplate (`base`).
+    ///
+    /// Calibrated so the two-layer composite (`1 - (1 - base) * (1 - sheet_lift)`)
+    /// produces a clean translucent glass card (~69% dark / ~78% light before
+    /// any user veil) instead of compounding full base layers into an opaque block.
+    pub sheet_lift: f32,
     /// The panels and plates that sit on the page: group boxes, popovers, lists,
     /// tables, tab bars, and the secondary/muted plates (and the scrollbar
     /// thumb; its track paints no plate and so never fades).
-    ///
-    /// The page's alpha plus a step, because a plate paints on top of the page
-    /// and the two compound: what reads as glass at one layer reads as a wash at
-    /// two.
     pub raised: f32,
+    /// Focal elevated plates — cards, the composer, and the queued-message
+    /// tray — that anchor interactive input and structured blocks with firmer
+    /// frosted glass coverage in both dark and light appearances.
+    pub elevated: f32,
 }
 
 impl WallpaperSurfaces {
     /// The tiers a dark appearance paints with.
+    ///
+    /// Keeps the desk (`0.52`) and two-layer floating sheet (`~0.69` effective)
+    /// genuinely translucent so wallpaper color and detail glow through smoked
+    /// glass while light ink maintains strong contrast, with anchored elevated
+    /// glass plates (`0.86`) for the composer and cards.
     pub const DARK: Self = Self {
-        base: 0.55,
+        base: 0.52,
+        sheet_lift: 0.36,
         raised: 0.72,
+        elevated: 0.86,
     };
 
     /// The tiers a light appearance paints with.
     ///
-    /// Lower than the dark appearance at both tiers, not higher. The veil is
-    /// mixed from the page color, and a white veil at the dark tuning reads as
-    /// a milky sheet over a bright picture: the image keeps its shape but loses
-    /// the color and the contrast that made it worth setting. What the light
-    /// page needs is not more coverage but the reader's veil, which is the
-    /// control that exists for a picture that turns out too bright.
-    ///
-    /// The plates still sit a step above the page. They are the same white as
-    /// it, so they need that one step of separation to read as a surface rather
-    /// than as a hole — but one step, not a lid.
+    /// Higher than the dark appearance at every tier so dark shadows or dark
+    /// line-art in a wallpaper cannot bleed through into a muddy dark-grey
+    /// field behind dark typography. At `0.62` base and `~0.78` effective sheet
+    /// coverage, text stays legible even over pure-black image regions while
+    /// elevated white glass plates (`0.88`) stay crisp and grounded.
     pub const LIGHT: Self = Self {
-        base: 0.36,
-        raised: 0.56,
+        base: 0.62,
+        sheet_lift: 0.42,
+        raised: 0.78,
+        elevated: 0.88,
     };
 
     pub fn for_appearance(is_dark: bool) -> Self {
         if is_dark { Self::DARK } else { Self::LIGHT }
+    }
+
+    /// Effective combined opacity when a floating `Sheet` (`sheet_lift`)
+    /// composites over the `Desk` baseplate (`base`).
+    pub const fn effective_sheet_coverage(self) -> f32 {
+        1.0 - (1.0 - self.base) * (1.0 - self.sheet_lift)
     }
 }
 
@@ -96,8 +106,7 @@ impl WallpaperSurfaces {
 enum Tier {
     Base,
     Raised,
-    /// A plate a light appearance fades and a dark one leaves authored.
-    RaisedLight,
+    Elevated,
 }
 
 fn tier(role: &str) -> Option<Tier> {
@@ -133,7 +142,7 @@ fn tier(role: &str) -> Option<Tier> {
         | "scrollbar-thumb-hover"
         | "scrollbar_thumb_hover" => Some(Tier::Raised),
         "card" | "composer-surface" | "composer_surface" | "composer-queue" | "composer_queue" => {
-            Some(Tier::RaisedLight)
+            Some(Tier::Elevated)
         }
         _ => None,
     }
@@ -150,8 +159,7 @@ pub fn wallpaper_surface_alpha(role: &str, is_dark: bool) -> Option<f32> {
     match tier(role)? {
         Tier::Base => Some(surfaces.base),
         Tier::Raised => Some(surfaces.raised),
-        Tier::RaisedLight if !is_dark => Some(surfaces.raised),
-        Tier::RaisedLight => None,
+        Tier::Elevated => Some(surfaces.elevated),
     }
 }
 
@@ -292,54 +300,63 @@ mod tests {
         }
     }
 
-    /// A light appearance fades the plates that a dark one keeps authored: in
-    /// light they are the same white as the page, so a solid one would sit on
-    /// the wallpaper as a flat rectangle.
+    /// Elevated focal plates (cards, composer, queue) take the firmer elevated
+    /// glass tier in both appearances so they stay grounded without reading as
+    /// opaque stickers in dark mode or murky washes in light mode.
     #[test]
-    fn a_light_appearance_fades_the_plates_a_dark_one_keeps() {
+    fn elevated_plates_use_calibrated_glass_tier_in_both_appearances() {
         for role in ["card", "composer-surface", "composer-queue"] {
             let color = white();
             assert_eq!(
-                wallpaper_surface(role, color, true),
-                color,
-                "{role} stays authored in a dark appearance"
+                wallpaper_surface(role, color, true).a,
+                WallpaperSurfaces::DARK.elevated,
+                "{role} takes the dark elevated glass tier"
             );
             assert_eq!(
                 wallpaper_surface(role, color, false).a,
-                WallpaperSurfaces::LIGHT.raised,
-                "{role} fades in a light appearance"
+                WallpaperSurfaces::LIGHT.elevated,
+                "{role} takes the light elevated glass tier"
             );
         }
     }
 
-    /// The light tuning has to stay under the dark one at every tier.
-    ///
-    /// The veil is mixed from the page color, so the same alpha is a soft
-    /// neutral dim in a dark appearance and a milky white sheet in a light one:
-    /// at the dark tuning a bright picture loses its color and its contrast and
-    /// stops reading as a wallpaper. This is a rule rather than a value because
-    /// the light alphas are the ones most tempting to raise, and raising them
-    /// past the dark ones is what the regression looked like.
+    /// Light surfaces need higher veil coverage than dark surfaces so dark
+    /// wallpaper shadows never collapse dark text contrast, while dark floating
+    /// sheets stay genuinely translucent instead of smothering the wallpaper.
     #[test]
-    fn a_light_appearance_fades_less_than_a_dark_one() {
+    fn glass_tiers_maintain_optical_legibility_and_translucency_bounds() {
         const {
             assert!(
-                WallpaperSurfaces::LIGHT.base < WallpaperSurfaces::DARK.base,
-                "the light page must stay clearer than the dark one"
+                WallpaperSurfaces::LIGHT.base > WallpaperSurfaces::DARK.base,
+                "light base must lift dark wallpaper regions above contrast floors"
             );
             assert!(
-                WallpaperSurfaces::LIGHT.raised < WallpaperSurfaces::DARK.raised,
-                "the light plates must stay clearer than the dark ones"
+                WallpaperSurfaces::LIGHT.raised > WallpaperSurfaces::DARK.raised,
+                "light raised panels must stay firmer than dark ones"
+            );
+            assert!(
+                WallpaperSurfaces::DARK.effective_sheet_coverage() < 0.75,
+                "dark floating sheets must stay visibly translucent over a wallpaper"
+            );
+            assert!(
+                WallpaperSurfaces::LIGHT.effective_sheet_coverage() >= 0.75
+                    && WallpaperSurfaces::LIGHT.effective_sheet_coverage() <= 0.85,
+                "light floating sheets must balance crisp legibility with wallpaper glow"
             );
         }
-        // Still frosted rather than transparent: the page keeps enough of the
-        // veil for ink to read, and a plate stays a step above the page it sits
-        // on so the two never collapse into one surface.
         for surfaces in [WallpaperSurfaces::DARK, WallpaperSurfaces::LIGHT] {
             assert!(surfaces.base > 0.0, "the page is never fully clear");
             assert!(
+                surfaces.sheet_lift > 0.0 && surfaces.sheet_lift < surfaces.base,
+                "floating sheet lift is a gentle step over the desk, not a second full base"
+            );
+            assert!(
                 surfaces.raised > surfaces.base,
-                "a plate sits above the page it is painted on"
+                "raised panels sit above the base surface"
+            );
+            assert!(
+                surfaces.elevated > surfaces.raised && surfaces.elevated < 1.0,
+                "elevated plates stay grounded yet keep subtle glass translucency"
             );
         }
     }

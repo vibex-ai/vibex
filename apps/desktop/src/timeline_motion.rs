@@ -42,6 +42,14 @@ pub(crate) const AGENT_TIMELINE_BOTTOM_FADE_BANDS: [(f32, f32, f32); 3] =
 /// `gpui-fast`'s `splice_cached`), pointer/wheel/selection pass-through, and
 /// wallpaper-aware `Hsla::opacity` scaling.
 pub(crate) fn render_timeline_bottom_fade_veil(background: Hsla) -> AnyElement {
+    // Over a translucent wallpaper surface, stacking a full-strength page
+    // gradient at the timeline's bottom edge creates a visible shelf above the
+    // composer; damp the veil so scrolling lines soften without a hard band.
+    let background = if background.a < 0.99 {
+        background.opacity(0.18)
+    } else {
+        background
+    };
     let mut veil = v_flex()
         .absolute()
         .bottom_0()

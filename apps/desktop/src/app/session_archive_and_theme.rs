@@ -9524,6 +9524,7 @@ impl VibexWorkbench {
     pub(in crate::app) fn resolve_blurred_wallpaper_path(
         &self,
         blur_percent: u16,
+        is_dark: bool,
         cx: &mut Context<Self>,
     ) -> Option<std::path::PathBuf> {
         if blur_percent == 0 {
@@ -9532,18 +9533,23 @@ impl VibexWorkbench {
         let home = self.config.as_ref()?.home_dir.as_path();
         let file_name = self.ui_state.appearance.background_image.file.as_deref()?;
         if let Some(ready) =
-            appearance_background::resolve_blurred_cached(home, file_name, blur_percent)
+            appearance_background::resolve_blurred_cached(home, file_name, blur_percent, is_dark)
         {
             return Some(ready);
         }
-        if appearance_background::claim_blur_generation(home, file_name, blur_percent) {
+        if appearance_background::claim_blur_generation(home, file_name, blur_percent, is_dark) {
             let home = home.to_path_buf();
             let file_name = file_name.to_string();
             cx.spawn(async move |entity, cx| {
                 let generated = cx
                     .background_executor()
                     .spawn(async move {
-                        appearance_background::generate_blurred(&home, &file_name, blur_percent)
+                        appearance_background::generate_blurred(
+                            &home,
+                            &file_name,
+                            blur_percent,
+                            is_dark,
+                        )
                     })
                     .await;
                 if generated.is_some() {
@@ -9720,7 +9726,8 @@ impl VibexWorkbench {
             return;
         }
         *blur_percent = clamped;
-        let _ = self.resolve_blurred_wallpaper_path(clamped, cx);
+        let is_dark = cx.theme().is_dark();
+        let _ = self.resolve_blurred_wallpaper_path(clamped, is_dark, cx);
         self.apply_background_image_change(window, cx);
     }
 
@@ -9740,7 +9747,8 @@ impl VibexWorkbench {
                 &self.ui_state.appearance.background_image,
                 true,
             );
-            let _ = self.resolve_blurred_wallpaper_path(sidebar_blur, cx);
+            let is_dark = cx.theme().is_dark();
+            let _ = self.resolve_blurred_wallpaper_path(sidebar_blur, is_dark, cx);
         }
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);

@@ -266,6 +266,12 @@ fn wallpaper_backdrop() -> bool {
     WALLPAPER.load(Ordering::Relaxed)
 }
 
+/// Whether a custom or theme-pack wallpaper is currently painted behind the
+/// workbench surfaces.
+pub fn wallpaper_backdrop_active() -> bool {
+    wallpaper_backdrop()
+}
+
 fn mode_slot(mode: GpuiThemeMode) -> &'static AtomicUsize {
     match mode {
         GpuiThemeMode::Light => &ACTIVE_LIGHT,
@@ -1810,7 +1816,7 @@ pub fn left_activity_rail_surface(
     };
 
     if floating_sheets {
-        if appearance.sidebar_frosted_glass {
+        if appearance.sidebar_frosted_glass || has_wallpaper {
             let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "sidebar");
             let tint = shift_lightness(authored, 0.025, 0.04);
             let overlay_alpha = if appearance.high_contrast {
@@ -1880,7 +1886,16 @@ pub fn window_controls_divider_color(
 
 /// Elevated `Sheet` paper fill placed over the `Desk` baseplate in
 /// `WorkspaceSurfaceStyle::FloatingSheets` mode.
+///
+/// Over a wallpaper, the `Desk` baseplate already paints the first translucent
+/// layer across the window, so the `Sheet` adds a calibrated lift step rather
+/// than compounding a second full base layer on top of it.
 pub fn sheet_surface(is_dark: bool) -> Hsla {
+    if wallpaper_backdrop() {
+        let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "background");
+        let surfaces = vibex_ui::WallpaperSurfaces::for_appearance(is_dark);
+        return authored.alpha(surfaces.sheet_lift);
+    }
     semantic_color("background", is_dark)
 }
 
@@ -1891,7 +1906,13 @@ pub fn sheet_border_color(appearance: &AppearanceUiState, focused: bool, is_dark
     if appearance.high_contrast {
         return fg.alpha(if focused { 0.62 } else { 0.34 });
     }
-    let base = fg.alpha(if is_dark { 0.095 } else { 0.085 });
+    let glass_rim = appearance.sidebar_frosted_glass || wallpaper_backdrop();
+    let base = fg.alpha(match (is_dark, glass_rim) {
+        (true, true) => 0.14,
+        (false, true) => 0.11,
+        (true, false) => 0.095,
+        (false, false) => 0.085,
+    });
     if focused {
         let primary = semantic_color("primary", is_dark);
         mix(base, primary.alpha(if is_dark { 0.56 } else { 0.46 }), 0.62)
@@ -2231,22 +2252,26 @@ mod tests {
                     authored_alpha("muted-foreground"),
                     "{mode:?}: ink is never a container"
                 );
-                if dark {
-                    // A dark appearance separates its page from its plates by
-                    // tone already, so the plates keep the authored color.
-                    assert_eq!(semantic_color("card", dark).a, authored_alpha("card"));
-                    assert_eq!(
-                        semantic_color("composer-surface", dark).a,
-                        authored_alpha("composer-surface")
-                    );
-                } else {
-                    assert_eq!(
-                        semantic_color("card", dark).a,
-                        surfaces.raised,
-                        "{mode:?}: a light plate the color of the page has to fade"
-                    );
-                    assert_eq!(semantic_color("composer-surface", dark).a, surfaces.raised);
-                }
+                assert_eq!(
+                    semantic_color("card", dark).a,
+                    surfaces.elevated,
+                    "{mode:?}: focal card plates use the elevated glass tier"
+                );
+                assert_eq!(
+                    semantic_color("composer-surface", dark).a,
+                    surfaces.elevated,
+                    "{mode:?}: composer uses the elevated glass tier"
+                );
+                assert_eq!(
+                    sheet_surface(dark).a,
+                    surfaces.sheet_lift,
+                    "{mode:?}: floating sheet adds a calibrated lift step over the desk"
+                );
+                let rim = sheet_border_color(&appearance, false, dark);
+                assert!(
+                    (rim.a - if dark { 0.14 } else { 0.11 }).abs() < 1e-4,
+                    "{mode:?}: floating sheet carries a crisp glass rim over a wallpaper"
+                );
 
                 assert_eq!(
                     page_plate(dark),

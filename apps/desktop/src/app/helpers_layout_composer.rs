@@ -4875,7 +4875,11 @@ pub(in crate::app) fn sidebar_selected_session_background_for(
 }
 
 pub(in crate::app) fn sidebar_selected_session_background(accent: Hsla, is_dark: bool) -> Hsla {
-    sidebar_selected_session_background_for(accent, is_dark, theme::sidebar_frosted_glass_enabled())
+    sidebar_selected_session_background_for(
+        accent,
+        is_dark,
+        theme::sidebar_frosted_glass_enabled() || theme::wallpaper_backdrop_active(),
+    )
 }
 
 pub(in crate::app) fn sidebar_move_selected_background_for(
@@ -4894,7 +4898,11 @@ pub(in crate::app) fn sidebar_move_selected_background_for(
 }
 
 pub(in crate::app) fn sidebar_move_selected_background(accent: Hsla, is_dark: bool) -> Hsla {
-    sidebar_move_selected_background_for(accent, is_dark, theme::sidebar_frosted_glass_enabled())
+    sidebar_move_selected_background_for(
+        accent,
+        is_dark,
+        theme::sidebar_frosted_glass_enabled() || theme::wallpaper_backdrop_active(),
+    )
 }
 
 pub(in crate::app) fn sidebar_workspace_focus_border(accent: Hsla, is_dark: bool) -> Hsla {

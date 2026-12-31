@@ -4362,6 +4362,7 @@ impl VibexWorkbench {
         TimelineShellSnapshot {
             session_id: live_session_id,
             passthrough_safe: self.last_timeline_shell_passthrough_safe,
+            floating_sheets: self.is_floating_sheets_style(),
             timeline_scroll: self.timeline_scroll.clone(),
             surface_view,
             composer_view,
@@ -5162,7 +5163,12 @@ impl VibexWorkbench {
             .min_w_0()
             .justify_end()
             .overflow_hidden()
-            .bg(cx.theme().background)
+            // In FloatingSheets mode, the enclosing Sheet card owns the glass
+            // surface fill; painting a second background layer here would
+            // double-composite over a wallpaper and smother translucency.
+            .when(!self.is_floating_sheets_style(), |this| {
+                this.bg(cx.theme().background)
+            })
             .child(
                 v_flex()
                     .relative()

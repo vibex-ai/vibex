@@ -473,6 +473,7 @@ pub(in crate::app) fn render_timeline_bottom_control_element(
 pub(in crate::app) struct TimelineShellSnapshot {
     pub(in crate::app) session_id: Option<VibexSessionId>,
     pub(in crate::app) passthrough_safe: bool,
+    pub(in crate::app) floating_sheets: bool,
     pub(in crate::app) timeline_scroll: gpui::ListState,
     pub(in crate::app) surface_view: Entity<TimelineSurfaceView>,
     pub(in crate::app) composer_view: Entity<ComposerView>,
@@ -553,7 +554,9 @@ pub(in crate::app) fn render_timeline_passthrough_shell(
         .min_w_0()
         .justify_end()
         .overflow_hidden()
-        .bg(cx.theme().background)
+        .when(!snapshot.floating_sheets, |this| {
+            this.bg(cx.theme().background)
+        })
         .child(
             v_flex()
                 .relative()

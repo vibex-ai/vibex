@@ -213,7 +213,8 @@ impl VibexWorkbench {
             .iter()
             .map(|section| section.runtime_id.clone())
             .collect();
-        let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
+        let frosted_glass =
+            self.ui_state.appearance.sidebar_frosted_glass || theme::wallpaper_backdrop_active();
         let active_bg = if frosted_glass {
             theme::sidebar_frosted_control_surface(is_dark)
         } else if is_dark {
