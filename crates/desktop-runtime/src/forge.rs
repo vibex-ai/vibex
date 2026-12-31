@@ -36,8 +36,8 @@ use vibex_core::{
     WorkspaceId, managed_worktree_name_slug, unix_timestamp_ms,
 };
 use vibex_db::{
-    BotItemRepository, BotRepository, ForgeActionClaimOutcome, ForgeRepository,
-    ForgeStewardRepository, WorkspaceRepository, open_database,
+    BotItemRepository, BotRepository, DbConnectionPool, ForgeActionClaimOutcome, ForgeRepository,
+    ForgeStewardRepository, PooledDbConnection, WorkspaceRepository,
 };
 use vibex_forge::{
     CliRequest, CliRunner, ForgeCallContext, ForgeError, ForgeRegistry, GitHubAppClient,
@@ -81,7 +81,7 @@ pub struct ForgeHandle {
 }
 
 struct ForgeService {
-    db_path: PathBuf,
+    db_pool: DbConnectionPool,
     runner: Arc<dyn CliRunner>,
     breaker: Arc<RateLimitBreaker>,
     registry: ForgeRegistry,
@@ -103,10 +103,11 @@ impl ForgeHandle {
         runner: Arc<dyn CliRunner>,
         breaker: Arc<RateLimitBreaker>,
     ) -> Self {
+        let db_pool = DbConnectionPool::new(db_path);
         let registry = build_default_registry(runner.clone(), breaker.clone());
         Self {
             inner: Arc::new(ForgeService {
-                db_path,
+                db_pool,
                 runner,
                 breaker,
                 registry,
@@ -153,7 +154,7 @@ impl ForgeHandle {
         workspace_id: &WorkspaceId,
     ) -> VibexResult<ForgeWorkspaceBinding> {
         {
-            let conn = open_database(&self.inner.db_path)?;
+            let conn = self.open_db()?;
             if let Some(mut binding) = ForgeRepository::get_workspace_binding(&conn, workspace_id)?
             {
                 let normalized_host = normalize_forge_host(&binding.repo.host);
@@ -168,7 +169,7 @@ impl ForgeHandle {
         }
 
         let workspace_path = {
-            let conn = open_database(&self.inner.db_path)?;
+            let conn = self.open_db()?;
             WorkspaceRepository::get(&conn, workspace_id)?
                 .map(|(_, ws)| PathBuf::from(ws.root_path))
                 .ok_or_else(|| {
@@ -207,7 +208,7 @@ impl ForgeHandle {
             account_login: None,
             updated_at_ms: unix_timestamp_ms(),
         };
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeRepository::upsert_workspace_binding(&conn, &binding)?;
         Ok(binding)
     }
@@ -223,7 +224,7 @@ impl ForgeHandle {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         {
-            let conn = open_database(&self.inner.db_path)?;
+            let conn = self.open_db()?;
             ForgeRepository::set_workspace_account_login(
                 &conn,
                 workspace_id,
@@ -260,7 +261,7 @@ impl ForgeHandle {
             .await;
 
             if let Err(err) = validation {
-                if let Ok(conn) = open_database(&self.inner.db_path) {
+                if let Ok(conn) = self.open_db() {
                     let _ = ForgeRepository::set_workspace_account_login(
                         &conn,
                         workspace_id,
@@ -283,7 +284,7 @@ impl ForgeHandle {
         changed_paths: &[String],
     ) -> VibexResult<ForgeRepoConventions> {
         let workspace_path = {
-            let conn = open_database(&self.inner.db_path)?;
+            let conn = self.open_db()?;
             WorkspaceRepository::get(&conn, workspace_id)?
                 .map(|(_, ws)| PathBuf::from(ws.root_path))
                 .ok_or_else(|| {
@@ -374,7 +375,7 @@ impl ForgeHandle {
         branch_override: Option<String>,
     ) -> VibexResult<BranchForgeStatus> {
         let (ws_path, is_worktree) = {
-            let conn = open_database(&self.inner.db_path)?;
+            let conn = self.open_db()?;
             let (_, ws) = WorkspaceRepository::get(&conn, workspace_id)?.ok_or_else(|| {
                 VibexError::storage(
                     "workspace_not_found",
@@ -447,7 +448,7 @@ impl ForgeHandle {
             match cr.get_change_request_for_branch(&repo, &branch, &ctx).await {
                 Ok(pr) => {
                     if let Ok(json) = serde_json::to_string(&pr)
-                        && let Ok(conn) = open_database(&self.inner.db_path)
+                        && let Ok(conn) = self.open_db()
                     {
                         let _ = ForgeRepository::put_snapshot(
                             &conn,
@@ -490,7 +491,7 @@ impl ForgeHandle {
         } else if let Some(pr) = active_pr.as_ref() {
             match pr.state {
                 ChangeRequestState::Merged => {
-                    if is_worktree && let Ok(conn) = open_database(&self.inner.db_path) {
+                    if is_worktree && let Ok(conn) = self.open_db() {
                         cleanup_offer = ForgeRepository::ensure_cleanup_offer(
                             &conn,
                             &repo.repo_key(),
@@ -570,7 +571,7 @@ impl ForgeHandle {
         let mut page = match cr.list_change_requests(&repo, &query, &ctx).await {
             Ok(p) => {
                 if let Ok(json) = serde_json::to_string(&p)
-                    && let Ok(conn) = open_database(&self.inner.db_path)
+                    && let Ok(conn) = self.open_db()
                 {
                     let _ = ForgeRepository::put_snapshot(
                         &conn,
@@ -611,7 +612,7 @@ impl ForgeHandle {
             }
         };
 
-        if let Ok(conn) = open_database(&self.inner.db_path) {
+        if let Ok(conn) = self.open_db() {
             for item in &mut page.items {
                 if let Ok(links) = ForgeRepository::list_links_for_entity(
                     &conn,
@@ -674,7 +675,7 @@ impl ForgeHandle {
         let mut detail = match cr.get_change_request_detail(&repo, number, &ctx).await {
             Ok(d) => {
                 if let Ok(json) = serde_json::to_string(&d)
-                    && let Ok(conn) = open_database(&self.inner.db_path)
+                    && let Ok(conn) = self.open_db()
                 {
                     let _ = ForgeRepository::put_snapshot(
                         &conn,
@@ -693,7 +694,7 @@ impl ForgeHandle {
             Err(err) => return Err(err.into_vibex_error()),
         };
 
-        if let Ok(conn) = open_database(&self.inner.db_path) {
+        if let Ok(conn) = self.open_db() {
             if let Ok(links) = ForgeRepository::list_links_for_entity(
                 &conn,
                 &repo.repo_key(),
@@ -762,7 +763,7 @@ impl ForgeHandle {
         };
 
         if let Some(sha) = clean_sha
-            && let Ok(conn) = open_database(&self.inner.db_path)
+            && let Ok(conn) = self.open_db()
             && let Ok(viewed_list) =
                 ForgeRepository::list_viewed_files(&conn, &repo_key, number, sha)
         {
@@ -815,7 +816,7 @@ impl ForgeHandle {
             }
         };
 
-        if let Ok(conn) = open_database(&self.inner.db_path) {
+        if let Ok(conn) = self.open_db() {
             for item in &mut page.items {
                 if let Ok(links) = ForgeRepository::list_links_for_entity(
                     &conn,
@@ -865,7 +866,7 @@ impl ForgeHandle {
                 .ok_or_else(|| err.into_vibex_error())?,
         };
 
-        if let Ok(conn) = open_database(&self.inner.db_path) {
+        if let Ok(conn) = self.open_db() {
             if let Ok(links) = ForgeRepository::list_links_for_entity(
                 &conn,
                 &repo.repo_key(),
@@ -1115,7 +1116,7 @@ impl ForgeHandle {
             .await?;
 
         if let (Some(sid), Some(pr_num)) = (session_id, receipt.entity_number)
-            && let Ok(conn) = open_database(&self.inner.db_path)
+            && let Ok(conn) = self.open_db()
         {
             let _ = ForgeRepository::upsert_session_link(
                 &conn,
@@ -1136,7 +1137,7 @@ impl ForgeHandle {
         mut input: SubmitReviewInput,
     ) -> VibexResult<ForgeActionReceipt> {
         if input.include_local_drafts
-            && let Ok(conn) = open_database(&self.inner.db_path)
+            && let Ok(conn) = self.open_db()
             && let Ok(drafts) =
                 ForgeRepository::list_review_drafts(&conn, &input.repo.repo_key(), input.pr_number)
             && !drafts.is_empty()
@@ -1187,7 +1188,7 @@ impl ForgeHandle {
 
         if include_drafts
             && receipt.state == ForgeActionState::Committed
-            && let Ok(conn) = open_database(&self.inner.db_path)
+            && let Ok(conn) = self.open_db()
         {
             let _ = ForgeRepository::clear_review_drafts(&conn, &repo.repo_key(), pr_number);
         }
@@ -1406,7 +1407,7 @@ impl ForgeHandle {
             .await?;
 
         if let (Some(sid), Some(issue_num)) = (session_id, receipt.entity_number)
-            && let Ok(conn) = open_database(&self.inner.db_path)
+            && let Ok(conn) = self.open_db()
         {
             let _ = ForgeRepository::upsert_session_link(
                 &conn,
@@ -1871,8 +1872,13 @@ impl ForgeHandle {
     // 3-Tier Bot Repository Authorization (L1/L2/L3) & Steward Management
     // -----------------------------------------------------------------------
 
+    #[cfg(test)]
     pub(crate) fn db_path(&self) -> &std::path::Path {
-        &self.inner.db_path
+        self.inner.db_pool.db_path()
+    }
+
+    pub(crate) fn open_db(&self) -> VibexResult<PooledDbConnection> {
+        self.inner.db_pool.open()
     }
 
     pub(crate) fn is_rate_limited(&self, host: &str, account_login: Option<&str>) -> bool {
@@ -1883,7 +1889,7 @@ impl ForgeHandle {
     }
 
     pub fn list_repo_stewards(&self) -> VibexResult<Vec<RepoStewardBinding>> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         if let Ok((pruned_stewards, pruned_grants)) =
             ForgeStewardRepository::prune_orphaned_bot_records(&conn)
             && (pruned_stewards > 0 || pruned_grants > 0)
@@ -1899,7 +1905,7 @@ impl ForgeHandle {
     }
 
     pub fn get_repo_steward(&self, repo_key: &str) -> VibexResult<Option<RepoStewardBinding>> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         let Some(binding) = ForgeStewardRepository::get_steward_binding(&conn, repo_key)? else {
             return Ok(None);
         };
@@ -1931,7 +1937,7 @@ impl ForgeHandle {
             repo.kind = infer_forge_kind(&repo.host);
         }
         let repo_key = repo.repo_key();
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         let mut bot = BotRepository::get(&conn, &input.bot_id)?.ok_or_else(|| {
             VibexError::validation(
                 "bot_not_found",
@@ -2075,7 +2081,7 @@ impl ForgeHandle {
     }
 
     pub fn unbind_repo_steward(&self, repo_key: &str) -> VibexResult<bool> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeStewardRepository::unbind_steward(&conn, repo_key)
     }
 
@@ -2084,7 +2090,7 @@ impl ForgeHandle {
     // -----------------------------------------------------------------------
 
     pub fn list_github_app_profiles(&self) -> VibexResult<Vec<ForgeGitHubAppProfile>> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeStewardRepository::list_github_app_profiles(&conn)
     }
 
@@ -2108,7 +2114,7 @@ impl ForgeHandle {
         };
 
         let existing = {
-            let conn = open_database(&self.inner.db_path)?;
+            let conn = self.open_db()?;
             ForgeStewardRepository::get_github_app_profile_by_app_id(&conn, &host, input.app_id)?
         };
 
@@ -2213,7 +2219,7 @@ impl ForgeHandle {
             updated_at_ms: now,
         };
         let saved = {
-            let conn = open_database(&self.inner.db_path)?;
+            let conn = self.open_db()?;
             ForgeStewardRepository::upsert_github_app_profile(&conn, &profile)?
         };
         self.inner
@@ -2231,7 +2237,7 @@ impl ForgeHandle {
 
     pub async fn delete_github_app_profile(&self, profile_id: &str) -> VibexResult<bool> {
         let deleted = {
-            let conn = open_database(&self.inner.db_path)?;
+            let conn = self.open_db()?;
             ForgeStewardRepository::delete_github_app_profile(&conn, profile_id)?
         };
         let Some(profile) = deleted else {
@@ -2252,7 +2258,7 @@ impl ForgeHandle {
         repo: &ForgeRepoRef,
     ) -> VibexResult<ResolveGitHubAppInstallationOutcome> {
         let profile = {
-            let conn = open_database(&self.inner.db_path)?;
+            let conn = self.open_db()?;
             ForgeStewardRepository::get_github_app_profile(&conn, profile_id)?
         }
         .ok_or_else(|| {
@@ -2280,7 +2286,7 @@ impl ForgeHandle {
         repo_key: &str,
         enabled: bool,
     ) -> VibexResult<Option<RepoStewardBinding>> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         let Some(existing) = ForgeStewardRepository::get_steward_binding(&conn, repo_key)? else {
             return Ok(None);
         };
@@ -2310,7 +2316,7 @@ impl ForgeHandle {
         &self,
         input: SetBotRepoGrantInput,
     ) -> VibexResult<BotForgeRepoGrant> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         if BotRepository::get(&conn, &input.bot_id)?.is_none() {
             return Err(VibexError::validation(
                 "bot_not_found",
@@ -2329,7 +2335,7 @@ impl ForgeHandle {
         &self,
         bot_id: Option<&BotId>,
     ) -> VibexResult<Vec<BotForgeRepoGrant>> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeStewardRepository::list_bot_repo_grants(&conn, bot_id)
     }
 
@@ -2338,7 +2344,7 @@ impl ForgeHandle {
         repo_key: Option<&str>,
         limit: u32,
     ) -> VibexResult<Vec<ForgeAutomationRun>> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeStewardRepository::list_automation_runs(&conn, repo_key, limit)
     }
 
@@ -2352,7 +2358,7 @@ impl ForgeHandle {
         repo_key: &str,
     ) -> VibexResult<EffectiveBotRepoAccess> {
         let normalized_key = repo_key.trim().to_ascii_lowercase();
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         let Some(bot) = BotRepository::get(&conn, bot_id)? else {
             return Ok(EffectiveBotRepoAccess {
                 bot_id: bot_id.clone(),
@@ -2375,7 +2381,7 @@ impl ForgeHandle {
         &self,
         bot_id: &BotId,
     ) -> VibexResult<Vec<EffectiveBotRepoAccess>> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         let Some(bot) = BotRepository::get(&conn, bot_id)? else {
             return Ok(Vec::new());
         };
@@ -2397,7 +2403,7 @@ impl ForgeHandle {
         side: Option<&str>,
         body: &str,
     ) -> VibexResult<ForgeReviewDraft> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeRepository::add_review_draft(
             &conn,
             repo_key,
@@ -2415,12 +2421,12 @@ impl ForgeHandle {
         repo_key: &str,
         pr_number: u64,
     ) -> VibexResult<Vec<ForgeReviewDraft>> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeRepository::list_review_drafts(&conn, repo_key, pr_number)
     }
 
     pub fn delete_review_draft(&self, draft_id: &str) -> VibexResult<bool> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeRepository::delete_review_draft(&conn, draft_id)
     }
 
@@ -2432,12 +2438,12 @@ impl ForgeHandle {
         file_path: &str,
         viewed: bool,
     ) -> VibexResult<()> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeRepository::set_file_viewed(&conn, repo_key, pr_number, head_sha, file_path, viewed)
     }
 
     pub fn link_session(&self, input: LinkSessionForgeInput) -> VibexResult<SessionForgeLink> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeRepository::upsert_session_link(
             &conn,
             &input.session_id,
@@ -2453,12 +2459,12 @@ impl ForgeHandle {
         &self,
         session_id: &VibexSessionId,
     ) -> VibexResult<Vec<SessionForgeLink>> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeRepository::list_links_for_session(&conn, session_id, false)
     }
 
     pub fn dismiss_session_link(&self, link_id: &str) -> VibexResult<bool> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeRepository::dismiss_session_link(&conn, link_id)
     }
 
@@ -2476,7 +2482,7 @@ impl ForgeHandle {
         if refs.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         let mut created = Vec::new();
         for (kind, number) in refs {
             let link = ForgeRepository::upsert_session_link(
@@ -2507,7 +2513,7 @@ impl ForgeHandle {
         let Some((entity_kind, number)) = parse_forge_cli_command_target(command) else {
             return Ok(None);
         };
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         let Some(binding) = ForgeRepository::get_workspace_binding(&conn, workspace_id)? else {
             return Ok(None);
         };
@@ -2524,7 +2530,7 @@ impl ForgeHandle {
     }
 
     pub fn list_pending_cleanup_offers(&self) -> VibexResult<Vec<MergeCleanupOffer>> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeRepository::list_pending_cleanup_offers(&conn)
     }
 
@@ -2539,7 +2545,7 @@ impl ForgeHandle {
             && std::path::Path::new(&input.worktree_path).exists()
         {
             let ws_id = {
-                let conn = open_database(&self.inner.db_path)?;
+                let conn = self.open_db()?;
                 conn.query_row(
                     "SELECT id FROM workspaces WHERE root_path = ?1 LIMIT 1",
                     [&input.worktree_path],
@@ -2549,7 +2555,7 @@ impl ForgeHandle {
                 .and_then(|raw| WorkspaceId::parse(raw).ok())
             };
             if let Some(workspace_id) = ws_id {
-                let coordinator = WorktreeCoordinator::new(self.inner.db_path.clone());
+                let coordinator = WorktreeCoordinator::with_pool(self.inner.db_pool.clone());
                 let preflight_req = GitWorktreeDiscardRequest {
                     workspace_id: workspace_id.clone(),
                     worktree_path: input.worktree_path.clone(),
@@ -2586,7 +2592,7 @@ impl ForgeHandle {
             }
         }
 
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeRepository::decide_cleanup_offer(
             &conn,
             &input.repo_key,
@@ -2612,7 +2618,7 @@ impl ForgeHandle {
         }
 
         let workspace_path = {
-            let conn = open_database(&self.inner.db_path)?;
+            let conn = self.open_db()?;
             WorkspaceRepository::get(&conn, &input.workspace_id)?
                 .map(|(_, ws)| PathBuf::from(ws.root_path))
                 .ok_or_else(|| {
@@ -2671,7 +2677,7 @@ impl ForgeHandle {
             ));
         }
 
-        let coordinator = WorktreeCoordinator::new(self.inner.db_path.clone());
+        let coordinator = WorktreeCoordinator::with_pool(self.inner.db_pool.clone());
         let create_req = GitWorktreeCreateRequest {
             workspace_id: input.workspace_id.clone(),
             branch_name: local_preview_branch.clone(),
@@ -2705,7 +2711,7 @@ impl ForgeHandle {
 
     /// Tears down an ephemeral PR preview worktree provisioned by `preview_pr`.
     pub fn teardown_pr_preview(&self, input: TeardownPrPreviewInput) -> VibexResult<()> {
-        let coordinator = WorktreeCoordinator::new(self.inner.db_path.clone());
+        let coordinator = WorktreeCoordinator::with_pool(self.inner.db_pool.clone());
         let preflight_req = GitWorktreeDiscardRequest {
             workspace_id: input.workspace_id.clone(),
             worktree_path: input.worktree_path.clone(),
@@ -2748,7 +2754,7 @@ impl ForgeHandle {
         &self,
     ) -> VibexResult<ForgeLedgerReconcileSummary> {
         let entries = {
-            let conn = open_database(&self.inner.db_path)?;
+            let conn = self.open_db()?;
             ForgeRepository::list_unknown_actions(&conn)?
         };
         let mut summary = ForgeLedgerReconcileSummary {
@@ -2784,7 +2790,7 @@ impl ForgeHandle {
         &self,
         owner_login: Option<&str>,
     ) -> VibexResult<BotTodayForgeHighlights> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         let mut stmt = conn
             .prepare(
                 "SELECT entity_kind, payload_json
@@ -2931,7 +2937,7 @@ impl ForgeHandle {
                 )
             });
 
-        let mut conn = open_database(&self.inner.db_path)?;
+        let mut conn = self.open_db()?;
         let target_bot = match input.bot_id.as_deref() {
             Some(id) => {
                 let parsed = BotId::parse(id)?;
@@ -3338,7 +3344,7 @@ impl ForgeHandle {
         active_only: bool,
         limit: u32,
     ) -> VibexResult<Vec<ForgeStewardWorkflow>> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         ForgeStewardRepository::list_workflows(&conn, repo_key, active_only, limit)
     }
 
@@ -3372,7 +3378,7 @@ impl ForgeHandle {
             .await
         {
             let ref_json = serde_json::json!({ "htmlUrl": reconciled.html_url }).to_string();
-            if let Ok(conn) = open_database(&self.inner.db_path) {
+            if let Ok(conn) = self.open_db() {
                 let _ = ForgeRepository::mark_action_committed(
                     &conn,
                     &entry.idempotency_key,
@@ -3403,7 +3409,7 @@ impl ForgeHandle {
             if expected_committed {
                 let ref_json =
                     serde_json::json!({ "htmlUrl": detail.summary.html_url }).to_string();
-                if let Ok(conn) = open_database(&self.inner.db_path) {
+                if let Ok(conn) = self.open_db() {
                     let _ = ForgeRepository::mark_action_committed(
                         &conn,
                         &entry.idempotency_key,
@@ -3427,7 +3433,7 @@ impl ForgeHandle {
                 detail.summary.state,
                 ChangeRequestState::Open | ChangeRequestState::Draft
             ) {
-                if let Ok(conn) = open_database(&self.inner.db_path) {
+                if let Ok(conn) = self.open_db() {
                     let _ = ForgeRepository::mark_action_not_executed(
                         &conn,
                         &entry.idempotency_key,
@@ -3466,7 +3472,7 @@ impl ForgeHandle {
     {
         let op_marker = build_op_marker(idempotency_key);
         let claim = {
-            let mut conn = open_database(&self.inner.db_path)?;
+            let mut conn = self.open_db()?;
             ForgeRepository::claim_action_prepared(
                 &mut conn,
                 idempotency_key,
@@ -3524,7 +3530,7 @@ impl ForgeHandle {
         }
 
         {
-            let conn = open_database(&self.inner.db_path)?;
+            let conn = self.open_db()?;
             ForgeRepository::mark_action_attempted(&conn, idempotency_key)?;
         }
 
@@ -3534,7 +3540,7 @@ impl ForgeHandle {
         match exec(call_ctx).await {
             Ok(outcome) => {
                 let ref_json = serde_json::json!({ "htmlUrl": outcome.html_url }).to_string();
-                let conn = open_database(&self.inner.db_path)?;
+                let conn = self.open_db()?;
                 ForgeRepository::mark_action_committed(
                     &conn,
                     idempotency_key,
@@ -3551,7 +3557,7 @@ impl ForgeHandle {
                 })
             }
             Err(err) => {
-                let conn = open_database(&self.inner.db_path)?;
+                let conn = self.open_db()?;
                 let msg = err.to_string();
                 if err.is_definitely_not_executed() {
                     let _ = ForgeRepository::mark_action_not_executed(&conn, idempotency_key, &msg);
@@ -3602,7 +3608,7 @@ impl ForgeHandle {
     }
 
     async fn call_context_for_workspace(&self, workspace_id: &WorkspaceId) -> ForgeCallContext {
-        if let Ok(conn) = open_database(&self.inner.db_path)
+        if let Ok(conn) = self.open_db()
             && let Ok(Some(binding)) = ForgeRepository::get_workspace_binding(&conn, workspace_id)
         {
             return ForgeCallContext {
@@ -3615,7 +3621,7 @@ impl ForgeHandle {
     }
 
     pub fn bound_account_login_for_repo(&self, repo: &ForgeRepoRef) -> Option<String> {
-        let conn = open_database(&self.inner.db_path).ok()?;
+        let conn = self.open_db().ok()?;
         ForgeRepository::find_account_login_for_repo(&conn, &repo.host, &repo.owner, &repo.name)
             .ok()
             .flatten()
@@ -3640,7 +3646,7 @@ impl ForgeHandle {
         &self,
         workspace_id: &WorkspaceId,
     ) -> VibexResult<Option<RepoStewardBinding>> {
-        let conn = open_database(&self.inner.db_path)?;
+        let conn = self.open_db()?;
         if let Some(ws_binding) = ForgeRepository::get_workspace_binding(&conn, workspace_id)?
             && let Some(steward) = self.get_repo_steward(&ws_binding.repo.repo_key())?
         {
@@ -3749,7 +3755,7 @@ impl ForgeHandle {
             cached.token
         } else {
             let profile = {
-                let conn = open_database(&self.inner.db_path)?;
+                let conn = self.open_db()?;
                 ForgeStewardRepository::get_github_app_profile(&conn, &app_profile_id)?
             }
             .ok_or_else(|| {
@@ -3828,7 +3834,7 @@ impl ForgeHandle {
         entity_kind: &str,
         entity_key: &str,
     ) -> Option<T> {
-        let conn = open_database(&self.inner.db_path).ok()?;
+        let conn = self.open_db().ok()?;
         let snap =
             ForgeRepository::get_snapshot(&conn, repo_key, entity_kind, entity_key).ok()??;
         serde_json::from_str(&snap.payload_json).ok()
@@ -3840,7 +3846,7 @@ impl ForgeHandle {
         entity_kind: &str,
         entity_key: &str,
     ) -> Option<T> {
-        let conn = open_database(&self.inner.db_path).ok()?;
+        let conn = self.open_db().ok()?;
         let snap =
             ForgeRepository::get_snapshot(&conn, repo_key, entity_kind, entity_key).ok()??;
         if snap.is_expired(unix_timestamp_ms()) {
@@ -3858,7 +3864,7 @@ impl ForgeHandle {
         ttl_ms: i64,
     ) {
         if let Ok(json) = serde_json::to_string(value)
-            && let Ok(conn) = open_database(&self.inner.db_path)
+            && let Ok(conn) = self.open_db()
         {
             let _ = ForgeRepository::put_snapshot(
                 &conn,
@@ -4663,6 +4669,7 @@ fn build_pre_review_triage_note(pr: &ChangeRequestSummary, diff_files: &[ForgeDi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vibex_db::open_database;
     use vibex_forge::MockCliRunner;
 
     #[test]

@@ -567,7 +567,7 @@ impl PeerInstanceRepository {
                     default_peer_link_preset, confirm_before_autonomous_ask
              FROM peer_instances ORDER BY updated_at_ms DESC, instance_id ASC"
         };
-        let mut stmt = conn.prepare(sql).map_err(storage_err(
+        let mut stmt = conn.prepare_cached(sql).map_err(storage_err(
             "peer_instance_list_failed",
             "failed to prepare peer instances query",
         ))?;
@@ -778,7 +778,7 @@ impl BotRemoteGrantRepository {
 
     pub fn list_for_bot(conn: &Connection, bot_id: &BotId) -> VibexResult<Vec<BotRemoteGrant>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, bot_id, instance_id, grant_kind, target_id,
                         allow_code_mutation, created_at_ms
                  FROM bot_remote_grants
@@ -1170,7 +1170,7 @@ impl BotRemoteDelegationRepository {
                AND status NOT IN ('completed', 'failed', 'canceled')
              ORDER BY updated_at_ms DESC"
         );
-        let mut stmt = conn.prepare(&sql).map_err(storage_err(
+        let mut stmt = conn.prepare_cached(&sql).map_err(storage_err(
             "bot_remote_delegation_list_failed",
             "failed to prepare active remote delegations query",
         ))?;
@@ -1460,7 +1460,7 @@ impl BotRemoteDelegationRepository {
         now_ms: i64,
     ) -> VibexResult<Vec<BotRemoteDelegationRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id FROM bot_remote_delegations
                  WHERE delegation_kind IN ('peer_consult', 'peer_handoff', 'peer_status')
                    AND status NOT IN ('completed', 'failed', 'canceled')
@@ -1532,7 +1532,7 @@ impl BotRemoteDelegationRepository {
     ) -> VibexResult<Vec<BotRemoteDelegationRecord>> {
         let now = unix_timestamp_ms();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id FROM bot_remote_delegations
                  WHERE instance_id = ?1
                    AND status NOT IN ('completed', 'failed', 'canceled')",
@@ -1754,7 +1754,7 @@ impl BotRemoteApprovalRepository {
         let mut out = Vec::new();
         if let Some(bot_id) = bot_id {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT local_approval_id, delegation_id, bot_id, instance_id,
                             remote_session_id, remote_request_id, approval_kind,
                             payload_json, status, created_at_ms, updated_at_ms
@@ -1780,7 +1780,7 @@ impl BotRemoteApprovalRepository {
             }
         } else {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT local_approval_id, delegation_id, bot_id, instance_id,
                             remote_session_id, remote_request_id, approval_kind,
                             payload_json, status, created_at_ms, updated_at_ms
@@ -2009,7 +2009,7 @@ impl BotPeerLinkOverrideRepository {
         bot_id: &BotId,
     ) -> VibexResult<Vec<BotPeerLinkOverride>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, bot_id, instance_id, preset,
                         allowed_project_ids_json, allowed_memory_topics_json, updated_at_ms
                  FROM bot_peer_link_overrides
@@ -2254,7 +2254,7 @@ impl BotPeerInboundCollaborationRepository {
                  ORDER BY updated_at_ms DESC"
             )
         };
-        let mut stmt = conn.prepare(&sql).map_err(storage_err(
+        let mut stmt = conn.prepare_cached(&sql).map_err(storage_err(
             "peer_inbound_collab_list_failed",
             "failed to prepare inbound peer collaborations query",
         ))?;
@@ -2426,7 +2426,7 @@ impl BotPeerInboundCollaborationRepository {
         now_ms: i64,
     ) -> VibexResult<Vec<BotPeerInboundCollaborationRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id FROM bot_peer_inbound_collaborations
                  WHERE phase NOT IN ('completed', 'declined', 'canceled', 'expired', 'failed')
                    AND expires_at_ms <= ?1",
@@ -2477,7 +2477,7 @@ impl BotPeerInboundCollaborationRepository {
     ) -> VibexResult<Vec<BotPeerInboundCollaborationRecord>> {
         let now = unix_timestamp_ms();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id FROM bot_peer_inbound_collaborations
                  WHERE origin_instance_id = ?1
                    AND phase NOT IN ('completed', 'declined', 'canceled', 'expired', 'failed')",
@@ -2646,7 +2646,7 @@ impl BotRoomSharedItemRepository {
         room_id: &str,
     ) -> VibexResult<Vec<BotRoomSharedItemRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, room_id, title, assignee_instance_id, assignee_bot_id,
                         assignee_label, status, linked_pr_url, created_at_ms, updated_at_ms
                  FROM bot_room_shared_items
@@ -2817,7 +2817,7 @@ impl BotPeerDirectMessageRepository {
         remote_bot_id: &BotId,
     ) -> VibexResult<Vec<vibex_core::PeerDirectChatMessage>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, instance_id, remote_bot_id, remote_bot_name,
                         trace_id, idempotency_key, prompt_text, phase,
                         reply_text, error_text, created_at_ms, updated_at_ms
@@ -2853,7 +2853,7 @@ impl BotPeerDirectMessageRepository {
         instance_id: &str,
     ) -> VibexResult<Vec<vibex_core::PeerDirectChatMessage>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, instance_id, remote_bot_id, remote_bot_name,
                         trace_id, idempotency_key, prompt_text, phase,
                         reply_text, error_text, created_at_ms, updated_at_ms
@@ -2884,7 +2884,7 @@ impl BotPeerDirectMessageRepository {
 
     pub fn list_active(conn: &Connection) -> VibexResult<Vec<vibex_core::PeerDirectChatMessage>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, instance_id, remote_bot_id, remote_bot_name,
                         trace_id, idempotency_key, prompt_text, phase,
                         reply_text, error_text, created_at_ms, updated_at_ms

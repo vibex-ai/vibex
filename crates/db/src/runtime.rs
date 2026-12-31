@@ -279,7 +279,7 @@ impl RuntimeBindingRepository {
         session_id: &VibexSessionId,
     ) -> VibexResult<Vec<RuntimeBinding>> {
         let mut stmt = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "SELECT {} FROM session_runtime_bindings
                  WHERE session_id = ?1 ORDER BY created_at_ms ASC, binding_id ASC",
                 Self::COLUMNS
@@ -2696,7 +2696,7 @@ impl RuntimeSwitchRepository {
     /// §17.4 — startup scan over every non-terminal switch, oldest first.
     pub fn list_non_terminal(conn: &Connection) -> VibexResult<Vec<RuntimeSwitchRecord>> {
         let mut stmt = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "SELECT {} FROM runtime_switches
                  WHERE status NOT IN (?1, ?2, ?3, ?4, ?5)
                  ORDER BY created_at_ms ASC, switch_id ASC",
@@ -2737,7 +2737,7 @@ impl RuntimeSwitchRepository {
         session_id: &VibexSessionId,
     ) -> VibexResult<Vec<RuntimeSwitchRecord>> {
         let mut stmt = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "SELECT {} FROM runtime_switches
                  WHERE session_id = ?1
                    AND status NOT IN (?2, ?3, ?4, ?5, ?6)
@@ -2782,7 +2782,7 @@ impl RuntimeSwitchRepository {
         conn: &Connection,
     ) -> VibexResult<Vec<RuntimeSwitchRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT rs.switch_id
                  FROM runtime_switches rs
                  JOIN agent_sessions sessions ON sessions.session_id = rs.session_id
@@ -2879,7 +2879,7 @@ impl RuntimeSwitchRepository {
         conn: &Connection,
     ) -> VibexResult<Vec<(VibexSessionId, RuntimeSwitchId)>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT session_id, pending_switch_id FROM agent_sessions
                  WHERE pending_switch_id IS NOT NULL AND deleted_at_ms IS NULL
                  ORDER BY session_id ASC",
@@ -3312,7 +3312,7 @@ impl RuntimeSwitchEventRepository {
         switch_id: &RuntimeSwitchId,
     ) -> VibexResult<Vec<RuntimeSwitchEventProjection>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT event_id, switch_id, session_id, event_kind, visibility,
                         status, error_code, created_at_ms
                  FROM runtime_switch_events
@@ -3749,7 +3749,7 @@ impl SwitchOperationJournalRepository {
         switch_id: &RuntimeSwitchId,
     ) -> VibexResult<Vec<SwitchOperationRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT operation_id, switch_id, sequence, operation_kind,
                         request_fingerprint, adapter_idempotency_token,
                         retry_semantics, status, native_result_reference
@@ -5186,7 +5186,7 @@ impl MessageSubmissionRepository {
             ))?;
         let rows = {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT s.submission_id, p.payload_json
                      FROM agent_message_submissions s
                      JOIN agent_message_submission_payloads p
@@ -5436,7 +5436,7 @@ impl MessageSubmissionRepository {
 
     pub fn list_non_terminal(conn: &Connection) -> VibexResult<Vec<MessageSubmissionRecord>> {
         let mut stmt = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "SELECT {} FROM agent_message_submissions s
                  JOIN agent_message_submission_payloads p
                    ON p.payload_reference = s.message_payload_reference
@@ -6599,7 +6599,7 @@ impl AgentSessionRuntimeRepository {
             ))?;
         let rows: Vec<(String, String, String, String)> = {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT s.session_id, s.desired_runtime_selection_json,
                             s.effective_runtime_selection_json,
                             b.session_runtime_config_state_json

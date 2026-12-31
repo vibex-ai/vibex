@@ -22,9 +22,9 @@ use vibex_core::{
     unix_timestamp_ms,
 };
 use vibex_db::{
-    ManagedWorktreeRepository, SessionRepository, TerminalSessionRepository, WorkspaceRepository,
-    WorktreeOperationClaimOutcome, WorktreeOperationRepository, WorktreeReadinessRepository,
-    open_database,
+    DbConnectionPool, ManagedWorktreeRepository, SessionRepository, TerminalSessionRepository,
+    WorkspaceRepository, WorktreeOperationClaimOutcome, WorktreeOperationRepository,
+    WorktreeReadinessRepository,
 };
 
 use crate::GitHandle;
@@ -51,6 +51,7 @@ impl WorktreeCreateContext {
 #[derive(Clone)]
 pub struct WorktreeCoordinator {
     db_path: PathBuf,
+    db_pool: DbConnectionPool,
     lease_owner: String,
     lock_registry: WorktreeLockRegistry,
     fault_injector: WorktreeFaultInjector,
@@ -58,8 +59,22 @@ pub struct WorktreeCoordinator {
 
 impl WorktreeCoordinator {
     pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        let db_path = db_path.into();
+        let db_pool = DbConnectionPool::new(&db_path);
         Self {
-            db_path: db_path.into(),
+            db_path,
+            db_pool,
+            lease_owner: format!("desktop-worktree:{}", RequestId::new().as_str()),
+            lock_registry: WorktreeLockRegistry::default(),
+            fault_injector: WorktreeFaultInjector::default(),
+        }
+    }
+
+    pub(crate) fn with_pool(db_pool: DbConnectionPool) -> Self {
+        let db_path = db_pool.db_path().to_path_buf();
+        Self {
+            db_path,
+            db_pool,
             lease_owner: format!("desktop-worktree:{}", RequestId::new().as_str()),
             lock_registry: WorktreeLockRegistry::default(),
             fault_injector: WorktreeFaultInjector::default(),
@@ -67,7 +82,7 @@ impl WorktreeCoordinator {
     }
 
     pub fn rename_branch(&self, workspace_id: &WorkspaceId, new_branch: &str) -> VibexResult<()> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (_, workspace) = workspace_record(&connection, workspace_id)?;
         if workspace.mode != WorkspaceMode::VibexWorktree {
             return Err(VibexError::validation(
@@ -92,7 +107,7 @@ impl WorktreeCoordinator {
         &self,
         workspace_id: &WorkspaceId,
     ) -> VibexResult<GitProjectEligibility> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (project, workspace) = workspace_record(&connection, workspace_id)?;
         Ok(vibex_git::project_git_eligibility(
             project.id,
@@ -104,7 +119,7 @@ impl WorktreeCoordinator {
         &self,
         workspace_id: &WorkspaceId,
     ) -> VibexResult<GitWorktreeLifecycleSnapshot> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (project, workspace) = workspace_record(&connection, workspace_id)?;
         let eligibility =
             vibex_git::project_git_eligibility(project.id.clone(), &workspace.root_path);
@@ -278,7 +293,7 @@ impl WorktreeCoordinator {
     }
 
     pub fn list(&self, workspace_id: &WorkspaceId) -> VibexResult<GitWorktreeListResponse> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (project, workspace) = workspace_record(&connection, workspace_id)?;
         let mut response = vibex_git::worktree_list(workspace.id, &workspace.root_path)?;
         let managed = ManagedWorktreeRepository::list_for_project(&connection, &project.id)?;
@@ -298,7 +313,7 @@ impl WorktreeCoordinator {
         &self,
         workspace_id: &WorkspaceId,
     ) -> VibexResult<Option<GitWorktreeReadinessRecord>> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (_, workspace) = workspace_record(&connection, workspace_id)?;
         let Some(managed) = managed_for_path(&connection, &workspace.root_path)? else {
             return Ok(None);
@@ -322,7 +337,7 @@ impl WorktreeCoordinator {
                 "users may set readiness only to working, reviewing, or ready to merge",
             ));
         }
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (_, workspace) = workspace_record(&connection, &request.workspace_id)?;
         let managed = managed_for_path(&connection, &workspace.root_path)?.ok_or_else(|| {
             VibexError::validation(
@@ -412,7 +427,7 @@ impl WorktreeCoordinator {
         workspace_id: &WorkspaceId,
         command: &str,
     ) -> VibexResult<()> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (project, _) = workspace_record(&connection, workspace_id)?;
         let fenced = WorktreeOperationRepository::list_for_project(&connection, &project.id)?
             .into_iter()
@@ -590,7 +605,7 @@ impl WorktreeCoordinator {
         request: &GitWorktreeCreateRequest,
         context: WorktreeCreateContext,
     ) -> VibexResult<GitWorktreeCreateResult> {
-        let mut connection = open_database(&self.db_path)?;
+        let mut connection = self.db_pool.open()?;
         let (project, origin_workspace) = workspace_record(&connection, &request.workspace_id)?;
         let request_fingerprint = create_request_fingerprint(&project.id, request)?;
         let idempotency_key = context
@@ -680,7 +695,7 @@ impl WorktreeCoordinator {
                 "managed worktree target head is unavailable",
             )
         })?;
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let readiness = WorktreeReadinessRepository::get_by_worktree_id(
             &connection,
             &facts.managed.worktree_id,
@@ -734,7 +749,7 @@ impl WorktreeCoordinator {
         if !initial.preflight.allowed {
             return Err(blocked_preflight_error(&initial.preflight));
         }
-        let mut connection = open_database(&self.db_path)?;
+        let mut connection = self.db_pool.open()?;
         let operation = lifecycle_operation(
             &initial.managed,
             GitWorktreeOperationKind::MergeBack,
@@ -934,7 +949,7 @@ impl WorktreeCoordinator {
         &self,
         request: &GitWorktreeConflictResolveRequest,
     ) -> VibexResult<GitWorktreeOperationRecord> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let mut operation = self.merge_resolution_operation(
             &connection,
             &request.operation_id,
@@ -1100,7 +1115,7 @@ impl WorktreeCoordinator {
         &self,
         request: &GitWorktreeConflictStageRequest,
     ) -> VibexResult<GitWorktreeOperationRecord> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let mut operation = self.merge_resolution_operation(
             &connection,
             &request.operation_id,
@@ -1124,7 +1139,7 @@ impl WorktreeCoordinator {
         &self,
         request: &GitWorktreeAssistanceSessionRequest,
     ) -> VibexResult<GitWorktreeOperationRecord> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let initial = WorktreeOperationRepository::get(&connection, &request.operation_id)?
             .ok_or_else(|| {
                 VibexError::validation(
@@ -1185,7 +1200,7 @@ impl WorktreeCoordinator {
         &self,
         request: &GitWorktreeOperationRequest,
     ) -> VibexResult<GitWorktreeOperationRecord> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let mut operation = self.merge_resolution_operation(
             &connection,
             &request.operation_id,
@@ -1285,7 +1300,7 @@ impl WorktreeCoordinator {
         &self,
         request: &GitWorktreeOperationRequest,
     ) -> VibexResult<GitWorktreeOperationRecord> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let mut operation = self.merge_resolution_operation(
             &connection,
             &request.operation_id,
@@ -1405,7 +1420,7 @@ impl WorktreeCoordinator {
         if !initial.preflight.allowed {
             return Err(blocked_preflight_error(&initial.preflight));
         }
-        let mut connection = open_database(&self.db_path)?;
+        let mut connection = self.db_pool.open()?;
         let operation = lifecycle_operation(
             &initial.managed,
             GitWorktreeOperationKind::Archive,
@@ -1514,7 +1529,7 @@ impl WorktreeCoordinator {
         if !initial.preflight.allowed {
             return Err(blocked_preflight_error(&initial.preflight));
         }
-        let mut connection = open_database(&self.db_path)?;
+        let mut connection = self.db_pool.open()?;
         let operation = lifecycle_operation(
             &initial.managed,
             GitWorktreeOperationKind::Restore,
@@ -1634,7 +1649,7 @@ impl WorktreeCoordinator {
         if !initial.preflight.allowed {
             return Err(blocked_preflight_error(&initial.preflight));
         }
-        let mut connection = open_database(&self.db_path)?;
+        let mut connection = self.db_pool.open()?;
         let operation = lifecycle_operation(
             &initial.managed,
             GitWorktreeOperationKind::Discard,
@@ -1713,7 +1728,7 @@ impl WorktreeCoordinator {
         request: &GitWorktreeMergeRequest,
         ignored_operation: Option<&RequestId>,
     ) -> VibexResult<DestructiveFacts> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let managed = managed_for_path(&connection, &request.source_path)?.ok_or_else(|| {
             VibexError::validation("worktree_not_managed", "worktree is not managed by Vibex")
         })?;
@@ -1929,7 +1944,7 @@ impl WorktreeCoordinator {
         request: &GitWorktreeArchiveRequest,
         ignored_operation: Option<&RequestId>,
     ) -> VibexResult<DestructiveFacts> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let managed = managed_for_path(&connection, &request.worktree_path)?.ok_or_else(|| {
             VibexError::validation("worktree_not_managed", "worktree is not managed by Vibex")
         })?;
@@ -2014,7 +2029,7 @@ impl WorktreeCoordinator {
         request: &GitWorktreeRestoreRequest,
         ignored_operation: Option<&RequestId>,
     ) -> VibexResult<DestructiveFacts> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let managed = ManagedWorktreeRepository::get_by_id(&connection, &request.worktree_id)?
             .ok_or_else(|| {
                 VibexError::validation(
@@ -2096,7 +2111,7 @@ impl WorktreeCoordinator {
         request: &GitWorktreeDiscardRequest,
         ignored_operation: Option<&RequestId>,
     ) -> VibexResult<DestructiveFacts> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let managed = managed_for_path(&connection, &request.worktree_path)?.ok_or_else(|| {
             VibexError::validation("worktree_not_managed", "worktree is not managed by Vibex")
         })?;
@@ -2375,7 +2390,7 @@ impl WorktreeCoordinator {
         let _locks = self
             .lock_registry
             .claim(operation.detail.lock_keys.clone())?;
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let claim = WorktreeOperationRepository::try_claim(
             &connection,
             &operation.operation_id,
@@ -2577,7 +2592,7 @@ impl WorktreeCoordinator {
         &self,
         operation_id: &RequestId,
     ) -> VibexResult<GitWorktreeCreateResult> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let operation = WorktreeOperationRepository::get(&connection, operation_id)?
             .ok_or_else(|| incomplete_create_intent("operation"))?;
         let managed =
@@ -2620,7 +2635,7 @@ impl WorktreeCoordinator {
         operation_id: &RequestId,
         error: &VibexError,
     ) -> VibexResult<()> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let Some(operation) = WorktreeOperationRepository::get(&connection, operation_id)? else {
             return Ok(());
         };
@@ -2701,7 +2716,7 @@ impl WorktreeCoordinator {
     }
 
     pub fn reconcile_on_startup(&self) -> VibexResult<GitWorktreeReconcileReport> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let operations = WorktreeOperationRepository::list_reconcilable(&connection)?;
         drop(connection);
         let mut report = GitWorktreeReconcileReport::default();
@@ -2719,7 +2734,7 @@ impl WorktreeCoordinator {
                     "interrupted worktree creation will be resumed from durable facts",
                     true,
                 );
-                let connection = open_database(&self.db_path)?;
+                let connection = self.db_pool.open()?;
                 WorktreeOperationRepository::mark_outcome(
                     &connection,
                     &operation.operation_id,
@@ -2752,7 +2767,7 @@ impl WorktreeCoordinator {
                 }
                 Err(error) => {
                     self.record_create_failure(&operation.operation_id, &error)?;
-                    let connection = open_database(&self.db_path)?;
+                    let connection = self.db_pool.open()?;
                     let current =
                         WorktreeOperationRepository::get(&connection, &operation.operation_id)?;
                     match current.map(|record| record.status) {
@@ -2780,7 +2795,7 @@ impl WorktreeCoordinator {
         operation: &GitWorktreeOperationRecord,
         report: &mut GitWorktreeReconcileReport,
     ) -> VibexResult<()> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         if !operation_detail_is_executable(&operation.detail) {
             let diagnostic = lifecycle_diagnostic(
                 operation,
@@ -3180,7 +3195,7 @@ impl WorktreeCoordinator {
         &self,
         report: &mut GitWorktreeReconcileReport,
     ) -> VibexResult<()> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let records = ManagedWorktreeRepository::list_all(&connection)?;
         for mut record in records {
             report.inspected_worktrees = report.inspected_worktrees.saturating_add(1);
@@ -3342,7 +3357,7 @@ impl WorktreeCoordinator {
         if !root.is_dir() {
             return Ok(());
         }
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let managed = ManagedWorktreeRepository::list_all(&connection)?;
         for project_entry in read_directories(&root)? {
             for worktree_entry in read_directories(&project_entry)? {
@@ -5808,6 +5823,7 @@ mod tests {
         let target_conflict_before = fs::read_to_string(fixture.repo().join("README.md")).unwrap();
         let git_handle = GitHandle {
             db_path: fixture.coordinator.db_path.clone(),
+            db_pool: fixture.coordinator.db_pool.clone(),
             mutation_claims: Arc::new(Mutex::new(BTreeSet::new())),
             worktrees: Arc::new(fixture.coordinator.clone()),
             plugin_hooks: None,

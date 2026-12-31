@@ -39,7 +39,9 @@ use vibex_core::{
     ReviewStrictness, RunAiPrReviewInput, SubmitReviewInput, VibexError, VibexResult,
     unix_timestamp_ms,
 };
-use vibex_db::{ForgeStewardRepository, ModelRouteRepository, WorkspaceRepository, open_database};
+use vibex_db::{
+    DbConnectionPool, ForgeStewardRepository, ModelRouteRepository, WorkspaceRepository,
+};
 use vibex_forge::{CliRequest, ForgeError};
 use vibex_model_gateway::ModelGatewayService;
 
@@ -125,7 +127,7 @@ pub trait ForgeAiCompleter: Send + Sync {
 /// (preferred) and/or enabled saved Provider profiles, supporting multi-model
 /// cross-expert routing when multiple distinct models are configured.
 pub struct RuntimeForgeAiCompleter {
-    db_path: PathBuf,
+    db_pool: DbConnectionPool,
     gateway: Arc<ModelGatewayService>,
     providers: Arc<ProviderConfigService>,
 }
@@ -137,7 +139,7 @@ impl RuntimeForgeAiCompleter {
         providers: Arc<ProviderConfigService>,
     ) -> Self {
         Self {
-            db_path,
+            db_pool: DbConnectionPool::new(db_path),
             gateway,
             providers,
         }
@@ -148,7 +150,7 @@ impl RuntimeForgeAiCompleter {
         let mut seen_labels: HashSet<String> = HashSet::new();
 
         if self.gateway.base_url().is_some()
-            && let Ok(conn) = open_database(&self.db_path)
+            && let Ok(conn) = self.db_pool.open()
             && let Ok(routes) = ModelRouteRepository::list_enabled(&conn)
         {
             for route in routes {
@@ -393,7 +395,7 @@ pub async fn run_ai_pr_review(
     // Incremental head_sha cache dedup.
     if !input.force_re_review
         && !pr.head_sha.trim().is_empty()
-        && let Ok(conn) = open_database(forge.db_path())
+        && let Ok(conn) = forge.open_db()
         && let Ok(Some(cached)) = ForgeStewardRepository::get_pr_review_cache(
             &conn,
             &repo_key,
@@ -538,7 +540,7 @@ pub async fn run_ai_pr_review(
 
     // Persist head_sha cache entry.
     if !pr.head_sha.trim().is_empty()
-        && let Ok(conn) = open_database(forge.db_path())
+        && let Ok(conn) = forge.open_db()
     {
         let _ = ForgeStewardRepository::upsert_pr_review_cache(
             &conn,
@@ -581,7 +583,7 @@ pub async fn draft_change_request_description(
     input: DraftChangeRequestInput,
 ) -> VibexResult<DraftChangeRequestOutcome> {
     let workspace_path = {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         WorkspaceRepository::get(&conn, &input.workspace_id)?
             .map(|(_, ws)| PathBuf::from(ws.root_path))
             .ok_or_else(|| {
@@ -1764,7 +1766,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use vibex_core::{ForgeKind, ForgeRepoRef, WorkspaceId, WorkspaceMode};
-    use vibex_db::WorkspaceRepository;
+    use vibex_db::{WorkspaceRepository, open_database};
     use vibex_forge::{MockCliRunner, RateLimitBreaker};
 
     use super::*;

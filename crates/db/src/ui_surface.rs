@@ -617,7 +617,7 @@ impl UiSurfaceRepository {
         session_id: &VibexSessionId,
     ) -> VibexResult<Vec<UiSurfaceRecord>> {
         let mut stmt = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "SELECT {SELECT_SURFACE_COLUMNS} FROM ui_surfaces \
                  WHERE session_id = ?1 ORDER BY created_at_ms ASC, id ASC"
             ))
@@ -643,7 +643,7 @@ impl UiSurfaceRepository {
     ) -> VibexResult<Vec<UiSurfaceRecord>> {
         let waiting = enum_to_db(&UiSurfaceStatus::Waiting)?;
         let mut stmt = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "SELECT {SELECT_SURFACE_COLUMNS} FROM ui_surfaces \
                  WHERE session_id = ?1 AND status = ?2 ORDER BY created_at_ms ASC, id ASC"
             ))
@@ -789,7 +789,7 @@ impl UiSurfaceRepository {
 
         let waiting_ids: Vec<String> = {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT id FROM ui_surfaces WHERE session_id = ?1 AND status = ?2 ORDER BY created_at_ms ASC, id ASC",
                 )
                 .map_err(storage_err(
@@ -894,7 +894,7 @@ impl UiSurfaceRepository {
         session_id: &VibexSessionId,
     ) -> VibexResult<Vec<UiSurfaceRecord>> {
         let mut stmt = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "SELECT {SELECT_SURFACE_COLUMNS} FROM ui_surfaces \
                  WHERE session_id = ?1 AND pinned = 1 \
                  ORDER BY pinned_at_ms DESC, updated_at_ms DESC, id ASC"

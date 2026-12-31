@@ -41,7 +41,7 @@ pub(crate) fn load_budget_policy(
         }
     };
     let policy = settings.resolve()?;
-    let conn = open_database(db_path)?;
+    let conn = vibex_db::open_database(db_path)?;
     vibex_db::VibexUseBudgetRepository::set_policy(&conn, &policy)?;
     Ok(policy)
 }

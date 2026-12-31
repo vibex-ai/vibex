@@ -20,7 +20,7 @@ use vibex_core::{
     ReviewCommentAuthorKind, StewardWatchScope, VibexError, VibexResult,
     classify_review_comment_author, is_default_or_release_branch,
 };
-use vibex_db::{BotRepository, ForgeStewardRepository, open_database};
+use vibex_db::{BotRepository, ForgeStewardRepository};
 
 use crate::forge_watcher::{
     StewardDispatchFuture, StewardDispatchPayload, author_matches_steward_scope,
@@ -593,7 +593,7 @@ fn prepare_verified_webhook(
 
     // 6. Verify bound steward Bot is active (not paused/archived).
     let bot_active = {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         BotRepository::get(&conn, &raw_binding.bot_id)?
             .is_some_and(|bot| !bot.paused && bot.archived_at_ms.is_none())
     };
@@ -718,7 +718,7 @@ fn find_matching_steward_binding(
     repo_full_name: &str,
 ) -> VibexResult<Option<RepoStewardBinding>> {
     let bindings = {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::list_steward_bindings(&conn, true)?
     };
 

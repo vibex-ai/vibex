@@ -23,29 +23,20 @@ use vibex_core::{
 };
 use vibex_db::{
     AgentSessionRuntimeRepository, AgentUsageFactProjection, AgentUsageRepository,
-    MAX_AGENT_USAGE_QUERY_ROWS, RuntimeBindingRepository, apply_migrations, database_is_current,
-    open_database,
+    DbConnectionPool, MAX_AGENT_USAGE_QUERY_ROWS, PooledDbConnection, RuntimeBindingRepository,
 };
+#[cfg(test)]
+use vibex_db::{apply_migrations, open_database};
 
 type TokenUsageCacheMap = BTreeMap<(String, String), Option<AgentTokenUsage>>;
 type SessionTurnUsageCacheMap = BTreeMap<String, Vec<AgentSessionTurnTokenUsage>>;
 
 const MAX_SESSION_TURN_USAGE_ROWS: usize = 2_000;
 
-/// Opens the usage database, migrating it only when the recorded schema version
-/// is behind this build so hot read/write queries never trigger redundant schema
-/// checks or compatibility backfill writes.
-fn open_migrated_database(path: &Path) -> VibexResult<rusqlite::Connection> {
-    let mut connection = open_database(path)?;
-    if !database_is_current(&connection)? {
-        apply_migrations(&mut connection)?;
-    }
-    Ok(connection)
-}
-
 #[derive(Clone)]
 pub struct AgentUsageService {
     db_path: PathBuf,
+    db_pool: DbConnectionPool,
     token_usage_cache: Arc<Mutex<TokenUsageCacheMap>>,
     session_turn_usage_cache: Arc<Mutex<SessionTurnUsageCacheMap>>,
 }
@@ -53,12 +44,18 @@ pub struct AgentUsageService {
 impl AgentUsageService {
     pub fn new(db_path: impl Into<PathBuf>) -> VibexResult<Self> {
         let db_path = db_path.into();
-        let _connection = open_migrated_database(&db_path)?;
+        let db_pool = DbConnectionPool::new(&db_path);
+        let _connection = db_pool.open_migrated()?;
         Ok(Self {
             db_path,
+            db_pool,
             token_usage_cache: Arc::new(Mutex::new(BTreeMap::new())),
             session_turn_usage_cache: Arc::new(Mutex::new(BTreeMap::new())),
         })
+    }
+
+    fn open_connection(&self) -> VibexResult<PooledDbConnection> {
+        self.db_pool.open_migrated()
     }
 
     pub fn database_path(&self) -> &Path {
@@ -66,7 +63,7 @@ impl AgentUsageService {
     }
 
     pub fn apply_telemetry_event(&self, event: AgentUsageTelemetryEvent) -> VibexResult<bool> {
-        let mut connection = open_migrated_database(&self.db_path)?;
+        let mut connection = self.open_connection()?;
         match event {
             AgentUsageTelemetryEvent::ExecutionDispatched {
                 execution,
@@ -140,7 +137,7 @@ impl AgentUsageService {
         let binding_id = match binding_id {
             Some(binding_id) => Some(binding_id.clone()),
             None => {
-                let opened = open_migrated_database(&self.db_path)?;
+                let opened = self.open_connection()?;
                 let binding_id =
                     AgentSessionRuntimeRepository::get_runtime_state(&opened, session_id)?
                         .and_then(|state| state.current_binding_id);
@@ -166,7 +163,7 @@ impl AgentUsageService {
         }
         let connection = match connection {
             Some(connection) => connection,
-            None => open_migrated_database(&self.db_path)?,
+            None => self.open_connection()?,
         };
         let usage = AgentUsageRepository::latest_observed_fact_for_binding(
             &connection,
@@ -195,7 +192,7 @@ impl AgentUsageService {
                 return Ok(turns.clone());
             }
         }
-        let connection = open_migrated_database(&self.db_path)?;
+        let connection = self.open_connection()?;
         let facts = AgentUsageRepository::list_session_turn_facts(
             &connection,
             session_id,
@@ -235,7 +232,7 @@ impl AgentUsageService {
             .map(|bucket| bucket.start_at_ms)
             .unwrap_or(bounds.start_at_ms);
         let annual_end_at_ms = generated_at_ms.saturating_add(1);
-        let connection = open_migrated_database(&self.db_path)?;
+        let connection = self.open_connection()?;
         let all_facts = AgentUsageRepository::list_facts_in_range(
             &connection,
             bounds.start_at_ms.min(annual_start_at_ms),

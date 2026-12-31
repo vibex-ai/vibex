@@ -21,8 +21,8 @@ use vibex_core::{
 };
 use vibex_db::{
     AgentAuthContextRepository, AgentAuthModelCatalogRepository,
-    AgentAuthenticationOperationRepository, AgentSessionRuntimeRepository, DbConnection,
-    RuntimeBindingRepository, apply_migrations, database_is_current, open_database,
+    AgentAuthenticationOperationRepository, AgentSessionRuntimeRepository, DbConnectionPool,
+    PooledDbConnection, RuntimeBindingRepository, apply_migrations, open_database,
 };
 use vibex_remote::RemoteAgentAuthContextSource;
 
@@ -160,7 +160,7 @@ pub(crate) struct AgentAuthContextChanged {
 
 #[derive(Clone)]
 pub struct AgentAuthContextService {
-    db_path: PathBuf,
+    db_pool: DbConnectionPool,
     manager: Arc<AgentManager>,
     acp_runtime: Arc<AcpRuntimeClient>,
     terminal_host: Arc<dyn AcpTerminalHost>,
@@ -185,9 +185,11 @@ impl AgentAuthContextService {
         let mut conn = open_database(&db_path)?;
         apply_migrations(&mut conn)?;
         AgentAuthenticationOperationRepository::cancel_incomplete_on_startup(&conn)?;
+        drop(conn);
+        let db_pool = DbConnectionPool::new(&db_path);
         let (changes, _) = broadcast::channel(64);
         Ok(Self {
-            db_path,
+            db_pool,
             manager,
             acp_runtime,
             terminal_host,
@@ -201,12 +203,8 @@ impl AgentAuthContextService {
         })
     }
 
-    fn open_connection(&self) -> VibexResult<DbConnection> {
-        let mut conn = open_database(&self.db_path)?;
-        if !database_is_current(&conn)? {
-            apply_migrations(&mut conn)?;
-        }
-        Ok(conn)
+    fn open_connection(&self) -> VibexResult<PooledDbConnection> {
+        self.db_pool.open_migrated()
     }
 
     pub fn ensure_default(&self, agent_id: &vibex_core::AgentId) -> VibexResult<AgentAuthContext> {
@@ -264,7 +262,7 @@ impl AgentAuthContextService {
         }
 
         let current = self.ensure_default(agent_id)?;
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         let Some(updated) = AgentAuthContextRepository::apply_local_discovery(
             &conn,
             &current.id,
@@ -401,7 +399,7 @@ impl AgentAuthContextService {
         respect_cooldown: bool,
     ) -> VibexResult<usize> {
         let contexts = self.list()?;
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         let snapshots = AgentAuthModelCatalogRepository::list_current(&conn, &contexts)?;
         drop(conn);
         let mut snapshots_by_context: BTreeMap<
@@ -504,7 +502,7 @@ impl AgentAuthContextService {
             // operation lock so concurrent callers (startup bootstrap + readiness
             // reconciliation) never re-probe an already refreshed or cooling-down
             // catalog.
-            let conn = open_database(&self.db_path)?;
+            let conn = self.db_pool.open()?;
             let locked_snapshots = AgentAuthModelCatalogRepository::list_current(
                 &conn,
                 std::slice::from_ref(&current),
@@ -558,7 +556,7 @@ impl AgentAuthContextService {
                 }
             };
             preserve_usable_catalog_models(&mut snapshot, previous_usable.as_ref());
-            let conn = open_database(&self.db_path)?;
+            let conn = self.db_pool.open()?;
             if let Err(error) = AgentAuthModelCatalogRepository::upsert(&conn, &snapshot) {
                 self.catalog_refresh_cooldown.record_attempt(locked_key);
                 tracing::warn!(
@@ -640,7 +638,7 @@ impl AgentAuthContextService {
             browser_handoff: None,
         };
         {
-            let conn = open_database(&self.db_path)?;
+            let conn = self.db_pool.open()?;
             AgentAuthenticationOperationRepository::insert(&conn, &operation)?;
             AgentAuthenticationOperationRepository::update_state(
                 &conn,
@@ -704,7 +702,7 @@ impl AgentAuthContextService {
             AgentAuthMethodKind::Environment => AgentAuthExecutionLocation::CompletedOnHost,
         };
         {
-            let conn = open_database(&self.db_path)?;
+            let conn = self.db_pool.open()?;
             AgentAuthenticationOperationRepository::update_state(
                 &conn,
                 &request.operation_id,
@@ -762,7 +760,7 @@ impl AgentAuthContextService {
             }
         };
         if result.terminal.is_some() {
-            let conn = open_database(&self.db_path)?;
+            let conn = self.db_pool.open()?;
             AgentAuthenticationOperationRepository::update_state(
                 &conn,
                 &request.operation_id,
@@ -811,7 +809,7 @@ impl AgentAuthContextService {
         drop(browser_interceptor);
 
         {
-            let conn = open_database(&self.db_path)?;
+            let conn = self.db_pool.open()?;
             AgentAuthenticationOperationRepository::update_state(
                 &conn,
                 &request.operation_id,
@@ -865,7 +863,7 @@ impl AgentAuthContextService {
             ));
         }
         {
-            let conn = open_database(&self.db_path)?;
+            let conn = self.db_pool.open()?;
             AgentAuthenticationOperationRepository::update_state(
                 &conn,
                 &operation.operation_id,
@@ -894,7 +892,7 @@ impl AgentAuthContextService {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         AgentAuthenticationOperationRepository::update_state(
             &conn,
             &operation.operation_id,
@@ -935,14 +933,16 @@ impl AgentAuthContextService {
                     "Authentication operation is not waiting for verification",
                 ));
             }
-            let conn = open_database(&self.db_path)?;
-            AgentAuthenticationOperationRepository::update_state(
-                &conn,
-                &operation.operation_id,
-                AgentAuthenticationOperationState::AwaitingUser,
-                AgentAuthenticationOperationState::Verifying,
-                None,
-            )?;
+            {
+                let conn = self.db_pool.open()?;
+                AgentAuthenticationOperationRepository::update_state(
+                    &conn,
+                    &operation.operation_id,
+                    AgentAuthenticationOperationState::AwaitingUser,
+                    AgentAuthenticationOperationState::Verifying,
+                    None,
+                )?;
+            }
             let _ = self
                 .manager
                 .complete_agent_authentication(AgentAuthenticationCompleteRequest {
@@ -1011,7 +1011,7 @@ impl AgentAuthContextService {
             }
             Err(error) => return Err(error),
         };
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         // A manual refresh must not replace a usable catalogue with an empty
         // discovery just because the Adapter answered before it was ready.
         let previous_usable =
@@ -1039,7 +1039,7 @@ impl AgentAuthContextService {
             return Ok(false);
         }
         let (auth_context_id, auth_source_revision) = {
-            let conn = open_database(&self.db_path)?;
+            let conn = self.db_pool.open()?;
             let Some(runtime_state) =
                 AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id)?
             else {
@@ -1074,7 +1074,7 @@ impl AgentAuthContextService {
         {
             return Ok(false);
         }
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         if AgentAuthenticationOperationRepository::get_active_for_context(&conn, &auth_context_id)?
             .is_some()
         {
@@ -1124,7 +1124,7 @@ impl AgentAuthContextService {
             }),
         )
         .await?;
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         let context = AgentAuthContextRepository::compare_and_set(
             &conn,
             &context.id,
@@ -1157,17 +1157,19 @@ impl AgentAuthContextService {
         self.acp_runtime
             .shutdown_auth_source_processes(&auth_source)
             .await?;
-        let conn = open_database(&self.db_path)?;
-        let verifying = AgentAuthContextRepository::compare_and_set(
-            &conn,
-            &context.id,
-            context.revision,
-            AgentAuthContextStatus::Verifying,
-            context.account_hint.as_deref(),
-            authenticated_via_method.as_deref(),
-            None,
-            increment_revision,
-        )?;
+        let verifying = {
+            let conn = self.db_pool.open()?;
+            AgentAuthContextRepository::compare_and_set(
+                &conn,
+                &context.id,
+                context.revision,
+                AgentAuthContextStatus::Verifying,
+                context.account_hint.as_deref(),
+                authenticated_via_method.as_deref(),
+                None,
+                increment_revision,
+            )?
+        };
         self.notify_changed(&verifying);
         let snapshot = match self
             .acp_runtime
@@ -1181,7 +1183,7 @@ impl AgentAuthContextService {
                 } else {
                     AgentAuthContextStatus::Unavailable
                 };
-                let conn = open_database(&self.db_path)?;
+                let conn = self.db_pool.open()?;
                 if let Ok(failed) = AgentAuthContextRepository::compare_and_set(
                     &conn,
                     &verifying.id,
@@ -1206,7 +1208,7 @@ impl AgentAuthContextService {
                 return Err(error);
             }
         };
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         AgentAuthModelCatalogRepository::upsert(&conn, &snapshot)?;
         let authenticated = AgentAuthContextRepository::compare_and_set(
             &conn,
@@ -1240,7 +1242,7 @@ impl AgentAuthContextService {
         self.acp_runtime
             .shutdown_auth_source_processes(&auth_source)
             .await?;
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         let context = AgentAuthContextRepository::compare_and_set(
             &conn,
             &context.id,
@@ -1342,7 +1344,7 @@ impl AgentAuthContextService {
                 agent_id: context.agent_id.clone(),
             })
             .await?;
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         AgentAuthenticationOperationRepository::update_state(
             &conn,
             &operation.operation_id,
@@ -1366,7 +1368,7 @@ impl AgentAuthContextService {
             match operation.state {
                 AgentAuthenticationOperationState::Succeeded => {
                     let context = self.get(&operation.auth_context_id)?;
-                    let conn = open_database(&self.db_path)?;
+                    let conn = self.db_pool.open()?;
                     let snapshots = AgentAuthModelCatalogRepository::list_current(
                         &conn,
                         std::slice::from_ref(&context),
@@ -1426,7 +1428,7 @@ impl AgentAuthContextService {
         &self,
         auth_context_id: &AgentAuthContextId,
     ) -> VibexResult<Vec<vibex_core::VibexSessionId>> {
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         AgentAuthContextRepository::referencing_session_ids(&conn, auth_context_id)
     }
 
@@ -1434,7 +1436,7 @@ impl AgentAuthContextService {
         &self,
         operation_id: &vibex_core::AgentAuthenticationOperationId,
     ) -> VibexResult<AgentAuthenticationOperation> {
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         let mut operation = AgentAuthenticationOperationRepository::get(&conn, operation_id)?
             .ok_or_else(|| {
                 VibexError::validation(
@@ -1447,7 +1449,7 @@ impl AgentAuthContextService {
     }
 
     fn ensure_no_active_operation(&self, auth_context_id: &AgentAuthContextId) -> VibexResult<()> {
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         if AgentAuthenticationOperationRepository::get_active_for_context(&conn, auth_context_id)?
             .is_some()
         {
@@ -1465,7 +1467,7 @@ impl AgentAuthContextService {
         expected_state: AgentAuthenticationOperationState,
         error_code: &str,
     ) -> VibexResult<()> {
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         AgentAuthenticationOperationRepository::update_state(
             &conn,
             operation_id,

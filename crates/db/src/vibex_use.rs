@@ -957,7 +957,7 @@ impl VibexUseExecutionRepository {
     ) -> VibexResult<(Vec<VibexUseRef>, bool)> {
         let limit = limit.clamp(1, vibex_core::VIBEX_USE_MAX_READ_ITEMS);
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT sequence FROM agent_timeline_items WHERE session_id = ?1
              AND sequence >= ?2 AND sequence <= ?3
              AND kind IN ('file_operation', 'image_generation', 'tool_call', 'command')
@@ -1179,7 +1179,7 @@ impl VibexUseExecutionRepository {
         task_id: &AgentDelegationId,
     ) -> VibexResult<Vec<DelegationExecution>> {
         let mut statement = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "{} ORDER BY created_at_ms ASC, execution_id ASC",
                 execution_select_sql("WHERE task_id = ?1")
             ))
@@ -1206,7 +1206,7 @@ impl VibexUseExecutionRepository {
     /// Executions that have not settled yet. Startup recovery walks these.
     pub fn list_open(conn: &Connection) -> VibexResult<Vec<DelegationExecution>> {
         let mut statement = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "{} ORDER BY updated_at_ms ASC, execution_id ASC",
                 execution_select_sql("WHERE outcome IN (?1, ?2)")
             ))
@@ -1477,7 +1477,7 @@ pub struct VibexUseOperationRepository;
 impl VibexUseOperationRepository {
     pub fn list_pending(conn: &Connection) -> VibexResult<Vec<VibexUseOperation>> {
         let mut statement = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "{} ORDER BY created_at_ms, operation_id LIMIT 500",
                 operation_select_sql("WHERE state IN ('accepted', 'in_progress', 'running')")
             ))
@@ -1633,7 +1633,7 @@ impl VibexUseOperationRepository {
     ) -> VibexResult<Vec<VibexUseOperation>> {
         let limit = i64::try_from(limit.min(500)).unwrap_or(500);
         let mut statement = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "{} ORDER BY updated_at_ms DESC, operation_id ASC LIMIT ?3",
                 operation_select_sql("WHERE authority = ?1 AND actor_key = ?2")
             ))
@@ -1873,7 +1873,7 @@ impl SessionOwnershipRepository {
         parent_session_id: &VibexSessionId,
     ) -> VibexResult<Vec<VibexSessionId>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT child_session_id
                 FROM session_ownership_edges
@@ -2056,7 +2056,9 @@ impl SessionOwnershipRepository {
     /// so those sessions remain visible root rows in the project sidebar.
     pub fn detach_bot_project_edges(conn: &Connection) -> VibexResult<usize> {
         let mut statement = conn
-            .prepare("SELECT child_session_id, parent_session_id FROM session_ownership_edges")
+            .prepare_cached(
+                "SELECT child_session_id, parent_session_id FROM session_ownership_edges",
+            )
             .map_err(storage_err(
                 "vibex_use_ownership_read_failed",
                 "failed to scan session ownership edges",
@@ -2429,7 +2431,7 @@ impl SessionControllerRepository {
             .map(|id| crate::AgentDelegationRepository::get(conn, id))
             .transpose()?
             .flatten();
-        let mut statement = conn.prepare(
+        let mut statement = conn.prepare_cached(
             "SELECT DISTINCT root_session_id FROM vibex_use_executions
              WHERE session_id = ?1 AND outcome IN ('queued', 'running') AND root_session_id IS NOT NULL",
         ).map_err(storage_err("vibex_use_controller_lookup_failed", "failed to read input teams"))?;
@@ -2591,7 +2593,7 @@ impl VibexUseEventRepository {
     ) -> VibexResult<Vec<DelegationTaskEvent>> {
         let limit = i64::try_from(limit.min(500)).unwrap_or(500);
         let mut statement = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "{} ORDER BY sequence ASC LIMIT ?3",
                 event_select_sql("WHERE root_session_id = ?1 AND sequence > ?2")
             ))
@@ -2653,7 +2655,7 @@ impl VibexUseEventRepository {
     ) -> VibexResult<Vec<DelegationTaskEvent>> {
         let limit = i64::try_from(limit.min(500)).unwrap_or(500);
         let mut statement = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "{} ORDER BY sequence ASC LIMIT ?3",
                 event_select_sql("WHERE task_id = ?1 AND sequence > ?2")
             ))
@@ -2844,7 +2846,7 @@ impl VibexUseEventRepository {
     ) -> VibexResult<Vec<DelegationTaskEvent>> {
         let limit = i64::try_from(limit.min(500)).unwrap_or(500);
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT e.sequence, e.event_id, e.root_session_id, e.task_id, e.session_id,
                     e.kind, e.revision, e.payload_json, e.occurred_at_ms,
@@ -3155,7 +3157,7 @@ impl GroupPresentationRepository {
     ) -> VibexResult<Vec<GroupPresentationRecord>> {
         let limit = i64::try_from(limit.min(500)).unwrap_or(500);
         let mut statement = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "{} ORDER BY updated_at_ms ASC, group_id ASC LIMIT ?1",
                 group_select_sql("WHERE state IN ('created', 'prepared', 'deferred')")
             ))
@@ -3184,7 +3186,7 @@ impl GroupPresentationRepository {
         limit: usize,
     ) -> VibexResult<Vec<GroupPresentationRecord>> {
         let mut statement = conn
-            .prepare(&group_select_sql(
+            .prepare_cached(&group_select_sql(
                 "WHERE (?1 IS NULL OR group_id > ?1) ORDER BY group_id ASC LIMIT ?2",
             ))
             .map_err(storage_err(
@@ -3600,7 +3602,7 @@ pub fn list_delegations_for_root(
     include_finished: bool,
 ) -> VibexResult<Vec<AgentDelegation>> {
     let mut statement = conn
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "
             SELECT delegation_id, parent_session_id, parent_timeline_item_id,
                 child_session_id, idempotency_key, title, task_summary,
@@ -3647,7 +3649,7 @@ pub fn list_delegations_for_child(
     child_session_id: &VibexSessionId,
 ) -> VibexResult<Vec<AgentDelegation>> {
     let mut statement = conn
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "
             SELECT delegation_id, parent_session_id, parent_timeline_item_id,
                 child_session_id, idempotency_key, title, task_summary,
@@ -3698,7 +3700,7 @@ pub fn delegation_cancellation_fence(
         return Ok(Some(task.id));
     }
     let mut statement = conn
-        .prepare(
+        .prepare_cached(
             "
             SELECT delegation_id FROM (
                 SELECT delegation_id, cancellation_requested_at_ms

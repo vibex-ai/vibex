@@ -1097,7 +1097,7 @@ impl VibexUseService {
         }
         selected_delegation_context(&mut request)?;
         self.selected_team_references(&request, &key, &granted_by)?;
-        let actor = self.human_actor(&self.open()?, &request.parent_session_id)?;
+        let actor = self.human_actor(&*self.open()?, &request.parent_session_id)?;
         let target = delegation_target_arguments(&request)?;
         let session = request.existing_session_id.as_ref().map(|id| serde_json::json!({"kind": "existing", "sessionRef": VibexUseRef::session(id).as_uri()})).unwrap_or_else(|| serde_json::json!({"kind": "new"}));
         let context: Vec<_> = request.context_refs.iter().map(|reference| serde_json::json!({"sessionRef": VibexUseRef::session(&reference.session_id).as_uri(), "fromSequence": reference.from_sequence, "throughSequence": reference.through_sequence})).collect();
@@ -1238,7 +1238,7 @@ impl VibexUseService {
         recovering: bool,
     ) -> VibexResult<PresentationOutcome> {
         human_identity(&granted_by)?;
-        let actor = self.human_actor(&self.open()?, &request.session_id)?;
+        let actor = self.human_actor(&*self.open()?, &request.session_id)?;
         let lock_args = serde_json::json!({"idempotencyKey": human_key(&granted_by, &key)});
         let _guard = self
             .lock_operation(&actor, VibexUseTool::PresentGroup, &lock_args)

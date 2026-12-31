@@ -17,8 +17,9 @@ use vibex_core::{
     TimelinePayload, VibexError, VibexResult, VibexSessionId, unix_timestamp_ms,
 };
 use vibex_db::{
-    DbConnection, MessageSubmissionRecord, MessageSubmissionRepository, RuntimeSwitchRepository,
-    SessionRepository, TimelineRepository, apply_migrations, open_database,
+    DbConnection, DbConnectionPool, MessageSubmissionRecord, MessageSubmissionRepository,
+    PooledDbConnection, RuntimeSwitchRepository, SessionRepository, TimelineRepository,
+    apply_migrations, open_database,
 };
 
 use crate::manager::AgentManager;
@@ -253,6 +254,7 @@ pub fn manager_message_dispatcher(
 
 pub struct MessageSubmissionCoordinator {
     db_path: PathBuf,
+    db_pool: DbConnectionPool,
     runtime_selection: Arc<dyn MessageRuntimeSelection>,
     dispatcher: Weak<dyn MessageDispatchExecutor>,
     config: MessageSubmissionCoordinatorConfig,
@@ -341,9 +343,12 @@ impl MessageSubmissionCoordinator {
         let db_path = db_path.into();
         let mut conn = open_database(&db_path)?;
         apply_migrations(&mut conn)?;
+        drop(conn);
+        let db_pool = DbConnectionPool::new(&db_path);
         let (events, _) = broadcast::channel(256);
         Ok(Self {
             db_path,
+            db_pool,
             runtime_selection,
             dispatcher,
             config,
@@ -2201,8 +2206,8 @@ impl MessageSubmissionCoordinator {
         })
     }
 
-    fn open_connection(&self) -> VibexResult<vibex_db::DbConnection> {
-        open_database(&self.db_path)
+    fn open_connection(&self) -> VibexResult<PooledDbConnection> {
+        self.db_pool.open()
     }
 
     /// Wakes every waiter parked in [`Self::wait_for_terminal`].

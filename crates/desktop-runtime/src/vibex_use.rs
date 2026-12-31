@@ -52,14 +52,16 @@ use vibex_core::{
     bounded_chars, unix_timestamp_ms, vibex_use_codes as use_codes,
 };
 use vibex_db::{
-    AgentDelegationRepository, AgentSessionRuntimeRepository, DbConnection, ElicitationRepository,
-    GroupPresentationRecord, GroupPresentationRepository, GroupPresentationReservation,
-    GroupPresentationState, PermissionRepository, SessionControllerClaim,
-    SessionControllerRepository, SessionGrantRepository, SessionOwnershipRepository,
-    SessionRepository, TimelineRepository, VibexUseEventRepository, VibexUseExecutionRepository,
-    VibexUseOperationRepository, VibexUseOperationReservation, WorkspaceRepository,
-    apply_migrations, database_is_current, open_database,
+    AgentDelegationRepository, AgentSessionRuntimeRepository, DbConnection, DbConnectionPool,
+    ElicitationRepository, GroupPresentationRecord, GroupPresentationRepository,
+    GroupPresentationReservation, GroupPresentationState, PermissionRepository, PooledDbConnection,
+    SessionControllerClaim, SessionControllerRepository, SessionGrantRepository,
+    SessionOwnershipRepository, SessionRepository, TimelineRepository, VibexUseEventRepository,
+    VibexUseExecutionRepository, VibexUseOperationRepository, VibexUseOperationReservation,
+    WorkspaceRepository,
 };
+#[cfg(test)]
+use vibex_db::{apply_migrations, open_database};
 use vibex_remote::RemoteSidebarOrganizationSource;
 
 use crate::catalog::RuntimeOptionCatalogService;
@@ -114,35 +116,9 @@ pub trait PluginAgentToolRuntime: Send + Sync + 'static {
     ) -> VibexUseDynamicToolFuture<'a>;
 }
 
-#[cfg(unix)]
-type VibexUseDbFileIdentity = (u64, u64);
-
-#[cfg(not(unix))]
-type VibexUseDbFileIdentity = ();
-
-fn vibex_use_db_file_identity(path: &std::path::Path) -> Option<VibexUseDbFileIdentity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let metadata = std::fs::metadata(path).ok()?;
-        Some((metadata.dev(), metadata.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Some(())
-    }
-}
-
-struct CachedVibexUseDbConnection {
-    conn: DbConnection,
-    file_identity: Option<VibexUseDbFileIdentity>,
-}
-
 pub struct VibexUseService {
     db_path: PathBuf,
-    read_connection: std::sync::Mutex<Option<CachedVibexUseDbConnection>>,
+    db_pool: DbConnectionPool,
     home_dir: std::sync::OnceLock<PathBuf>,
     authority: String,
     manager: Arc<AgentManager>,
@@ -179,9 +155,11 @@ impl VibexUseService {
         sidebar: Arc<dyn RemoteSidebarOrganizationSource>,
         activation_revision: u64,
     ) -> Arc<Self> {
+        let db_path = db_path.into();
+        let db_pool = DbConnectionPool::new(&db_path);
         Arc::new(Self {
-            db_path: db_path.into(),
-            read_connection: std::sync::Mutex::new(None),
+            db_path,
+            db_pool,
             home_dir: std::sync::OnceLock::new(),
             authority: authority.into(),
             progress: manager.execution_progress(),
@@ -255,7 +233,7 @@ impl VibexUseService {
         let mut offered = 0;
         while self.presentation.is_attached() {
             let records = GroupPresentationRepository::list_for_recovery(
-                &self.open()?,
+                &*self.open()?,
                 after.as_deref(),
                 50,
             )?;
@@ -339,7 +317,7 @@ impl VibexUseService {
     /// Removes only the saved presentation; sessions and tasks retain their
     /// independent lifecycle. Missing definitions are an idempotent success.
     pub fn remove_user_group(&self, group_id: &str) -> VibexResult<()> {
-        GroupPresentationRepository::delete(&self.open()?, group_id)?;
+        GroupPresentationRepository::delete(&*self.open()?, group_id)?;
         self.notify_progress();
         Ok(())
     }
@@ -452,49 +430,24 @@ impl VibexUseService {
         revision
     }
 
-    fn open(&self) -> VibexResult<DbConnection> {
-        let mut conn = open_database(&self.db_path)?;
-        if !database_is_current(&conn)? {
-            apply_migrations(&mut conn)?;
-        }
-        Ok(conn)
+    fn open(&self) -> VibexResult<PooledDbConnection> {
+        self.db_pool.open_migrated()
     }
 
-    /// Runs a short read-only query against a reusable connection with a warm
-    /// SQLite schema and statement cache, avoiding repeated cold opens on
+    /// Runs a short read-only query against a warm pooled connection with a
+    /// prepared statement cache, avoiding repeated cold opens on
     /// high-frequency sidebar tree refreshes. Reopens automatically if the
-    /// database file is replaced on disk (e.g. restore) or a query errors.
+    /// database file is replaced on disk (e.g. restore) and discards the
+    /// connection if a query errors.
     pub(super) fn with_read_connection<R>(
         &self,
         f: impl FnOnce(&DbConnection) -> VibexResult<R>,
     ) -> VibexResult<R> {
-        let mut guard = self
-            .read_connection
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let current_identity = vibex_use_db_file_identity(&self.db_path);
-        if guard
-            .as_ref()
-            .is_some_and(|cached| cached.file_identity != current_identity)
-        {
-            *guard = None;
-        }
-        if guard.is_none() {
-            let conn = self.open()?;
-            conn.set_prepared_statement_cache_capacity(64);
-            let file_identity = vibex_use_db_file_identity(&self.db_path);
-            *guard = Some(CachedVibexUseDbConnection {
-                conn,
-                file_identity,
-            });
-        }
-        let cached = guard
-            .as_ref()
-            .expect("the VibexUseService read connection was opened just above");
-        match f(&cached.conn) {
+        let conn = self.open()?;
+        match f(&conn) {
             Ok(value) => Ok(value),
             Err(error) => {
-                *guard = None;
+                conn.discard();
                 Err(error)
             }
         }
@@ -1700,7 +1653,7 @@ impl VibexUseService {
             }
         };
         let session_id = self.operation_session_id(&operation)?;
-        let existing = SessionRepository::get(&self.open()?, &session_id)?;
+        let existing = SessionRepository::get(&*self.open()?, &session_id)?;
         let session_was_created = existing.is_none();
         let session = if let Some(existing) = existing {
             Ok(existing)
@@ -2023,40 +1976,44 @@ impl VibexUseService {
         // fingerprinted so none of them can silently reuse an earlier task.
         let fingerprint = arguments_fingerprint(arguments);
 
-        let conn = self.open()?;
-        let (operation, claimed) = self.reserve_operation(
-            &conn,
-            actor,
-            VibexUseTool::Delegate,
-            &caller_key,
-            &fingerprint,
-            arguments,
-        )?;
-        if !claimed {
-            return self.operation_view(&conn, &operation);
-        }
-        let capability = self.capability_on(&conn, actor)?;
-        let reserved_task = AgentDelegationRepository::get_by_parent_and_idempotency(
-            &conn,
-            &actor.session_id,
-            &format!("{}:{}", operation.id.as_str(), caller_key),
-        )?;
-        if !capability.can_delegate && reserved_task.is_none() {
-            let error = budget_error(&capability);
-            self.settle_operation(
+        let (operation, capability) = {
+            let conn = self.open()?;
+            let (operation, claimed) = self.reserve_operation(
                 &conn,
-                &operation,
-                VibexUseOperationState::Failed,
-                Some(&error),
+                actor,
+                VibexUseTool::Delegate,
+                &caller_key,
+                &fingerprint,
+                arguments,
             )?;
-            return Err(error);
-        }
+            if !claimed {
+                return self.operation_view(&conn, &operation);
+            }
+            let capability = self.capability_on(&conn, actor)?;
+            let reserved_task = AgentDelegationRepository::get_by_parent_and_idempotency(
+                &conn,
+                &actor.session_id,
+                &format!("{}:{}", operation.id.as_str(), caller_key),
+            )?;
+            if !capability.can_delegate && reserved_task.is_none() {
+                let error = budget_error(&capability);
+                self.settle_operation(
+                    &conn,
+                    &operation,
+                    VibexUseOperationState::Failed,
+                    Some(&error),
+                )?;
+                return Err(error);
+            }
+            (operation, capability)
+        };
         let selection = match self
             .operation_selection(&operation, actor, arguments, true)
             .await
         {
             Ok(selection) => selection,
             Err(error) => {
+                let conn = self.open()?;
                 self.settle_operation(
                     &conn,
                     &operation,
@@ -2066,6 +2023,7 @@ impl VibexUseService {
                 return Err(error);
             }
         };
+        let conn = self.open()?;
         let context_refs = match self.operation_context(&conn, &operation, actor, arguments) {
             Ok(context_refs) => context_refs,
             Err(error) => {
@@ -2331,10 +2289,12 @@ impl VibexUseService {
                 workspace_mode: Some(target_workspace.mode),
                 detach_from_parent_tree,
             };
+            drop(conn);
             match self.manager.create_task_delegation(request).await {
                 Ok(started) => {
                     if detach_from_parent_tree
                         && let Some(bot) = caller_bot.as_ref()
+                        && let Ok(conn) = self.open()
                         && let Ok(Some(record)) = vibex_db::BotManagedSessionRepository::get(
                             &conn,
                             &bot.id,
@@ -2347,6 +2307,7 @@ impl VibexUseService {
                     started
                 }
                 Err(error) => {
+                    let conn = self.open()?;
                     self.settle_operation(
                         &conn,
                         &operation,
@@ -2358,46 +2319,50 @@ impl VibexUseService {
             }
         };
 
-        if let Some(_link) =
-            vibex_db::BotSessionRepository::get_by_session(&conn, &actor.session_id)?
         {
-            let collaboration_kind = match arguments
-                .get("collaborationKind")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
+            let conn = self.open()?;
+            if let Some(_link) =
+                vibex_db::BotSessionRepository::get_by_session(&conn, &actor.session_id)?
             {
-                Some("handoff") => vibex_core::DelegationCollaborationKind::Handoff,
-                Some("consult") => vibex_core::DelegationCollaborationKind::Consult,
-                _ => vibex_core::DelegationCollaborationKind::WorkerTask,
-            };
-            let _ = vibex_db::set_delegation_wake_policy(
-                &conn,
-                &started.delegation.id,
-                vibex_core::DelegationWakeMode::AutoWakeParent,
-                collaboration_kind,
-            );
-        }
+                let collaboration_kind = match arguments
+                    .get("collaborationKind")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                {
+                    Some("handoff") => vibex_core::DelegationCollaborationKind::Handoff,
+                    Some("consult") => vibex_core::DelegationCollaborationKind::Consult,
+                    _ => vibex_core::DelegationCollaborationKind::WorkerTask,
+                };
+                let _ = vibex_db::set_delegation_wake_policy(
+                    &conn,
+                    &started.delegation.id,
+                    vibex_core::DelegationWakeMode::AutoWakeParent,
+                    collaboration_kind,
+                );
+            }
 
-        self.record_operation_resource(
-            &conn,
-            &operation,
-            "task",
-            VibexUseRef::task(&started.delegation.id),
-        )?;
-        self.record_operation_resource(
-            &conn,
-            &operation,
-            "session",
-            VibexUseRef::session(&started.child_session_id),
-        )?;
-        self.settle_operation(&conn, &operation, VibexUseOperationState::Succeeded, None)?;
-        let _ = self.record_accepted_event(&conn, &started.delegation);
+            self.record_operation_resource(
+                &conn,
+                &operation,
+                "task",
+                VibexUseRef::task(&started.delegation.id),
+            )?;
+            self.record_operation_resource(
+                &conn,
+                &operation,
+                "session",
+                VibexUseRef::session(&started.child_session_id),
+            )?;
+            self.settle_operation(&conn, &operation, VibexUseOperationState::Succeeded, None)?;
+            let _ = self.record_accepted_event(&conn, &started.delegation);
+        }
         let (presentation, presentation_error) =
             match self.apply_presentation(actor, &operation, arguments).await {
                 Ok(outcome) => (outcome, None),
                 Err(error) => (None, Some(error)),
             };
         self.notify_progress();
+        let conn = self.open()?;
         let mut accepted =
             self.acceptance_value(&conn, &operation, &started.delegation, presentation);
         if let Some(error) = presentation_error {
@@ -2465,7 +2430,7 @@ impl VibexUseService {
             | vibex_db::AgentDelegationReservation::Existing(task) => task,
         };
         let prompt_context = vibex_agent::manager::delegation_prompt_context(
-            self.operation_prompt_context(&self.open()?, operation, &context_refs)?
+            self.operation_prompt_context(&*self.open()?, operation, &context_refs)?
                 .as_deref(),
             &task.acceptance_criteria,
         );
@@ -3034,6 +2999,7 @@ impl VibexUseService {
             VibexUseRef::group(&record.group_id),
         )?;
         self.settle_operation(&conn, &operation, VibexUseOperationState::Succeeded, None)?;
+        drop(conn);
 
         // Without a display client the definition is still stored: a headless
         // runtime must not claim it drew anything, and it must not lose the
@@ -3054,6 +3020,7 @@ impl VibexUseService {
             }
         };
         let outcome = self.record_presentation_outcome(&record, &outcome)?;
+        let conn = self.open()?;
         let record = GroupPresentationRepository::get(&conn, &record.group_id)?.unwrap_or(record);
         Ok(serde_json::json!({
             "groupRef": VibexUseRef::group(&record.group_id).as_uri(),
@@ -3145,10 +3112,12 @@ impl VibexUseService {
             )
         })?;
         self.record_operation_resource(&conn, &operation, "group", group_ref)?;
+        drop(conn);
         let outcome = self
             .present_record(record_group_command(&updated, false))
             .await;
         let outcome = self.record_presentation_outcome(&updated, &outcome)?;
+        let conn = self.open()?;
         let updated = if optional_bool(arguments, "releaseOwnership", false) {
             GroupPresentationRepository::release_to_user(&conn, group_id.as_str())?
                 .unwrap_or(updated)
@@ -3230,11 +3199,13 @@ impl VibexUseService {
             activation_policy,
             parse_optional_ref(arguments, "focusSessionRef", VibexUseResourceKind::Session)?,
         );
+        drop(conn);
         let outcome = self.present_record(command).await;
         let applied = outcome
             .applied_layout
             .as_ref()
             .and_then(|layout| serde_json::to_value(layout).ok());
+        let conn = self.open()?;
         GroupPresentationRepository::record_presentation(
             &conn,
             &record.group_id,
@@ -3298,9 +3269,11 @@ impl VibexUseService {
             ));
         }
         GroupPresentationRepository::delete(&conn, group_id.as_str())?;
+        drop(conn);
         if self.presentation.is_attached() {
             let _ = self.presentation.dissolve(&group_id).await;
         }
+        let conn = self.open()?;
         self.settle_operation(&conn, &operation, VibexUseOperationState::Succeeded, None)?;
         Ok(serde_json::json!({
             "groupRef": group_ref.as_uri(),
@@ -5679,23 +5652,27 @@ impl VibexUseService {
         let session_id = session_reference(&session_ref)?;
         let expected_execution = optional_string(arguments, "expectedExecutionRef", 512);
         let fingerprint = arguments_fingerprint(arguments);
-        let mut conn = self.open()?;
-        let (operation, claimed) = self.reserve_operation(
-            &conn,
-            actor,
-            VibexUseTool::Interrupt,
-            &caller_key,
-            &fingerprint,
-            arguments,
-        )?;
-        if !claimed && operation.state.is_terminal() {
-            return self.operation_view(&conn, &operation);
-        }
+        let operation = {
+            let conn = self.open()?;
+            let (operation, claimed) = self.reserve_operation(
+                &conn,
+                actor,
+                VibexUseTool::Interrupt,
+                &caller_key,
+                &fingerprint,
+                arguments,
+            )?;
+            if !claimed && operation.state.is_terminal() {
+                return self.operation_view(&conn, &operation);
+            }
+            operation
+        };
         let coordinator = self.manager.message_submission_coordinator();
         let dispatch_guard = match coordinator {
             Some(coordinator) => Some(coordinator.pause_session_dispatch(&session_id).await?),
             None => None,
         };
+        let mut conn = self.open()?;
         enum InterruptTarget {
             Execution(VibexExecutionId),
             ActiveSessionTurn,
@@ -5870,6 +5847,7 @@ impl VibexUseService {
                 return Err(error);
             }
         };
+        drop(conn);
         let result = match &selected {
             InterruptTarget::Execution(id) => self.manager.interrupt_execution(id).await,
             InterruptTarget::ActiveSessionTurn => {
@@ -5879,6 +5857,7 @@ impl VibexUseService {
             }
             InterruptTarget::Noop => Ok(()),
         };
+        let conn = self.open()?;
         match result {
             Ok(()) => {
                 self.settle_operation(&conn, &operation, VibexUseOperationState::Succeeded, None)?;
@@ -5985,6 +5964,7 @@ impl VibexUseService {
                 }
             }
         }
+        drop(conn);
         let mut cancelled = Vec::new();
         for affected_task in affected {
             match self
@@ -5997,6 +5977,7 @@ impl VibexUseService {
             {
                 Ok(cancelled_task) => cancelled.push(cancelled_task),
                 Err(error) => {
+                    let conn = self.open()?;
                     self.settle_operation(
                         &conn,
                         &operation,
@@ -6007,6 +5988,7 @@ impl VibexUseService {
                 }
             }
         }
+        let conn = self.open()?;
         let mut settled = true;
         for task in &cancelled {
             let current =
@@ -6754,7 +6736,7 @@ impl VibexUseToolHost for VibexUseService {
                 "this tool delivery has been revoked; restart the session",
             ));
         }
-        if !SessionRepository::get(&self.open()?, &actor.session_id)?
+        if !SessionRepository::get(&*self.open()?, &actor.session_id)?
             .is_some_and(|session| session.deleted_at_ms.is_none())
         {
             return Err(VibexError::capability(
@@ -6781,7 +6763,7 @@ impl VibexUseToolHost for VibexUseService {
                 .filter_map(|event| event.get("eventId")?.as_str().map(str::to_owned))
                 .collect();
             let first_deliveries =
-                VibexUseEventRepository::mark_delivered(&self.open()?, &actor.key(), &ids)?;
+                VibexUseEventRepository::mark_delivered(&*self.open()?, &actor.key(), &ids)?;
             for index in 0..ids.len() {
                 self.manager.observability().increment(
                     RuntimeMetricName::DelegationDelivery,
@@ -7102,22 +7084,24 @@ impl VibexUseService {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
-        let conn = self.open()?;
-        if vibex_config_switch::is_mutating_plugin_authoring_tool(tool_name)
-            && Self::is_read_only_run(&conn, actor)?
-        {
-            return Err(VibexError::capability(
-                use_codes::CAPABILITY_UNAVAILABLE,
-                format!("read-only Look Around run cannot invoke `{tool_name}`"),
-            ));
-        }
-        let session = SessionRepository::get(&conn, &actor.session_id)?.ok_or_else(|| {
-            VibexError::new(
-                ErrorCategory::Permission,
-                use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
-                "session not found",
-            )
-        })?;
+        let session = {
+            let conn = self.open()?;
+            if vibex_config_switch::is_mutating_plugin_authoring_tool(tool_name)
+                && Self::is_read_only_run(&conn, actor)?
+            {
+                return Err(VibexError::capability(
+                    use_codes::CAPABILITY_UNAVAILABLE,
+                    format!("read-only Look Around run cannot invoke `{tool_name}`"),
+                ));
+            }
+            SessionRepository::get(&conn, &actor.session_id)?.ok_or_else(|| {
+                VibexError::new(
+                    ErrorCategory::Permission,
+                    use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                    "session not found",
+                )
+            })?
+        };
         let home_dir = self.plugin_home_dir();
         let allowed_roots = [
             PathBuf::from(&session.workspace_root),
@@ -7189,20 +7173,22 @@ impl VibexUseService {
         arguments: &serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
         let compute = self.compute_runtime()?;
-        let conn = self.open()?;
-        if Self::is_read_only_run(&conn, actor)? {
-            return Err(VibexError::capability(
-                use_codes::CAPABILITY_UNAVAILABLE,
-                "a read-only Look Around run cannot run commands on a compute worker",
-            ));
-        }
-        let session = SessionRepository::get(&conn, &actor.session_id)?.ok_or_else(|| {
-            VibexError::new(
-                ErrorCategory::Permission,
-                use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
-                "session not found",
-            )
-        })?;
+        let session = {
+            let conn = self.open()?;
+            if Self::is_read_only_run(&conn, actor)? {
+                return Err(VibexError::capability(
+                    use_codes::CAPABILITY_UNAVAILABLE,
+                    "a read-only Look Around run cannot run commands on a compute worker",
+                ));
+            }
+            SessionRepository::get(&conn, &actor.session_id)?.ok_or_else(|| {
+                VibexError::new(
+                    ErrorCategory::Permission,
+                    use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                    "session not found",
+                )
+            })?
+        };
         compute.exec(&session, arguments).await
     }
 

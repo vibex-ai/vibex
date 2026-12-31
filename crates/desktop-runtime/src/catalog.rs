@@ -18,9 +18,9 @@ use vibex_core::{
 };
 use vibex_db::{
     AgentAuthModelCatalogRepository, AgentConfigRepository, AgentRuntimeOptionSnapshotRecord,
-    AgentRuntimeOptionSnapshotRepository, DbConnection, ProviderModelRuntimeOptionSnapshotRecord,
-    ProviderModelRuntimeOptionSnapshotRepository, ProviderProfileRepository,
-    RuntimeOptionSnapshotAdapterIdentity, apply_migrations, database_is_current, open_database,
+    AgentRuntimeOptionSnapshotRepository, DbConnectionPool, PooledDbConnection,
+    ProviderModelRuntimeOptionSnapshotRecord, ProviderModelRuntimeOptionSnapshotRepository,
+    ProviderProfileRepository, RuntimeOptionSnapshotAdapterIdentity,
 };
 use vibex_desktop_model::{AgentOrderEntry, AgentOrdering, UiStateStore, ordered_agent_ids};
 use vibex_remote::RemoteRuntimeOptionCatalogSource;
@@ -85,6 +85,7 @@ enum RuntimeOptionProbeKey {
 pub struct RuntimeOptionCatalogService {
     manager: Arc<AgentManager>,
     provider_config: ProviderConfigService,
+    db_pool: DbConnectionPool,
     live_runtime: Option<Arc<AcpRuntimeClient>>,
     auth_contexts: Option<Arc<AgentAuthContextService>>,
     /// Where the Desktop shell persists the order it lists Agents in.
@@ -99,9 +100,11 @@ pub struct RuntimeOptionCatalogService {
 
 impl RuntimeOptionCatalogService {
     pub fn new(manager: Arc<AgentManager>, provider_config: ProviderConfigService) -> Self {
+        let db_pool = DbConnectionPool::new(provider_config.database_path());
         Self {
             manager,
             provider_config,
+            db_pool,
             live_runtime: None,
             auth_contexts: None,
             ui_state_path: None,
@@ -114,9 +117,11 @@ impl RuntimeOptionCatalogService {
         provider_config: ProviderConfigService,
         live_runtime: Arc<AcpRuntimeClient>,
     ) -> Self {
+        let db_pool = DbConnectionPool::new(provider_config.database_path());
         Self {
             manager,
             provider_config,
+            db_pool,
             live_runtime: Some(live_runtime),
             auth_contexts: None,
             ui_state_path: None,
@@ -366,10 +371,10 @@ impl RuntimeOptionCatalogService {
     /// session that has been deleted is not usage, and a session that has been
     /// archived still is, so the count outlives the list it came from.
     fn agent_usage_counts(&self) -> BTreeMap<String, u64> {
-        let Ok(connection) = open_database(self.provider_config.database_path()) else {
+        let Ok(connection) = self.db_pool.open() else {
             return BTreeMap::new();
         };
-        let Ok(mut stmt) = connection.prepare(
+        let Ok(mut stmt) = connection.prepare_cached(
             "SELECT current_agent_id, COUNT(*) \
              FROM agent_sessions \
              WHERE deleted_at_ms IS NULL \
@@ -488,7 +493,7 @@ impl RuntimeOptionCatalogService {
             return Ok(Vec::new());
         };
         let contexts = auth_contexts.list()?;
-        let connection = open_database(self.provider_config.database_path())?;
+        let connection = self.db_pool.open()?;
         let snapshots = AgentAuthModelCatalogRepository::list_current(&connection, &contexts)?;
         let mut snapshots_by_context: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for snapshot in snapshots {
@@ -885,12 +890,8 @@ impl RuntimeOptionCatalogService {
         }
     }
 
-    fn open_connection(&self) -> Result<DbConnection, VibexError> {
-        let mut connection = open_database(self.provider_config.database_path())?;
-        if !database_is_current(&connection)? {
-            apply_migrations(&mut connection)?;
-        }
-        Ok(connection)
+    fn open_connection(&self) -> Result<PooledDbConnection, VibexError> {
+        self.db_pool.open_migrated()
     }
 
     pub fn delete_agent_snapshot(&self, agent_id: &AgentId) -> Result<(), VibexError> {
@@ -1371,6 +1372,7 @@ mod tests {
         ProviderSessionConfigValue, TransportKind, VibexResult, WorkspaceMode,
     };
     use vibex_db::WorkspaceRepository;
+    use vibex_db::open_database;
 
     struct CountingProvider {
         calls: AtomicUsize,

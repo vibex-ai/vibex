@@ -13,7 +13,7 @@ impl AgentManager {
         let operation_id = self.ensure_delegation_operation(&request, &fingerprint)?;
         request.operation_id = Some(operation_id.clone());
         let operation = VibexUseOperationRepository::set_checkpoint_once(
-            &self.open_migrated()?,
+            &*self.open_migrated()?,
             &operation_id,
             "delegation_request",
             &serde_json::to_string(&request).map_err(|_| {
@@ -33,7 +33,7 @@ impl AgentManager {
             // A cancellation fence wins over a concurrent creation failure.
             // Settle it only after creation released its lifecycle lock.
             if let Some(task) = AgentDelegationRepository::get_by_parent_and_idempotency(
-                &self.open_migrated()?,
+                &*self.open_migrated()?,
                 &request.parent_session_id,
                 &request.idempotency_key,
             )? && task.phase() == DelegationTaskPhase::Cancelling
@@ -46,7 +46,7 @@ impl AgentManager {
             }
             if operation.tool == "vibex_delegate_legacy" {
                 VibexUseOperationRepository::update_state(
-                    &self.open_migrated()?,
+                    &*self.open_migrated()?,
                     &operation_id,
                     VibexUseOperationState::Failed,
                     Some(&error.code),
@@ -59,7 +59,7 @@ impl AgentManager {
             }
         } else if operation.tool == "vibex_delegate_legacy" {
             VibexUseOperationRepository::update_state(
-                &self.open_migrated()?,
+                &*self.open_migrated()?,
                 &operation_id,
                 VibexUseOperationState::Succeeded,
                 None,
@@ -244,7 +244,7 @@ impl AgentManager {
         let lifecycle_guard = lifecycle_lock.lock().await;
         let current = self.get_agent_delegation(&delegation.parent_session_id, &delegation.id)?;
         if let Some(outcome) =
-            self.resume_delegation_outcome(&self.open_migrated()?, current.clone())?
+            self.resume_delegation_outcome(&*self.open_migrated()?, current.clone())?
         {
             self.start_execution_observer(&outcome.execution_id)?;
             return Ok(outcome);
@@ -256,7 +256,7 @@ impl AgentManager {
             ));
         }
         vibex_db::VibexUseBudgetRepository::check_task_deadline(
-            &self.open_migrated()?,
+            &*self.open_migrated()?,
             &current.id,
             unix_timestamp_ms(),
         )?;
@@ -281,7 +281,7 @@ impl AgentManager {
         // Reserve the child id before deferred materialization so an error
         // after session persistence can still be cleaned up deterministically.
         let checkpoint =
-            vibex_db::VibexUseOperationRepository::get(&self.open_migrated()?, &operation_id)?
+            vibex_db::VibexUseOperationRepository::get(&*self.open_migrated()?, &operation_id)?
                 .ok_or_else(|| {
                     VibexError::storage(
                         "vibex_use_operation_missing",
@@ -298,21 +298,21 @@ impl AgentManager {
                 .transpose()?)
             .unwrap_or_default();
         let saved = VibexUseOperationRepository::set_checkpoint_once(
-            &self.open_migrated()?,
+            &*self.open_migrated()?,
             &operation_id,
             "delegation_child_id",
             child_session_id.as_str(),
         )?;
         let child_session_id = VibexSessionId::parse(&saved.checkpoint["delegation_child_id"])?;
         vibex_db::VibexUseOperationRepository::append_resource(
-            &self.open_migrated()?,
+            &*self.open_migrated()?,
             &operation_id,
             &vibex_core::VibexUseOperationResource {
                 kind: "task".into(),
                 reference: VibexUseRef::task(&delegation.id),
             },
         )?;
-        let existing_child = SessionRepository::get(&self.open_migrated()?, &child_session_id)?;
+        let existing_child = SessionRepository::get(&*self.open_migrated()?, &child_session_id)?;
         let child_was_created = existing_child.is_none();
         let created_child = if let Some(child) = existing_child {
             Ok(child)
@@ -535,19 +535,21 @@ impl AgentManager {
             }
         };
 
-        let execution =
-            VibexUseExecutionRepository::get_by_submission(&self.open_migrated()?, &submission_id)?
-                .ok_or_else(|| {
-                    VibexError::storage(
-                        "vibex_use_execution_missing",
-                        "accepted delegation has no execution",
-                    )
-                })?;
+        let execution = VibexUseExecutionRepository::get_by_submission(
+            &*self.open_migrated()?,
+            &submission_id,
+        )?
+        .ok_or_else(|| {
+            VibexError::storage(
+                "vibex_use_execution_missing",
+                "accepted delegation has no execution",
+            )
+        })?;
         drop(lifecycle_guard);
 
         self.start_execution_observer(&execution.id)?;
         self.delegation_start_outcome(
-            AgentDelegationRepository::get(&self.open_migrated()?, &delegation.id)?.ok_or_else(
+            AgentDelegationRepository::get(&*self.open_migrated()?, &delegation.id)?.ok_or_else(
                 || {
                     VibexError::storage(
                         "agent_delegation_missing_after_start",

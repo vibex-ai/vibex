@@ -786,7 +786,7 @@ impl BotRepository {
             "SELECT * FROM bots WHERE archived_at_ms IS NULL ORDER BY created_at_ms ASC"
         };
         let mut stmt = conn
-            .prepare(sql)
+            .prepare_cached(sql)
             .map_err(storage_err("bot_list_failed", "failed to prepare bot list"))?;
         let rows = stmt
             .query_map([], map_bot_row)
@@ -992,7 +992,7 @@ impl BotSessionRepository {
 
     pub fn list_by_bot(conn: &Connection, bot_id: &BotId) -> VibexResult<Vec<BotSessionLink>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT * FROM bot_sessions WHERE bot_id = ?1 ORDER BY is_home DESC, created_at_ms DESC",
             )
             .map_err(storage_err(
@@ -1212,7 +1212,7 @@ impl BotSessionRepository {
         include_archived: bool,
     ) -> VibexResult<Vec<BotHomeSessionSummary>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "WITH home_links AS (
                     SELECT
                         bs.bot_id,
@@ -1494,7 +1494,7 @@ impl BotSessionRepository {
         bot_id: &BotId,
     ) -> VibexResult<Vec<BotSessionLink>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT * FROM bot_sessions
                  WHERE bot_id = ?1 AND kind = 'standby_topic'
                  ORDER BY created_at_ms DESC, session_id DESC",
@@ -1523,7 +1523,7 @@ impl BotSessionRepository {
     /// so LRU eviction, idle TTL expiry, and startup sweeps are deterministic.
     pub fn list_all_standby(conn: &Connection) -> VibexResult<Vec<BotSessionLink>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT * FROM bot_sessions
                  WHERE kind = 'standby_topic'
                  ORDER BY created_at_ms ASC, session_id ASC",
@@ -2035,7 +2035,7 @@ impl BotItemRepository {
         } else {
             "SELECT * FROM bot_items WHERE bot_id = ?1 AND status NOT IN ('done', 'canceled') ORDER BY updated_at_ms DESC"
         };
-        let mut stmt = conn.prepare(sql).map_err(storage_err(
+        let mut stmt = conn.prepare_cached(sql).map_err(storage_err(
             "bot_item_list_failed",
             "failed to prepare item list",
         ))?;
@@ -2066,7 +2066,7 @@ impl BotItemRepository {
         if let Some(status) = status {
             let status_db = enum_to_db(&status)?;
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT * FROM bot_items
                      WHERE bot_id = ?1 AND status = ?2
                      ORDER BY updated_at_ms DESC, number DESC
@@ -2093,7 +2093,7 @@ impl BotItemRepository {
             }
         } else {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT * FROM bot_items
                      WHERE bot_id = ?1
                      ORDER BY updated_at_ms DESC, number DESC
@@ -2121,7 +2121,7 @@ impl BotItemRepository {
 
     pub fn list_open_all(conn: &Connection) -> VibexResult<Vec<BotItem>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT * FROM bot_items WHERE status NOT IN ('done', 'canceled') ORDER BY updated_at_ms DESC",
             )
             .map_err(storage_err(
@@ -2232,7 +2232,7 @@ impl BotWaitRepository {
         } else {
             "SELECT * FROM bot_waits WHERE bot_id = ?1 ORDER BY due_at_ms DESC"
         };
-        let mut stmt = conn.prepare(sql).map_err(storage_err(
+        let mut stmt = conn.prepare_cached(sql).map_err(storage_err(
             "bot_wait_list_failed",
             "failed to prepare wait list",
         ))?;
@@ -2254,7 +2254,7 @@ impl BotWaitRepository {
 
     pub fn list_due(conn: &Connection, now_ms: i64, limit: usize) -> VibexResult<Vec<BotWait>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT w.*
                  FROM bot_waits w
                  LEFT JOIN bots b ON b.id = w.bot_id
@@ -2479,7 +2479,7 @@ impl BotWaitRepository {
     ) -> VibexResult<Vec<BotWait>> {
         let now = unix_timestamp_ms();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "UPDATE bot_waits
                  SET status = 'canceled', updated_at_ms = ?3
                  WHERE bot_id = ?1
@@ -2544,7 +2544,7 @@ impl BotInboxMarkRepository {
 
     pub fn list_by_kind(conn: &Connection, target_kind: &str) -> VibexResult<Vec<BotInboxMark>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT target_kind, target_id, state, updated_at_ms FROM bot_inbox_marks WHERE target_kind = ?1",
             )
             .map_err(storage_err(
@@ -2721,7 +2721,7 @@ pub fn list_scheduled_tasks_for_bot(
 pub fn list_all_active_bot_routines(conn: &Connection) -> VibexResult<Vec<ScheduledTask>> {
     let active = enum_to_db(&ScheduledTaskStatus::Active)?;
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "
             SELECT scheduled_task_id, title, prompt, project_id, workspace_id,
                 workspace_root, workspace_mode, provider_kind, provider_profile_id,
@@ -2992,7 +2992,7 @@ impl BotRoomRepository {
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<BotRoomRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, group_id, title, member_bot_ids_json, member_refs_json, lead_bot_id,
                         reply_mode, last_addressed_bot_id, created_at_ms, updated_at_ms
                  FROM bot_rooms ORDER BY updated_at_ms DESC, id ASC",
@@ -3288,7 +3288,7 @@ impl BotRoomMessageRepository {
     ) -> VibexResult<Vec<BotRoomMessage>> {
         let cap = limit.unwrap_or(200).clamp(1, 1000) as i64;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, room_id, sender_kind, sender_bot_id, sender_instance_id, sender_label,
                         text, routed_bot_ids_json, created_at_ms
                  FROM (
@@ -3439,7 +3439,7 @@ impl BotManagedSessionRepository {
              WHERE bot_id = ?1 AND state != 'released'
              ORDER BY updated_at_ms DESC, session_id ASC"
         };
-        let mut stmt = conn.prepare(sql).map_err(storage_err(
+        let mut stmt = conn.prepare_cached(sql).map_err(storage_err(
             "bot_managed_session_list_failed",
             "failed to prepare bot managed session query",
         ))?;
@@ -3475,7 +3475,7 @@ impl BotManagedSessionRepository {
              WHERE state != 'released'
              ORDER BY updated_at_ms DESC, session_id ASC"
         };
-        let mut stmt = conn.prepare(sql).map_err(storage_err(
+        let mut stmt = conn.prepare_cached(sql).map_err(storage_err(
             "bot_managed_session_list_failed",
             "failed to prepare all bot managed sessions query",
         ))?;

@@ -207,6 +207,8 @@ mod forge_steward;
 pub use forge_steward::*;
 mod peer;
 pub use peer::*;
+mod pool;
+pub use pool::{DbConnectionPool, PooledDbConnection};
 mod compute_jobs;
 mod plugin;
 mod timeline_detail;
@@ -2532,7 +2534,7 @@ impl WorkspaceRepository {
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<(ProjectRecord, WorkspaceRecord)>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT
                     p.project_id, p.name, p.root_path, p.created_at_ms, p.updated_at_ms,
@@ -3507,7 +3509,7 @@ impl SessionRepository {
         let mut sessions = Vec::new();
         if clamped_limit > 0 && offset < total_count {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "
                     SELECT session_id, title, project_id, workspace_id, workspace_root,
                         workspace_mode, state,
@@ -3752,7 +3754,7 @@ impl SessionSideChatRepository {
     /// whose side-chat session has not been deleted.
     pub fn list_all(conn: &Connection) -> VibexResult<BTreeMap<String, String>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT sc.side_chat_session_id, sc.parent_session_id
                 FROM session_side_chats sc
@@ -3791,7 +3793,7 @@ impl SessionSideChatRepository {
         let mut results = Vec::new();
         let mut seen = BTreeSet::new();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT side_chat_session_id
                 FROM session_side_chats
@@ -3831,7 +3833,7 @@ impl SessionSideChatRepository {
         pairs: &[(VibexSessionId, VibexSessionId)],
     ) -> VibexResult<usize> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 INSERT OR IGNORE INTO session_side_chats (
                     side_chat_session_id, parent_session_id, created_at_ms
@@ -3912,7 +3914,7 @@ impl LocalHistoryImportRepository {
     /// mistaken for a fresh importable history entry.
     pub fn list(conn: &Connection) -> VibexResult<Vec<LocalHistoryImportRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT imports.source, imports.external_id, imports.session_id,
                        sessions.deleted_at_ms
@@ -4320,7 +4322,7 @@ impl AgentDelegationRepository {
         parent_session_id: &VibexSessionId,
     ) -> VibexResult<Vec<AgentDelegation>> {
         let mut statement = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "{} ORDER BY created_at_ms ASC, delegation_id ASC",
                 agent_delegation_select_sql("WHERE parent_session_id = ?1")
             ))
@@ -4349,7 +4351,7 @@ impl AgentDelegationRepository {
         let running = enum_to_db(&AgentDelegationStatus::Running)?;
         let needs_input = enum_to_db(&AgentDelegationStatus::NeedsInput)?;
         let mut statement = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "{}\n                 WHERE status IN (?1, ?2, ?3, ?4)\n                 ORDER BY updated_at_ms ASC, delegation_id ASC",
                 agent_delegation_select_sql("")
             ))
@@ -4544,7 +4546,7 @@ impl AgentDelegationRepository {
         parent_session_id: &VibexSessionId,
     ) -> VibexResult<Vec<VibexSessionId>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT child_session_id FROM session_ownership_edges
                 WHERE parent_session_id = ?1
@@ -4769,7 +4771,7 @@ impl AgentConfigRepository {
         // naturally. The runtime_kind filter stays to skip legacy rows (for
         // example runtime_kind 'mock') that no longer decode.
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT agent_id, runtime_kind, source_kind, label_override,
                     description_override, enabled, order_index, command_json,
@@ -4847,7 +4849,7 @@ impl CustomAgentDefinitionRepository {
     }
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<AgentConfig>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT definition_json FROM custom_agent_definitions WHERE deleted_at_ms IS NULL ORDER BY updated_at_ms ASC, agent_id ASC"
         ).map_err(storage_err("custom_agent_list_failed", "failed to list custom Agent definitions"))?;
         let rows = stmt
@@ -4976,7 +4978,7 @@ impl AgentDiscoveryRepository {
         cwd_scope: &str,
     ) -> VibexResult<HashMap<AgentId, AgentDiscoveryRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT record.discovery_record_id, record.agent_id, record.cwd_scope,
                     record.install_status, record.config_status, record.runtime_status,
@@ -5106,7 +5108,7 @@ impl ProviderProfileRepository {
         configurable_agent_ids: Option<&BTreeSet<AgentId>>,
     ) -> VibexResult<Vec<ProviderProfile>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT provider_profile_id, agent_id, provider_kind, display_name, status,
                     account_alias, base_url, default_model, small_model,
@@ -5155,7 +5157,7 @@ impl ProviderProfileRepository {
     ) -> VibexResult<Vec<ProviderProfile>> {
         let disabled_status = enum_to_db(&ProviderProfileStatus::Disabled)?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT provider_profile_id, agent_id, provider_kind, display_name, status,
                     account_alias, base_url, default_model, small_model,
@@ -5469,7 +5471,7 @@ impl ProviderSecretReferenceRepository {
         provider_profile_id: &ProviderProfileId,
     ) -> VibexResult<Vec<ProviderSecretReference>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT secret_ref_id, provider_profile_id, secret_kind, backend,
                     setup_state, lookup_key, display_label, redacted_hint,
@@ -5719,7 +5721,7 @@ impl AgentModelProviderFailoverRepository {
         agent_id: &AgentId,
     ) -> VibexResult<Vec<AgentModelProviderFailoverEntry>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT f.agent_id, f.provider_profile_id, p.display_name, p.status,
                     f.order_index, f.enabled, f.updated_at_ms
@@ -5811,7 +5813,7 @@ impl AgentModelProviderDisplayOrderRepository {
         agent_id: &AgentId,
     ) -> VibexResult<Vec<AgentModelProviderDisplayOrderEntry>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT agent_id, provider_profile_id, order_index, updated_at_ms
                 FROM agent_model_provider_display_order
@@ -6179,7 +6181,7 @@ impl ProviderCapabilityRepository {
 
     pub fn list_latest(conn: &Connection) -> VibexResult<Vec<ProviderCapabilityProbeResult>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT capability_record_id, provider_profile_id, provider_kind, status,
                     summary, capabilities_json, source, checked_at_ms, expires_at_ms,
@@ -6316,7 +6318,7 @@ impl ProviderRuntimeOptionSnapshotRepository {
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<ProviderRuntimeOptionSnapshotRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT provider_profile_id, agent_id, model_response_json, session_config_json,
                     last_success_at_ms, last_attempt_at_ms, last_error_code
@@ -6492,7 +6494,7 @@ impl ProviderModelRuntimeOptionSnapshotRepository {
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<ProviderModelRuntimeOptionSnapshotRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT provider_profile_id, model_id, agent_id, session_config_json,
                     last_success_at_ms, last_attempt_at_ms, last_error_code,
@@ -6633,7 +6635,7 @@ impl AgentRuntimeOptionSnapshotRepository {
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<AgentRuntimeOptionSnapshotRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT agent_id, session_config_json, last_success_at_ms,
                     last_attempt_at_ms, last_error_code, adapter_id, adapter_version
@@ -6755,7 +6757,7 @@ impl AgentManagedInstallationRepository {
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<AgentManagedInstallationRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT agent_id, registry_agent_id, state_json, command_json,
                         install_root, updated_at_ms
                  FROM agent_managed_installations
@@ -6895,7 +6897,7 @@ impl ProviderHealthRepository {
 
     pub fn list_latest(conn: &Connection) -> VibexResult<Vec<ProviderHealthProbeResult>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT health_record_id, provider_profile_id, provider_kind, probe_kind,
                     status, summary, latency_ms, checked_at_ms, expires_at_ms, diagnostics_json
@@ -6971,7 +6973,7 @@ impl ProviderUsageRepository {
 
     pub fn list_latest(conn: &Connection) -> VibexResult<Vec<ProviderUsageRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT usage_record_id, provider_profile_id, provider_kind, source, unit,
                     label, used, limit_value, remaining, window_label,
@@ -7068,7 +7070,7 @@ impl ScheduledTaskRepository {
         let limit = bounded_limit(request.limit);
 
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT scheduled_task_id, title, prompt, project_id, workspace_id,
                     workspace_root, workspace_mode, provider_kind, provider_profile_id,
@@ -7110,7 +7112,7 @@ impl ScheduledTaskRepository {
         let active = enum_to_db(&ScheduledTaskStatus::Active)?;
         let limit = bounded_limit(limit);
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT scheduled_task_id, title, prompt, project_id, workspace_id,
                     workspace_root, workspace_mode, provider_kind, provider_profile_id,
@@ -7400,7 +7402,7 @@ impl ScheduledTaskRepository {
         let limit = bounded_limit(request.limit);
 
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT scheduled_task_run_id, scheduled_task_id, status, trigger,
                     session_id, due_at_ms, started_at_ms, ended_at_ms, attempt,
@@ -7445,7 +7447,7 @@ impl ScheduledTaskRepository {
         let canceled = enum_to_db(&ScheduledTaskRunStatus::Canceled)?;
 
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT t.scheduled_task_id, t.title, t.workspace_id, t.workspace_root,
                     t.provider_kind, t.provider_profile_id,
@@ -7499,7 +7501,7 @@ impl ScheduledTaskRepository {
         let limit = bounded_limit(request.limit);
 
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT t.scheduled_task_id, t.title, t.workspace_id, t.workspace_root,
                     t.provider_kind, t.provider_profile_id,
@@ -7542,7 +7544,7 @@ impl ScheduledTaskRepository {
         let running = enum_to_db(&ScheduledTaskRunStatus::Running)?;
         let limit = bounded_limit(limit);
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT scheduled_task_run_id, scheduled_task_id, status, trigger,
                     session_id, due_at_ms, started_at_ms, ended_at_ms, attempt,
@@ -7644,7 +7646,7 @@ impl AutomationGraphRepository {
         let limit = bounded_limit(request.limit);
 
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT automation_graph_id, title, description, project_id, workspace_id,
                     workspace_root, workspace_mode, provider_kind, provider_profile_id,
@@ -7952,7 +7954,7 @@ impl AutomationGraphRepository {
         let status = request.status.as_ref().map(enum_to_db).transpose()?;
         let limit = bounded_limit(request.limit);
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT automation_run_id, automation_graph_id, status, trigger,
                     scheduled_task_id, session_id, started_at_ms, ended_at_ms,
@@ -8092,7 +8094,7 @@ impl AutomationGraphRepository {
         let status = request.status.as_ref().map(enum_to_db).transpose()?;
         let limit = bounded_limit(request.limit);
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT automation_run_step_id, automation_run_id, automation_node_id,
                     status, session_id, permission_request_id, started_at_ms, ended_at_ms,
@@ -8227,7 +8229,7 @@ impl McpServerRepository {
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<McpServer>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT mcp_server_id, display_name, transport_kind, status, scope_kind,
                     project_id, workspace_id, command, args_json, url, description,
@@ -8265,7 +8267,7 @@ impl McpServerRepository {
         provider_kind: ProviderKind,
     ) -> VibexResult<Vec<McpServer>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT s.mcp_server_id, s.display_name, s.transport_kind, s.status, s.scope_kind,
                     s.project_id, s.workspace_id, s.command, s.args_json, s.url, s.description,
@@ -8315,7 +8317,7 @@ impl McpServerRepository {
         legacy_provider_kind: ProviderKind,
     ) -> VibexResult<Vec<McpServer>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT DISTINCT s.mcp_server_id, s.display_name, s.transport_kind, s.status, s.scope_kind,
                     s.project_id, s.workspace_id, s.command, s.args_json, s.url, s.description,
@@ -8589,7 +8591,7 @@ impl McpServerRepository {
         mcp_server_id: &McpServerId,
     ) -> VibexResult<Vec<McpServerSecretReference>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT secret_ref_id, mcp_server_id, secret_kind, backend, setup_state,
                     lookup_key, display_label, redacted_hint, target, created_at_ms, updated_at_ms
@@ -8623,7 +8625,7 @@ impl McpServerRepository {
         mcp_server_id: &McpServerId,
     ) -> VibexResult<Vec<McpServerProviderMatrix>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT provider_kind, enabled, updated_at_ms
                 FROM mcp_server_provider_matrix
@@ -8656,7 +8658,7 @@ impl McpServerRepository {
         mcp_server_id: &McpServerId,
     ) -> VibexResult<Vec<McpServerAgentMatrix>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT agent_id, enabled, source_kind, updated_at_ms
                 FROM mcp_server_agent_matrix
@@ -8753,7 +8755,7 @@ impl SkillRepository {
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<Skill>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT skill_id, display_name, source_kind, status, scope_kind,
                     project_id, workspace_id, source_uri, description, tags_json,
@@ -8784,7 +8786,7 @@ impl SkillRepository {
         provider_kind: ProviderKind,
     ) -> VibexResult<Vec<Skill>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT s.skill_id, s.display_name, s.source_kind, s.status, s.scope_kind,
                     s.project_id, s.workspace_id, s.source_uri, s.description, s.tags_json,
@@ -8832,7 +8834,7 @@ impl SkillRepository {
         legacy_provider_kind: ProviderKind,
     ) -> VibexResult<Vec<Skill>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT DISTINCT s.skill_id, s.display_name, s.source_kind, s.status, s.scope_kind,
                     s.project_id, s.workspace_id, s.source_uri, s.description, s.tags_json,
@@ -9043,7 +9045,7 @@ impl SkillRepository {
         skill_id: &SkillId,
     ) -> VibexResult<Vec<SkillProviderMatrix>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT provider_kind, enabled, updated_at_ms
                 FROM skill_provider_matrix
@@ -9076,7 +9078,7 @@ impl SkillRepository {
         skill_id: &SkillId,
     ) -> VibexResult<Vec<SkillAgentMatrix>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT agent_id, enabled, source_kind, updated_at_ms
                 FROM skill_agent_matrix
@@ -9160,7 +9162,7 @@ impl PromptRepository {
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<Prompt>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT prompt_id, display_name, kind, status, scope_kind,
                     project_id, workspace_id, body, description, tags_json,
@@ -9179,7 +9181,7 @@ impl PromptRepository {
 
     pub fn list_enabled(conn: &Connection) -> VibexResult<Vec<Prompt>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT prompt_id, display_name, kind, status, scope_kind,
                     project_id, workspace_id, body, description, tags_json,
@@ -9209,7 +9211,7 @@ impl PromptRepository {
     /// `prompt_usage` row and sorts on its own merits.
     pub fn list_enabled_reusable_by_usage(conn: &Connection) -> VibexResult<Vec<Prompt>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT p.prompt_id, p.display_name, p.kind, p.status, p.scope_kind,
                     p.project_id, p.workspace_id, p.body, p.description, p.tags_json,
@@ -9419,7 +9421,7 @@ impl HookRepository {
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<Hook>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT hook_id, display_name, provider_kind, event_kind, status,
                     install_state, command_preview, managed_marker, description,
@@ -10240,7 +10242,7 @@ impl TimelineRepository {
     ) -> VibexResult<Vec<TimelineItem>> {
         let collaboration = enum_to_db(&TimelineItemKind::Collaboration)?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT session_id, sequence, timeline_item_id, kind, source, timestamp_ms,
                         correlation_id, provider_correlation_id, payload_json, redaction_state,
                         execution_attribution_json
@@ -11293,7 +11295,7 @@ impl TimelineRepository {
             ));
         }
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT session_id, sequence, timeline_item_id, kind, source, timestamp_ms,
                         correlation_id, provider_correlation_id, payload_json, redaction_state,
                         execution_attribution_json
@@ -11364,7 +11366,7 @@ impl PermissionRepository {
         request_id: &RequestId,
     ) -> VibexResult<Option<PermissionRequest>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT request_id, session_id, project_id, workspace_id, provider_request_id,
                     risk_category, title, details_json, allowed_responses_json, status,
@@ -11518,7 +11520,7 @@ impl PermissionRepository {
     ) -> VibexResult<Vec<PermissionRequest>> {
         let pending = enum_to_db(&PermissionRequestStatus::Pending)?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT request_id, session_id, project_id, workspace_id, provider_request_id,
                     risk_category, title, details_json, allowed_responses_json, status,
@@ -11555,7 +11557,7 @@ impl PermissionRepository {
     pub fn list_all_pending(conn: &Connection) -> VibexResult<Vec<PermissionRequest>> {
         let pending = enum_to_db(&PermissionRequestStatus::Pending)?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT request_id, session_id, project_id, workspace_id, provider_request_id,
                     risk_category, title, details_json, allowed_responses_json, status,
@@ -11615,7 +11617,7 @@ impl ElicitationRepository {
         request_id: &RequestId,
     ) -> VibexResult<Option<ElicitationRequest>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT request_json, status
                 FROM elicitation_requests
@@ -11676,7 +11678,7 @@ impl ElicitationRepository {
     ) -> VibexResult<Vec<ElicitationRequest>> {
         let pending = enum_to_db(&ElicitationRequestStatus::Pending)?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT request_json, status
                 FROM elicitation_requests
@@ -11710,7 +11712,7 @@ impl ElicitationRepository {
     pub fn list_all_pending(conn: &Connection) -> VibexResult<Vec<ElicitationRequest>> {
         let pending = enum_to_db(&ElicitationRequestStatus::Pending)?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT request_json, status
                 FROM elicitation_requests
@@ -11833,7 +11835,7 @@ impl TerminalSessionRepository {
         workspace_id: &WorkspaceId,
     ) -> VibexResult<Vec<TerminalSession>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT terminal_id, workspace_id, title, shell, cwd, rows, cols, status,
                     created_at_ms, updated_at_ms, closed_at_ms
@@ -11909,7 +11911,7 @@ impl RecentFileRepository {
         limit: u32,
     ) -> VibexResult<Vec<String>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT path
                 FROM workbench_recent_files
@@ -11985,7 +11987,7 @@ impl GitSnapshotRepository {
         conn: &Connection,
     ) -> VibexResult<std::collections::HashSet<String>> {
         let mut stmt = conn
-            .prepare("SELECT workspace_id FROM git_snapshots WHERE dirty != 0")
+            .prepare_cached("SELECT workspace_id FROM git_snapshots WHERE dirty != 0")
             .map_err(storage_err(
                 "git_snapshot_query_failed",
                 "failed to prepare dirty Git snapshot query",
@@ -12449,7 +12451,7 @@ impl ManagedWorktreeRepository {
         project_id: &ProjectId,
     ) -> VibexResult<Vec<ManagedWorktreeRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT worktree_id, project_id, workspace_id, repo_root, worktree_path,
                     repository_identity_json, worktree_identity_json, branch, origin_workspace_id,
@@ -12483,7 +12485,7 @@ impl ManagedWorktreeRepository {
 
     pub fn list_all(conn: &Connection) -> VibexResult<Vec<ManagedWorktreeRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT worktree_id, project_id, workspace_id, repo_root, worktree_path,
                     repository_identity_json, worktree_identity_json, branch, origin_workspace_id,
@@ -12598,7 +12600,7 @@ impl WorktreeReadinessRepository {
         project_id: &ProjectId,
     ) -> VibexResult<Vec<GitWorktreeReadinessRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT readiness.worktree_id, readiness.workspace_id, readiness.state,
                     readiness.source_head, readiness.dirty_fingerprint,
@@ -13068,7 +13070,7 @@ impl WorktreeOperationRepository {
         project_id: &ProjectId,
     ) -> VibexResult<Vec<GitWorktreeOperationRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT operation_id, project_id, source_workspace_id, target_workspace_id,
                     operation, status, worktree_path, branch, base_ref, head_before,
@@ -13102,7 +13104,7 @@ impl WorktreeOperationRepository {
         let failed = enum_to_db(&GitWorktreeOperationStatus::Failed)?;
         let aborted = enum_to_db(&GitWorktreeOperationStatus::Aborted)?;
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT operation_id, project_id, source_workspace_id, target_workspace_id,
                     operation, status, worktree_path, branch, base_ref, head_before,
@@ -13232,7 +13234,7 @@ impl RemoteDeviceRepository {
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<RemoteDeviceRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT device_id, display_name, public_key, auth_secret_hash, grant_revision,
                     permission_level, status, paired_at_ms, last_seen_at_ms,
@@ -13587,7 +13589,7 @@ impl RemoteAuditRepository {
         let limit = request.limit.unwrap_or(100).clamp(1, 500);
         if let Some(device_id) = &request.device_id {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "
                     SELECT audit_id, device_id, action, target_kind, target_id, outcome,
                         redacted_summary, request_id, correlation_id, created_at_ms, event_count
@@ -13615,7 +13617,7 @@ impl RemoteAuditRepository {
         }
 
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT audit_id, device_id, action, target_kind, target_id, outcome,
                     redacted_summary, request_id, correlation_id, created_at_ms, event_count
@@ -13679,7 +13681,7 @@ impl BrowserAuditRepository {
         limit: i64,
     ) -> VibexResult<Vec<BrowserAuditRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT id, session_id, workspace_id, agent_session_id, tab_id, kind,
                     summary, domain, execution_source, status, at_ms
@@ -13767,7 +13769,7 @@ impl BrowserOriginGrantRepository {
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<BrowserOriginGrant>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT origin, granted_at_ms, expires_at_ms
                 FROM browser_origin_grants
@@ -13884,7 +13886,7 @@ impl ComputerAuditRepository {
         limit: i64,
     ) -> VibexResult<Vec<ComputerAuditRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT id, session_id, workspace_id, agent_session_id, kind, summary,
                     target, risk, delivery_mode, verification, status,
@@ -13918,7 +13920,7 @@ impl ComputerAuditRepository {
         limit: i64,
     ) -> VibexResult<Vec<ComputerAuditRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT id, session_id, workspace_id, agent_session_id, kind, summary,
                     target, risk, delivery_mode, verification, status,
@@ -13973,7 +13975,7 @@ impl ComputerAppGrantRepository {
     /// Identities whose grant has not expired. A NULL expiry never expires.
     pub fn live_identities(conn: &Connection) -> VibexResult<Vec<String>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT app_identity
                 FROM computer_app_grants
@@ -18141,12 +18143,14 @@ fn apply_usage_counter_scope_column(
 }
 
 pub fn current_schema_version(conn: &Connection) -> VibexResult<i64> {
-    let version = conn
-        .query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
+    let mut stmt = conn
+        .prepare_cached("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+        .map_err(storage_err(
+            "schema_version_read_failed",
+            "failed to read schema version",
+        ))?;
+    let version = stmt
+        .query_row([], |row| row.get::<_, i64>(0))
         .map_err(storage_err(
             "schema_version_read_failed",
             "failed to read schema version",
@@ -18162,12 +18166,16 @@ pub fn current_schema_version(conn: &Connection) -> VibexResult<i64> {
 /// A database created before `schema_migrations` existed answers `false`, and
 /// [`apply_migrations`] then creates the table and everything after it.
 pub fn database_is_current(conn: &Connection) -> VibexResult<bool> {
-    let tracked = conn
-        .query_row(
+    let mut stmt = conn
+        .prepare_cached(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
-            [],
-            |row| row.get::<_, i64>(0),
         )
+        .map_err(storage_err(
+            "schema_probe_failed",
+            "failed to inspect the database schema",
+        ))?;
+    let tracked = stmt
+        .query_row([], |row| row.get::<_, i64>(0))
         .map_err(storage_err(
             "schema_probe_failed",
             "failed to inspect the database schema",
@@ -19081,7 +19089,7 @@ fn list_automation_nodes(
     graph_id: &AutomationGraphId,
 ) -> VibexResult<Vec<AutomationNode>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "
             SELECT automation_node_id, automation_graph_id, kind, title, config_json,
                 position_json, created_at_ms, updated_at_ms
@@ -19112,7 +19120,7 @@ fn list_automation_edges(
     graph_id: &AutomationGraphId,
 ) -> VibexResult<Vec<AutomationEdge>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "
             SELECT automation_edge_id, automation_graph_id, source_node_id, target_node_id,
                 condition_json, created_at_ms, updated_at_ms

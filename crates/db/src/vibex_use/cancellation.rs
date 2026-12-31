@@ -111,7 +111,7 @@ impl VibexUseCancellationRepository {
         cascade: bool,
     ) -> VibexResult<Vec<AgentDelegation>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "WITH RECURSIVE subtree(task_id) AS (
                 SELECT delegation_id FROM agent_delegations WHERE delegation_id = ?1
                 UNION SELECT d.delegation_id FROM agent_delegations d
@@ -184,7 +184,7 @@ impl VibexUseCancellationRepository {
         task_id: &AgentDelegationId,
     ) -> VibexResult<Vec<DelegationExecution>> {
         let mut statement = conn
-            .prepare(&execution_select_sql(
+            .prepare_cached(&execution_select_sql(
                 "WHERE task_id = ?1 OR execution_id IN
                 (SELECT execution_id FROM vibex_use_cancellation_executions WHERE task_id = ?1)",
             ))
@@ -372,7 +372,7 @@ impl VibexUseCancellationRepository {
         execution_id: &VibexExecutionId,
     ) -> VibexResult<()> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT task_id FROM vibex_use_cancellation_executions WHERE execution_id = ?1",
             )
             .map_err(storage_err(

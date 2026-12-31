@@ -538,6 +538,9 @@ async fn open_skips_migrations_when_database_is_current_and_applies_when_behind(
     .expect("rewind latest schema version");
     assert!(!vibex_db::database_is_current(&conn).expect("check outdated"));
     drop(conn);
+    // Reset the pool's memoized migration generation to simulate opening the
+    // rewound DB on a fresh generation (or after atomic file replacement).
+    fx.service.db_pool.clear();
 
     let conn = fx.service.open().expect("open outdated db");
     assert!(

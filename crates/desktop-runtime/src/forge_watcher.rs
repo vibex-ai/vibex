@@ -23,7 +23,7 @@ use vibex_core::{
     TriageCiRunInput, VibexError, VibexResult, classify_review_comment_author,
     is_default_or_release_branch,
 };
-use vibex_db::{BotRepository, ForgeStewardRepository, WorkspaceRepository, open_database};
+use vibex_db::{BotRepository, ForgeStewardRepository, WorkspaceRepository};
 
 use crate::{BotHandle, ForgeHandle, forge_ci, forge_policy_file, forge_workflow};
 
@@ -100,7 +100,8 @@ pub fn resolve_effective_steward_binding(
     let Some(ws_id) = binding.primary_workspace_id.as_ref() else {
         return binding.clone();
     };
-    let root_path = open_database(forge.db_path())
+    let root_path = forge
+        .open_db()
         .ok()
         .and_then(|conn| WorkspaceRepository::get(&conn, ws_id).ok().flatten())
         .map(|(_, ws)| std::path::PathBuf::from(ws.root_path));
@@ -486,7 +487,7 @@ where
         let (event_kind, entity_kind, entity_ref, summary) = describe_event_metadata(&event);
 
         let budget_blocked = if let Some(limit) = binding.daily_budget_micro_usd {
-            let conn = open_database(forge.db_path())?;
+            let conn = forge.open_db()?;
             let spent = ForgeStewardRepository::sum_repo_cost_since_micro_usd(
                 &conn,
                 &binding.repo_key,
@@ -529,7 +530,7 @@ where
         };
 
         let inserted = {
-            let conn = open_database(forge.db_path())?;
+            let conn = forge.open_db()?;
             ForgeStewardRepository::try_insert_automation_run(&conn, &run)?
         };
         if !inserted {
@@ -561,7 +562,7 @@ where
         };
 
         {
-            let conn = open_database(forge.db_path())?;
+            let conn = forge.open_db()?;
             let _ = ForgeStewardRepository::update_automation_run_status(
                 &conn,
                 &run_id,
@@ -575,7 +576,7 @@ where
         match dispatch(payload).await {
             Ok(()) => {
                 report.events_dispatched += 1;
-                if let Ok(conn) = open_database(forge.db_path()) {
+                if let Ok(conn) = forge.open_db() {
                     let _ = ForgeStewardRepository::update_automation_run_status(
                         &conn,
                         &run_id,
@@ -594,7 +595,7 @@ where
                     error_code = %err.code,
                     "failed to wake steward bot for repository event"
                 );
-                if let Ok(conn) = open_database(forge.db_path()) {
+                if let Ok(conn) = forge.open_db() {
                     let _ = ForgeStewardRepository::update_automation_run_status(
                         &conn,
                         &run_id,
@@ -639,7 +640,7 @@ where
     let forge = &steward_forge;
     let mut report = RepoWatcherTickReport::default();
     let bindings = {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::list_steward_bindings(&conn, true)?
     };
 
@@ -652,7 +653,7 @@ where
         }
 
         let bot_active = {
-            let conn = open_database(forge.db_path())?;
+            let conn = forge.open_db()?;
             BotRepository::get(&conn, &binding.bot_id)?
                 .is_some_and(|bot| !bot.paused && bot.archived_at_ms.is_none())
         };
@@ -674,7 +675,7 @@ where
 
         let min_interval_ms = i64::from(binding.poll_interval_secs.max(15)) * 1_000;
         let last_poll_ms = {
-            let conn = open_database(forge.db_path())?;
+            let conn = forge.open_db()?;
             ForgeStewardRepository::get_event_cursor(
                 &conn,
                 &binding.repo_key,
@@ -810,7 +811,7 @@ fn record_stuck_ci_audit(
     card: &BotOfferCard,
     now_ms: i64,
 ) {
-    let Ok(conn) = open_database(forge.db_path()) else {
+    let Ok(conn) = forge.open_db() else {
         return;
     };
     let run = ForgeAutomationRun {
@@ -888,7 +889,7 @@ async fn poll_issues_stream(
     }
 
     let existing_cursor = {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::get_event_cursor(
             &conn,
             &binding.repo_key,
@@ -903,7 +904,7 @@ async fn poll_issues_stream(
         .collect();
 
     let Some(cursor) = existing_cursor else {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::upsert_event_cursor(
             &conn,
             &ForgeEventCursor {
@@ -1029,7 +1030,7 @@ async fn poll_issues_stream(
         }
     }
 
-    let conn = open_database(forge.db_path())?;
+    let conn = forge.open_db()?;
     ForgeStewardRepository::upsert_event_cursor(
         &conn,
         &ForgeEventCursor {
@@ -1085,7 +1086,7 @@ async fn poll_prs_stream(
         .collect();
 
     let existing_cursor = {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::get_event_cursor(
             &conn,
             &binding.repo_key,
@@ -1109,7 +1110,7 @@ async fn poll_prs_stream(
         .collect();
 
     let Some(cursor) = existing_cursor else {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::upsert_event_cursor(
             &conn,
             &ForgeEventCursor {
@@ -1405,7 +1406,7 @@ async fn poll_prs_stream(
         }
     }
 
-    let conn = open_database(forge.db_path())?;
+    let conn = forge.open_db()?;
     ForgeStewardRepository::upsert_event_cursor(
         &conn,
         &ForgeEventCursor {
@@ -1448,7 +1449,7 @@ async fn poll_ci_stream(
     }
 
     let existing_cursor = {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::get_event_cursor(
             &conn,
             &binding.repo_key,
@@ -1463,7 +1464,7 @@ async fn poll_ci_stream(
         .collect();
 
     let Some(cursor) = existing_cursor else {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::upsert_event_cursor(
             &conn,
             &ForgeEventCursor {
@@ -1506,7 +1507,7 @@ async fn poll_ci_stream(
             }
         }
         if !contributor_scope
-            && let Ok(conn) = open_database(forge.db_path())
+            && let Ok(conn) = forge.open_db()
             && let Ok(workflows) =
                 ForgeStewardRepository::list_workflows(&conn, Some(&binding.repo_key), true, 50)
         {
@@ -1575,7 +1576,7 @@ async fn poll_ci_stream(
         }
     }
 
-    let conn = open_database(forge.db_path())?;
+    let conn = forge.open_db()?;
     ForgeStewardRepository::upsert_event_cursor(
         &conn,
         &ForgeEventCursor {

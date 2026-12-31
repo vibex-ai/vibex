@@ -33,7 +33,7 @@ use vibex_core::{
     SetIssueStateInput, StewardWorkflowStage, VibexError, VibexResult, VibexSessionId,
     classify_review_comment_author, unix_timestamp_ms,
 };
-use vibex_db::{ForgeStewardRepository, open_database};
+use vibex_db::ForgeStewardRepository;
 
 use crate::ForgeHandle;
 
@@ -137,7 +137,7 @@ pub async fn on_issue_opened(
     };
 
     let workflow = {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         let mut wf = match ForgeStewardRepository::find_workflow_by_issue(
             &conn,
             &binding.repo_key,
@@ -208,7 +208,7 @@ pub async fn on_issue_implement_requested(
     let now = unix_timestamp_ms();
 
     let mut wf = {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::find_workflow_by_issue(&conn, &binding.repo_key, issue_number)?
             .unwrap_or_else(|| ForgeStewardWorkflow {
                 id: workflow_id_for_issue(&binding.repo_key, issue_number),
@@ -241,7 +241,7 @@ pub async fn on_issue_implement_requested(
         wf.stage = StewardWorkflowStage::Escalated;
         wf.last_summary = Some(reason.clone());
         wf.updated_at_ms = now;
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::upsert_workflow(&conn, &wf)?;
         return Ok(WorkflowTransitionOutcome {
             workflow: wf,
@@ -257,7 +257,7 @@ pub async fn on_issue_implement_requested(
         wf.stage = StewardWorkflowStage::Planned;
         wf.last_summary = Some(reason.clone());
         wf.updated_at_ms = now;
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::upsert_workflow(&conn, &wf)?;
         return Ok(WorkflowTransitionOutcome {
             workflow: wf,
@@ -267,7 +267,7 @@ pub async fn on_issue_implement_requested(
 
     let max_workers = binding.max_concurrent_workers.max(1);
     let active_workers = {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::count_active_coding_workflows(&conn, &binding.repo_key)?
     };
     let already_counted = wf.stage.is_active_coding();
@@ -277,7 +277,7 @@ pub async fn on_issue_implement_requested(
             "Queued issue #{issue_number} (active workers {active_workers}/{max_workers})"
         ));
         wf.updated_at_ms = now;
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::upsert_workflow(&conn, &wf)?;
         return Ok(WorkflowTransitionOutcome {
             workflow: wf,
@@ -295,7 +295,7 @@ pub async fn on_issue_implement_requested(
     ));
     wf.updated_at_ms = now;
     {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::upsert_workflow(&conn, &wf)?;
     }
 
@@ -349,7 +349,7 @@ pub fn on_worker_opened_pr(
     worktree_path: Option<String>,
 ) -> VibexResult<WorkflowTransitionOutcome> {
     let now = unix_timestamp_ms();
-    let conn = open_database(forge.db_path())?;
+    let conn = forge.open_db()?;
 
     let mut wf = if let Some(issue_num) = issue_number {
         ForgeStewardRepository::find_workflow_by_issue(&conn, &binding.repo_key, issue_num)?
@@ -459,7 +459,7 @@ pub fn on_pr_ci_failed(
     is_flake: bool,
 ) -> VibexResult<WorkflowTransitionOutcome> {
     let now = unix_timestamp_ms();
-    let conn = open_database(forge.db_path())?;
+    let conn = forge.open_db()?;
     let mut wf = load_or_init_pr_workflow(&conn, binding, pr_number, Some(head_sha), now)?;
 
     let digest = compute_feedback_digest("ci", &format!("{head_sha}:{run_id}:{summary}"));
@@ -552,7 +552,7 @@ pub fn on_pr_conflict_detected(
     head_sha: &str,
 ) -> VibexResult<WorkflowTransitionOutcome> {
     let now = unix_timestamp_ms();
-    let conn = open_database(forge.db_path())?;
+    let conn = forge.open_db()?;
     let mut wf = load_or_init_pr_workflow(&conn, binding, pr_number, Some(head_sha), now)?;
 
     let digest = compute_feedback_digest("conflict", &format!("{base_ref}:{head_sha}"));
@@ -634,7 +634,7 @@ pub fn on_pr_review_feedback(
     body: &str,
 ) -> VibexResult<WorkflowTransitionOutcome> {
     let now = unix_timestamp_ms();
-    let conn = open_database(forge.db_path())?;
+    let conn = forge.open_db()?;
     let mut wf = load_or_init_pr_workflow(&conn, binding, pr_number, None, now)?;
 
     let digest = compute_feedback_digest(
@@ -751,7 +751,7 @@ pub fn on_pr_ready_to_merge(
     }
 
     let now = unix_timestamp_ms();
-    let conn = open_database(forge.db_path())?;
+    let conn = forge.open_db()?;
     let mut wf = load_or_init_pr_workflow(&conn, binding, pr_number, Some(head_sha), now)?;
 
     let offer = BotOfferSpec::ApprovePrMerge {
@@ -871,14 +871,14 @@ pub async fn complete_post_merge_closure(
         .unwrap_or(true);
 
     let mut wf = {
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::find_workflow_by_pr(&conn, &repo_key, pr_number)?
     };
 
     if let Some(ref mut workflow) = wf {
         workflow.stage = StewardWorkflowStage::Merged;
         workflow.updated_at_ms = now;
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::upsert_workflow(&conn, workflow)?;
     }
 
@@ -968,7 +968,7 @@ pub async fn complete_post_merge_closure(
             None => format!("PR #{pr_number} merged and closed out"),
         });
         workflow.updated_at_ms = unix_timestamp_ms();
-        let conn = open_database(forge.db_path())?;
+        let conn = forge.open_db()?;
         ForgeStewardRepository::upsert_workflow(&conn, workflow)?;
     }
 

@@ -11,7 +11,7 @@ impl AgentManager {
         // Fence before the lifecycle lock: creation may be awaiting a provider.
         // Any previously captured cascade remains part of this same stop.
         vibex_db::request_delegation_tree_cancellation(
-            &mut self.open_migrated()?,
+            &mut *self.open_migrated()?,
             &delegation.id,
             false,
         )?;
@@ -20,7 +20,7 @@ impl AgentManager {
         let fenced =
             self.get_agent_delegation(&request.parent_session_id, &request.delegation_id)?;
         let executions = VibexUseCancellationRepository::executions_for_task(
-            &self.open_migrated()?,
+            &*self.open_migrated()?,
             &fenced.id,
         )?;
         let mut sessions =
@@ -92,7 +92,7 @@ impl AgentManager {
                     }
                     Err(error) => {
                         transition_delegation(
-                            &self.open_migrated()?,
+                            &*self.open_migrated()?,
                             &fenced.id,
                             DelegationTaskPhase::Cancelling,
                             Some("Waiting for the execution to stop"),
@@ -125,7 +125,7 @@ impl AgentManager {
         // `cancelling` waiting on a detached observer.
         let reconcile_once = || -> VibexResult<bool> {
             let executions = VibexUseCancellationRepository::executions_for_task(
-                &self.open_migrated()?,
+                &*self.open_migrated()?,
                 &fenced.id,
             )?;
             let mut has_unsettled = false;

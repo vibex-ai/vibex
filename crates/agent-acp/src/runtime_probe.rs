@@ -25,7 +25,7 @@ use vibex_core::{
 };
 use vibex_db::{
     AgentModelProviderBindingRepository, AgentRuntimeProbeRepository,
-    AgentRuntimeProfileRepository, apply_migrations, open_database,
+    AgentRuntimeProfileRepository, PooledDbConnection,
 };
 
 use crate::AcpProcessInstanceId;
@@ -222,10 +222,8 @@ impl AcpRuntimeClient {
         AgentRuntimeProbeService::new(self.clone())
     }
 
-    fn open_probe_connection(&self) -> VibexResult<vibex_db::DbConnection> {
-        let mut conn = open_database(self.provider_config_service().database_path())?;
-        apply_migrations(&mut conn)?;
-        Ok(conn)
+    fn open_probe_connection(&self) -> VibexResult<PooledDbConnection> {
+        self.db_pool.open_migrated()
     }
 
     fn create_probe_record(

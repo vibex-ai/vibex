@@ -47,15 +47,17 @@ use vibex_core::{
 use vibex_db::{
     AgentAuthContextRepository, AgentAuthenticationOperationRepository, AgentConfigRepository,
     AgentDefaultModelProviderProfileRepository, AgentDelegationRepository,
-    AgentDelegationReservation, AgentSessionRuntimeRepository, DbConnection, ElicitationRepository,
-    LocalHistoryImportRepository, LocalHistoryImportWrite, McpServerRepository,
-    MessageSubmissionRepository, PermissionRepository, PromptRepository, ProviderProfileRepository,
-    RuntimeBindingRepository, RuntimeSwitchRepository, SessionOwnershipRepository,
-    SessionRepository, SessionSideChatRepository, SessionTerminalRepository, SkillRepository,
-    TimelineAppend, TimelineRepository, UiSurfaceRepository, VibexUseEventRepository,
-    VibexUseExecutionRepository, WorkspaceRepository, apply_migrations, open_database,
+    AgentDelegationReservation, AgentSessionRuntimeRepository, DbConnection, DbConnectionPool,
+    ElicitationRepository, LocalHistoryImportRepository, LocalHistoryImportWrite,
+    McpServerRepository, MessageSubmissionRepository, PermissionRepository, PooledDbConnection,
+    PromptRepository, ProviderProfileRepository, RuntimeBindingRepository, RuntimeSwitchRepository,
+    SessionOwnershipRepository, SessionRepository, SessionSideChatRepository,
+    SessionTerminalRepository, SkillRepository, TimelineAppend, TimelineRepository,
+    UiSurfaceRepository, VibexUseEventRepository, VibexUseExecutionRepository, WorkspaceRepository,
     transition_delegation,
 };
+#[cfg(test)]
+use vibex_db::{apply_migrations, open_database};
 
 use crate::adapter::{
     AgentProvider, AgentUsageTelemetryEvent, LIVE_SESSION_COMMAND_CATALOG_SOURCE,
@@ -201,6 +203,7 @@ pub struct PluginMcpProxyConfig {
 
 pub struct AgentManager {
     db_path: PathBuf,
+    db_pool: DbConnectionPool,
     observability: Arc<RuntimeObservability>,
     /// Route-aware online runtime registry (plan §4.1/§6.1). `ProviderKind`
     /// is no longer the dispatch key; multiple ACP agents coexist here.
@@ -763,24 +766,6 @@ fn current_goal_snapshot(
     Ok(None)
 }
 
-fn verified_schema_paths() -> &'static StdMutex<HashSet<PathBuf>> {
-    static VERIFIED_SCHEMA_PATHS: OnceLock<StdMutex<HashSet<PathBuf>>> = OnceLock::new();
-    VERIFIED_SCHEMA_PATHS.get_or_init(|| StdMutex::new(HashSet::new()))
-}
-
-fn schema_is_verified(db_path: &Path) -> bool {
-    verified_schema_paths()
-        .lock()
-        .map(|paths| paths.contains(db_path))
-        .unwrap_or(false)
-}
-
-fn mark_schema_verified(db_path: &Path) {
-    if let Ok(mut paths) = verified_schema_paths().lock() {
-        paths.insert(db_path.to_path_buf());
-    }
-}
-
 const AGENT_TOOL_PREFERENCES_FILE: &str = "agent-tool-preferences.json";
 const MAX_AGENT_TOOL_PREFERENCES_BYTES: u64 = 256 * 1024;
 static AGENT_TOOL_PREFS_TMP_SEQ: std::sync::atomic::AtomicU64 =
@@ -869,9 +854,8 @@ impl AgentManager {
         observability: Arc<RuntimeObservability>,
     ) -> VibexResult<Self> {
         let db_path = db_path.into();
-        let mut conn = open_database(&db_path)?;
-        apply_migrations(&mut conn)?;
-        mark_schema_verified(&db_path);
+        let db_pool = DbConnectionPool::new(&db_path);
+        let mut conn = db_pool.open_migrated()?;
         let context_bridge = ContextBridgeService::new(db_path.clone())?;
         let (live_events, _) = broadcast::channel(512);
         let (session_events, _) = broadcast::channel(256);
@@ -882,6 +866,7 @@ impl AgentManager {
         let persisted_tool_preferences = load_agent_tool_preferences(&db_path);
         let manager = Self {
             db_path,
+            db_pool,
             observability,
             runtimes: HashMap::new(),
             generic_acp_runtime: None,
@@ -3107,10 +3092,10 @@ impl AgentManager {
         let mut announced = 0;
         for delegation in finished {
             for execution in
-                VibexUseExecutionRepository::list_for_task(&self.open_migrated()?, &delegation.id)?
+                VibexUseExecutionRepository::list_for_task(&*self.open_migrated()?, &delegation.id)?
             {
                 if execution.is_settled() {
-                    vibex_db::settle_vibex_use_execution(&mut self.open_migrated()?, &execution)?;
+                    vibex_db::settle_vibex_use_execution(&mut *self.open_migrated()?, &execution)?;
                 }
             }
             // A task that settled just before a crash may have written its row
@@ -3320,7 +3305,7 @@ impl AgentManager {
         &self,
         delegation_id: &AgentDelegationId,
     ) -> VibexResult<Option<TimelineItem>> {
-        self.sync_agent_delegation_card_on(&mut self.open_migrated()?, delegation_id)
+        self.sync_agent_delegation_card_on(&mut *self.open_migrated()?, delegation_id)
     }
 
     fn sync_agent_delegation_card_on(
@@ -3596,7 +3581,7 @@ impl AgentManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if reader.is_none() {
-            *reader = Some(self.open_migrated()?);
+            *reader = Some(self.open_migrated()?.into_inner());
         }
         let conn = reader
             .as_ref()
@@ -3677,7 +3662,7 @@ impl AgentManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if reader.is_none() {
-            *reader = Some(self.open_migrated()?);
+            *reader = Some(self.open_migrated()?.into_inner());
         }
         let conn = reader
             .as_ref()
@@ -3863,7 +3848,7 @@ impl AgentManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if writer.is_none() {
-            let conn = self.open_migrated()?;
+            let conn = self.open_migrated()?.into_inner();
             // The streaming path runs a handful of statements in a tight loop;
             // a cache this size keeps all of them prepared.
             conn.set_prepared_statement_cache_capacity(64);
@@ -3893,7 +3878,7 @@ impl AgentManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.is_none() {
-            let conn = self.open_migrated()?;
+            let conn = self.open_migrated()?.into_inner();
             conn.set_prepared_statement_cache_capacity(32);
             *guard = Some(conn);
         }
@@ -3920,7 +3905,7 @@ impl AgentManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if reader.is_none() {
-            *reader = Some(self.open_migrated()?);
+            *reader = Some(self.open_migrated()?.into_inner());
         }
         let conn = reader
             .as_ref()
@@ -4378,20 +4363,23 @@ impl AgentManager {
                 "this runtime cannot start terminal-mode sessions",
             )
         })?;
-        let conn = self.open_migrated()?;
-        let session = self
-            .client_session_snapshot(&conn, session_id)?
-            .ok_or_else(|| {
-                VibexError::validation("session_not_found", "Agent session was not found")
-            })?;
-        if !session.transport.is_terminal() {
-            return Err(VibexError::conflict(
-                "session_transport_mismatch",
-                "this session does not run in a terminal",
-            )
-            .with_diagnostic("sessionId", session_id.as_str()));
-        }
-        let record = SessionTerminalRepository::get(&conn, session_id)?;
+        let (session, record) = {
+            let conn = self.open_migrated()?;
+            let session = self
+                .client_session_snapshot(&conn, session_id)?
+                .ok_or_else(|| {
+                    VibexError::validation("session_not_found", "Agent session was not found")
+                })?;
+            if !session.transport.is_terminal() {
+                return Err(VibexError::conflict(
+                    "session_transport_mismatch",
+                    "this session does not run in a terminal",
+                )
+                .with_diagnostic("sessionId", session_id.as_str()));
+            }
+            let record = SessionTerminalRepository::get(&conn, session_id)?;
+            (session, record)
+        };
         // A session whose Agent already ended can still have a live process:
         // Codex and Claude print an exit notice and then sit behind the prompt
         // waiting for a second interrupt, and the screen rule retires the
@@ -4549,6 +4537,7 @@ impl AgentManager {
             },
             None => launcher.launch(&spec)?,
         };
+        let conn = self.open_migrated()?;
         SessionTerminalRepository::upsert_with_profile(
             &conn,
             session_id,
@@ -5082,7 +5071,7 @@ impl AgentManager {
                     let (sender, receiver) = mpsc::unbounded_channel();
                     pumps.insert(session_key, sender.downgrade());
                     let pump = agent_initiated_turns::SessionEventPump {
-                        db_path: self.db_path.clone(),
+                        db_pool: self.db_pool.clone(),
                         session_id: binding.session_id.clone(),
                         live_events: self.live_events.clone(),
                         session_events: self.session_events.clone(),
@@ -7891,16 +7880,19 @@ impl AgentManager {
         session_id: &VibexSessionId,
         resolution: vibex_core::PermissionResolution,
     ) {
-        let Ok(conn) = self.open_migrated() else {
-            return;
-        };
-        let Ok(Some(session)) = SessionRepository::get(&conn, session_id) else {
-            return;
-        };
-        let Ok((selection, binding, _identity, route_key)) =
-            self.resolve_user_input_execution(&conn, &session)
-        else {
-            return;
+        let (selection, binding, route_key) = {
+            let Ok(conn) = self.open_migrated() else {
+                return;
+            };
+            let Ok(Some(session)) = SessionRepository::get(&conn, session_id) else {
+                return;
+            };
+            let Ok((selection, binding, _identity, route_key)) =
+                self.resolve_user_input_execution(&conn, &session)
+            else {
+                return;
+            };
+            (selection, binding, route_key)
         };
         let Ok(provider) = self.runtime(&route_key) else {
             return;
@@ -7928,20 +7920,24 @@ impl AgentManager {
     }
 
     pub async fn interrupt(&self, session_id: &VibexSessionId) -> VibexResult<()> {
-        let mut conn = self.open_migrated()?;
-        let session = SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
-            VibexError::validation("session_not_found", "Agent session was not found")
-        })?;
-        self.bump_session_interrupt_epoch(&session.id);
-        let _ = self.dismiss_waiting_ui_surfaces_for_session(&session.id, "session_interrupted");
-        let cancelled = MessageSubmissionRepository::cancel_before_dispatch_for_session(
-            &mut conn,
-            &session.id,
-        )?;
-        let had_cancelled_submissions = !cancelled.is_empty();
-        for item in cancelled {
-            self.publish_timeline_item(item)?;
-        }
+        let (session, had_cancelled_submissions) = {
+            let mut conn = self.open_migrated()?;
+            let session = SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
+                VibexError::validation("session_not_found", "Agent session was not found")
+            })?;
+            self.bump_session_interrupt_epoch(&session.id);
+            let _ =
+                self.dismiss_waiting_ui_surfaces_for_session(&session.id, "session_interrupted");
+            let cancelled = MessageSubmissionRepository::cancel_before_dispatch_for_session(
+                &mut conn,
+                &session.id,
+            )?;
+            let had_cancelled_submissions = !cancelled.is_empty();
+            for item in cancelled {
+                self.publish_timeline_item(item)?;
+            }
+            (session, had_cancelled_submissions)
+        };
         if had_cancelled_submissions {
             self.cancel_orphaned_message_fresh_switches(&session.id)
                 .await;
@@ -7957,44 +7953,49 @@ impl AgentManager {
             let _ = self.session_interrupts.send(session.id.clone());
             return Ok(());
         }
-        let runtime_state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &session.id)?;
-        let (selection, binding, _identity, route_key) = match self
-            .resolve_user_input_execution(&conn, &session)
-        {
-            Ok(execution) => execution,
-            Err(error)
-                if (session.state == AgentSessionState::Initializing
-                    && error.code == "session_runtime_not_ready")
-                    || (error.code == "session_runtime_selection_missing"
-                        && runtime_state
-                            .as_ref()
-                            .is_some_and(|state| state.current_binding_id.is_none())) =>
-            {
-                // Close the race with a submission that was persisted after the
-                // first cancellation lookup but before the runtime snapshot.
-                let cancelled = MessageSubmissionRepository::cancel_before_dispatch_for_session(
-                    &mut conn,
-                    &session.id,
-                )?;
-                if had_cancelled_submissions || !cancelled.is_empty() {
-                    let cancelled_more = !cancelled.is_empty();
-                    for item in cancelled {
-                        self.publish_timeline_item(item)?;
+        let (selection, binding, _identity, route_key) = {
+            let mut conn = self.open_migrated()?;
+            let runtime_state =
+                AgentSessionRuntimeRepository::get_runtime_state(&conn, &session.id)?;
+            match self.resolve_user_input_execution(&conn, &session) {
+                Ok(execution) => execution,
+                Err(error)
+                    if (session.state == AgentSessionState::Initializing
+                        && error.code == "session_runtime_not_ready")
+                        || (error.code == "session_runtime_selection_missing"
+                            && runtime_state
+                                .as_ref()
+                                .is_some_and(|state| state.current_binding_id.is_none())) =>
+                {
+                    // Close the race with a submission that was persisted after the
+                    // first cancellation lookup but before the runtime snapshot.
+                    let cancelled =
+                        MessageSubmissionRepository::cancel_before_dispatch_for_session(
+                            &mut conn,
+                            &session.id,
+                        )?;
+                    drop(conn);
+                    if had_cancelled_submissions || !cancelled.is_empty() {
+                        let cancelled_more = !cancelled.is_empty();
+                        for item in cancelled {
+                            self.publish_timeline_item(item)?;
+                        }
+                        if cancelled_more {
+                            self.cancel_orphaned_message_fresh_switches(&session.id)
+                                .await;
+                        }
+                        if let Some(coordinator) =
+                            self.message_submission.get().and_then(Weak::upgrade)
+                        {
+                            coordinator.notify_progress();
+                        }
+                        let _ = self.session_interrupts.send(session.id.clone());
+                        return Ok(());
                     }
-                    if cancelled_more {
-                        self.cancel_orphaned_message_fresh_switches(&session.id)
-                            .await;
-                    }
-                    if let Some(coordinator) = self.message_submission.get().and_then(Weak::upgrade)
-                    {
-                        coordinator.notify_progress();
-                    }
-                    let _ = self.session_interrupts.send(session.id.clone());
-                    return Ok(());
+                    return Err(error);
                 }
-                return Err(error);
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         };
         let provider = self.runtime(&route_key)?;
         let capabilities = provider
@@ -8016,9 +8017,10 @@ impl AgentManager {
         // answered. Clearing the rows before the state settles is what stops
         // the unwinding turn from re-parking the session in `NeedsInput` from
         // the same abandoned requests.
-        let abandoned =
-            self.cancel_pending_user_input_requests(&mut conn, &session.id, "interrupted")?;
-        drop(conn);
+        let abandoned = {
+            let mut conn = self.open_migrated()?;
+            self.cancel_pending_user_input_requests(&mut conn, &session.id, "interrupted")?
+        };
         for resolution in abandoned {
             self.drain_expired_permission(&session.id, resolution).await;
         }
@@ -8556,15 +8558,17 @@ impl AgentManager {
         let resolved_agent =
             self.resolve_enabled_agent(Some(agent_id), ProviderKind::Acp, false)?;
         let agent_id = resolved_agent.agent_id.clone();
-        let conn = self.open_migrated()?;
-        let provider_profile_id = resolve_provider_profile_id(
-            &conn,
-            &resolved_agent.agent_id,
-            ProviderKind::Acp,
-            request.provider_profile_id,
-            None,
-            None,
-        )?;
+        let provider_profile_id = {
+            let conn = self.open_migrated()?;
+            resolve_provider_profile_id(
+                &conn,
+                &resolved_agent.agent_id,
+                ProviderKind::Acp,
+                request.provider_profile_id,
+                None,
+                None,
+            )?
+        };
         request.provider_profile_id = Some(provider_profile_id);
 
         let provider = self.runtime(&self.route_for_agent(&resolved_agent.agent_id)?)?;
@@ -8881,13 +8885,8 @@ impl AgentManager {
         ))
     }
 
-    pub(crate) fn open_migrated(&self) -> VibexResult<DbConnection> {
-        let mut conn = open_database(&self.db_path)?;
-        if !schema_is_verified(&self.db_path) {
-            apply_migrations(&mut conn)?;
-            mark_schema_verified(&self.db_path);
-        }
-        Ok(conn)
+    pub(crate) fn open_migrated(&self) -> VibexResult<PooledDbConnection> {
+        self.db_pool.open_migrated()
     }
 
     fn recover_interrupted_sessions(&self, conn: &mut DbConnection) -> VibexResult<()> {

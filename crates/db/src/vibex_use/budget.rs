@@ -154,7 +154,7 @@ impl VibexUseBudgetRepository {
         activity_at_ms: i64,
     ) -> VibexResult<usize> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT DISTINCT d.delegation_id
                  FROM agent_delegations d
                  WHERE d.cancellation_requested_at_ms IS NULL
@@ -275,7 +275,7 @@ impl VibexUseBudgetRepository {
     /// No bytes-to-tokens estimate or pricing assumption enters admission.
     pub fn reported_tokens(conn: &Connection, root: &VibexSessionId) -> VibexResult<Option<u64>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT f.total_delta, f.input_delta, f.output_delta
             FROM agent_turn_usage_facts f JOIN vibex_use_executions e
                 ON e.submission_id = f.message_submission_id

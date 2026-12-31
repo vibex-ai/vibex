@@ -359,7 +359,7 @@ impl ForgeStewardRepository {
         let mut out = Vec::new();
         if let Some(bot_id) = bot_id {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT bot_id, repo_key, access_level, created_at_ms, updated_at_ms
                      FROM forge_bot_repo_grants
                      WHERE bot_id = ?1
@@ -383,7 +383,7 @@ impl ForgeStewardRepository {
             }
         } else {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT bot_id, repo_key, access_level, created_at_ms, updated_at_ms
                      FROM forge_bot_repo_grants
                      ORDER BY updated_at_ms DESC",
@@ -578,7 +578,7 @@ impl ForgeStewardRepository {
              FROM forge_repo_steward_bindings
              ORDER BY updated_at_ms DESC"
         };
-        let mut stmt = conn.prepare(sql).map_err(storage_err(
+        let mut stmt = conn.prepare_cached(sql).map_err(storage_err(
             "forge_steward_list_failed",
             "failed to prepare repository steward list query",
         ))?;
@@ -603,7 +603,7 @@ impl ForgeStewardRepository {
         bot_id: &BotId,
     ) -> VibexResult<Vec<RepoStewardBinding>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT repo_key, forge_kind, host, owner, repo_name, remote_name,
                         primary_project_id, primary_workspace_id, account_login,
                         auth_identity_json,
@@ -737,7 +737,7 @@ impl ForgeStewardRepository {
 
     pub fn list_github_app_profiles(conn: &Connection) -> VibexResult<Vec<ForgeGitHubAppProfile>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, host, app_id, app_slug, bot_login, bot_user_id,
                         private_key_secret_ref, secret_backend, created_at_ms, updated_at_ms
                  FROM forge_github_app_profiles
@@ -1122,7 +1122,7 @@ impl ForgeStewardRepository {
         if let Some(repo_key) = repo_key {
             let normalized = normalize_repo_key(repo_key);
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT id, repo_key, bot_id, event_kind, entity_kind, entity_ref,
                             dedup_digest, actor_login, actor_trust, policy_decision,
                             status, summary, linked_bot_item_id, linked_session_id,
@@ -1151,7 +1151,7 @@ impl ForgeStewardRepository {
             }
         } else {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT id, repo_key, bot_id, event_kind, entity_kind, entity_ref,
                             dedup_digest, actor_login, actor_trust, policy_decision,
                             status, summary, linked_bot_item_id, linked_session_id,
@@ -1485,7 +1485,7 @@ impl ForgeStewardRepository {
                  ORDER BY updated_at_ms DESC
                  LIMIT ?2"
             };
-            let mut stmt = conn.prepare(sql).map_err(storage_err(
+            let mut stmt = conn.prepare_cached(sql).map_err(storage_err(
                 "forge_steward_workflow_list_failed",
                 "failed to prepare repo steward workflow query",
             ))?;
@@ -1522,7 +1522,7 @@ impl ForgeStewardRepository {
                  ORDER BY updated_at_ms DESC
                  LIMIT ?1"
             };
-            let mut stmt = conn.prepare(sql).map_err(storage_err(
+            let mut stmt = conn.prepare_cached(sql).map_err(storage_err(
                 "forge_steward_workflow_list_failed",
                 "failed to prepare steward workflow query",
             ))?;

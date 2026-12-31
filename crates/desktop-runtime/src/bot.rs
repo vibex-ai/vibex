@@ -80,11 +80,11 @@ use vibex_db::{
     BotManagedSessionRepository, BotPeerInboundCollaborationRepository,
     BotPeerLinkOverrideRepository, BotRemoteGrantRepository, BotRepository,
     BotRoomMessageRepository, BotRoomRepository, BotRoomSharedItemRepository, BotSessionRepository,
-    BotWaitRepository, CreatePeerInboundCollaborationInput, DbConnection,
-    MessageSubmissionRepository, PeerInstanceRepository, PermissionRepository,
+    BotWaitRepository, CreatePeerInboundCollaborationInput, DbConnection, DbConnectionPool,
+    MessageSubmissionRepository, PeerInstanceRepository, PermissionRepository, PooledDbConnection,
     ScheduledTaskRepository, SessionControllerRepository, SessionRepository, TimelineRepository,
     WorkspaceRepository, clear_im_bindings_for_bot, list_delegations_for_child,
-    list_scheduled_tasks_for_bot, open_database, set_scheduled_task_target,
+    list_scheduled_tasks_for_bot, set_scheduled_task_target,
 };
 
 use crate::catalog::RuntimeOptionCatalogService;
@@ -3874,6 +3874,7 @@ impl RoomStreamAccumulator {
 
 struct BotService {
     db_path: PathBuf,
+    db_pool: DbConnectionPool,
     home_fs: BotHomeFs,
     memory: BotMemoryService,
     manager: Arc<AgentManager>,
@@ -4038,10 +4039,12 @@ impl BotService {
     ) -> Self {
         let home_fs = BotHomeFs::new(home_dir);
         let memory = BotMemoryService::new(home_fs.clone());
+        let db_pool = DbConnectionPool::new(&db_path);
         let (events, _) = broadcast::channel(256);
         let (offers_tx, _) = broadcast::channel(128);
         Self {
             db_path,
+            db_pool,
             home_fs,
             memory,
             manager,
@@ -4987,8 +4990,8 @@ impl BotService {
             .clone()
     }
 
-    fn open(&self) -> VibexResult<DbConnection> {
-        open_database(&self.db_path)
+    fn open(&self) -> VibexResult<PooledDbConnection> {
+        self.db_pool.open()
     }
 
     fn emit(&self, event: BotEvent) {
@@ -5217,12 +5220,18 @@ impl BotService {
             });
         let safety = safety_for_autonomy_preset(autonomy_preset);
 
-        let conn = self.open()?;
-        let slug = self.allocate_unique_slug(&conn, &name)?;
-        let paths = self.home_fs.ensure_bot_layout(&slug, &name, &soul)?;
-        let soul_sha256 = sha256_hex(soul.as_bytes());
-        let (_project, home_workspace) =
-            WorkspaceRepository::ensure(&conn, &paths.home_dir, WorkspaceMode::CurrentCheckout)?;
+        let (slug, paths, soul_sha256, home_workspace) = {
+            let conn = self.open()?;
+            let slug = self.allocate_unique_slug(&conn, &name)?;
+            let paths = self.home_fs.ensure_bot_layout(&slug, &name, &soul)?;
+            let soul_sha256 = sha256_hex(soul.as_bytes());
+            let (_project, home_workspace) = WorkspaceRepository::ensure(
+                &conn,
+                &paths.home_dir,
+                WorkspaceMode::CurrentCheckout,
+            )?;
+            (slug, paths, soul_sha256, home_workspace)
+        };
         let runtime_selection = self
             .resolve_runtime_selection(request.default_runtime.clone())
             .await?;
@@ -5260,7 +5269,10 @@ impl BotService {
             updated_at_ms: now,
             archived_at_ms: None,
         };
-        BotRepository::insert(&conn, &bot)?;
+        {
+            let conn = self.open()?;
+            BotRepository::insert(&conn, &bot)?;
+        }
 
         match self
             .manager
@@ -5278,6 +5290,7 @@ impl BotService {
             .await
         {
             Ok(home_session) => {
+                let conn = self.open()?;
                 let link = BotSessionLink {
                     bot_id: bot.id.clone(),
                     session_id: home_session.id.clone(),
@@ -8335,11 +8348,11 @@ impl BotService {
                 if pending_context_reset {
                     let (inner_tx, inner_rx) = tokio::sync::oneshot::channel();
                     let bot_events = self.events.clone();
-                    let db_path = self.db_path.clone();
+                    let db_pool = self.db_pool.clone();
                     let bot_id = bot.id.clone();
                     tokio::spawn(async move {
                         if let Ok(items) = inner_rx.await {
-                            if let Ok(conn) = open_database(&db_path)
+                            if let Ok(conn) = db_pool.open()
                                 && let Ok(Some(current)) = BotRepository::get(&conn, &bot_id)
                             {
                                 let _ = bot_events.send(BotEvent::BotUpdated { bot: current });
@@ -20186,7 +20199,8 @@ impl BotService {
                                     .captured_final
                                     .take()
                                     .or_else(|| {
-                                        open_database(&service.db_path)
+                                        service
+                                            .open()
                                             .ok()
                                             .and_then(|conn| {
                                                 TimelineRepository::fetch_before(
@@ -20301,7 +20315,7 @@ impl BotService {
             if idx > 0 && !streamed_multi_bubble && !cfg!(test) {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
-            let Ok(conn) = open_database(&self.db_path) else {
+            let Ok(conn) = self.open() else {
                 break;
             };
             // Stop cleanly if the room was deleted while streaming or staggering.
@@ -20360,7 +20374,7 @@ impl BotService {
         mut initial_guard: Option<InitialTurnGuard>,
     ) {
         let post_room_notice = |notice_text: String| {
-            if let Ok(conn) = open_database(&self.db_path) {
+            if let Ok(conn) = self.open() {
                 let _ = BotRoomMessageRepository::insert(
                     &conn,
                     &BotRoomMessage {
@@ -20532,7 +20546,7 @@ impl BotService {
         };
 
         let post_system_notice = |notice_text: String| {
-            if let Ok(conn) = open_database(&self.db_path)
+            if let Ok(conn) = self.open()
                 && BotRoomRepository::get(&conn, room_id)
                     .ok()
                     .flatten()
@@ -20799,7 +20813,7 @@ impl BotService {
                     let bubbles = split_bot_message_bubbles(&reply.text);
                     let base_ms = unix_timestamp_ms();
                     for (idx, bubble_text) in bubbles.into_iter().enumerate() {
-                        let Ok(conn) = open_database(&self.db_path) else {
+                        let Ok(conn) = self.open() else {
                             break;
                         };
                         if BotRoomRepository::get(&conn, &room.id)
@@ -20899,7 +20913,7 @@ impl BotService {
         preferred_label: Option<&str>,
         summary: &str,
     ) {
-        let Ok(conn) = open_database(&self.db_path) else {
+        let Ok(conn) = self.open() else {
             return;
         };
         let Ok(Some(room)) = BotRoomRepository::get(&conn, room_id) else {
@@ -21386,7 +21400,7 @@ impl BotService {
                 .captured_final
                 .take()
                 .or_else(|| {
-                    open_database(&self.db_path)
+                    self.open()
                         .ok()
                         .and_then(|conn| {
                             TimelineRepository::fetch_before(&conn, &target_session_id, None, 60)
@@ -23210,6 +23224,7 @@ mod tests {
     use vibex_core::{
         BotItemQuestion, BotMemoryScope, BotTemplateId, RemoteBotAction, SaveBotMemoryRequest,
     };
+    use vibex_db::open_database;
 
     fn test_tempdir() -> tempfile::TempDir {
         if let Some(home) = std::env::var_os("HOME") {

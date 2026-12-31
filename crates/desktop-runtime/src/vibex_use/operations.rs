@@ -44,7 +44,7 @@ impl VibexUseService {
         arguments: &serde_json::Value,
         bind_human_mentions: bool,
     ) -> VibexResult<SessionRuntimeSelection> {
-        if let Some(value) = VibexUseOperationRepository::get(&self.open()?, &operation.id)?
+        if let Some(value) = VibexUseOperationRepository::get(&*self.open()?, &operation.id)?
             .and_then(|op| op.checkpoint.get("selection").cloned())
         {
             return serde_json::from_str(&value).map_err(internal_encode_error);
@@ -53,7 +53,7 @@ impl VibexUseService {
             .resolve_selection(actor, arguments, bind_human_mentions)
             .await?;
         let saved = VibexUseOperationRepository::set_checkpoint_once(
-            &self.open()?,
+            &*self.open()?,
             &operation.id,
             "selection",
             &serde_json::to_string(&selection).map_err(internal_encode_error)?,
@@ -207,7 +207,7 @@ impl VibexUseService {
     /// Replays durable workflow checkpoints; the persisted identities and
     /// submission keys prevent repeating any already accepted side effect.
     pub async fn recover_operations(&self) -> VibexResult<usize> {
-        let operations = VibexUseOperationRepository::list_pending(&self.open()?)?;
+        let operations = VibexUseOperationRepository::list_pending(&*self.open()?)?;
         let mut resumed = 0;
         for operation in operations {
             if operation.tool == "human_present_team" {

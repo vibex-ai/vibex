@@ -147,7 +147,7 @@ pub struct ImChannelRepository;
 impl ImChannelRepository {
     pub fn list(conn: &Connection) -> VibexResult<Vec<ImChannelRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT channel_id, display_name, kind, enabled, config_json, event_filter_json,
                         locale, created_at_ms, updated_at_ms
                  FROM im_channels ORDER BY created_at_ms ASC",
@@ -291,7 +291,7 @@ impl ImChannelSecretRepository {
         channel_id: &ImChannelId,
     ) -> VibexResult<Vec<ImChannelSecretRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT channel_id, secret_kind, backend, lookup_key, setup_state, redacted_hint,
                         updated_at_ms
                  FROM im_channel_secrets WHERE channel_id = ?1 ORDER BY secret_kind ASC",
@@ -386,7 +386,7 @@ impl ImPrincipalRepository {
         channel_id: &ImChannelId,
     ) -> VibexResult<Vec<ImPrincipalRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT principal_id, channel_id, external_user_id, display_name, status,
                         paired_at_ms, last_seen_at_ms, revoked_at_ms, created_at_ms, updated_at_ms
                  FROM im_principals WHERE channel_id = ?1 ORDER BY created_at_ms ASC",
@@ -544,7 +544,7 @@ impl ImBindingRepository {
         session_id: &VibexSessionId,
     ) -> VibexResult<Vec<ImBindingRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
                         created_by_principal_id, status, last_delivered_sequence, title,
                         title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms,
@@ -565,7 +565,7 @@ impl ImBindingRepository {
         bot_id: &BotId,
     ) -> VibexResult<Vec<ImBindingRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
                         created_by_principal_id, status, last_delivered_sequence, title,
                         title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms,
@@ -586,7 +586,7 @@ impl ImBindingRepository {
         channel_id: &ImChannelId,
     ) -> VibexResult<Vec<ImBindingRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
                         created_by_principal_id, status, last_delivered_sequence, title,
                         title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms,
@@ -739,7 +739,7 @@ impl ImApprovalCardRepository {
         request_id: &str,
     ) -> VibexResult<Vec<ImApprovalCardRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT card_id, binding_id, session_id, request_id, external_message_id, status,
                         created_at_ms, updated_at_ms
                  FROM im_approval_cards WHERE session_id = ?1 AND request_id = ?2",
@@ -757,7 +757,7 @@ impl ImApprovalCardRepository {
         binding_id: &ImBindingId,
     ) -> VibexResult<Vec<ImApprovalCardRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT card_id, binding_id, session_id, request_id, external_message_id, status,
                         created_at_ms, updated_at_ms
                  FROM im_approval_cards

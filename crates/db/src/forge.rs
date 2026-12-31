@@ -464,7 +464,7 @@ impl ForgeRepository {
             "SELECT id, session_id, repo_key, entity_kind, entity_number, strength, source, dismissed_at_ms, created_at_ms
              FROM forge_session_links WHERE session_id = ?1 AND dismissed_at_ms IS NULL ORDER BY created_at_ms DESC"
         };
-        let mut stmt = conn.prepare(sql).map_err(storage_err(
+        let mut stmt = conn.prepare_cached(sql).map_err(storage_err(
             "forge_session_link_list_failed",
             "failed to prepare forge session links query",
         ))?;
@@ -492,7 +492,7 @@ impl ForgeRepository {
     ) -> VibexResult<Vec<SessionForgeLink>> {
         let kind_str = enum_to_db(&entity_kind)?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, session_id, repo_key, entity_kind, entity_number, strength, source, dismissed_at_ms, created_at_ms
                  FROM forge_session_links
                  WHERE repo_key = ?1 AND entity_kind = ?2 AND entity_number = ?3 AND dismissed_at_ms IS NULL
@@ -608,7 +608,7 @@ impl ForgeRepository {
 
     pub fn list_pending_cleanup_offers(conn: &Connection) -> VibexResult<Vec<MergeCleanupOffer>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT repo_key, pr_number, worktree_path, status, decided_at_ms, decided_by_client
                  FROM forge_pr_cleanup_offers WHERE status = 'pending'",
             )
@@ -688,7 +688,7 @@ impl ForgeRepository {
         pr_number: u64,
     ) -> VibexResult<Vec<ForgeReviewDraft>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, repo_key, pr_number, head_sha, file_path, line_number, side, body, created_at_ms
                  FROM forge_review_drafts
                  WHERE repo_key = ?1 AND pr_number = ?2
@@ -780,7 +780,7 @@ impl ForgeRepository {
         head_sha: &str,
     ) -> VibexResult<Vec<String>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT file_path FROM forge_viewed_files
                  WHERE repo_key = ?1 AND pr_number = ?2 AND head_sha = ?3 AND viewed = 1",
             )
@@ -994,7 +994,7 @@ impl ForgeRepository {
 
     pub fn list_unknown_actions(conn: &Connection) -> VibexResult<Vec<ForgeActionLedgerEntry>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT idempotency_key, action_kind, repo_key, entity_number, expected_head_sha,
                         op_marker, state, remote_ref_json, last_error, created_at_ms, updated_at_ms
                  FROM forge_action_ledger
@@ -1032,7 +1032,7 @@ impl ForgeRepository {
         let kind_str = enum_to_db(&entity_kind)?;
         let linked_sessions: Vec<String> = {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT DISTINCT session_id
                      FROM forge_session_links
                      WHERE repo_key = ?1

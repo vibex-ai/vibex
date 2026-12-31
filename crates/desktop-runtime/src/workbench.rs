@@ -17,7 +17,7 @@ use vibex_core::{
     GitStashAction, GitStashDetail, GitStashDetailRequest, GitStashRequest, GitStashResult,
     GitStatusSummary, VibexError, VibexResult, WorkspaceId, WorkspaceRecord,
 };
-use vibex_db::{GitSnapshotRepository, WorkspaceRepository, open_database};
+use vibex_db::{GitSnapshotRepository, WorkspaceRepository};
 use vibex_fs::{
     MAX_MENTION_INDEX_ENTRIES, MAX_NATIVE_TREE_ENTRIES, MentionFileEntry, WorkspaceFileService,
 };
@@ -389,7 +389,7 @@ impl FileHandle {
     }
 
     fn service(&self, workspace_id: &WorkspaceId) -> VibexResult<WorkspaceFileService> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (_, workspace) =
             WorkspaceRepository::get(&connection, workspace_id)?.ok_or_else(|| {
                 VibexError::validation("workspace_not_found", "workspace was not found")
@@ -436,7 +436,7 @@ impl Drop for GitMutationClaim {
 
 impl GitHandle {
     pub fn status(&self, workspace_id: &WorkspaceId) -> VibexResult<GitStatusSummary> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, workspace_id)?.1;
         let status = vibex_git::status(workspace.id, &workspace.root_path)?;
         persist_git_snapshot(&connection, &status)?;
@@ -444,31 +444,31 @@ impl GitHandle {
     }
 
     pub fn diff(&self, request: &GitDiffRequest) -> VibexResult<GitDiffResponse> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         vibex_git::diff(&workspace.root_path, request)
     }
 
     pub fn history(&self, request: &GitHistoryRequest) -> VibexResult<GitHistoryResponse> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         vibex_git::history(&workspace.root_path, request)
     }
 
     pub fn commit_detail(&self, request: &GitCommitDetailRequest) -> VibexResult<GitCommitDetail> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         vibex_git::commit_detail(&workspace.root_path, request)
     }
 
     pub fn blame(&self, request: &GitBlameRequest) -> VibexResult<GitBlameResponse> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         vibex_git::blame(&workspace.root_path, request)
     }
 
     pub fn branch_list(&self, workspace_id: &WorkspaceId) -> VibexResult<GitBranchListResponse> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, workspace_id)?.1;
         vibex_git::branch_list(workspace.id, &workspace.root_path)
     }
@@ -496,7 +496,7 @@ impl GitHandle {
             self.worktrees
                 .assert_target_operation_fence(&request.workspace_id, "revert")?;
         }
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         let status = vibex_git::apply_patch(workspace.id.clone(), &workspace.root_path, request)?;
         persist_git_snapshot(&connection, &status)?;
@@ -508,7 +508,7 @@ impl GitHandle {
         request: &GitStageRequest,
         operation: GitStageOperation,
     ) -> VibexResult<GitStatusSummary> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         let status = match operation {
             GitStageOperation::Stage => {
@@ -529,7 +529,7 @@ impl GitHandle {
         let _claim = GitMutationClaim::claim(self.mutation_claims.clone(), &request.workspace_id)?;
         self.worktrees
             .assert_target_operation_fence(&request.workspace_id, "commit")?;
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         let result = vibex_git::commit(workspace.id.clone(), &workspace.root_path, request)?;
         let status = vibex_git::status(workspace.id, &workspace.root_path)?;
@@ -554,7 +554,7 @@ impl GitHandle {
             self.worktrees
                 .assert_target_operation_fence(&request.workspace_id, "branch_checkout")?;
         }
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         let status = vibex_git::branch_create(workspace.id, &workspace.root_path, request)?;
         persist_git_snapshot(&connection, &status)?;
@@ -568,7 +568,7 @@ impl GitHandle {
         let _claim = GitMutationClaim::claim(self.mutation_claims.clone(), &request.workspace_id)?;
         self.worktrees
             .assert_target_operation_fence(&request.workspace_id, "branch_checkout")?;
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         let status = vibex_git::branch_checkout(workspace.id, &workspace.root_path, request)?;
         persist_git_snapshot(&connection, &status)?;
@@ -579,7 +579,7 @@ impl GitHandle {
         let _claim = GitMutationClaim::claim(self.mutation_claims.clone(), &request.workspace_id)?;
         self.worktrees
             .assert_target_operation_fence(&request.workspace_id, "branch_delete")?;
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         vibex_git::branch_delete(&workspace.root_path, &request.name, request.force)?;
         let status = vibex_git::status(workspace.id, &workspace.root_path)?;
@@ -591,7 +591,7 @@ impl GitHandle {
         let _claim = GitMutationClaim::claim(self.mutation_claims.clone(), &request.workspace_id)?;
         self.worktrees
             .assert_target_operation_fence(&request.workspace_id, "branch_rename")?;
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         vibex_git::branch_rename(&workspace.root_path, &request.old_name, &request.new_name)?;
         let status = vibex_git::status(workspace.id, &workspace.root_path)?;
@@ -604,7 +604,7 @@ impl GitHandle {
         request: &GitRemoteActionRequest,
     ) -> VibexResult<GitRemoteActionResult> {
         let _claim = GitMutationClaim::claim(self.mutation_claims.clone(), &request.workspace_id)?;
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         let result = vibex_git::remote_action(workspace.id, &workspace.root_path, request)?;
         if let Some(status) = result.status_after.as_ref() {
@@ -617,7 +617,7 @@ impl GitHandle {
         let _claim = GitMutationClaim::claim(self.mutation_claims.clone(), &request.workspace_id)?;
         self.worktrees
             .assert_target_operation_fence(&request.workspace_id, "merge")?;
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         let result = vibex_git::merge(workspace.id, &workspace.root_path, request)?;
         if let Some(status) = result.status_after.as_ref() {
@@ -630,7 +630,7 @@ impl GitHandle {
         let _claim = GitMutationClaim::claim(self.mutation_claims.clone(), &request.workspace_id)?;
         self.worktrees
             .assert_target_operation_fence(&request.workspace_id, "rebase")?;
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         let result = vibex_git::rebase(workspace.id, &workspace.root_path, request)?;
         if let Some(status) = result.status_after.as_ref() {
@@ -650,7 +650,7 @@ impl GitHandle {
         } else {
             None
         };
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         let result = vibex_git::stash(workspace.id, &workspace.root_path, request)?;
         if let Some(status) = result.status_after.as_ref() {
@@ -660,7 +660,7 @@ impl GitHandle {
     }
 
     pub fn stash_detail(&self, request: &GitStashDetailRequest) -> VibexResult<GitStashDetail> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         vibex_git::stash_detail(&workspace.root_path, request)
     }
