@@ -242,6 +242,7 @@ impl Default for BoundedChoiceMap {
 
 struct Inner {
     config: ImChannelServiceConfig,
+    db_pool: vibex_db::DbConnectionPool,
     agent: Arc<dyn ImAgentPort>,
     channels: RwLock<HashMap<ImChannelId, Arc<ChannelRuntime>>>,
     statuses: RwLock<HashMap<ImChannelId, Arc<Mutex<ImChannelStatus>>>>,
@@ -298,12 +299,21 @@ impl Drop for Inner {
 
 impl ImChannelService {
     pub fn new(config: ImChannelServiceConfig) -> VibexResult<Self> {
+        let db_pool = vibex_db::DbConnectionPool::new(&config.db_path);
+        Self::with_pool(config, db_pool)
+    }
+
+    pub fn with_pool(
+        config: ImChannelServiceConfig,
+        db_pool: vibex_db::DbConnectionPool,
+    ) -> VibexResult<Self> {
         let (inbound_tx, inbound_rx) = mpsc::channel(256);
         let (shutdown, _) = watch::channel(false);
         Ok(Self {
             inner: Arc::new(Inner {
                 agent: Arc::clone(&config.agent),
                 config,
+                db_pool,
                 channels: RwLock::new(HashMap::new()),
                 statuses: RwLock::new(HashMap::new()),
                 inbound_tx,
@@ -325,8 +335,7 @@ impl ImChannelService {
     }
 
     pub async fn start(self: &Arc<Self>) -> VibexResult<()> {
-        let mut conn = self.open()?;
-        vibex_db::apply_migrations(&mut conn)?;
+        let conn = self.inner.db_pool.open_migrated()?;
         let Some(inbound_rx) = self.inner.inbound_rx.lock().await.take() else {
             return Err(VibexError::process(
                 "im_service_already_started",
@@ -971,8 +980,8 @@ impl ImChannelService {
         Ok(())
     }
 
-    fn open(&self) -> VibexResult<vibex_db::DbConnection> {
-        vibex_db::open_database(&self.inner.config.db_path)
+    fn open(&self) -> VibexResult<vibex_db::PooledDbConnection> {
+        self.inner.db_pool.open()
     }
 
     fn summary_for(

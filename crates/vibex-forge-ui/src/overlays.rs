@@ -270,7 +270,7 @@ pub fn render_readiness_setup(
 #[allow(clippy::too_many_arguments)]
 pub fn render_create_modal(
     create_mode: CreateComposerMode,
-    snapshot: Signal<ForgeHubSnapshot>,
+    snapshot: Signal<Arc<ForgeHubSnapshot>>,
     locale: ForgeHubLocale,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
@@ -554,7 +554,7 @@ pub fn render_create_modal(
 
 /// Modal dialog for confirming PR merge with pinned `head_sha`, merge method, and delete-branch toggle.
 pub fn render_merge_modal(
-    snapshot: Signal<ForgeHubSnapshot>,
+    snapshot: Signal<Arc<ForgeHubSnapshot>>,
     locale: ForgeHubLocale,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
@@ -797,7 +797,7 @@ pub fn render_merge_modal(
 
 /// Security confirmation modal before checking out and running an untrusted external fork PR.
 pub fn render_fork_preview_modal(
-    snapshot: Signal<ForgeHubSnapshot>,
+    snapshot: Signal<Arc<ForgeHubSnapshot>>,
     locale: ForgeHubLocale,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
@@ -942,7 +942,7 @@ pub fn parse_workflow_dispatch_inputs(raw: &str) -> std::collections::BTreeMap<S
 /// Modal dialog for manually triggering a GitHub Actions `workflow_dispatch` run.
 #[allow(clippy::too_many_arguments)]
 pub fn render_dispatch_workflow_modal(
-    snapshot: Signal<ForgeHubSnapshot>,
+    snapshot: Signal<Arc<ForgeHubSnapshot>>,
     locale: ForgeHubLocale,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
@@ -1310,7 +1310,7 @@ pub fn render_dispatch_workflow_modal(
 /// Modal dialog for creating a new GitHub Release Draft (always saves as draft).
 #[allow(clippy::too_many_arguments)]
 pub fn render_create_release_draft_modal(
-    snapshot: Signal<ForgeHubSnapshot>,
+    snapshot: Signal<Arc<ForgeHubSnapshot>>,
     locale: ForgeHubLocale,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
@@ -1717,7 +1717,7 @@ pub fn render_create_release_draft_modal(
 /// focus/caret disruption on every keystroke or background snapshot refresh.
 #[allow(clippy::too_many_arguments)]
 pub fn render_github_app_modal(
-    snapshot: Signal<ForgeHubSnapshot>,
+    snapshot: Signal<Arc<ForgeHubSnapshot>>,
     locale: ForgeHubLocale,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,

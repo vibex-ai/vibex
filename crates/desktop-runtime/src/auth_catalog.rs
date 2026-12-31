@@ -5,14 +5,14 @@ use vibex_agent::AgentManager;
 use vibex_config_switch::ProviderConfigService;
 use vibex_core::{AgentAuthCatalog, AgentId, ProviderProfileId, VibexResult, unix_timestamp_ms};
 use vibex_db::{
-    AgentAuthCatalogSnapshotRecord, AgentAuthCatalogSnapshotRepository, DbConnection,
-    apply_migrations, database_is_current, open_database,
+    AgentAuthCatalogSnapshotRecord, AgentAuthCatalogSnapshotRepository, DbConnectionPool,
+    PooledDbConnection,
 };
 
 #[derive(Clone)]
 pub struct AgentAuthCatalogService {
     manager: Arc<AgentManager>,
-    provider_config: ProviderConfigService,
+    db_pool: DbConnectionPool,
     refresh_locks: Arc<tokio::sync::Mutex<BTreeMap<AuthCatalogKey, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
@@ -24,9 +24,10 @@ struct AuthCatalogKey {
 
 impl AgentAuthCatalogService {
     pub fn new(manager: Arc<AgentManager>, provider_config: ProviderConfigService) -> Self {
+        let db_pool = DbConnectionPool::new(provider_config.database_path());
         Self {
             manager,
-            provider_config,
+            db_pool,
             refresh_locks: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
         }
     }
@@ -82,12 +83,8 @@ impl AgentAuthCatalogService {
         lock.lock_owned().await
     }
 
-    fn open_connection(&self) -> VibexResult<DbConnection> {
-        let mut connection = open_database(self.provider_config.database_path())?;
-        if !database_is_current(&connection)? {
-            apply_migrations(&mut connection)?;
-        }
-        Ok(connection)
+    fn open_connection(&self) -> VibexResult<PooledDbConnection> {
+        self.db_pool.open_migrated()
     }
 
     async fn refresh_unlocked(

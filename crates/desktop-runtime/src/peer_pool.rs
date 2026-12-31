@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -30,8 +30,8 @@ use vibex_core::{
     VibexSessionId, normalize_peer_instance_id, unix_timestamp_ms,
 };
 use vibex_db::{
-    BotRemoteApprovalRepository, BotRemoteDelegationRepository, PeerInstanceRepository,
-    open_database,
+    BotRemoteApprovalRepository, BotRemoteDelegationRepository, DbConnectionPool,
+    PeerInstanceRepository,
 };
 
 pub type PeerFuture<'a, T> = Pin<Box<dyn Future<Output = VibexResult<T>> + Send + 'a>>;
@@ -185,7 +185,7 @@ pub struct PeerPumpCallbacks {
 /// Shared handle owned by `DesktopRuntime`, `BotHandle`, and `VibexUseService`.
 #[derive(Clone)]
 pub struct PeerPoolHandle {
-    db_path: PathBuf,
+    db_pool: DbConnectionPool,
     pool: Arc<RwLock<Arc<dyn PeerRuntimePool>>>,
     callbacks: Arc<RwLock<Option<PeerPumpCallbacks>>>,
     pumps: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
@@ -251,7 +251,7 @@ impl Drop for RemoteIdleSuppressionGuard {
 impl PeerPoolHandle {
     pub fn new(db_path: PathBuf) -> Self {
         Self {
-            db_path,
+            db_pool: DbConnectionPool::new(db_path),
             pool: Arc::new(RwLock::new(Arc::new(NoopPeerRuntimePool))),
             callbacks: Arc::new(RwLock::new(None)),
             pumps: Arc::new(Mutex::new(HashMap::new())),
@@ -362,7 +362,7 @@ impl PeerPoolHandle {
         let pool = self.current_pool();
         let mut by_id: HashMap<String, PeerInstanceSummary> = HashMap::new();
 
-        if let Ok(conn) = open_database(&self.db_path)
+        if let Ok(conn) = self.db_pool.open()
             && let Ok(records) = PeerInstanceRepository::list(&conn, false)
         {
             for record in records {
@@ -444,7 +444,7 @@ impl PeerPoolHandle {
                 return name;
             }
         }
-        if let Ok(conn) = open_database(&self.db_path)
+        if let Ok(conn) = self.db_pool.open()
             && let Ok(Some(record)) = PeerInstanceRepository::get(&conn, instance_id)
             && !record.display_name.trim().is_empty()
         {
@@ -618,7 +618,7 @@ impl PeerPoolHandle {
     /// non-terminal items and ensures a pump is running for each referenced
     /// peer instance.
     pub fn ensure_pumps_for_active_delegations(&self) {
-        let Ok(conn) = open_database(&self.db_path) else {
+        let Ok(conn) = self.db_pool.open() else {
             return;
         };
         let mut seen = HashSet::new();
@@ -667,7 +667,7 @@ impl PeerPoolHandle {
             return Ok(0);
         }
         reconcile_peer_delegations(
-            &self.db_path,
+            &self.db_pool,
             &normalized,
             client.as_ref(),
             self.current_callbacks().as_ref(),
@@ -682,7 +682,7 @@ impl PeerPoolHandle {
             .pumps
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let still_active = open_database(&self.db_path).ok().is_some_and(|conn| {
+        let still_active = self.db_pool.open().ok().is_some_and(|conn| {
             let has_delegations =
                 BotRemoteDelegationRepository::list_active_for_instance(&conn, instance_id)
                     .ok()
@@ -707,7 +707,9 @@ impl PeerPoolHandle {
         loop {
             // Stop the pump cleanly if no active delegations or direct peer
             // chat messages remain for this peer.
-            let (active_rows, active_direct_msgs) = open_database(&self.db_path)
+            let (active_rows, active_direct_msgs) = self
+                .db_pool
+                .open()
                 .ok()
                 .map(|conn| {
                     let delegations = BotRemoteDelegationRepository::list_active_for_instance(
@@ -735,14 +737,14 @@ impl PeerPoolHandle {
                 .any(|row| !row.delegation_kind.is_peer_collaboration());
 
             let Some(client) = self.get_peer(&instance_id) else {
-                mark_instance_disconnected(&self.db_path, &instance_id, &self.progress_notify);
+                mark_instance_disconnected(&self.db_pool, &instance_id, &self.progress_notify);
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(10));
                 continue;
             };
 
             if !client.is_online() {
-                mark_instance_disconnected(&self.db_path, &instance_id, &self.progress_notify);
+                mark_instance_disconnected(&self.db_pool, &instance_id, &self.progress_notify);
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(10));
                 continue;
@@ -751,7 +753,7 @@ impl PeerPoolHandle {
             // Reconcile immediately on (re)connect before subscribing so any
             // state changes or approval cards missed while offline are caught up.
             let _ = reconcile_peer_delegations(
-                &self.db_path,
+                &self.db_pool,
                 &instance_id,
                 client.as_ref(),
                 self.current_callbacks().as_ref(),
@@ -787,7 +789,7 @@ impl PeerPoolHandle {
                             "peer event subscription failed; retrying"
                         );
                         mark_instance_disconnected(
-                            &self.db_path,
+                            &self.db_pool,
                             &instance_id,
                             &self.progress_notify,
                         );
@@ -821,7 +823,7 @@ impl PeerPoolHandle {
                             Ok(Some(event)) => {
                                 let reconnect = matches!(event, PeerLiveEvent::Reconnected);
                                 handle_peer_live_event(
-                                    &self.db_path,
+                                    &self.db_pool,
                                     &instance_id,
                                     client.as_ref(),
                                     event,
@@ -832,7 +834,7 @@ impl PeerPoolHandle {
                                 .await;
                                 if reconnect {
                                     let _ = reconcile_peer_delegations(
-                                        &self.db_path,
+                                        &self.db_pool,
                                         &instance_id,
                                         client.as_ref(),
                                         self.current_callbacks().as_ref(),
@@ -844,7 +846,7 @@ impl PeerPoolHandle {
                             }
                             Ok(None) => {
                                 mark_instance_disconnected(
-                                    &self.db_path,
+                                    &self.db_pool,
                                     &instance_id,
                                     &self.progress_notify,
                                 );
@@ -858,7 +860,7 @@ impl PeerPoolHandle {
                                     "peer event stream error"
                                 );
                                 mark_instance_disconnected(
-                                    &self.db_path,
+                                    &self.db_pool,
                                     &instance_id,
                                     &self.progress_notify,
                                 );
@@ -875,7 +877,7 @@ impl PeerPoolHandle {
                         match next_bot_evt {
                             Ok(Some(BotEvent::PeerCollaborationUpdated { event })) => {
                                 handle_peer_collaboration_updated_event(
-                                    &self.db_path,
+                                    &self.db_pool,
                                     &instance_id,
                                     &event,
                                     self.current_callbacks().as_ref(),
@@ -887,7 +889,7 @@ impl PeerPoolHandle {
                                 bot_event_sub = None;
                                 if session_sub.is_none() {
                                     mark_instance_disconnected(
-                                        &self.db_path,
+                                        &self.db_pool,
                                         &instance_id,
                                         &self.progress_notify,
                                     );
@@ -897,7 +899,9 @@ impl PeerPoolHandle {
                         }
                     }
                     _ = poll_interval.tick() => {
-                        let (active_rows, active_direct_msgs) = open_database(&self.db_path)
+                        let (active_rows, active_direct_msgs) = self
+                            .db_pool
+                            .open()
                             .ok()
                             .map(|conn| {
                                 let delegations =
@@ -927,7 +931,7 @@ impl PeerPoolHandle {
                             || !active_direct_msgs.is_empty();
                         if lacks_bot_events || has_peer_collab {
                             let _ = reconcile_peer_delegations(
-                                &self.db_path,
+                                &self.db_pool,
                                 &instance_id,
                                 client.as_ref(),
                                 self.current_callbacks().as_ref(),
@@ -951,8 +955,12 @@ impl PeerPoolHandle {
     }
 }
 
-fn mark_instance_disconnected(db_path: &Path, instance_id: &str, progress_notify: &Notify) {
-    if let Ok(conn) = open_database(db_path)
+fn mark_instance_disconnected(
+    db_pool: &DbConnectionPool,
+    instance_id: &str,
+    progress_notify: &Notify,
+) {
+    if let Ok(conn) = db_pool.open()
         && let Ok(updated) =
             BotRemoteDelegationRepository::mark_disconnected_for_instance(&conn, instance_id)
         && updated > 0
@@ -981,6 +989,46 @@ pub fn extract_pending_permissions_from_timeline(items: &[TimelineItem]) -> Vec<
     pending
 }
 
+fn truncate_utf8_bytes_clean(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = text[..end].trim_end().to_string();
+    out.push('…');
+    out
+}
+
+/// Extracts the full text of the newest final (or latest) assistant reply,
+/// bounded only by [`vibex_bot::PEER_REPLY_MAX_BYTES`] so peer replies are not
+/// prematurely truncated to short preview snippets.
+pub fn extract_latest_assistant_reply(items: &[TimelineItem]) -> Option<String> {
+    let raw = items
+        .iter()
+        .rev()
+        .find_map(|item| match &item.payload {
+            TimelinePayload::AgentMessage(msg) if msg.is_final && !msg.text.trim().is_empty() => {
+                Some(msg.text.trim())
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            items.iter().rev().find_map(|item| match &item.payload {
+                TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                    Some(msg.text.trim())
+                }
+                _ => None,
+            })
+        })?;
+    Some(truncate_utf8_bytes_clean(
+        raw,
+        vibex_bot::PEER_REPLY_MAX_BYTES,
+    ))
+}
+
 /// Extracts a concise preview of the newest final (or latest) assistant reply.
 pub fn extract_latest_assistant_summary(items: &[TimelineItem]) -> Option<String> {
     for item in items.iter().rev() {
@@ -999,7 +1047,7 @@ pub fn extract_latest_assistant_summary(items: &[TimelineItem]) -> Option<String
 }
 
 async fn handle_peer_live_event(
-    db_path: &Path,
+    db_pool: &DbConnectionPool,
     instance_id: &str,
     client: &dyn PeerRuntimeClient,
     event: PeerLiveEvent,
@@ -1009,7 +1057,7 @@ async fn handle_peer_live_event(
 ) {
     match event {
         PeerLiveEvent::Disconnected { .. } => {
-            mark_instance_disconnected(db_path, instance_id, progress_notify);
+            mark_instance_disconnected(db_pool, instance_id, progress_notify);
         }
         PeerLiveEvent::Reconnected => {
             progress_notify.notify_waiters();
@@ -1019,7 +1067,7 @@ async fn handle_peer_live_event(
             request,
         } => {
             record_remote_permission_request(
-                db_path,
+                db_pool,
                 instance_id,
                 &session_id,
                 &request,
@@ -1032,7 +1080,7 @@ async fn handle_peer_live_event(
             request_id,
         } => {
             record_remote_permission_resolved(
-                db_path,
+                db_pool,
                 instance_id,
                 &session_id,
                 request_id.as_str(),
@@ -1050,7 +1098,7 @@ async fn handle_peer_live_event(
                     if req.status == PermissionRequestStatus::Pending =>
                 {
                     record_remote_permission_request(
-                        db_path,
+                        db_pool,
                         instance_id,
                         &session_id,
                         req,
@@ -1060,7 +1108,7 @@ async fn handle_peer_live_event(
                 }
                 TimelinePayload::PermissionResolution(res) => {
                     record_remote_permission_resolved(
-                        db_path,
+                        db_pool,
                         instance_id,
                         &session_id,
                         res.request_id.as_str(),
@@ -1070,7 +1118,7 @@ async fn handle_peer_live_event(
                 }
                 _ => {}
             }
-            if let Ok(conn) = open_database(db_path)
+            if let Ok(conn) = db_pool.open()
                 && let Ok(Some(delegation)) = BotRemoteDelegationRepository::get_by_remote_session(
                     &conn,
                     instance_id,
@@ -1078,14 +1126,9 @@ async fn handle_peer_live_event(
                 )
             {
                 let summary = match &item.payload {
-                    TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
-                        let trimmed = msg.text.trim();
-                        let mut preview: String = trimmed.chars().take(400).collect();
-                        if trimmed.chars().count() > 400 {
-                            preview.push('…');
-                        }
-                        Some(preview)
-                    }
+                    TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => Some(
+                        truncate_utf8_bytes_clean(msg.text.trim(), vibex_bot::PEER_REPLY_MAX_BYTES),
+                    ),
                     _ => None,
                 };
                 let next_seq = delegation.remote_last_sequence.max(sequence);
@@ -1102,7 +1145,7 @@ async fn handle_peer_live_event(
         }
         PeerLiveEvent::SessionStateChanged { session_id, state } => {
             apply_remote_session_state(
-                db_path,
+                db_pool,
                 instance_id,
                 &session_id,
                 state,
@@ -1117,14 +1160,14 @@ async fn handle_peer_live_event(
 }
 
 fn record_remote_permission_request(
-    db_path: &Path,
+    db_pool: &DbConnectionPool,
     instance_id: &str,
     session_id: &VibexSessionId,
     request: &PermissionRequest,
     callbacks: Option<&PeerPumpCallbacks>,
     progress_notify: &Notify,
 ) {
-    let Ok(conn) = open_database(db_path) else {
+    let Ok(conn) = db_pool.open() else {
         return;
     };
     let Ok(Some(delegation)) =
@@ -1177,14 +1220,14 @@ fn record_remote_permission_request(
 }
 
 fn record_remote_permission_resolved(
-    db_path: &Path,
+    db_pool: &DbConnectionPool,
     instance_id: &str,
     session_id: &VibexSessionId,
     remote_request_id: &str,
     callbacks: Option<&PeerPumpCallbacks>,
     progress_notify: &Notify,
 ) {
-    let Ok(conn) = open_database(db_path) else {
+    let Ok(conn) = db_pool.open() else {
         return;
     };
     let Ok(Some(delegation)) =
@@ -1231,7 +1274,7 @@ fn record_remote_permission_resolved(
 
 #[allow(clippy::too_many_arguments)]
 async fn apply_remote_session_state(
-    db_path: &Path,
+    db_pool: &DbConnectionPool,
     instance_id: &str,
     session_id: &VibexSessionId,
     state: AgentSessionState,
@@ -1285,7 +1328,7 @@ async fn apply_remote_session_state(
             }
         }
     }
-    let delegation = match open_database(db_path).and_then(|conn| {
+    let delegation = match db_pool.open().and_then(|conn| {
         BotRemoteDelegationRepository::get_by_remote_session(&conn, instance_id, session_id)
     }) {
         Ok(Some(row)) => row,
@@ -1347,7 +1390,7 @@ async fn apply_remote_session_state(
         if let Some(last) = page.items.last() {
             latest_seq = latest_seq.max(last.sequence);
         }
-        if let Some(summary) = extract_latest_assistant_summary(&page.items) {
+        if let Some(summary) = extract_latest_assistant_reply(&page.items) {
             latest_summary = Some(summary);
         }
         if next_status == BotRemoteDelegationStatus::BlockedApproval {
@@ -1357,7 +1400,7 @@ async fn apply_remote_session_state(
 
     for req in &pending_perms {
         record_remote_permission_request(
-            db_path,
+            db_pool,
             instance_id,
             session_id,
             req,
@@ -1372,7 +1415,7 @@ async fn apply_remote_session_state(
         None
     };
 
-    let updated = match open_database(db_path).and_then(|conn| {
+    let updated = match db_pool.open().and_then(|conn| {
         BotRemoteDelegationRepository::update_state(
             &conn,
             &delegation.id,
@@ -1399,13 +1442,13 @@ async fn apply_remote_session_state(
 /// `bot_remote_delegations` before updating phase or atomically waking the
 /// initiator Bot on terminal settlement.
 fn handle_peer_collaboration_updated_event(
-    db_path: &Path,
+    db_pool: &DbConnectionPool,
     instance_id: &str,
     event: &PeerCollaborationUpdatedEvent,
     callbacks: Option<&PeerPumpCallbacks>,
     progress_notify: &Notify,
 ) {
-    let Ok(conn) = open_database(db_path) else {
+    let Ok(conn) = db_pool.open() else {
         return;
     };
     let row = if !event.idempotency_key.trim().is_empty() {
@@ -1633,21 +1676,21 @@ fn handle_peer_collaboration_updated_event(
 }
 
 async fn reconcile_peer_delegations(
-    db_path: &Path,
+    db_pool: &DbConnectionPool,
     instance_id: &str,
     client: &dyn PeerRuntimeClient,
     callbacks: Option<&PeerPumpCallbacks>,
     progress_notify: &Notify,
     suppressed_idle_sessions: &Mutex<HashMap<(String, VibexSessionId), RemoteIdleSuppressionState>>,
 ) -> VibexResult<usize> {
-    if let Ok(conn) = open_database(db_path) {
+    if let Ok(conn) = db_pool.open() {
         let _ = BotRemoteDelegationRepository::expire_stale_peer_collaborations(
             &conn,
             unix_timestamp_ms(),
         );
     }
     let delegations = {
-        let conn = open_database(db_path)?;
+        let conn = db_pool.open()?;
         BotRemoteDelegationRepository::list_active_for_instance(&conn, instance_id)?
     };
     let mut reconciled = 0usize;
@@ -1698,7 +1741,7 @@ async fn reconcile_peer_delegations(
                 }
                 incoming
             });
-            if let Ok(conn) = open_database(db_path) {
+            if let Ok(conn) = db_pool.open() {
                 if resp.status.is_terminal() || resolved_phase.is_terminal() {
                     if merged_consensus.is_some() {
                         let _ = BotRemoteDelegationRepository::update_collaboration_negotiation(
@@ -1770,8 +1813,8 @@ async fn reconcile_peer_delegations(
             if let Some(last) = page.items.last() {
                 latest_seq = latest_seq.max(last.sequence);
             }
-            let summary = extract_latest_assistant_summary(&page.items);
-            if let Ok(conn) = open_database(db_path) {
+            let summary = extract_latest_assistant_reply(&page.items);
+            if let Ok(conn) = db_pool.open() {
                 let _ = BotRemoteDelegationRepository::update_state(
                     &conn,
                     &delegation.id,
@@ -1783,7 +1826,7 @@ async fn reconcile_peer_delegations(
             }
             for req in extract_pending_permissions_from_timeline(&page.items) {
                 record_remote_permission_request(
-                    db_path,
+                    db_pool,
                     instance_id,
                     &remote_sid,
                     &req,
@@ -1794,7 +1837,7 @@ async fn reconcile_peer_delegations(
         }
 
         apply_remote_session_state(
-            db_path,
+            db_pool,
             instance_id,
             &remote_sid,
             session.state,
@@ -1811,7 +1854,8 @@ async fn reconcile_peer_delegations(
     // `GetPeerCollaborationStatus` so owner-confirmed replies or TrustedAuto
     // replies settle promptly even if a live push event was missed or the peer
     // lacks a reverse connection.
-    let active_direct_msgs = open_database(db_path)
+    let active_direct_msgs = db_pool
+        .open()
         .ok()
         .and_then(|conn| {
             vibex_db::BotPeerDirectMessageRepository::list_active_for_instance(&conn, instance_id)
@@ -1875,7 +1919,7 @@ async fn reconcile_peer_delegations(
         if !changed {
             continue;
         }
-        if let Ok(conn) = open_database(db_path)
+        if let Ok(conn) = db_pool.open()
             && vibex_db::BotPeerDirectMessageRepository::update_status(
                 &conn,
                 &direct_msg.id,
@@ -1927,6 +1971,7 @@ mod tests {
         TimelineItemKind, TimelinePayloadDepth, TimelineRedactionState, TimelineSource,
         UpsertPeerInstanceRequest, VibexUseActor, VibexUseTool, VibexUseToolHost, WorkspaceId,
     };
+    use vibex_db::open_database;
 
     use super::*;
     use crate::{DesktopRuntime, DesktopRuntimeConfig, DesktopRuntimeFacade};
@@ -2438,7 +2483,8 @@ mod tests {
 
         // Record an Owner HumanInput turn on the Bot's home session.
         {
-            let mut conn = open_database(&runtime.peer_pool().db_path).expect("open runtime db");
+            let mut conn =
+                open_database(runtime.peer_pool().db_pool.db_path()).expect("open runtime db");
             vibex_db::TimelineRepository::append(
                 &mut conn,
                 &home_session_id,
@@ -2605,7 +2651,7 @@ mod tests {
                 .peer_pool()
                 .begin_remote_idle_suppression("gpu-box".to_string(), remote_sid_check.clone());
             apply_remote_session_state(
-                &runtime.peer_pool().db_path,
+                &runtime.peer_pool().db_pool,
                 "gpu-box",
                 &remote_sid_check,
                 AgentSessionState::Idle,
@@ -2621,7 +2667,7 @@ mod tests {
             // Delayed async Idle arriving AFTER guard drop while the remote peer's
             // replacement turn is still Running must be verified and suppressed.
             apply_remote_session_state(
-                &runtime.peer_pool().db_path,
+                &runtime.peer_pool().db_pool,
                 "gpu-box",
                 &remote_sid_check,
                 AgentSessionState::Idle,
@@ -7302,5 +7348,54 @@ mod tests {
         assert_eq!(peers_offline.len(), 1);
         assert!(!peers_offline[0].online);
         assert_eq!(peers_offline[0].transport_kind, PeerTransportKind::Relay);
+    }
+
+    #[test]
+    fn extract_latest_assistant_reply_preserves_long_markdown_without_400_char_truncation() {
+        let sid = VibexSessionId::new();
+        let long_reply = format!(
+            "Hi! 我最近主要在跟进 `vibex` 仓库的专项修复和 PR。\n\n**正在推进**\n{}\n- **PR #146**: Bot 互联回复渲染与完整性修复",
+            (1..=12)
+                .map(|i| format!(
+                    "- **任务 #{i}**: 完整保留 Markdown 列表、行内代码 `crate_{i}` 与详细进度说明，不应在 400 字处被截断。"
+                ))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(
+            long_reply.chars().count() > 600,
+            "fixture must exceed the old 400-char preview cap"
+        );
+        let items = vec![
+            mock_agent_item(sid.clone(), 1, "Intermediate note".into(), false, 100),
+            mock_agent_item(sid.clone(), 2, long_reply.clone(), true, 200),
+            mock_agent_item(
+                sid.clone(),
+                3,
+                "Trailing non-final draft".into(),
+                false,
+                300,
+            ),
+        ];
+
+        let extracted = extract_latest_assistant_reply(&items).expect("full reply");
+        assert_eq!(extracted, long_reply);
+
+        // Falls back to the latest non-empty AgentMessage when no item sets `is_final`.
+        let non_final_only = vec![
+            mock_agent_item(sid.clone(), 1, "First".into(), false, 100),
+            mock_agent_item(sid.clone(), 2, long_reply.clone(), false, 200),
+        ];
+        assert_eq!(
+            extract_latest_assistant_reply(&non_final_only).as_deref(),
+            Some(long_reply.as_str())
+        );
+
+        // Still caps absurdly oversized payloads cleanly on a UTF-8 char boundary.
+        let huge = "中".repeat(vibex_bot::PEER_REPLY_MAX_BYTES / 2);
+        let huge_items = vec![mock_agent_item(sid, 1, huge, true, 400)];
+        let capped = extract_latest_assistant_reply(&huge_items).expect("capped reply");
+        assert!(capped.ends_with('…'));
+        assert!(capped.len() <= vibex_bot::PEER_REPLY_MAX_BYTES + '…'.len_utf8());
     }
 }

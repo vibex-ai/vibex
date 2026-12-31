@@ -16,16 +16,19 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use vibex_core::{AgentEventFullDetail, TimelineItemId, VibexResult, VibexSessionId};
 
-use crate::{json_from_db_sql, json_to_db, migration_applied, storage_err, unix_timestamp_ms};
+use crate::{
+    AppliedMigrations, CachedConnectionExt as _, json_from_db_sql, json_to_db, storage_err,
+    unix_timestamp_ms,
+};
 
 const VERSION: i64 = 110;
 const NAME: &str = "timeline_item_details";
 
 pub(crate) fn apply_timeline_item_details(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -63,7 +66,7 @@ pub(crate) fn apply_timeline_item_details(
         "migration_commit_failed",
         "failed to commit the timeline detail migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -109,7 +112,7 @@ impl TimelineDetailRepository {
             return Ok(());
         }
         let json = json_to_db(detail)?;
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO agent_timeline_item_details (
                 timeline_item_id, session_id, detail_json, byte_len, updated_at_ms
@@ -173,7 +176,7 @@ impl TimelineDetailRepository {
 
     /// Whether storage keeps a full detail for an item.
     pub(crate) fn exists(conn: &Connection, item_id: &TimelineItemId) -> VibexResult<bool> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT EXISTS(SELECT 1 FROM agent_timeline_item_details WHERE timeline_item_id = ?1)",
             params![item_id.as_str()],
             |row| row.get::<_, bool>(0),
@@ -192,7 +195,7 @@ impl TimelineDetailRepository {
         session_id: &VibexSessionId,
         target: &TimelineItemId,
     ) -> VibexResult<()> {
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO agent_timeline_item_details (
                 timeline_item_id, session_id, detail_json, byte_len, updated_at_ms
@@ -217,7 +220,7 @@ impl TimelineDetailRepository {
 
     /// Bytes of full detail a session holds.
     pub fn session_bytes(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<i64> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT COALESCE(SUM(byte_len), 0) FROM agent_timeline_item_details WHERE session_id = ?1",
             params![session_id.as_str()],
             |row| row.get::<_, i64>(0),

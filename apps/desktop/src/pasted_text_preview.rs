@@ -792,13 +792,14 @@ pub fn render_pasted_text_tooltip_body(
         }
     });
 
+    // Outer `Tooltip` already paints `theme.tokens.popover`; keep the inner
+    // body transparent so translucent frosted tooltips do not double-composite.
     v_flex()
         .w(px(420.0))
         .max_w(px(460.0))
         .gap_2()
         .p_2p5()
         .rounded(px(10.0))
-        .bg(theme.popover)
         .text_color(theme.popover_foreground)
         .child(
             h_flex()
@@ -970,6 +971,8 @@ pub fn render_pasted_text_hover_card_content(
         }
     });
 
+    // Outer `HoverCard` already paints `.popover_style(cx)`; keep the inner
+    // content container transparent so frosted glass does not double-composite.
     v_flex()
         .id(SharedString::from(format!("paste-hover-card:{card_id}")))
         .w(px(HOVER_CARD_WIDTH_PX))
@@ -977,7 +980,6 @@ pub fn render_pasted_text_hover_card_content(
         .max_h(px(HOVER_CARD_MAX_HEIGHT_PX))
         .overflow_hidden()
         .rounded(px(10.0))
-        .bg(theme.popover)
         .text_color(theme.popover_foreground)
         .child(
             h_flex()

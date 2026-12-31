@@ -4108,7 +4108,10 @@ impl SessionService {
                 // the first listing arrived: project it again so a turn's
                 // header draws its Agent's logo rather than the default one.
                 self.publish();
-                if !active_exists && !self.bots.has_active_room() {
+                if !active_exists
+                    && !self.bots.has_active_room()
+                    && !self.bots.has_active_peer_direct()
+                {
                     let excluded = self.bots.excluded_ids().get_untracked();
                     let restored_target = load_last_active_target(self.bundle_host_id.as_str());
                     if let Some(LastActiveTarget::Room(room_id)) = restored_target.as_ref()
@@ -4338,7 +4341,10 @@ impl SessionService {
             .collect();
         self.session_records.set(sessions.clone());
         self.bots.sync_sessions_and_unread();
-        if self.active.get_untracked().is_none() && !self.bots.has_active_room() {
+        if self.active.get_untracked().is_none()
+            && !self.bots.has_active_room()
+            && !self.bots.has_active_peer_direct()
+        {
             let excluded = self.bots.excluded_ids().get_untracked();
             let last_target = load_last_active_target(self.bundle_host_id.as_str());
             let opened_room = matches!(
@@ -5987,6 +5993,7 @@ impl SessionService {
             return;
         }
         self.bots.close_active_room();
+        self.bots.close_active_peer_direct();
         crate::live_activity::cancel_session_notifications(session_id.as_str());
         if mark_read {
             self.mark_read(id);

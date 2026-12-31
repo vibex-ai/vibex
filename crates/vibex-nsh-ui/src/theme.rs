@@ -377,6 +377,13 @@ impl NshTheme {
         self.chart_series[index % self.chart_series.len()]
     }
 
+    /// Whether elevated floating overlays (`surface_elevated`) render on a
+    /// translucent frosted-glass surface.
+    #[inline]
+    pub fn is_frosted_elevated(&self) -> bool {
+        self.surface_elevated.a < 0.99
+    }
+
     /// Shell background for floating popovers, drawers, and modals.
     #[inline]
     pub fn shell_bg(&self) -> Hsla {
@@ -386,6 +393,9 @@ impl NshTheme {
     /// Grouped section card sitting inside a floating `shell_bg`.
     #[inline]
     pub fn elevated_card_bg(&self) -> Hsla {
+        if self.is_frosted_elevated() {
+            return with_alpha(self.fg, if self.dark { 0.055 } else { 0.04 });
+        }
         if self.dark {
             mix_hsla(self.surface_elevated, self.fg, 0.045)
         } else {
@@ -416,6 +426,13 @@ impl NshTheme {
     #[inline]
     pub fn field_bg(&self, on_elevated: bool) -> Hsla {
         if on_elevated {
+            if self.is_frosted_elevated() {
+                return if self.dark {
+                    with_alpha(rgb(0x000000).into(), 0.24)
+                } else {
+                    with_alpha(self.fg, 0.06)
+                };
+            }
             if self.dark {
                 mix_hsla(self.surface_elevated, self.canvas_bg, 0.52)
             } else {
@@ -497,6 +514,9 @@ impl NshTheme {
     /// Borderless tonal keycap chip background.
     #[inline]
     pub fn keycap_bg(&self) -> Hsla {
+        if self.is_frosted_elevated() {
+            return with_alpha(self.fg, if self.dark { 0.10 } else { 0.07 });
+        }
         if self.dark {
             mix_hsla(self.surface_elevated, self.fg, 0.09)
         } else {
@@ -507,6 +527,13 @@ impl NshTheme {
     /// Tonal footer band sitting cleanly at the bottom of a floating surface or modal.
     #[inline]
     pub fn footer_bg(&self) -> Hsla {
+        if self.is_frosted_elevated() {
+            return if self.dark {
+                with_alpha(rgb(0x000000).into(), 0.16)
+            } else {
+                with_alpha(self.fg, 0.035)
+            };
+        }
         if self.dark {
             mix_hsla(self.surface_elevated, self.canvas_bg, 0.35)
         } else {

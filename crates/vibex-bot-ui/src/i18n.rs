@@ -4949,6 +4949,136 @@ const ROWS: &[TranslationRow] = &[
         "Última atualização",
         "Последнее обновление"
     ),
+    row!(
+        "Linked",
+        "連携",
+        "연동",
+        "Verbunden",
+        "Liés",
+        "Vinculados",
+        "Vinculados",
+        "Связанные"
+    ),
+    row!(
+        "Connect",
+        "接続",
+        "연결",
+        "Verbinden",
+        "Connecter",
+        "Conectar",
+        "Conectar",
+        "Подключить"
+    ),
+    row!(
+        "Link",
+        "連携を追加",
+        "연동 추가",
+        "Verbinden",
+        "Lier",
+        "Vincular",
+        "Vincular",
+        "Связать"
+    ),
+    row!(
+        "New group",
+        "新規グループ",
+        "새 그룹",
+        "Neue Gruppe",
+        "Nouveau groupe",
+        "Nuevo grupo",
+        "Novo grupo",
+        "Новая группа"
+    ),
+    row!(
+        "{count} groups",
+        "{count} 件のグループ",
+        "그룹 {count}개",
+        "{count} Gruppen",
+        "{count} groupes",
+        "{count} grupos",
+        "{count} grupos",
+        "Групп: {count}"
+    ),
+    row!(
+        "Connected {count}",
+        "接続済み {count}",
+        "연결됨 {count}",
+        "Verbunden: {count}",
+        "Connectés : {count}",
+        "Conectados: {count}",
+        "Conectados: {count}",
+        "Подключено: {count}"
+    ),
+    row!(
+        "Connected {count} · {attention} need you",
+        "接続済み {count} · 要確認 {attention}",
+        "연결됨 {count} · 확인 필요 {attention}",
+        "Verbunden: {count} · {attention} offen",
+        "Connectés : {count} · {attention} à valider",
+        "Conectados: {count} · {attention} pendientes",
+        "Conectados: {count} · {attention} pendentes",
+        "Подключено: {count} · ждут вас: {attention}"
+    ),
+    row!(
+        "{online} online · {total} linked",
+        "{online} オンライン · 連携 {total}",
+        "온라인 {online} · 연동 {total}",
+        "{online} online · {total} verbunden",
+        "{online} en ligne · {total} liés",
+        "{online} en línea · {total} vinculados",
+        "{online} online · {total} vinculados",
+        "В сети: {online} · связано: {total}"
+    ),
+    row!(
+        "No matches in {tab}",
+        "「{tab}」に一致する項目はありません",
+        "「{tab}」에 일치하는 항목이 없습니다",
+        "Keine Treffer in „{tab}“",
+        "Aucun résultat dans « {tab} »",
+        "Sin resultados en «{tab}»",
+        "Sem resultados em “{tab}”",
+        "В «{tab}» ничего не найдено"
+    ),
+    row!(
+        "Found {count} in All",
+        "「すべて」に {count} 件の結果があります",
+        "「전체」에서 {count}개 결과를 찾았습니다",
+        "{count} Treffer in „Alle“ gefunden",
+        "{count} résultats trouvés dans « Tous »",
+        "{count} resultados en «Todos»",
+        "{count} resultados em “Todos”",
+        "Найдено в «Все»: {count}"
+    ),
+    row!(
+        "Show all results",
+        "すべての結果を表示",
+        "전체 결과 보기",
+        "Alle Ergebnisse anzeigen",
+        "Afficher tous les résultats",
+        "Mostrar todos los resultados",
+        "Mostrar todos os resultados",
+        "Показать все результаты"
+    ),
+    row!(
+        "{label} · {count} need you",
+        "{label} · 要確認 {count} 件",
+        "{label} · 확인 필요 {count}건",
+        "{label} · {count} warten auf dich",
+        "{label} · {count} en attente",
+        "{label} · {count} requieren tu atención",
+        "{label} · {count} precisam de você",
+        "{label} · ждут вас: {count}"
+    ),
+    row!(
+        "{label} · {count} unread",
+        "{label} · 未読 {count} 件",
+        "{label} · 읽지 않음 {count}건",
+        "{label} · {count} ungelesen",
+        "{label} · {count} non lus",
+        "{label} · {count} sin leer",
+        "{label} · {count} não lidas",
+        "{label} · непрочитанных: {count}"
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {

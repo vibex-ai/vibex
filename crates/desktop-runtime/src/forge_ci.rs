@@ -16,7 +16,7 @@ use vibex_core::{
     ForgeWorkflowRun, RepoActorTrust, RepoStewardBinding, RerunCiInput, StewardWatchScope,
     TriageCiRunInput, VibexResult, is_default_or_release_branch,
 };
-use vibex_db::{ForgeStewardRepository, open_database};
+use vibex_db::ForgeStewardRepository;
 use vibex_forge::redaction::classify_ci_failure;
 
 use crate::forge::ForgeHandle;
@@ -619,7 +619,7 @@ pub fn build_flake_exhausted_escalation_prompt(
 }
 
 fn count_prior_flake_reruns(forge: &ForgeHandle, repo_key: &str, flake_entity_key: &str) -> u32 {
-    let Ok(conn) = open_database(forge.db_path()) else {
+    let Ok(conn) = forge.open_db() else {
         return 0;
     };
     let Ok(runs) = ForgeStewardRepository::list_automation_runs(&conn, Some(repo_key), 100) else {
@@ -639,7 +639,7 @@ fn record_flake_rerun_audit(
     attempt: u32,
     reason: &str,
 ) {
-    let Ok(conn) = open_database(forge.db_path()) else {
+    let Ok(conn) = forge.open_db() else {
         return;
     };
     let now = chrono::Utc::now().timestamp_millis();

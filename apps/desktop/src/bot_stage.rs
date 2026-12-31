@@ -1146,7 +1146,7 @@ impl VibexWorkbench {
                         cx,
                     );
                     if self.bot_shell.stage_manager.auto_open_on_control
-                        && self.bot_shell.bot_mode
+                        && self.is_bot_stage_open()
                         && self.active_bot_direct_session_id().as_ref() == Some(&agent_session_id)
                         && let Some(bot_id) = self
                             .bot_shell
@@ -1330,7 +1330,7 @@ impl VibexWorkbench {
                     }
                 }
                 if record.kind == BrowserActionKind::RequestHelp
-                    && self.bot_shell.bot_mode
+                    && self.is_bot_stage_open()
                     && self.active_bot_direct_session_id().as_ref() == Some(&agent_sid)
                 {
                     // Urgent human-in-the-loop request: bring Browser stage up so
@@ -1745,8 +1745,8 @@ impl VibexWorkbench {
     /// Ensures only the single currently visible Bot Browser tab receives
     /// screencast ack credits; every hidden or inactive tab pauses Chrome's
     /// frame encoder at zero cost.
-    pub(super) fn sync_bot_browser_surface_activity(&mut self, cx: &mut Context<Self>) {
-        let visible_browser = self.bot_shell.bot_mode
+    pub(crate) fn sync_bot_browser_surface_activity(&mut self, cx: &mut Context<Self>) {
+        let visible_browser = self.is_bot_stage_open()
             && self.bot_shell.stage_manager.open
             && self.bot_shell.stage_manager.active_modality == Some(BotStageModality::Browser);
         let active_agent_sid = self.active_bot_direct_session_id();
@@ -1786,7 +1786,7 @@ impl VibexWorkbench {
                     .should_suppress_computer_panel_for_saygo(Some(&session_id), &agent_session_id);
                 if self.bot_shell.stage_manager.auto_open_on_control
                     && !suppress_for_saygo
-                    && self.bot_shell.bot_mode
+                    && self.is_bot_stage_open()
                     && self.active_bot_direct_session_id().as_ref() == Some(&agent_session_id)
                     && let Some(bot_id) = self
                         .bot_shell
@@ -1803,7 +1803,7 @@ impl VibexWorkbench {
     }
 
     fn maybe_surface_bot_phone_handoff(&mut self, cx: &mut Context<Self>) {
-        if !self.bot_shell.bot_mode {
+        if !self.is_bot_stage_open() {
             return;
         }
         let Some((bot_id, Some(agent_sid))) = self.current_direct_bot_and_session() else {

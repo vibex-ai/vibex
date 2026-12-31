@@ -11,8 +11,8 @@ use vibex_core::{
 };
 use vibex_db::{
     BotSessionRepository, ContextBridgePrepareRequest, ContextBridgeRecord,
-    ContextBridgeRepository, DbConnection, RuntimeBindingRepository, TimelineRepository,
-    apply_migrations, open_database,
+    ContextBridgeRepository, DbConnection, DbConnectionPool, PooledDbConnection,
+    RuntimeBindingRepository, TimelineRepository, apply_migrations, open_database,
 };
 
 pub const CONTEXT_BRIDGE_VERSION: i64 = 1;
@@ -32,6 +32,7 @@ const CANONICAL_BRIDGE_BYTE_LIMIT: usize = 24_000;
 #[derive(Clone)]
 pub struct ContextBridgeService {
     db_path: PathBuf,
+    db_pool: DbConnectionPool,
 }
 
 impl fmt::Debug for ContextBridgeService {
@@ -127,7 +128,9 @@ impl ContextBridgeService {
         let db_path = db_path.into();
         let mut conn = open_database(&db_path)?;
         apply_migrations(&mut conn)?;
-        Ok(Self { db_path })
+        drop(conn);
+        let db_pool = DbConnectionPool::new(&db_path);
+        Ok(Self { db_path, db_pool })
     }
 
     pub fn database_path(&self) -> &Path {
@@ -321,8 +324,8 @@ impl ContextBridgeService {
         })
     }
 
-    fn open_connection(&self) -> VibexResult<DbConnection> {
-        open_database(&self.db_path)
+    fn open_connection(&self) -> VibexResult<PooledDbConnection> {
+        self.db_pool.open()
     }
 }
 

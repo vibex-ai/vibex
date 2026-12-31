@@ -38,6 +38,10 @@ pub const PEER_INBOUND_RATE_LIMIT_BURST_WINDOW_MS: i64 = 60_000;
 /// injected back into an initiator Bot turn.
 pub const PEER_RETURN_PAYLOAD_MAX_BYTES: usize = 8 * 1024;
 
+/// Maximum UTF-8 byte size for a single full peer Bot reply payload stored and
+/// transmitted across Bot Link (e.g. direct peer chat or owner-confirmed reply).
+pub const PEER_REPLY_MAX_BYTES: usize = 32 * 1024;
+
 /// Resolves the effective [`BotPeerLinkPreset`] governing an inbound colleague
 /// request from a paired peer to a local Bot:
 ///

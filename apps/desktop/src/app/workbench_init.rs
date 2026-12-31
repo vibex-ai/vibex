@@ -14,9 +14,10 @@ impl VibexWorkbench {
         });
         let (config, ui_state, persistence_note, ui_state_existed_on_disk) = match config {
             Ok(config) => {
-                // Before the persisted selection is applied, so a saved user
-                // theme resolves on the first frame.
-                theme::install_user_themes(&config.home_dir);
+                // Load file-based user themes immediately so custom theme files
+                // resolve on frame 1 without opening `vibex.db` on the UI
+                // thread; enabled plugin themes reload off-thread during boot.
+                theme::install_user_theme_files(&config.home_dir);
                 let store = UiStateStore::new(ui_state_path(&config.home_dir));
                 match store.load_read_only() {
                     Ok(load) => {
@@ -424,9 +425,8 @@ impl VibexWorkbench {
             initial_bot_shell.bot_mode = true;
             initial_bot_shell.last_non_bot_session_id = selected_session_id.clone();
         }
-        let agent_streaming_surface_visible = Arc::new(AtomicBool::new(
-            initial_bot_mode || ui_state.workbench.active_tab == "agent",
-        ));
+        let agent_streaming_surface_visible =
+            Arc::new(AtomicBool::new(ui_state.workbench.active_tab == "agent"));
         // The view store is built from the persisted content width before
         // `ui_state` moves into the workbench.
         let initial_content_width = ui_state.session.content_width;
@@ -510,6 +510,7 @@ impl VibexWorkbench {
             runtime: None,
             local_attached: None,
             home_owner_control: None,
+            home_owner_install_task: None,
             webhook_server_handle: Arc::new(std::sync::Mutex::new(None)),
             home_owner_parked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             home_yield_task: None,
@@ -702,6 +703,8 @@ impl VibexWorkbench {
             code_workbench,
             preview_fullscreen_active: false,
             preview_fullscreen_sweep: false,
+            last_inline_sidebar_animation: SidebarAnimationState::new(0.0, 0.0, false),
+            timeline_dock_locked_width: None,
             preview_window: None,
             preview_window_open_task: None,
             preview_window_closing,
@@ -1695,7 +1698,10 @@ impl VibexWorkbench {
                     if let Some(runtime) = this.runtime.as_ref()
                         && let Ok(parsed_id) = AgentId::parse(agent_id)
                     {
-                        runtime.agent_updates().reconcile_agent(&parsed_id);
+                        let agent_monitor = runtime.agent_updates();
+                        gpui_tokio::Tokio::handle(cx).spawn_blocking(move || {
+                            agent_monitor.reconcile_agent(&parsed_id);
+                        });
                     }
                     this.sync_update_panel(cx);
                     this.queue_ui_state();
@@ -3853,6 +3859,22 @@ impl VibexWorkbench {
         // The embedded runtime stays the fallback whenever the active remote
         // cannot be reached, so a stale pairing never strands the workbench.
         if let Some(runtime) = self.boot_remote_runtime() {
+            if let Some(home_dir) = self.config.as_ref().map(|config| config.home_dir.clone()) {
+                let runner = gpui_tokio::Tokio::handle(cx).spawn_blocking(move || {
+                    theme::reload_installed_themes(&home_dir).plugin_theme_count > 0
+                });
+                cx.spawn(
+                    async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                        if matches!(runner.await, Ok(true)) {
+                            let _ = entity.update(cx, |this, cx| {
+                                this.appearance_reload_pending = true;
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .detach();
+            }
             self.begin_active_remote_start(runtime, cx);
             self.start_background_runtime_pool(cx);
             return;
@@ -4232,12 +4254,22 @@ impl VibexWorkbench {
                     Some(format!("UI state load failed: {}", error.stable_code())),
                 ),
             };
+            // Reload enabled plugin themes from `vibex.db` on a blocking worker
+            // now that the runtime holds the home lock and has completed schema
+            // migrations, avoiding SQLite I/O on the UI thread at startup.
+            let plugin_theme_home = home_dir.clone();
+            let plugin_themes_loaded = tokio::task::spawn_blocking(move || {
+                theme::reload_installed_themes(&plugin_theme_home).plugin_theme_count > 0
+            })
+            .await
+            .unwrap_or(false);
             Self::log_desktop_startup_stage_end("ui_state_load", ui_state_started, None);
             Self::log_desktop_startup_stage_end("desktop_boot", boot_started, None);
             Ok::<_, (vibex_core::VibexError, Option<LocalHomeLockOwner>)>((
                 runtime,
                 loaded_state,
                 persistence_note,
+                plugin_themes_loaded,
             ))
         });
         self.boot_task = Some(cx.spawn(
@@ -4248,7 +4280,7 @@ impl VibexWorkbench {
                         // A newer runtime switch superseded this local boot while it was
                         // starting in the background. Shut the orphaned runtime down
                         // instead of overwriting the active authority's UI state/workspace.
-                        if let Ok(Ok((runtime, _, _))) = outcome {
+                        if let Ok(Ok((runtime, _, _, _))) = outcome {
                             let shutdown =
                                 gpui_tokio::Tokio::spawn(
                                     cx,
@@ -4262,7 +4294,7 @@ impl VibexWorkbench {
                         return;
                     }
                     match outcome {
-                        Ok(Ok((runtime, loaded_state, persistence_note))) => {
+                        Ok(Ok((runtime, loaded_state, persistence_note, plugin_themes_loaded))) => {
                             eprintln!("vibex-foundation: runtime-ready");
                             this.runtime_status = RuntimeStatus::Ready;
                             this.runtime_note =
@@ -4285,6 +4317,9 @@ impl VibexWorkbench {
                                 crate::system_tray::update_locale(this.resolved_locale(), cx);
                             } else {
                                 this.ui_writer = None;
+                                if plugin_themes_loaded {
+                                    this.appearance_reload_pending = true;
+                                }
                             }
                             // Sidebar order and folder ids are authority-scoped:
                             // restore the embedded runtime's arrangement before

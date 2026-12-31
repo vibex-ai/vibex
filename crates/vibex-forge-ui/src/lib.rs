@@ -30,7 +30,7 @@ pub use crate::bridge::{
     ForgeHubBridge, ForgeHubCommand, ForgeHubLocale, ForgeHubSnapshot, ForgeHubThemePalette,
     ForgeHubWorkspaceOption, ForgeStewardBotOption, MAX_LIST_PANE_WIDTH, MIN_DETAIL_PANE_WIDTH,
     MIN_LIST_PANE_WIDTH, PendingForkPreviewConfirmation, PendingMergeConfirmation, PrQuickFilter,
-    PrSubTab, ThemeRgba, clamp_list_pane_width,
+    PrSubTab, PtrEqArc, ThemeRgba, clamp_list_pane_width,
 };
 pub use crate::header::{HeaderLayoutTier, filter_workspace_options, resolve_header_layout_tier};
 
@@ -46,7 +46,7 @@ use crate::{
     theme::ForgeTheme,
 };
 
-fn use_bridge_snapshot() -> (Arc<ForgeHubBridge>, Signal<ForgeHubSnapshot>) {
+fn use_bridge_snapshot() -> (Arc<ForgeHubBridge>, Signal<Arc<ForgeHubSnapshot>>) {
     let bridge: Arc<ForgeHubBridge> = engine_context::<Arc<ForgeHubBridge>>()
         .map(|ctx| (*ctx).clone())
         .unwrap_or_else(|| ForgeHubBridge::new(ForgeHubSnapshot::default()).0);
@@ -247,7 +247,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
         Option::<vibex_core::RepoStewardBinding>::None,
     ));
 
-    let theme_memo = computed(move || snapshot.with(ForgeTheme::from_snapshot));
+    let theme_memo = computed(move || snapshot.with(|snap| ForgeTheme::from_snapshot(snap)));
     let header_tier_memo = computed(move || {
         let stage_w = stage_size.get().0;
         snapshot.with(|snap| {
@@ -1208,7 +1208,8 @@ mod tests {
                 repo_full_name: Some("vibex-ai/vibex".to_string()),
                 git_branch: Some("main".to_string()),
                 is_worktree: false,
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         assert_eq!(worktree_snap.workspace_id.as_ref(), Some(&worktree_ws));
@@ -1254,11 +1255,11 @@ mod tests {
 
         #[component]
         fn GithubAppModalHarness() -> impl IntoElement {
-            let initial = ForgeHubSnapshot {
+            let initial = Arc::new(ForgeHubSnapshot {
                 github_app_modal_open: true,
                 ..Default::default()
-            };
-            let (bridge, _rx) = ForgeHubBridge::new(initial.clone());
+            });
+            let (bridge, _rx) = ForgeHubBridge::new(Arc::clone(&initial));
             let snapshot = signal(initial);
             let host_draft = signal("github.com".to_string());
             let app_id_draft = signal(String::new());
@@ -1274,8 +1275,9 @@ mod tests {
                     // Hidden trigger to simulate background ForgeHubSnapshot ticks on the engine thread.
                     button().size(px(1.0)).on_press(move || {
                         snapshot.update(|snap| {
-                            snap.revision += 1;
-                            snap.loading = !snap.loading;
+                            let next = Arc::make_mut(snap);
+                            next.revision += 1;
+                            next.loading = !next.loading;
                         });
                     }),
                 )

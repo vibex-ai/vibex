@@ -1,3 +1,4 @@
+use crate::CachedConnectionExt as _;
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -24,9 +25,9 @@ use vibex_core::{
 };
 
 use super::{
-    AgentManagedInstallationRepository, ProviderProfileRepository,
+    AgentManagedInstallationRepository, AppliedMigrations, ProviderProfileRepository,
     ProviderSecretReferenceRepository, enum_from_db_sql, enum_to_db, json_from_db_sql, json_to_db,
-    map_provider_profile_without_secrets, migration_applied, parse_id_sql, storage_err,
+    map_provider_profile_without_secrets, parse_id_sql, storage_err,
 };
 
 const LEGACY_ACP_CONFIG_OPTION_KEY: &str = "acp.config.v1";
@@ -53,7 +54,7 @@ impl ModelProviderProfileRepository {
         conn: &Connection,
         id: &ModelProviderProfileId,
     ) -> VibexResult<Option<ModelProviderProfile>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT model_provider_profile_id, legacy_provider_profile_id,
                 display_name, vendor_hint, endpoints_json, proxy_policy_json,
@@ -77,7 +78,7 @@ impl ModelProviderProfileRepository {
         conn: &Connection,
         legacy_id: &ProviderProfileId,
     ) -> VibexResult<Option<ModelProviderProfile>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT model_provider_profile_id, legacy_provider_profile_id,
                 display_name, vendor_hint, endpoints_json, proxy_policy_json,
@@ -119,7 +120,7 @@ impl ModelProviderProfileRepository {
         // those rows live makes the compatibility backfill try to recreate a
         // binding whose legacy unique key is still held by the tombstone.
         transaction
-            .execute(
+            .execute_cached(
                 "UPDATE provider_profiles SET deleted_at_ms = ?2
                  WHERE deleted_at_ms IS NULL
                    AND (
@@ -147,7 +148,7 @@ impl ModelProviderProfileRepository {
         // Provider, so deleting one here would take away a launch contract the
         // Agent still needs.
         transaction
-            .execute(
+            .execute_cached(
                 "UPDATE agent_model_provider_bindings_v2 SET deleted_at_ms = ?2
                  WHERE model_provider_profile_id = ?1 AND deleted_at_ms IS NULL",
                 params![provider_id.as_str(), deleted_at_ms],
@@ -157,7 +158,7 @@ impl ModelProviderProfileRepository {
                 "failed to delete the bindings that point at this Provider",
             ))?;
         transaction
-            .execute(
+            .execute_cached(
                 "UPDATE model_provider_profiles SET deleted_at_ms = ?2
                  WHERE model_provider_profile_id = ?1 AND deleted_at_ms IS NULL",
                 params![provider_id.as_str(), deleted_at_ms],
@@ -175,7 +176,7 @@ impl ModelProviderProfileRepository {
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<ModelProviderProfile>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT model_provider_profile_id, legacy_provider_profile_id,
                     display_name, vendor_hint, endpoints_json, proxy_policy_json,
@@ -211,7 +212,7 @@ impl ModelProviderProfileRepository {
             ));
         }
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE model_provider_profiles
                 SET display_name = ?3,
@@ -277,7 +278,7 @@ impl AgentRuntimeProfileRepository {
         conn: &Connection,
         id: &AgentRuntimeProfileId,
     ) -> VibexResult<Option<AgentRuntimeProfile>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT agent_runtime_profile_id, legacy_provider_profile_id,
                 version_identity_json, command, args_json,
@@ -303,7 +304,7 @@ impl AgentRuntimeProfileRepository {
         conn: &Connection,
         legacy_id: &ProviderProfileId,
     ) -> VibexResult<Option<AgentRuntimeProfile>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT agent_runtime_profile_id, legacy_provider_profile_id,
                 version_identity_json, command, args_json,
@@ -330,7 +331,7 @@ impl AgentRuntimeProfileRepository {
         agent_id: &AgentId,
     ) -> VibexResult<Vec<AgentRuntimeProfile>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT agent_runtime_profile_id, legacy_provider_profile_id,
                     version_identity_json, command, args_json,
@@ -368,7 +369,7 @@ impl AgentRuntimeProfileRepository {
             ));
         }
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_runtime_profiles
                 SET agent_id = ?3,
@@ -454,7 +455,7 @@ impl AgentModelProviderBindingRepository {
         id: &AgentModelProviderBindingId,
     ) -> VibexResult<Option<AgentModelProviderBinding>> {
         let mut binding = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT agent_model_provider_binding_id, legacy_provider_profile_id,
                     agent_id, agent_runtime_profile_id, model_provider_profile_id,
@@ -484,7 +485,7 @@ impl AgentModelProviderBindingRepository {
         legacy_id: &ProviderProfileId,
     ) -> VibexResult<Option<AgentModelProviderBinding>> {
         let id = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT agent_model_provider_binding_id
                 FROM agent_model_provider_bindings_v2
@@ -512,7 +513,7 @@ impl AgentModelProviderBindingRepository {
         conn: &Connection,
         legacy_id: &ProviderProfileId,
     ) -> VibexResult<Option<i64>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT MAX(deleted_at_ms)
             FROM agent_model_provider_bindings_v2
@@ -599,7 +600,7 @@ impl AgentModelProviderBindingRepository {
                 "failed to start Agent provider binding transaction",
             ))?;
         let changed = transaction
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_model_provider_bindings_v2
                 SET agent_id = ?3,
@@ -674,7 +675,7 @@ impl AgentModelProviderBindingRepository {
         updated_at_ms: i64,
     ) -> VibexResult<AgentModelProviderBinding> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_model_provider_bindings_v2
                 SET projection_fingerprint = ?3,
@@ -730,7 +731,7 @@ impl ProviderProjectionCompatibilityRepository {
                 && let Some(deleted_at_ms) =
                     AgentModelProviderBindingRepository::tombstone_timestamp(conn, &profile.id)?
             {
-                conn.execute(
+                conn.execute_cached(
                     "UPDATE provider_profiles
                      SET deleted_at_ms = ?2
                      WHERE provider_profile_id = ?1 AND deleted_at_ms IS NULL",
@@ -2040,7 +2041,7 @@ fn insert_model_provider_profile(
     conn: &Connection,
     profile: &ModelProviderProfile,
 ) -> VibexResult<()> {
-    conn.execute(
+    conn.execute_cached(
         "
         INSERT INTO model_provider_profiles (
             model_provider_profile_id, legacy_provider_profile_id,
@@ -2083,7 +2084,7 @@ fn insert_agent_runtime_profile(
     conn: &Connection,
     profile: &AgentRuntimeProfile,
 ) -> VibexResult<()> {
-    conn.execute(
+    conn.execute_cached(
         "
         INSERT INTO agent_runtime_profiles (
             agent_runtime_profile_id, legacy_provider_profile_id, agent_id,
@@ -2134,7 +2135,7 @@ fn insert_agent_model_provider_binding(
     binding: &AgentModelProviderBinding,
 ) -> VibexResult<()> {
     transaction
-        .execute(
+        .execute_cached(
             "
             INSERT INTO agent_model_provider_bindings_v2 (
                 agent_model_provider_binding_id, legacy_provider_profile_id,
@@ -2184,7 +2185,7 @@ fn replace_configured_model_bindings(
     binding: &AgentModelProviderBinding,
 ) -> VibexResult<()> {
     transaction
-        .execute(
+        .execute_cached(
             "DELETE FROM agent_configured_model_bindings
              WHERE agent_model_provider_binding_id = ?1",
             params![binding.id.as_str()],
@@ -2195,7 +2196,7 @@ fn replace_configured_model_bindings(
         ))?;
     for (order_index, model) in binding.configured_models.iter().enumerate() {
         transaction
-            .execute(
+            .execute_cached(
                 "
                 INSERT INTO agent_configured_model_bindings (
                     agent_configured_model_binding_id,
@@ -2319,7 +2320,7 @@ fn list_configured_model_bindings(
     binding_id: &AgentModelProviderBindingId,
 ) -> VibexResult<Vec<AgentConfiguredModelBinding>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "
             SELECT agent_configured_model_binding_id, provider_model_id,
                 agent_model_id, wire_protocol_id, sdk_adapter_id, deployment,
@@ -2384,7 +2385,7 @@ fn list_bindings<P: rusqlite::Params>(
         ORDER BY updated_at_ms DESC, agent_model_provider_binding_id ASC
         "
     );
-    let mut stmt = conn.prepare(&sql).map_err(storage_err(
+    let mut stmt = conn.prepare_cached(&sql).map_err(storage_err(
         error_code,
         "failed to prepare Agent provider binding list",
     ))?;
@@ -2401,7 +2402,7 @@ fn list_bindings<P: rusqlite::Params>(
 
 fn list_legacy_provider_profiles(conn: &Connection) -> VibexResult<Vec<ProviderProfile>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "
             SELECT provider_profile_id, agent_id, provider_kind, display_name, status,
                 account_alias, base_url, default_model, small_model,
@@ -2858,7 +2859,7 @@ fn update_binding_in_transaction(
     expected_revision: i64,
 ) -> VibexResult<AgentModelProviderBinding> {
     let changed = transaction
-        .execute(
+        .execute_cached(
             "
             UPDATE agent_model_provider_bindings_v2
             SET agent_id = ?3,
@@ -3403,7 +3404,7 @@ fn provider_option(profile: &ProviderProfile, key: &str) -> Option<String> {
 
 fn latest_agent_version(conn: &Connection, agent_id: &AgentId) -> VibexResult<Option<String>> {
     let version = conn
-        .query_row(
+        .query_row_cached(
             "
             SELECT version
             FROM agent_discovery_records
@@ -5268,11 +5269,11 @@ pub(crate) fn ensure_provider_metadata_column(conn: &Connection) -> VibexResult<
 
 pub(crate) fn migrate_provider_metadata(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 82;
     const NAME: &str = "model_provider_metadata";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let transaction = conn
@@ -5323,7 +5324,7 @@ pub(crate) fn migrate_provider_metadata(
         "model_provider_metadata_commit_failed",
         "failed to commit the Provider metadata migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -5438,11 +5439,11 @@ fn add_session_header_to_legacy_provider(profile: &mut ProviderProfile) -> bool 
 /// the Agent editor shows and the v2 row every projection reads.
 pub(crate) fn migrate_opencode_session_header(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 87;
     const NAME: &str = "opencode_session_header";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let transaction = conn
@@ -5475,6 +5476,6 @@ pub(crate) fn migrate_opencode_session_header(
         "opencode_session_header_commit_failed",
         "failed to commit the OpenCode session header migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }

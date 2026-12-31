@@ -62,7 +62,8 @@ use vibex_core::{
 };
 use vibex_db::{
     BotRepository, BotWaitRepository, CloudAssistantPendingEchoRecord, CloudAssistantRepository,
-    SessionRepository, TimelineRepository, WorkspaceRepository, open_database,
+    DbConnectionPool, PooledDbConnection, SessionRepository, TimelineRepository,
+    WorkspaceRepository,
 };
 
 const CLOUD_ASSISTANT_AGENT_ID: &str = "cloud-assistant";
@@ -331,6 +332,7 @@ struct CloudAssistantService {
     home_dir: PathBuf,
     home_fs: BotHomeFs,
     db_path: PathBuf,
+    db_pool: DbConnectionPool,
     manager: Arc<AgentManager>,
     vibex_use: RwLock<Option<Weak<crate::vibex_use::VibexUseService>>>,
     connectors: RwLock<HashMap<CloudAssistantConnectorId, Arc<dyn CloudAssistantConnector>>>,
@@ -349,12 +351,18 @@ impl CloudAssistantHandle {
     pub fn new(home_dir: PathBuf, db_path: PathBuf, manager: Arc<AgentManager>) -> Self {
         let connectors: HashMap<CloudAssistantConnectorId, Arc<dyn CloudAssistantConnector>> =
             HashMap::new();
+        let db_pool = if manager.database_path() == db_path {
+            manager.database_pool().clone()
+        } else {
+            DbConnectionPool::new(&db_path)
+        };
 
         Self {
             service: Arc::new(CloudAssistantService {
                 home_fs: BotHomeFs::new(home_dir.clone()),
                 home_dir,
                 db_path,
+                db_pool,
                 manager,
                 vibex_use: RwLock::new(None),
                 connectors: RwLock::new(connectors),
@@ -676,8 +684,8 @@ impl CloudAssistantHandle {
 }
 
 impl CloudAssistantService {
-    fn open(&self) -> VibexResult<rusqlite::Connection> {
-        open_database(&self.db_path)
+    fn open(&self) -> VibexResult<PooledDbConnection> {
+        self.db_pool.open()
     }
 
     fn emit(&self, event: BotEvent) {
@@ -756,7 +764,8 @@ impl CloudAssistantService {
     }
 
     fn sync_plugin_connectors(&self) -> VibexResult<PluginConnectorSyncReport> {
-        let plugin_svc = PluginConfigService::new(self.home_dir.clone(), self.db_path.clone());
+        let plugin_svc =
+            PluginConfigService::with_pool(self.home_dir.clone(), self.db_pool.clone());
         let installed = plugin_svc.list_installed_plugins()?;
         let vibex_use_weak = self
             .vibex_use
@@ -993,7 +1002,7 @@ impl CloudAssistantService {
     fn resolve_plugin_version_for_connector(&self, plugin_id: Option<&str>) -> Option<String> {
         let raw_id = plugin_id?;
         let parsed = PluginId::parse(raw_id).ok()?;
-        PluginConfigService::new(self.home_dir.clone(), self.db_path.clone())
+        PluginConfigService::with_pool(self.home_dir.clone(), self.db_pool.clone())
             .get_plugin_detail(&parsed)
             .ok()
             .map(|detail| detail.plugin.installed_version)

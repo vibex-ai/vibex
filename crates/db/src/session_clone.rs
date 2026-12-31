@@ -1,5 +1,6 @@
 //! Persistence support for cross-instance session cloning.
 
+use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use vibex_core::{
     AgentSession, ClonedTimelineEntry, CorrelationId, RuntimeBinding, SessionRuntimeSelection,
@@ -8,8 +9,8 @@ use vibex_core::{
 };
 
 use crate::{
-    RuntimeBindingRepository, SessionRepository, append_timeline_in_transaction, enum_from_db_sql,
-    forget_withheld_full_detail, json_from_db, json_from_db_sql, json_to_db, migration_applied,
+    AppliedMigrations, RuntimeBindingRepository, SessionRepository, append_timeline_in_transaction,
+    enum_from_db_sql, forget_withheld_full_detail, json_from_db, json_from_db_sql, json_to_db,
     parse_optional_id_sql, storage_err,
 };
 
@@ -18,11 +19,11 @@ use crate::{
 /// ACP subprocess during bulk import.
 pub(crate) fn apply_cloned_session_runtime_hints(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 91;
     const NAME: &str = "cloned_session_runtime_hints";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -42,7 +43,7 @@ pub(crate) fn apply_cloned_session_runtime_hints(
         "migration_apply_failed",
         "failed to apply cloned session runtime hints migration",
     ))?;
-    let already_recorded = migration_applied(&tx, VERSION)?;
+    let already_recorded = migrations.contains(VERSION);
     if !already_recorded {
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
@@ -58,7 +59,7 @@ pub(crate) fn apply_cloned_session_runtime_hints(
         "failed to commit cloned session runtime hints migration",
     ))?;
     if !already_recorded {
-        applied.push(format!("{VERSION}:{NAME}"));
+        migrations.record(VERSION, NAME);
     }
     Ok(())
 }
@@ -148,7 +149,7 @@ impl SessionCloneRepository {
             ))?;
 
         SessionRepository::insert(&tx, session)?;
-        tx.execute(
+        tx.execute_cached(
             "UPDATE agent_sessions SET title_locked = 1 WHERE session_id = ?1",
             params![session.id.as_str()],
         )
@@ -200,7 +201,7 @@ impl SessionCloneRepository {
         selection: &SessionRuntimeSelection,
     ) -> VibexResult<()> {
         let json = json_to_db(selection)?;
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO cloned_session_runtime_hints (
                 session_id, runtime_selection_json, created_at_ms
@@ -226,7 +227,7 @@ impl SessionCloneRepository {
         session_id: &VibexSessionId,
     ) -> VibexResult<Option<SessionRuntimeSelection>> {
         let raw = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT runtime_selection_json
                 FROM cloned_session_runtime_hints
@@ -246,7 +247,7 @@ impl SessionCloneRepository {
     /// Deletes the preferred `SessionRuntimeSelection` hint once the session's
     /// authoritative runtime selection has been initialized.
     pub fn delete_runtime_hint(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM cloned_session_runtime_hints WHERE session_id = ?1",
             params![session_id.as_str()],
         )

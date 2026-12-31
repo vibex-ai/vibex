@@ -5,6 +5,7 @@
 //! records. Secret values never live here: a row only names the backend and the
 //! lookup key the secret store resolves.
 
+use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use vibex_core::{
     BotId, ImActionId, ImBindingId, ImBindingStatus, ImChannelId, ImChannelKind, ImPairingId,
@@ -147,7 +148,7 @@ pub struct ImChannelRepository;
 impl ImChannelRepository {
     pub fn list(conn: &Connection) -> VibexResult<Vec<ImChannelRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT channel_id, display_name, kind, enabled, config_json, event_filter_json,
                         locale, created_at_ms, updated_at_ms
                  FROM im_channels ORDER BY created_at_ms ASC",
@@ -164,7 +165,7 @@ impl ImChannelRepository {
         conn: &Connection,
         channel_id: &ImChannelId,
     ) -> VibexResult<Option<ImChannelRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT channel_id, display_name, kind, enabled, config_json, event_filter_json,
                     locale, created_at_ms, updated_at_ms
              FROM im_channels WHERE channel_id = ?1",
@@ -176,7 +177,7 @@ impl ImChannelRepository {
     }
 
     pub fn insert(conn: &Connection, record: &ImChannelRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO im_channels (
                 channel_id, display_name, kind, enabled, config_json, event_filter_json,
                 locale, created_at_ms, updated_at_ms
@@ -198,7 +199,7 @@ impl ImChannelRepository {
     }
 
     pub fn update(conn: &Connection, record: &ImChannelRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE im_channels
              SET display_name = ?2, kind = ?3, config_json = ?4, event_filter_json = ?5,
                  locale = ?6, updated_at_ms = ?7
@@ -223,7 +224,7 @@ impl ImChannelRepository {
         enabled: bool,
         updated_at_ms: i64,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE im_channels SET enabled = ?2, updated_at_ms = ?3 WHERE channel_id = ?1",
             params![channel_id.as_str(), enabled, updated_at_ms],
         )
@@ -232,7 +233,7 @@ impl ImChannelRepository {
     }
 
     pub fn delete(conn: &Connection, channel_id: &ImChannelId) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM im_channels WHERE channel_id = ?1",
             params![channel_id.as_str()],
         )
@@ -245,7 +246,7 @@ pub struct ImChannelSecretRepository;
 
 impl ImChannelSecretRepository {
     pub fn upsert(conn: &Connection, record: &ImChannelSecretRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO im_channel_secrets (
                 channel_id, secret_kind, backend, lookup_key, setup_state, redacted_hint,
                 updated_at_ms
@@ -275,7 +276,7 @@ impl ImChannelSecretRepository {
         channel_id: &ImChannelId,
         secret_kind: &str,
     ) -> VibexResult<Option<ImChannelSecretRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT channel_id, secret_kind, backend, lookup_key, setup_state, redacted_hint,
                     updated_at_ms
              FROM im_channel_secrets WHERE channel_id = ?1 AND secret_kind = ?2",
@@ -291,7 +292,7 @@ impl ImChannelSecretRepository {
         channel_id: &ImChannelId,
     ) -> VibexResult<Vec<ImChannelSecretRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT channel_id, secret_kind, backend, lookup_key, setup_state, redacted_hint,
                         updated_at_ms
                  FROM im_channel_secrets WHERE channel_id = ?1 ORDER BY secret_kind ASC",
@@ -305,7 +306,7 @@ impl ImChannelSecretRepository {
     }
 
     pub fn delete_for_channel(conn: &Connection, channel_id: &ImChannelId) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM im_channel_secrets WHERE channel_id = ?1",
             params![channel_id.as_str()],
         )
@@ -321,7 +322,7 @@ impl ImPrincipalRepository {
         conn: &Connection,
         principal_id: &ImPrincipalId,
     ) -> VibexResult<Option<ImPrincipalRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT principal_id, channel_id, external_user_id, display_name, status,
                     paired_at_ms, last_seen_at_ms, revoked_at_ms, created_at_ms, updated_at_ms
              FROM im_principals WHERE principal_id = ?1",
@@ -337,7 +338,7 @@ impl ImPrincipalRepository {
         channel_id: &ImChannelId,
         external_user_id: &str,
     ) -> VibexResult<Option<ImPrincipalRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT principal_id, channel_id, external_user_id, display_name, status,
                     paired_at_ms, last_seen_at_ms, revoked_at_ms, created_at_ms, updated_at_ms
              FROM im_principals WHERE channel_id = ?1 AND external_user_id = ?2",
@@ -352,7 +353,7 @@ impl ImPrincipalRepository {
         // `role` is a legacy column kept so older databases migrate without a
         // rewrite. Every paired identity is an admin now, so it is written as a
         // constant and never read back.
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO im_principals (
                 principal_id, channel_id, external_user_id, display_name, role, status,
                 paired_at_ms, last_seen_at_ms, revoked_at_ms, created_at_ms, updated_at_ms
@@ -386,7 +387,7 @@ impl ImPrincipalRepository {
         channel_id: &ImChannelId,
     ) -> VibexResult<Vec<ImPrincipalRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT principal_id, channel_id, external_user_id, display_name, status,
                         paired_at_ms, last_seen_at_ms, revoked_at_ms, created_at_ms, updated_at_ms
                  FROM im_principals WHERE channel_id = ?1 ORDER BY created_at_ms ASC",
@@ -400,7 +401,7 @@ impl ImPrincipalRepository {
     }
 
     pub fn revoke(conn: &Connection, principal_id: &ImPrincipalId, now_ms: i64) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE im_principals
              SET status = 'revoked', revoked_at_ms = ?2, updated_at_ms = ?2
              WHERE principal_id = ?1",
@@ -411,7 +412,7 @@ impl ImPrincipalRepository {
     }
 
     pub fn touch(conn: &Connection, principal_id: &ImPrincipalId, now_ms: i64) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE im_principals SET last_seen_at_ms = ?2, updated_at_ms = ?2
              WHERE principal_id = ?1",
             params![principal_id.as_str(), now_ms],
@@ -427,7 +428,7 @@ impl ImPairingRepository {
     pub fn insert(conn: &Connection, record: &ImPairingRecord) -> VibexResult<()> {
         // `role` is legacy: every paired identity is an admin now, so a code
         // records the constant and nothing reads it back.
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO im_pairing_codes (
                 pairing_id, channel_id, code_hash, role, scope, target_chat_id,
                 created_by_principal_id, expires_at_ms, claimed_principal_id, created_at_ms,
@@ -462,7 +463,7 @@ impl ImPairingRepository {
         pairing_id: &ImPairingId,
         principal_id: &ImPrincipalId,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE im_pairing_codes SET claimed_principal_id = ?2 WHERE pairing_id = ?1",
             params![pairing_id.as_str(), principal_id.as_str()],
         )
@@ -476,7 +477,7 @@ impl ImPairingRepository {
         now_ms: i64,
     ) -> VibexResult<Option<ImPairingRecord>> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE im_pairing_codes
                  SET claimed_at_ms = ?2
                  WHERE code_hash = ?1 AND claimed_at_ms IS NULL AND expires_at_ms > ?2",
@@ -486,7 +487,7 @@ impl ImPairingRepository {
         if changed == 0 {
             return Ok(None);
         }
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT pairing_id, channel_id, code_hash, scope, target_chat_id,
                     created_by_principal_id, expires_at_ms, claimed_principal_id, created_at_ms,
                     claimed_at_ms
@@ -506,7 +507,7 @@ impl ImBindingRepository {
         conn: &Connection,
         binding_id: &ImBindingId,
     ) -> VibexResult<Option<ImBindingRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
                     created_by_principal_id, status, last_delivered_sequence, title,
                     title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms,
@@ -525,7 +526,7 @@ impl ImBindingRepository {
         external_chat_id: &str,
         thread_key: &str,
     ) -> VibexResult<Option<ImBindingRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
                     created_by_principal_id, status, last_delivered_sequence, title,
                     title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms,
@@ -544,7 +545,7 @@ impl ImBindingRepository {
         session_id: &VibexSessionId,
     ) -> VibexResult<Vec<ImBindingRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
                         created_by_principal_id, status, last_delivered_sequence, title,
                         title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms,
@@ -565,7 +566,7 @@ impl ImBindingRepository {
         bot_id: &BotId,
     ) -> VibexResult<Vec<ImBindingRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
                         created_by_principal_id, status, last_delivered_sequence, title,
                         title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms,
@@ -586,7 +587,7 @@ impl ImBindingRepository {
         channel_id: &ImChannelId,
     ) -> VibexResult<Vec<ImBindingRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
                         created_by_principal_id, status, last_delivered_sequence, title,
                         title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms,
@@ -602,7 +603,7 @@ impl ImBindingRepository {
     }
 
     pub fn upsert(conn: &Connection, record: &ImBindingRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO im_bindings (
                 binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
                 target_bot_id, created_by_principal_id, status, last_delivered_sequence, title,
@@ -650,7 +651,7 @@ impl ImBindingRepository {
         status: ImBindingStatus,
         now_ms: i64,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE im_bindings SET status = ?2, updated_at_ms = ?3 WHERE binding_id = ?1",
             params![binding_id.as_str(), status.as_str(), now_ms],
         )
@@ -664,7 +665,7 @@ impl ImBindingRepository {
         sequence: i64,
         now_ms: i64,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE im_bindings
              SET last_delivered_sequence = MAX(last_delivered_sequence, ?2), updated_at_ms = ?3
              WHERE binding_id = ?1",
@@ -680,7 +681,7 @@ impl ImBindingRepository {
         title: &str,
         now_ms: i64,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE im_bindings SET title = ?2, updated_at_ms = ?3 WHERE binding_id = ?1",
             params![binding_id.as_str(), title, now_ms],
         )
@@ -693,7 +694,7 @@ pub struct ImApprovalCardRepository;
 
 impl ImApprovalCardRepository {
     pub fn upsert(conn: &Connection, record: &ImApprovalCardRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO im_approval_cards (
                 card_id, binding_id, session_id, request_id, external_message_id, status,
                 created_at_ms, updated_at_ms
@@ -722,7 +723,7 @@ impl ImApprovalCardRepository {
         binding_id: &ImBindingId,
         request_id: &str,
     ) -> VibexResult<Option<ImApprovalCardRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT card_id, binding_id, session_id, request_id, external_message_id, status,
                     created_at_ms, updated_at_ms
              FROM im_approval_cards WHERE binding_id = ?1 AND request_id = ?2",
@@ -739,7 +740,7 @@ impl ImApprovalCardRepository {
         request_id: &str,
     ) -> VibexResult<Vec<ImApprovalCardRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT card_id, binding_id, session_id, request_id, external_message_id, status,
                         created_at_ms, updated_at_ms
                  FROM im_approval_cards WHERE session_id = ?1 AND request_id = ?2",
@@ -757,7 +758,7 @@ impl ImApprovalCardRepository {
         binding_id: &ImBindingId,
     ) -> VibexResult<Vec<ImApprovalCardRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT card_id, binding_id, session_id, request_id, external_message_id, status,
                         created_at_ms, updated_at_ms
                  FROM im_approval_cards
@@ -778,7 +779,7 @@ impl ImApprovalCardRepository {
         external_message_id: &str,
         now_ms: i64,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE im_approval_cards
              SET external_message_id = ?2, updated_at_ms = ?3
              WHERE card_id = ?1",
@@ -794,7 +795,7 @@ impl ImApprovalCardRepository {
         status: &str,
         now_ms: i64,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE im_approval_cards SET status = ?2, updated_at_ms = ?3 WHERE card_id = ?1",
             params![card_id, status, now_ms],
         )
@@ -807,7 +808,7 @@ pub struct ImActionRepository;
 
 impl ImActionRepository {
     pub fn insert(conn: &Connection, record: &ImActionRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO im_actions (
                 action_id, short_code, card_id, channel_id, binding_id, kind, payload_json,
                 expires_at_ms, consumed_at_ms, consumed_by_principal_id, created_at_ms
@@ -834,7 +835,7 @@ impl ImActionRepository {
     }
 
     pub fn get(conn: &Connection, action_id: &ImActionId) -> VibexResult<Option<ImActionRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT action_id, short_code, card_id, channel_id, binding_id, kind, payload_json,
                     expires_at_ms, consumed_at_ms, consumed_by_principal_id, created_at_ms
              FROM im_actions WHERE action_id = ?1",
@@ -853,7 +854,7 @@ impl ImActionRepository {
         short_code: &str,
         now_ms: i64,
     ) -> VibexResult<Option<ImActionRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT action_id, short_code, card_id, channel_id, binding_id, kind, payload_json,
                     expires_at_ms, consumed_at_ms, consumed_by_principal_id, created_at_ms
              FROM im_actions
@@ -874,7 +875,7 @@ impl ImActionRepository {
         now_ms: i64,
     ) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE im_actions
                  SET consumed_at_ms = ?3, consumed_by_principal_id = ?2
                  WHERE action_id = ?1 AND consumed_at_ms IS NULL AND expires_at_ms > ?3",
@@ -885,7 +886,7 @@ impl ImActionRepository {
     }
 
     pub fn invalidate_for_card(conn: &Connection, card_id: &str, now_ms: i64) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE im_actions SET consumed_at_ms = ?2
              WHERE card_id = ?1 AND consumed_at_ms IS NULL",
             params![card_id, now_ms],
@@ -902,7 +903,7 @@ impl ImMessageRepository {
     /// already recorded (the unique partial index rejects it).
     pub fn insert(conn: &Connection, record: &ImMessageRecord) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "INSERT OR IGNORE INTO im_messages (
                     message_id, channel_id, direction, provider_update_id, external_message_id,
                     binding_id, principal_id, kind, content_preview, content_sha256, status,
@@ -938,7 +939,7 @@ impl ImMessageRepository {
     /// debugging.
     pub fn prune_older_than(conn: &Connection, cutoff_ms: i64) -> VibexResult<usize> {
         let deleted = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM im_messages WHERE created_at_ms < ?1",
                 params![cutoff_ms],
             )
@@ -952,7 +953,7 @@ impl ImMessageRepository {
         message_id: &str,
         external_message_id: &str,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE im_messages SET external_message_id = ?2 WHERE message_id = ?1",
             params![message_id, external_message_id],
         )
@@ -967,7 +968,7 @@ impl ImMessageRepository {
         error_code: Option<&str>,
         error_detail: Option<&str>,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE im_messages SET status = ?2, error_code = ?3, error_detail = ?4
              WHERE message_id = ?1",
             params![message_id, status, error_code, error_detail],
@@ -987,7 +988,7 @@ impl ImAuditRepository {
     /// kept longer than the message log because it answers "who approved this".
     pub fn prune_audit_older_than(conn: &Connection, cutoff_ms: i64) -> VibexResult<usize> {
         let deleted = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM im_audit_logs WHERE created_at_ms < ?1",
                 params![cutoff_ms],
             )
@@ -996,7 +997,7 @@ impl ImAuditRepository {
     }
 
     pub fn insert(conn: &Connection, record: &ImAuditRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO im_audit_logs (
                 audit_id, channel_id, principal_id, action, target_kind, target_id, outcome,
                 detail_json, created_at_ms

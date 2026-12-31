@@ -17,7 +17,7 @@ use vibex_core::{
     VibexSessionId,
 };
 use vibex_db::{
-    AgentSessionRuntimeRepository, DesiredRuntimeSwitchEnqueueRequest,
+    AgentSessionRuntimeRepository, DbConnectionPool, DesiredRuntimeSwitchEnqueueRequest,
     DesiredRuntimeSwitchEnqueueResult, MessageSubmissionRepository, RuntimeBindingRepository,
     RuntimeSwitchEventRepository, RuntimeSwitchRecord, RuntimeSwitchRepository, SessionRepository,
     apply_migrations, open_database,
@@ -110,6 +110,7 @@ impl Default for RuntimeSelectionServiceConfig {
 
 struct RuntimeSelectionServiceInner {
     coordinator: RuntimeSwitchCoordinator,
+    db_pool: DbConnectionPool,
     resolver: Arc<dyn RuntimeSelectionResolver>,
     config: RuntimeSelectionServiceConfig,
     events: broadcast::Sender<AgentSessionRuntimeSelectionEvent>,
@@ -139,10 +140,13 @@ impl RuntimeSelectionService {
         }
         let mut conn = open_database(coordinator.database_path())?;
         apply_migrations(&mut conn)?;
+        drop(conn);
+        let db_pool = coordinator.db_pool().clone();
         let (events, _) = broadcast::channel(config.broadcast_capacity);
         Ok(Self {
             inner: Arc::new(RuntimeSelectionServiceInner {
                 coordinator,
+                db_pool,
                 resolver,
                 config,
                 events,
@@ -267,7 +271,7 @@ impl RuntimeSelectionService {
         // A brand new session materializes through this durable intent, so a
         // transient write race must not fail session creation.
         let record = crate::storage_retry::retry_transient_storage(|| async {
-            let mut conn = open_database(self.inner.coordinator.database_path())?;
+            let mut conn = self.inner.db_pool.open()?;
             let record = AgentSessionRuntimeRepository::enqueue_initial_runtime_switch(
                 &mut conn,
                 RuntimeSwitchId::new(),
@@ -326,7 +330,7 @@ impl RuntimeSelectionService {
             ));
         }
         {
-            let mut conn = open_database(self.inner.coordinator.database_path())?;
+            let mut conn = self.inner.db_pool.open()?;
             AgentSessionRuntimeRepository::initialize_runtime_selection(
                 &mut conn,
                 &resolved.binding,
@@ -386,7 +390,7 @@ impl RuntimeSelectionService {
         // transaction, so a transient write race is retried here instead of
         // surfacing to the queued message that asked for the switch.
         let result = crate::storage_retry::retry_transient_storage(|| async {
-            let mut conn = open_database(self.inner.coordinator.database_path())?;
+            let mut conn = self.inner.db_pool.open()?;
             AgentSessionRuntimeRepository::enqueue_desired_switch(
                 &mut conn,
                 RuntimeSwitchId::new(),
@@ -495,7 +499,7 @@ impl RuntimeSelectionService {
             return Ok(false);
         };
         let binding = {
-            let conn = open_database(self.inner.coordinator.database_path())?;
+            let conn = self.inner.db_pool.open()?;
             RuntimeBindingRepository::get(&conn, &binding_id)?
         };
         let Some(binding) = binding else {
@@ -577,7 +581,7 @@ impl RuntimeSelectionService {
             return Ok(false);
         }
         let binding = {
-            let conn = open_database(self.inner.coordinator.database_path())?;
+            let conn = self.inner.db_pool.open()?;
             RuntimeBindingRepository::get(&conn, &binding_id)?
         };
         let Some(binding) = binding else {
@@ -661,7 +665,7 @@ impl RuntimeSelectionService {
         retry_limit_code: &str,
         retry_limit_message: &str,
     ) -> VibexResult<String> {
-        let conn = open_database(self.inner.coordinator.database_path())?;
+        let conn = self.inner.db_pool.open()?;
         for attempt in 1..=MAX_AUTH_SOURCE_REFRESH_ATTEMPTS {
             let candidate = if attempt == 1 {
                 base.to_string()
@@ -761,7 +765,7 @@ impl RuntimeSelectionService {
             .cancel_switch(&request.session_id, &request.switch_id)
             .await?;
         {
-            let conn = open_database(self.inner.coordinator.database_path())?;
+            let conn = self.inner.db_pool.open()?;
             MessageSubmissionRepository::cancel_for_switch(&conn, &request.switch_id)?;
         }
         Ok(self.emit_authoritative(&request.session_id)?.state)
@@ -807,7 +811,7 @@ impl RuntimeSelectionService {
         }
 
         let non_terminal = {
-            let conn = open_database(self.inner.coordinator.database_path())?;
+            let conn = self.inner.db_pool.open()?;
             RuntimeSwitchRepository::list_non_terminal(&conn)?
         };
         for record in non_terminal {
@@ -824,7 +828,7 @@ impl RuntimeSelectionService {
         // shape before the write path stopped producing it, so the fix reaches
         // existing conversations instead of only new switches.
         let settled = {
-            let mut conn = open_database(self.inner.coordinator.database_path())?;
+            let mut conn = self.inner.db_pool.open()?;
             AgentSessionRuntimeRepository::settle_selections_with_effective_config(&mut conn)?
         };
         for session_id in settled {
@@ -840,7 +844,7 @@ impl RuntimeSelectionService {
         &self,
         session_id: &VibexSessionId,
     ) -> VibexResult<AgentSessionRuntimeSelectionEvent> {
-        let conn = open_database(self.inner.coordinator.database_path())?;
+        let conn = self.inner.db_pool.open()?;
         let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id)?
             .ok_or_else(|| {
                 VibexError::validation("session_not_found", "Agent session was not found")
@@ -978,7 +982,7 @@ impl RuntimeSelectionService {
         {
             return Ok(());
         }
-        let conn = open_database(self.inner.coordinator.database_path())?;
+        let conn = self.inner.db_pool.open()?;
         let Some(session) = SessionRepository::get(&conn, session_id)? else {
             return Err(VibexError::validation(
                 "session_not_found",
@@ -1003,7 +1007,7 @@ impl RuntimeSelectionService {
         {
             return Ok(());
         }
-        let conn = open_database(self.inner.coordinator.database_path())?;
+        let conn = self.inner.db_pool.open()?;
         if let Some(session) = SessionRepository::get(&conn, session_id)?
             && session.state == AgentSessionState::Error
         {
@@ -1121,14 +1125,14 @@ impl RuntimeSelectionService {
         &self,
         session_id: &VibexSessionId,
     ) -> VibexResult<vibex_db::AgentSessionRuntimeState> {
-        let conn = open_database(self.inner.coordinator.database_path())?;
+        let conn = self.inner.db_pool.open()?;
         AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id)?.ok_or_else(|| {
             VibexError::validation("session_not_found", "Agent session was not found")
         })
     }
 
     fn get_switch(&self, switch_id: &RuntimeSwitchId) -> VibexResult<Option<RuntimeSwitchRecord>> {
-        let conn = open_database(self.inner.coordinator.database_path())?;
+        let conn = self.inner.db_pool.open()?;
         RuntimeSwitchRepository::get(&conn, switch_id)
     }
 
@@ -1143,7 +1147,7 @@ impl RuntimeSelectionService {
         session_id: &VibexSessionId,
         idempotency_key: &str,
     ) -> VibexResult<Option<RuntimeSwitchRecord>> {
-        let conn = open_database(self.inner.coordinator.database_path())?;
+        let conn = self.inner.db_pool.open()?;
         RuntimeSwitchRepository::get_by_idempotency_key(&conn, session_id, idempotency_key)
     }
 }

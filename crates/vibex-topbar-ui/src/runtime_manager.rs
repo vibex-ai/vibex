@@ -669,11 +669,15 @@ fn render_list_stage(
     };
 
     // Body
-    let row_hover_fill = mix_hsla(
-        theme.shell_bg(),
-        theme.fg,
-        if theme.dark { 0.055 } else { 0.04 },
-    );
+    let row_hover_fill = if theme.is_frosted_shell() {
+        theme.hover_row_bg()
+    } else {
+        mix_hsla(
+            theme.shell_bg(),
+            theme.fg,
+            if theme.dark { 0.055 } else { 0.04 },
+        )
+    };
     let mut body = view()
         .relative()
         .flex_col()
@@ -906,7 +910,11 @@ fn render_list_stage(
     // Full-bleed footer CTA flush to the popover edges below the hairline.
     let b_add = bridge.clone();
     let footer_bg = theme.footer_bg();
-    let footer_hover = mix_hsla(footer_bg, theme.fg, if theme.dark { 0.08 } else { 0.055 });
+    let footer_hover = if theme.is_frosted_shell() {
+        with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.075 })
+    } else {
+        mix_hsla(footer_bg, theme.fg, if theme.dark { 0.08 } else { 0.055 })
+    };
     let footer = view()
         .flex_col()
         .w_full()
@@ -972,11 +980,15 @@ fn render_runtime_row(
     // Neutral tonal elevation for active rows while the shared sliding hover
     // highlight provides the hover wash behind inactive rows.
     let row_bg = if item.active {
-        mix_hsla(
-            theme.shell_bg(),
-            theme.fg,
-            if theme.dark { 0.09 } else { 0.06 },
-        )
+        if theme.is_frosted_shell() {
+            with_alpha(theme.fg, if theme.dark { 0.10 } else { 0.07 })
+        } else {
+            mix_hsla(
+                theme.shell_bg(),
+                theme.fg,
+                if theme.dark { 0.09 } else { 0.06 },
+            )
+        }
     } else {
         rgba(0x00000000).into()
     };
@@ -1022,8 +1034,10 @@ fn render_runtime_row(
         .gap(px(6.0))
         .w_full()
         .min_w(px(0.0))
+        .overflow_hidden()
         .child(
             text(item.name.clone())
+                .flex_shrink_1()
                 .min_w(px(0.0))
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
@@ -1044,7 +1058,8 @@ fn render_runtime_row(
         .items_center()
         .gap(px(4.0))
         .w_full()
-        .min_w(px(0.0));
+        .min_w(px(0.0))
+        .overflow_hidden();
 
     if item.is_local {
         let detail_text = if let Some(count) = item.session_count {
@@ -1056,6 +1071,7 @@ fn render_runtime_row(
         };
         sub_line = sub_line.child(
             text(detail_text)
+                .flex_1()
                 .min_w(px(0.0))
                 .text_size(px(11.0))
                 .tabular_nums()
@@ -1070,6 +1086,7 @@ fn render_runtime_row(
     {
         sub_line = sub_line.child(
             text(offline_since.to_string())
+                .flex_1()
                 .min_w(px(0.0))
                 .text_size(px(11.0))
                 .text_color(theme.fg_muted)
@@ -1080,34 +1097,46 @@ fn render_runtime_row(
     {
         sub_line = sub_line.child(
             text(format_session_count(locale, count))
+                .flex_1()
                 .min_w(px(0.0))
                 .text_size(px(11.0))
                 .tabular_nums()
                 .text_color(theme.fg_muted)
                 .truncate(),
         );
-    } else {
-        sub_line = sub_line.child(
-            text(item.state_label.clone())
-                .flex_shrink_0()
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(tone_color),
-        );
-        if !item.meta.is_empty() {
-            sub_line = sub_line.child(
+    } else if !item.meta.is_empty() {
+        sub_line = sub_line
+            .child(
+                text(item.state_label.clone())
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tone_color),
+            )
+            .child(
                 text(format!("· {}", item.meta))
+                    .flex_1()
                     .min_w(px(0.0))
                     .text_size(px(11.0))
                     .text_color(theme.fg_muted)
                     .truncate(),
             );
-        }
+    } else {
+        sub_line = sub_line.child(
+            text(item.state_label.clone())
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tone_color)
+                .truncate(),
+        );
     }
 
     let mut content = view()
         .flex_1()
         .min_w(px(0.0))
+        .overflow_hidden()
         .flex_col()
         .gap(px(2.0))
         .child(title_line)
@@ -1116,6 +1145,8 @@ fn render_runtime_row(
     if let Some(issue) = item.issue_note.as_deref().filter(|s| !s.is_empty()) {
         content = content.child(
             text(issue.to_string())
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(10.5))
                 .text_color(theme.warning)
                 .truncate(),
@@ -1129,6 +1160,7 @@ fn render_runtime_row(
         .on_press(move || b_switch.send(RuntimeManagerCommand::SwitchRuntime(id_switch.clone())))
         .flex_1()
         .min_w(px(0.0))
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .gap(px(9.0))
@@ -2509,5 +2541,181 @@ mod tests {
         bridge.push_snapshot(updated.clone());
         assert_eq!(bridge.latest_snapshot(), updated);
         assert_eq!(rx.try_recv().unwrap(), updated);
+    }
+
+    #[test]
+    fn narrow_runtime_row_truncates_subtitle_without_overlapping_shortcut() {
+        use nsh_core::{
+            AttributedText, Core, MountItem, NodeId, Points, Size, TextEngine, TextLayout,
+            element::{EngineContext, JsEvent, Root},
+            geometry::Bounds,
+        };
+        use std::collections::HashMap;
+
+        #[derive(Default)]
+        struct FixedAdvanceTextEngine;
+
+        impl TextEngine for FixedAdvanceTextEngine {
+            type Prepared = usize;
+
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 7.5;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points(16.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(16.0),
+                    },
+                }
+            }
+
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let long_meta = "SSH · peatboy@100.78.36.59 · last online 12 minutes ago";
+        let long_name = "very-long-development-instance-name";
+        let snapshot = RuntimeManagerSnapshot {
+            revision: 1,
+            locale: TopbarLocale::ZhCn,
+            stage: RuntimeManagerStageKind::List,
+            online_count: 1,
+            total_count: 2,
+            local_runtime: RuntimeListItem {
+                id: "local".to_string(),
+                name: "公司".to_string(),
+                is_local: true,
+                active: true,
+                session_count: Some(149),
+                shortcut_hint: Some("Ctrl+1".to_string()),
+                detail_available: true,
+                ..Default::default()
+            },
+            remotes: vec![RuntimeListItem {
+                id: "remote-1".to_string(),
+                name: long_name.to_string(),
+                is_local: false,
+                active: false,
+                transport_tag: Some("SSH".to_string()),
+                state_label: "正在连接".to_string(),
+                state_tone: RuntimeTone::Warning,
+                meta: long_meta.to_string(),
+                issue_note: Some("ssh_boot_failed — ssh_launch_timeout_exceeded".to_string()),
+                shortcut_hint: Some("Ctrl+2".to_string()),
+                detail_available: true,
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        };
+
+        let (bridge, _cmd_rx) = RuntimeManagerBridge::new(snapshot);
+        let _ctx = EngineContext::default().with(bridge).enter();
+        let mut core = Core::new(
+            FixedAdvanceTextEngine,
+            Size {
+                width: Points(260.0),
+                height: Points(360.0),
+            },
+        );
+        let root = Root::of::<RuntimeManagerRoot>();
+        core.mount_root(&root);
+
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut frames: HashMap<NodeId, Bounds<Points>> = HashMap::new();
+        let mut texts: HashMap<NodeId, String> = HashMap::new();
+
+        for _ in 0..8 {
+            let mut events = Vec::new();
+            core.take_events(&mut events);
+            let mut had_layout = false;
+            for ev in events {
+                if let JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } = ev
+                {
+                    core.component_layout(host, id, &listener, frame);
+                    had_layout = true;
+                }
+            }
+            let Some(batch) = core.commit() else {
+                if !had_layout {
+                    break;
+                }
+                continue;
+            };
+            for item in batch.items {
+                match item {
+                    MountItem::Insert { parent, child, .. } => {
+                        parents.insert(child, parent);
+                    }
+                    MountItem::Frame { id, frame } => {
+                        frames.insert(id, frame);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        texts.insert(id, text.text.to_string());
+                    }
+                    MountItem::Delete { id } => {
+                        parents.remove(&id);
+                        frames.remove(&id);
+                        texts.remove(&id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let abs_x = |mut id: NodeId| -> Option<(f32, f32)> {
+            let frame = *frames.get(&id)?;
+            let mut x = frame.origin.x.0;
+            while let Some(&parent) = parents.get(&id) {
+                if let Some(pf) = frames.get(&parent) {
+                    x += pf.origin.x.0;
+                }
+                id = parent;
+            }
+            Some((x, x + frame.size.width.0))
+        };
+
+        let find_bounds = |needle: &str| -> (f32, f32) {
+            let (&id, _) = texts
+                .iter()
+                .find(|(_, content)| content.contains(needle))
+                .unwrap_or_else(|| panic!("expected text containing `{needle}`"));
+            abs_x(id).expect("text node should have a computed frame")
+        };
+
+        let (shortcut_left, shortcut_right) = find_bounds("Ctrl+2");
+        let (_, meta_right) = find_bounds("peatboy@100.78.36.59");
+        let (_, name_right) = find_bounds(long_name);
+        let (_, issue_right) = find_bounds("ssh_boot_failed");
+
+        assert!(
+            meta_right <= shortcut_left + 0.5,
+            "subtitle meta right edge ({meta_right}) must not overlap Ctrl+2 left edge ({shortcut_left})"
+        );
+        assert!(
+            name_right <= shortcut_left + 0.5,
+            "instance title right edge ({name_right}) must not overlap Ctrl+2 left edge ({shortcut_left})"
+        );
+        assert!(
+            issue_right <= shortcut_left + 0.5,
+            "issue note right edge ({issue_right}) must not overlap Ctrl+2 left edge ({shortcut_left})"
+        );
+        assert!(
+            shortcut_right <= 260.0,
+            "shortcut hint ({shortcut_right}) must stay inside narrow 260px panel"
+        );
     }
 }

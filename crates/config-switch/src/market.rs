@@ -100,6 +100,9 @@ use crate::{
     ProviderConfigService, diagnostic, find_existing_mcp_server, normalize_mcp_create_request,
     normalize_skill_create_request, validate_mcp_create_request, validate_skill_create_request,
 };
+#[cfg(test)]
+use vibex_core::{MCP_REGISTRY_MAX_QUERY_CHARS, MCP_REGISTRY_MIN_QUERY_CHARS};
+use vibex_core::{expanded_entry_boost, merge_expanded_mcp_entries, plan_mcp_market_query};
 
 /// The official MCP registry. Its `v0.1` API is the only MCP catalog.
 const MCP_REGISTRY_BASE: &str = "https://registry.modelcontextprotocol.io";
@@ -1257,14 +1260,6 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
 /// The registry lists a page per request and will not serve more than this.
 const MCP_REGISTRY_PAGE_SIZE: u32 = 100;
 
-/// Shortest query the registry's search accepts. Anything shorter is refused
-/// with a 422, so a shorter query is a browse rather than a failed search.
-const MCP_REGISTRY_MIN_QUERY_CHARS: usize = 3;
-
-/// Longest query worth sending: the registry matches a bounded name field, and
-/// a caller pasting a paragraph is asking for a browse rather than a match.
-const MCP_REGISTRY_MAX_QUERY_CHARS: usize = 120;
-
 /// Pages one search may walk when the registry keeps handing back a cursor.
 ///
 /// The registry ranks nothing and pages by name, so following its cursor is
@@ -1334,25 +1329,17 @@ fn registry_record_is_active(record: &RegistryServerRecord) -> bool {
 /// Answer one market request against the registry's own search.
 ///
 /// The registry is asked the question the reader asked, so the answer covers
-/// the whole catalog rather than a window this process happened to walk. A
-/// query shorter than the registry accepts is a browse: the same endpoint
-/// without `search`, in the order the registry publishes.
+/// the whole catalog rather than a window this process happened to walk. Pure
+/// ASCII queries shorter than three characters fall back to a browse with an
+/// explicit notice; Chinese queries are expanded into ASCII alias or pinyin
+/// terms so the ASCII-only upstream registry can answer them.
 ///
 /// The transport filter is applied here because the registry has no parameter
 /// for it, and only to the window the caller asked for: filtering upstream
 /// would make a page of twenty depend on how many of a hundred happened to
 /// match, which is exactly the paging bug this replaces.
 fn search_mcp_registry(request: &McpMarketSearchRequest) -> VibexResult<McpMarketSearchResponse> {
-    let query = request
-        .query
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default()
-        .chars()
-        .take(MCP_REGISTRY_MAX_QUERY_CHARS)
-        .collect::<String>();
-    let query = query.trim().to_string();
-    let searching = query.chars().count() >= MCP_REGISTRY_MIN_QUERY_CHARS;
+    let plan = plan_mcp_market_query(request.query.as_deref());
     let limit = request
         .limit
         .unwrap_or(MARKET_PAGE_LIMIT)
@@ -1360,11 +1347,27 @@ fn search_mcp_registry(request: &McpMarketSearchRequest) -> VibexResult<McpMarke
     let offset = request.offset.unwrap_or(0) as usize;
     let transport = request.transport;
 
+    // A non-ASCII query that cannot map to any searchable ASCII term cannot
+    // match the official registry's ASCII-only `server.name` index; return an
+    // explicit empty answer with `NonAsciiUnsupported` instead of silently
+    // showing the default browse list.
+    if plan.is_search && plan.upstream_queries.is_empty() {
+        return Ok(McpMarketSearchResponse {
+            entries: Vec::new(),
+            has_more: false,
+            next_cursor: None,
+            total_matches: 0,
+            total_is_exact: true,
+            effective_queries: Vec::new(),
+            search_notice: plan.notice,
+        });
+    }
+
     // A result set already read in this run answers a page of itself without
     // touching the network: paging back is a redraw, and paging forward inside
     // what was read costs nothing. Only a window past the end asks again.
     let key = McpSearchKey {
-        query: query.clone(),
+        query: plan.original.clone(),
         transport: transport.map(|filter| format!("{filter:?}")),
     };
     if let Some(window) = market_search_window_get(&key, offset, limit) {
@@ -1375,33 +1378,96 @@ fn search_mcp_registry(request: &McpMarketSearchRequest) -> VibexResult<McpMarke
     let client = market_http_client()?;
     let mut entries: Vec<McpMarketEntry> = market_search_entries_get(&key);
     let mut cursor: Option<String> = market_search_cursor_get(&key);
-    let mut pages = 0usize;
-    // Walk until the window is filled, the cursor runs out, or the page budget
-    // is spent. Counting pages rather than entries is deliberate: the registry
-    // will not serve fewer than a hundred, and the transport filter may drop
-    // most of them, so an entry count would stop too early.
-    while entries.len() < offset + limit && pages < MCP_REGISTRY_SEARCH_PAGES {
-        // A set already exhausted cannot be walked further; the first page of
-        // a fresh set is read with no cursor at all.
-        if (pages > 0 || !entries.is_empty()) && cursor.is_none() {
-            break;
+
+    if plan.upstream_queries.len() > 1 {
+        // Multi-term expanded search: query each expanded ASCII term in
+        // parallel, then deduplicate and rank before slicing the page.
+        if entries.is_empty() {
+            let results: Vec<VibexResult<McpSearchPage>> = std::thread::scope(|scope| {
+                let handles = plan
+                    .upstream_queries
+                    .iter()
+                    .map(|term| {
+                        let term = term.as_str();
+                        scope.spawn(move || {
+                            mcp_registry_page(client, Some(term), None, MCP_REGISTRY_PAGE_SIZE)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(VibexError::provider(
+                                "market_search_panicked",
+                                "expanded market search worker terminated unexpectedly",
+                            ))
+                        })
+                    })
+                    .collect()
+            });
+
+            let mut batches = Vec::with_capacity(results.len());
+            let mut first_error = None;
+            let mut succeeded = 0usize;
+            for result in results {
+                match result {
+                    Ok(page) => {
+                        succeeded += 1;
+                        batches.push(page.entries);
+                    }
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                        batches.push(Vec::new());
+                    }
+                }
+            }
+            if succeeded == 0
+                && let Some(error) = first_error
+            {
+                return Err(error);
+            }
+            entries = merge_expanded_mcp_entries(batches, &plan, transport);
+            cursor = None;
+            market_search_entries_put(&key, entries.clone(), None);
         }
-        let page = mcp_registry_page(
-            client,
-            searching.then_some(query.as_str()),
-            cursor.as_deref(),
-            MCP_REGISTRY_PAGE_SIZE,
-        )?;
-        pages += 1;
-        let next = page.next_cursor;
-        entries.extend(
-            page.entries
-                .into_iter()
-                .filter(|entry| transport.is_none_or(|filter| filter.matches(entry.transport))),
-        );
-        cursor = next;
+    } else {
+        let single_query = plan.upstream_queries.first().map(String::as_str);
+        let mut pages = 0usize;
+        // Walk until the window is filled, the cursor runs out, or the page
+        // budget is spent. Counting pages rather than entries is deliberate:
+        // the registry will not serve fewer than a hundred, and the transport
+        // filter may drop most of them, so an entry count would stop too early.
+        while entries.len() < offset + limit && pages < MCP_REGISTRY_SEARCH_PAGES {
+            // A set already exhausted cannot be walked further; the first page
+            // of a fresh set is read with no cursor at all.
+            if (pages > 0 || !entries.is_empty()) && cursor.is_none() {
+                break;
+            }
+            let page = mcp_registry_page(
+                client,
+                single_query,
+                cursor.as_deref(),
+                MCP_REGISTRY_PAGE_SIZE,
+            )?;
+            pages += 1;
+            let next = page.next_cursor;
+            entries.extend(
+                page.entries
+                    .into_iter()
+                    .filter(|entry| transport.is_none_or(|filter| filter.matches(entry.transport))),
+            );
+            cursor = next;
+        }
+        if plan.rewritten && pages > 0 {
+            entries.sort_by(|a, b| {
+                expanded_entry_boost(b, &plan).cmp(&expanded_entry_boost(a, &plan))
+            });
+        }
+        market_search_entries_put(&key, entries.clone(), cursor.clone());
     }
-    market_search_entries_put(&key, entries.clone(), cursor.clone());
 
     let total_matches = entries.len();
     let window = entries
@@ -1420,7 +1486,9 @@ fn search_mcp_registry(request: &McpMarketSearchRequest) -> VibexResult<McpMarke
         total_matches,
         // A browse cannot promise a total: the registry pages by name and the
         // client stops after a bounded walk, so the count is what was read.
-        total_is_exact: searching,
+        total_is_exact: plan.is_search,
+        effective_queries: plan.effective_queries(),
+        search_notice: plan.notice,
     };
     market_search_window_put(&key, offset, limit, &response);
     Ok(response)
@@ -3424,6 +3492,84 @@ mod tests {
         const { assert!(MCP_REGISTRY_PAGE_SIZE == 100) };
         const { assert!(MCP_REGISTRY_MIN_QUERY_CHARS >= 3) };
         const { assert!(MCP_REGISTRY_MAX_QUERY_CHARS >= MCP_REGISTRY_MIN_QUERY_CHARS) };
+    }
+
+    #[test]
+    fn unmappable_non_ascii_search_returns_explicit_empty_notice_offline() {
+        let response = search_mcp_registry(&McpMarketSearchRequest {
+            query: Some("天気".to_string()),
+            limit: Some(20),
+            offset: Some(0),
+            cursor: None,
+            transport: None,
+        })
+        .expect("unmappable non-ASCII query should return an explicit empty response offline");
+        assert!(response.entries.is_empty());
+        assert_eq!(response.total_matches, 0);
+        assert!(!response.has_more);
+        assert!(response.total_is_exact);
+        assert!(response.effective_queries.is_empty());
+        assert_eq!(
+            response.search_notice,
+            Some(vibex_core::McpMarketSearchNotice::NonAsciiUnsupported)
+        );
+    }
+
+    #[test]
+    fn expanded_search_merge_deduplicates_filters_and_ranks_boosted_entries() {
+        let plan = plan_mcp_market_query(Some("飞书文档"));
+        let make_entry =
+            |id: &str, name: &str, desc: &str, transport: McpServerTransportKind| McpMarketEntry {
+                id: id.to_string(),
+                name: name.to_string(),
+                description: Some(desc.to_string()),
+                homepage: None,
+                transport,
+                command: (transport == McpServerTransportKind::Stdio).then(|| "npx".to_string()),
+                args: Vec::new(),
+                url: (transport != McpServerTransportKind::Stdio)
+                    .then(|| "https://example.com/mcp".to_string()),
+                env: Vec::new(),
+                version: None,
+                author: None,
+                repository: None,
+                package_kind: None,
+                status: Some("active".to_string()),
+                updated_at: None,
+                icon_url: None,
+            };
+
+        let feishu_bot = make_entry(
+            "io.github.a/feishu-bot",
+            "Feishu Bot",
+            "Send messages to Feishu",
+            McpServerTransportKind::Stdio,
+        );
+        let feishu_docs = make_entry(
+            "io.github.b/feishu-markdown",
+            "Feishu Markdown",
+            "Read Feishu docs and markdown",
+            McpServerTransportKind::Stdio,
+        );
+        let lark_dup = feishu_bot.clone();
+        let lark_remote = make_entry(
+            "io.github.c/lark-remote",
+            "Lark Remote",
+            "Remote Lark MCP",
+            McpServerTransportKind::Http,
+        );
+
+        let merged = merge_expanded_mcp_entries(
+            vec![vec![feishu_bot, feishu_docs], vec![lark_dup, lark_remote]],
+            &plan,
+            Some(vibex_core::McpMarketTransportFilter::Local),
+        );
+        let ids: Vec<&str> = merged.iter().map(|entry| entry.id.as_str()).collect();
+        // Boosted doc entry ranks first, duplicate is removed, remote entry is filtered out.
+        assert_eq!(
+            ids,
+            vec!["io.github.b/feishu-markdown", "io.github.a/feishu-bot"]
+        );
     }
 
     #[test]

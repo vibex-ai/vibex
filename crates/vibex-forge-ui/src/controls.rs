@@ -489,26 +489,18 @@ pub fn empty_state(
 
 pub fn tab_label(tab: RepoHubTab, locale: ForgeHubLocale) -> &'static str {
     match tab {
-        RepoHubTab::ChangeRequests => locale.tr("Pull Requests", "拉取请求", "拉取請求"),
-        RepoHubTab::Issues => locale.tr("Issues", "议题", "議題"),
-        RepoHubTab::CiRuns => locale.tr("CI Runs", "CI 运行", "CI 執行"),
-        RepoHubTab::Releases => locale.tr("Releases", "发布版本", "發佈版本"),
-        RepoHubTab::Projects => locale.tr("Projects", "项目看板", "專案看板"),
-        RepoHubTab::Branches => locale.tr("Branches", "分支", "分支"),
+        RepoHubTab::Issues => "Issues",
+        RepoHubTab::ChangeRequests => "PR",
+        RepoHubTab::CiRuns => "Actions",
+        RepoHubTab::Projects => "Projects",
+        RepoHubTab::Branches => "Branches",
+        RepoHubTab::Releases => "Releases",
         RepoHubTab::Automation => locale.tr("Automation", "自动化", "自動化"),
     }
 }
 
 pub fn tab_short_label(tab: RepoHubTab, locale: ForgeHubLocale) -> &'static str {
-    match tab {
-        RepoHubTab::ChangeRequests => locale.tr("PRs", "PR", "PR"),
-        RepoHubTab::Issues => locale.tr("Issues", "议题", "議題"),
-        RepoHubTab::CiRuns => locale.tr("CI", "CI", "CI"),
-        RepoHubTab::Releases => locale.tr("Releases", "发布", "發佈"),
-        RepoHubTab::Projects => locale.tr("Projects", "看板", "看板"),
-        RepoHubTab::Branches => locale.tr("Branches", "分支", "分支"),
-        RepoHubTab::Automation => locale.tr("Automation", "自动化", "自動化"),
-    }
+    tab_label(tab, locale)
 }
 
 pub fn tab_icon(tab: RepoHubTab) -> ImageSrc {
@@ -1615,6 +1607,39 @@ mod tests {
     }
 
     #[test]
+    fn repo_hub_tab_labels_keep_standard_terms_and_localize_automation() {
+        let cases = [
+            (ForgeHubLocale::En, "Automation"),
+            (ForgeHubLocale::ZhCn, "自动化"),
+            (ForgeHubLocale::ZhTw, "自動化"),
+            (ForgeHubLocale::Ja, "自動化"),
+            (ForgeHubLocale::Fr, "Automatisation"),
+        ];
+        for (locale, expected_automation) in cases {
+            assert_eq!(tab_label(RepoHubTab::Issues, locale), "Issues");
+            assert_eq!(tab_label(RepoHubTab::ChangeRequests, locale), "PR");
+            assert_eq!(tab_label(RepoHubTab::CiRuns, locale), "Actions");
+            assert_eq!(tab_label(RepoHubTab::Projects, locale), "Projects");
+            assert_eq!(tab_label(RepoHubTab::Branches, locale), "Branches");
+            assert_eq!(tab_label(RepoHubTab::Releases, locale), "Releases");
+            assert_eq!(
+                tab_label(RepoHubTab::Automation, locale),
+                expected_automation
+            );
+            assert_eq!(tab_short_label(RepoHubTab::Issues, locale), "Issues");
+            assert_eq!(tab_short_label(RepoHubTab::ChangeRequests, locale), "PR");
+            assert_eq!(tab_short_label(RepoHubTab::CiRuns, locale), "Actions");
+            assert_eq!(tab_short_label(RepoHubTab::Projects, locale), "Projects");
+            assert_eq!(tab_short_label(RepoHubTab::Branches, locale), "Branches");
+            assert_eq!(tab_short_label(RepoHubTab::Releases, locale), "Releases");
+            assert_eq!(
+                tab_short_label(RepoHubTab::Automation, locale),
+                expected_automation
+            );
+        }
+    }
+
+    #[test]
     fn collect_repo_label_suggestions_excludes_existing_and_deduplicates() {
         let snap = ForgeHubSnapshot {
             issues: vec![vibex_core::ForgeIssueSummary {
@@ -1637,7 +1662,8 @@ mod tests {
                 linked_session_ids: vec![],
                 linked_bot_item_ids: vec![],
                 linked_pr_numbers: vec![],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let suggestions = collect_repo_label_suggestions(&snap, &["BUG".to_string()]);

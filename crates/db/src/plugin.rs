@@ -3,6 +3,7 @@
 //! security advisories, atomic mutation ledger, and publish drafts
 //! (schema migration 112).
 
+use crate::CachedConnectionExt as _;
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -16,7 +17,7 @@ use vibex_core::{
 };
 
 use crate::{
-    enum_from_db_sql, enum_to_db, json_from_db_sql, json_to_db, migration_applied, storage_err,
+    AppliedMigrations, enum_from_db_sql, enum_to_db, json_from_db_sql, json_to_db, storage_err,
 };
 
 const VERSION: i64 = 112;
@@ -201,9 +202,9 @@ fn archive_incompatible_legacy_table(
 
 pub(crate) fn apply_plugin_system(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -238,7 +239,7 @@ pub(crate) fn apply_plugin_system(
         "migration_commit_failed",
         "failed to commit the plugin system migration",
     ))?;
-    applied.push(format!("{VERSION}_{NAME}"));
+    migrations.record_label(VERSION, format!("{VERSION}_{NAME}"));
     Ok(())
 }
 
@@ -262,7 +263,7 @@ impl PluginRepository {
         let auto_update_policy = enum_to_db(&plugin.auto_update_policy)?;
         let manifest_json = json_to_db(&plugin.manifest)?;
 
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO plugins (
                 plugin_id, slug, display_name, source_kind, trust_tier, category,
@@ -337,7 +338,7 @@ impl PluginRepository {
         conn: &Connection,
         plugin_id: &PluginId,
     ) -> VibexResult<Option<InstalledPlugin>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT
                 plugin_id, slug, display_name, source_kind, trust_tier, category,
@@ -360,7 +361,7 @@ impl PluginRepository {
 
     pub fn list_plugins(conn: &Connection) -> VibexResult<Vec<InstalledPlugin>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT
                     plugin_id, slug, display_name, source_kind, trust_tier, category,
@@ -395,7 +396,7 @@ impl PluginRepository {
         now_ms: i64,
     ) -> VibexResult<bool> {
         let affected = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE plugins
                 SET deleted_at_ms = ?2, updated_at_ms = ?2
@@ -420,7 +421,7 @@ impl PluginRepository {
     ) -> VibexResult<bool> {
         let state_str = enum_to_db(&state)?;
         let affected = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE plugins
                 SET lifecycle_state = ?2,
@@ -451,7 +452,7 @@ impl PluginRepository {
         now_ms: i64,
     ) -> VibexResult<bool> {
         let affected = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE plugins
                 SET pinned_version = ?2, updated_at_ms = ?3
@@ -474,7 +475,7 @@ impl PluginRepository {
     ) -> VibexResult<bool> {
         let policy_str = enum_to_db(&policy)?;
         let affected = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE plugins
                 SET auto_update_policy = ?2, updated_at_ms = ?3
@@ -496,7 +497,7 @@ impl PluginRepository {
         now_ms: i64,
     ) -> VibexResult<bool> {
         let affected = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE plugins
                 SET expose_tools_to_agents = ?2, updated_at_ms = ?3
@@ -519,7 +520,7 @@ impl PluginRepository {
         let mut updated = 0usize;
         for plugin_id in plugin_ids {
             updated += conn
-                .execute(
+                .execute_cached(
                     "
                     UPDATE plugins
                     SET idle_keep_forever = 1, updated_at_ms = ?2
@@ -541,7 +542,7 @@ impl PluginRepository {
         now_ms: i64,
     ) -> VibexResult<bool> {
         let affected = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE plugins
                 SET last_used_at_ms = ?2
@@ -562,7 +563,7 @@ impl PluginRepository {
 
     pub fn upsert_version(conn: &Connection, record: &PluginVersionRecord) -> VibexResult<()> {
         let manifest_json = json_to_db(&record.manifest)?;
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO plugin_versions (
                 plugin_id, version, content_sha256, install_dir,
@@ -597,7 +598,7 @@ impl PluginRepository {
         plugin_id: &PluginId,
     ) -> VibexResult<Vec<PluginVersionRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT
                     plugin_id, version, content_sha256, install_dir,
@@ -638,7 +639,7 @@ impl PluginRepository {
         Self::upsert_version(&tx, record)?;
         let manifest_json = json_to_db(&record.manifest)?;
         let affected = tx
-            .execute(
+            .execute_cached(
                 "
                 UPDATE plugins
                 SET display_name = ?2,
@@ -700,7 +701,7 @@ impl PluginRepository {
             "failed to start plugin permissions transaction",
         ))?;
         for (capability_key, granted) in grants {
-            tx.execute(
+            tx.execute_cached(
                 "
                 INSERT INTO plugin_permissions (
                     plugin_id, capability_key, granted, granted_version, granted_at_ms
@@ -735,7 +736,7 @@ impl PluginRepository {
         plugin_id: &PluginId,
     ) -> VibexResult<Vec<PluginPermissionGrant>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT plugin_id, capability_key, granted, granted_version, granted_at_ms
                 FROM plugin_permissions
@@ -782,7 +783,7 @@ impl PluginRepository {
         ))?;
         for (key, value) in values {
             let value_json = json_to_db(value)?;
-            tx.execute(
+            tx.execute_cached(
                 "
                 INSERT INTO plugin_settings (plugin_id, setting_key, value_json, updated_at_ms)
                 VALUES (?1, ?2, ?3, ?4)
@@ -809,7 +810,7 @@ impl PluginRepository {
         plugin_id: &PluginId,
     ) -> VibexResult<Vec<PluginSettingEntry>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT plugin_id, setting_key, value_json, updated_at_ms
                 FROM plugin_settings
@@ -845,7 +846,7 @@ impl PluginRepository {
     }
 
     pub fn delete_settings(conn: &Connection, plugin_id: &PluginId) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM plugin_settings WHERE plugin_id = ?1",
             params![plugin_id.as_str()],
         )
@@ -857,7 +858,7 @@ impl PluginRepository {
     }
 
     pub fn upsert_secret_ref(conn: &Connection, secret: &PluginSecretStatus) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO plugin_secret_refs (
                 secret_ref_id, plugin_id, setting_key, backend,
@@ -894,7 +895,7 @@ impl PluginRepository {
         plugin_id: &PluginId,
     ) -> VibexResult<Vec<PluginSecretStatus>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT
                     secret_ref_id, plugin_id, setting_key, backend,
@@ -939,7 +940,7 @@ impl PluginRepository {
         plugin_id: &PluginId,
         setting_key: &str,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM plugin_secret_refs WHERE plugin_id = ?1 AND setting_key = ?2",
             params![plugin_id.as_str(), setting_key],
         )
@@ -962,14 +963,14 @@ impl PluginRepository {
             "plugin_advisories_tx_failed",
             "failed to start plugin advisories transaction",
         ))?;
-        tx.execute("DELETE FROM plugin_advisories", [])
+        tx.execute_cached("DELETE FROM plugin_advisories", [])
             .map_err(storage_err(
                 "plugin_advisories_clear_failed",
                 "failed to clear stale plugin advisories",
             ))?;
         for advisory in advisories {
             let severity = enum_to_db(&advisory.severity)?;
-            tx.execute(
+            tx.execute_cached(
                 "
                 INSERT INTO plugin_advisories (
                     advisory_id, plugin_id, affected_version_range,
@@ -1000,7 +1001,7 @@ impl PluginRepository {
 
     pub fn list_advisories(conn: &Connection) -> VibexResult<Vec<PluginAdvisory>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT
                     advisory_id, plugin_id, affected_version_range,
@@ -1028,7 +1029,7 @@ impl PluginRepository {
         plugin_id: &PluginId,
     ) -> VibexResult<Vec<PluginAdvisory>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT
                     advisory_id, plugin_id, affected_version_range,
@@ -1070,7 +1071,7 @@ impl PluginRepository {
             "failed to start plugin action ledger transaction",
         ))?;
         let existing = tx
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT
                     idempotency_key, plugin_id, action_kind, status,
@@ -1096,7 +1097,7 @@ impl PluginRepository {
         }
         let kind_str = enum_to_db(&action_kind)?;
         let claimed_str = enum_to_db(&PluginActionStatus::Claimed)?;
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO plugin_action_ledger (
                 idempotency_key, plugin_id, action_kind, status,
@@ -1130,7 +1131,7 @@ impl PluginRepository {
         now_ms: i64,
     ) -> VibexResult<()> {
         let status_str = enum_to_db(&status)?;
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE plugin_action_ledger
             SET status = ?2, error_code = ?3, updated_at_ms = ?4
@@ -1155,7 +1156,7 @@ impl PluginRepository {
     ) -> VibexResult<()> {
         let visibility = enum_to_db(&draft.visibility)?;
         let last_check_json = json_to_db(&draft.last_check)?;
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO plugin_published_drafts (
                 draft_id, slug, source_dir, version, visibility,
@@ -1190,7 +1191,7 @@ impl PluginRepository {
 
     pub fn list_published_drafts(conn: &Connection) -> VibexResult<Vec<PluginPublishedDraft>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT
                     draft_id, slug, source_dir, version, visibility,
@@ -1230,7 +1231,7 @@ impl PluginRepository {
 
     pub fn delete_published_draft(conn: &Connection, draft_id: &str) -> VibexResult<bool> {
         let affected = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM plugin_published_drafts WHERE draft_id = ?1",
                 params![draft_id],
             )
@@ -1652,9 +1653,12 @@ mod tests {
         )
         .unwrap();
 
-        let mut applied = Vec::new();
-        apply_plugin_system(&mut conn, &mut applied).unwrap();
-        assert_eq!(applied, vec!["112_plugin_system_foundation"]);
+        let mut migrations = AppliedMigrations::load(&conn).unwrap();
+        apply_plugin_system(&mut conn, &mut migrations).unwrap();
+        assert_eq!(
+            migrations.into_applied(),
+            vec!["112_plugin_system_foundation"]
+        );
 
         // Legacy tables were archived with their rows intact.
         let archived_plugins: i64 = conn

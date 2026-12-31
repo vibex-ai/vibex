@@ -2698,6 +2698,10 @@ pub enum RemoteBotAction {
         allow_quiet: bool,
         envelope: crate::PeerCollaborationEnvelope,
     },
+    /// Lists discoverable Bots exposed by a connected peer instance (host-proxied client RPC).
+    ListRemoteDiscoverablePeerBots {
+        instance_id: crate::PeerInstanceId,
+    },
     /// Lists workspaces exposed by a connected peer instance for per-project grant UI.
     ListPeerWorkspaces {
         instance_id: crate::PeerInstanceId,
@@ -2987,6 +2991,7 @@ impl RemoteBotAction {
                 | Self::ListBotRoomMessages { .. }
                 | Self::ListBotRoutines { .. }
                 | Self::ListPeerInstances
+                | Self::ListRemoteDiscoverablePeerBots { .. }
                 | Self::ListPeerWorkspaces { .. }
                 | Self::ListRemoteGrants { .. }
                 | Self::ListRemoteDelegations { .. }
@@ -3039,6 +3044,7 @@ impl RemoteBotAction {
                 | Self::ListBotRooms
                 | Self::ListBotRoomMessages { .. }
                 | Self::ListBotRoutines { .. }
+                | Self::ListRemoteDiscoverablePeerBots { .. }
                 | Self::ListPeerWorkspaces { .. }
                 | Self::ListRemoteGrants { .. }
                 | Self::ListRemoteDelegations { .. }
@@ -3965,5 +3971,19 @@ mod tests {
         let decoded: BotItemQuestion =
             serde_json::from_value(encoded).expect("deserialize BotItemQuestion with sessionId");
         assert_eq!(decoded, with_session);
+    }
+
+    #[test]
+    fn remote_bot_action_list_remote_discoverable_peer_bots_contract() {
+        let action = RemoteBotAction::ListRemoteDiscoverablePeerBots {
+            instance_id: "peer_mac_studio".to_string(),
+        };
+        assert!(!action.is_mutation());
+        assert!(action.is_read_only());
+        assert!(!action.is_peer_federation_action());
+
+        let encoded = serde_json::to_value(&action).expect("serialize action");
+        let decoded: RemoteBotAction = serde_json::from_value(encoded).expect("deserialize action");
+        assert_eq!(decoded, action);
     }
 }

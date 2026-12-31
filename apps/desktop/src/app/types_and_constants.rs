@@ -903,7 +903,9 @@ pub(in crate::app) const SIDEBAR_GROUP_GUIDE_TRUNK_OFFSET: f32 =
     SIDEBAR_WORKSPACE_SESSION_CARD_OVERHANG + SIDEBAR_GROUP_CHEVRON_SIZE / 2.0
         - SIDEBAR_FOLDER_CHILD_INDENT;
 pub(in crate::app) const SIDEBAR_FOLDER_DROP_EDGE_HEIGHT: f32 = 8.0;
-pub(in crate::app) const STARTUP_LOADING_INDICATOR_DELAY: Duration = Duration::from_secs(5);
+/// Delay before animating the startup wordmark shimmer: keeps fast boots calm
+/// while giving clear liveness feedback when startup takes more than a beat.
+pub(in crate::app) const STARTUP_LOADING_INDICATOR_DELAY: Duration = Duration::from_millis(600);
 pub(in crate::app) const STARTUP_LOADING_MIN_DURATION: Duration = Duration::from_secs(1);
 // Tauri parity: submission locators poll `agent_get_message_submission` every 500ms.
 pub(in crate::app) const SUBMISSION_POLL_INTERVAL: Duration = Duration::from_millis(500);

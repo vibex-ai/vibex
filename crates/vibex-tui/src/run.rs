@@ -3175,6 +3175,7 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
                     exhausted: !page.has_more,
                     cursor: page.next_cursor.clone(),
                     error: None,
+                    ..Default::default()
                 });
                 app.toast(Toast::success(
                     app.strings

@@ -5300,6 +5300,7 @@ fn BotShell() -> impl IntoElement {
             is_paused: false,
             is_quota_limited: false,
             active: true,
+            bot_kind: Default::default(),
             topics_supported: true,
             topics: nova_topics.clone(),
         },
@@ -5321,6 +5322,7 @@ fn BotShell() -> impl IntoElement {
             is_paused: false,
             is_quota_limited: false,
             active: false,
+            bot_kind: Default::default(),
             topics_supported: true,
             topics: Vec::new(),
         },
@@ -5706,6 +5708,7 @@ fn BotTopicsShell() -> impl IntoElement {
                 is_paused: false,
                 is_quota_limited: false,
                 active: true,
+                bot_kind: Default::default(),
                 topics_supported: true,
                 topics: topics.clone(),
             }]);
@@ -7745,6 +7748,7 @@ fn SidebarBadgesAndCreationShell() -> impl IntoElement {
         is_paused: false,
         is_quota_limited: false,
         active: false,
+        bot_kind: Default::default(),
         topics_supported: true,
         topics: vec![
             BotDirectTopicView {
@@ -7981,6 +7985,7 @@ fn BotRoomShell() -> impl IntoElement {
             is_paused: false,
             is_quota_limited: false,
             active: false,
+            bot_kind: Default::default(),
             topics_supported: true,
             topics: Vec::new(),
         },
@@ -8002,6 +8007,7 @@ fn BotRoomShell() -> impl IntoElement {
             is_paused: false,
             is_quota_limited: false,
             active: false,
+            bot_kind: Default::default(),
             topics_supported: true,
             topics: Vec::new(),
         },
@@ -8220,28 +8226,18 @@ fn bot_group_rooms_sidebar_chat_mentions_settings_and_creation_work() {
         .unwrap();
     app.wait_for("id:mobile-sidebar-full-room-room-1").unwrap();
 
-    // Filter sheet narrows cleanly to Group chats only, then resets.
-    app.press("id:mobile-sidebar-bots-filter").unwrap();
-    app.wait_for("id:mobile-bot-filter-scope-rooms").unwrap();
-    app.press("id:mobile-bot-filter-scope-rooms").unwrap();
-    app.wait_for_gone(
-        "id:mobile-sidebar-bots-filter-sheet",
-        std::time::Duration::from_secs(3),
-    )
-    .unwrap();
+    // Top category pill bar narrows cleanly to Group chats only, then returns to All.
+    app.wait_for("id:mobile-sidebar-bot-category-bar").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-category-groups")
+        .unwrap();
+    app.press("id:mobile-sidebar-bot-category-groups").unwrap();
+    app.wait_for("id:mobile-sidebar-full-room-room-1").unwrap();
     assert!(
         !app.screen().shows("id:mobile-sidebar-full-bot-bot-nova"),
-        "Group chats only filter must hide direct Bots"
+        "Groups category pill must hide direct Bots"
     );
-    app.wait_for("id:mobile-sidebar-full-room-room-1").unwrap();
-    app.press("id:mobile-sidebar-bots-filter").unwrap();
-    app.wait_for("id:mobile-bot-filter-reset").unwrap();
-    app.press("id:mobile-bot-filter-reset").unwrap();
-    app.wait_for_gone(
-        "id:mobile-sidebar-bots-filter-sheet",
-        std::time::Duration::from_secs(3),
-    )
-    .unwrap();
+    app.press("id:mobile-sidebar-bot-category-all").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-nova").unwrap();
 
     // 2. Open the Group Room chat: verify persisted messages + live streaming reply render.
     app.press("id:mobile-sidebar-full-room-room-1").unwrap();
@@ -8335,6 +8331,7 @@ fn BotFavoritesShell() -> impl IntoElement {
             is_paused: false,
             is_quota_limited: false,
             active,
+            bot_kind: Default::default(),
             topics_supported: true,
             topics: Vec::new(),
         };
@@ -8528,6 +8525,7 @@ fn BotCustomGroupsShell() -> impl IntoElement {
         is_paused: false,
         is_quota_limited: false,
         active: false,
+        bot_kind: Default::default(),
         topics_supported: true,
         topics: Vec::new(),
     };
@@ -8722,6 +8720,7 @@ fn BotTagsAndColdStartShell() -> impl IntoElement {
                         is_paused: false,
                         is_quota_limited: false,
                         active: false,
+                        bot_kind: Default::default(),
                         topics_supported: true,
                         topics: Vec::new(),
                     };

@@ -8,7 +8,7 @@ impl AgentManager {
         self: &Arc<Self>,
         execution_id: &VibexExecutionId,
     ) -> VibexResult<()> {
-        let execution = VibexUseExecutionRepository::get(&self.open_migrated()?, execution_id)?
+        let execution = VibexUseExecutionRepository::get(&*self.open_migrated()?, execution_id)?
             .ok_or_else(|| {
                 VibexError::validation("vibex_use_execution_missing", "execution was not found")
             })?;
@@ -33,7 +33,7 @@ impl AgentManager {
         self: &Arc<Self>,
         execution_id: &VibexExecutionId,
     ) -> VibexResult<()> {
-        let execution = VibexUseExecutionRepository::get(&self.open_migrated()?, execution_id)?
+        let execution = VibexUseExecutionRepository::get(&*self.open_migrated()?, execution_id)?
             .ok_or_else(|| {
                 VibexError::validation("vibex_use_execution_missing", "execution was not found")
             })?;

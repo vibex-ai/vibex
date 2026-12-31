@@ -34,6 +34,7 @@ pub mod ids;
 pub mod im;
 pub mod local_history;
 pub mod market;
+pub mod mcp_query;
 pub mod mode_ceiling;
 pub mod model_gateway;
 pub mod model_route;
@@ -347,6 +348,7 @@ pub use local_history::{
     LocalHistorySessionSummary, LocalHistorySource, LocalHistoryTimelineEntry,
 };
 pub use market::*;
+pub use mcp_query::*;
 pub use mode_ceiling::*;
 pub use model_gateway::*;
 pub use model_route::*;

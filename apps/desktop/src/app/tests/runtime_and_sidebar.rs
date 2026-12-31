@@ -10165,3 +10165,157 @@ fn settings_navigation_keeps_grouped_large_targets() {
         "NSH settings root must have zero .border* calls"
     );
 }
+
+#[gpui::test]
+fn stage_pages_preserve_bot_sidebar_mode_across_all_left_navigation_layouts(
+    cx: &mut gpui::TestAppContext,
+) {
+    use vibex_desktop_model::SidebarLayoutStyle;
+
+    struct StageNavProbe {
+        workbench: Entity<VibexWorkbench>,
+    }
+
+    impl Render for StageNavProbe {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.workbench.clone()
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let (probe, cx) = cx.add_window_view(|window, cx| {
+        let mut ui_state = DesktopUiStateV1::default();
+        ui_state.appearance.locale = LocaleMode::En;
+        ui_state.bot_sidebar.enabled = true;
+        ui_state.developer.workflows_beta = true;
+        ui_state.workbench.sidebar_visible = true;
+        let workbench =
+            cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+        StageNavProbe { workbench }
+    });
+    cx.run_until_parked();
+    let workbench = probe.read_with(cx, |p, _| p.workbench.clone());
+
+    for layout_style in [
+        SidebarLayoutStyle::Classic,
+        SidebarLayoutStyle::CompactDock,
+        SidebarLayoutStyle::ActivityRail,
+    ] {
+        workbench.update(cx, |wb, cx| {
+            wb.ui_state.sidebar.layout_style = layout_style;
+            wb.ui_state.sidebar.auto_collapse_on_stage_page = false;
+            wb.ui_state.workbench.sidebar_visible = true;
+            wb.enter_bot_mode(cx);
+            assert!(
+                wb.is_bot_sidebar_active(),
+                "{layout_style:?}: enters Bots sidebar"
+            );
+            assert!(wb.is_bot_stage_open(), "{layout_style:?}: enters Bot stage");
+
+            wb.open_management(cx);
+            assert_eq!(wb.ui_state.workbench.active_tab, "management");
+            assert!(
+                wb.bot_shell.bot_mode && wb.is_bot_sidebar_active(),
+                "{layout_style:?}: Config Center must preserve Bot sidebar"
+            );
+            assert!(!wb.is_bot_stage_open());
+            assert!(wb.capture_sidebar_shell_snapshot(cx).bot_mode);
+
+            wb.open_usage(None, cx);
+            assert_eq!(wb.ui_state.workbench.active_tab, "usage");
+            assert!(
+                wb.bot_shell.bot_mode && wb.is_bot_sidebar_active(),
+                "{layout_style:?}: Usage Statistics must preserve Bot sidebar"
+            );
+            assert!(!wb.is_bot_stage_open());
+
+            wb.open_forge_hub(None, None, false, cx);
+            assert_eq!(wb.ui_state.workbench.active_tab, "forge");
+            assert!(
+                wb.bot_shell.bot_mode && wb.is_bot_sidebar_active(),
+                "{layout_style:?}: Repo Hub must preserve Bot sidebar"
+            );
+            assert!(!wb.is_bot_stage_open());
+
+            wb.open_workflows(cx);
+            assert_eq!(wb.ui_state.workbench.active_tab, "workflows");
+            assert!(
+                wb.bot_shell.bot_mode && wb.is_bot_sidebar_active(),
+                "{layout_style:?}: Workflows must preserve Bot sidebar"
+            );
+            assert!(!wb.is_bot_stage_open());
+
+            // Clicking a Bot Room or New Bot returns the center stage to Bot Space.
+            wb.select_bot_space_room("room-test".to_string(), cx);
+            assert_eq!(wb.ui_state.workbench.active_tab, "agent");
+            assert!(wb.is_bot_sidebar_active());
+            assert!(wb.is_bot_stage_open());
+
+            wb.open_management(cx);
+            assert_eq!(wb.ui_state.workbench.active_tab, "management");
+            assert!(wb.is_bot_sidebar_active());
+            wb.open_create_bot_home(cx);
+            assert_eq!(wb.ui_state.workbench.active_tab, "agent");
+            assert!(wb.is_bot_stage_open());
+        });
+    }
+
+    // ActivityRail auto-collapse & pillar return behavior from Bots + stage page.
+    workbench.update(cx, |wb, cx| {
+        wb.ui_state.sidebar.layout_style = SidebarLayoutStyle::ActivityRail;
+        wb.ui_state.sidebar.auto_collapse_on_stage_page = true;
+        wb.ui_state.workbench.sidebar_visible = true;
+        wb.enter_bot_mode(cx);
+        assert!(wb.is_bot_stage_open());
+
+        wb.sync_activity_rail_stage_auto_collapse(true);
+        wb.open_management(cx);
+        assert_eq!(wb.ui_state.workbench.active_tab, "management");
+        assert!(wb.is_bot_sidebar_active());
+        assert!(!wb.is_bot_stage_open());
+        assert!(!wb.ui_state.workbench.sidebar_visible);
+
+        // Clicking the Bots pillar while on a stage page returns to Bot Space
+        // and expands the auto-collapsed sidebar instead of toggling it closed.
+        wb.activate_bots_domain_from_rail(cx);
+        assert_eq!(wb.ui_state.workbench.active_tab, "agent");
+        assert!(wb.is_bot_stage_open());
+        assert!(wb.ui_state.workbench.sidebar_visible);
+
+        // Clicking Projects pillar from Bots + stage page switches to Projects.
+        wb.sync_activity_rail_stage_auto_collapse(true);
+        wb.open_usage(None, cx);
+        assert!(wb.is_bot_sidebar_active());
+        assert!(!wb.ui_state.workbench.sidebar_visible);
+        wb.activate_projects_domain_from_rail(cx);
+        assert_eq!(wb.ui_state.workbench.active_tab, "agent");
+        assert!(!wb.is_bot_sidebar_active());
+        assert!(wb.ui_state.workbench.sidebar_visible);
+    });
+
+    // Navigating back from Bots + Config Center restores Bot Space, and
+    // disabling Bot Workspace while on Config Center keeps Config Center open.
+    cx.update(|window, cx| {
+        workbench.update(cx, |wb, cx| {
+            wb.ui_state.sidebar.layout_style = SidebarLayoutStyle::Classic;
+            wb.enter_bot_mode(cx);
+            wb.open_management(cx);
+            assert_eq!(wb.ui_state.workbench.active_tab, "management");
+            assert!(wb.is_bot_sidebar_active());
+
+            assert!(wb.navigate_back(window, cx));
+            assert_eq!(wb.ui_state.workbench.active_tab, "agent");
+            assert!(wb.is_bot_stage_open());
+
+            wb.open_management(cx);
+            assert_eq!(wb.ui_state.workbench.active_tab, "management");
+            assert!(wb.is_bot_sidebar_active());
+            wb.set_bot_workspace_enabled(false, cx);
+            assert!(!wb.bot_shell.bot_mode);
+            assert_eq!(
+                wb.ui_state.workbench.active_tab, "management",
+                "disabling Bot Workspace from a stage page should keep the stage page open"
+            );
+        });
+    });
+}

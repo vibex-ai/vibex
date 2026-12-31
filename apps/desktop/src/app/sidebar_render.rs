@@ -543,12 +543,10 @@ impl VibexWorkbench {
             .ui_state
             .sidebar
             .is_top_nav_item_hidden(SidebarTopNavItem::RepoHub);
-        let management_selected = !bot_mode && self.ui_state.workbench.active_tab == "management";
-        let usage_selected = !bot_mode && self.ui_state.workbench.active_tab == "usage";
-        let forge_selected =
-            !bot_mode && show_repo_hub && self.ui_state.workbench.active_tab == "forge";
-        let workflows_selected = !bot_mode
-            && self.ui_state.developer.workflows_beta
+        let management_selected = self.ui_state.workbench.active_tab == "management";
+        let usage_selected = self.ui_state.workbench.active_tab == "usage";
+        let forge_selected = show_repo_hub && self.ui_state.workbench.active_tab == "forge";
+        let workflows_selected = self.ui_state.developer.workflows_beta
             && self.ui_state.workbench.active_tab == "workflows";
         let top_action_label = if bot_mode {
             locale::text("New Bot", "新建 Bot", "新建 Bot")
@@ -4230,15 +4228,14 @@ impl VibexWorkbench {
                 locale::text("Lead and workers", "主 Agent 与协作者", "主 Agent 與協作者")
             }
         });
-        let multi_pane_sheets =
-            self.is_floating_sheets_style() && live_panes.len() > 1 && maximized.is_none();
+        let floating_sheets = self.is_floating_sheets_style();
         v_flex()
             .id("session-group-workspace")
             .debug_selector(|| "session-group-workspace".to_string())
             .size_full()
             .min_w_0()
             .min_h_0()
-            .when(!multi_pane_sheets, |this| this.bg(cx.theme().background))
+            .when(!floating_sheets, |this| this.bg(cx.theme().background))
             // The group's name, live count and merge action ride the title bar
             // instead of a header here: the band above this workspace was already
             // naming the session, and two headers stacked on top of each other
@@ -4984,16 +4981,24 @@ impl VibexWorkbench {
                 .into_any_element(),
         };
 
-        let multi_pane_sheets = self.is_floating_sheets_style() && has_multiple_unmaximized_panes;
+        let floating_sheets = self.is_floating_sheets_style();
+        let multi_pane_sheets = floating_sheets && has_multiple_unmaximized_panes;
         let is_dark = cx.theme().is_dark();
         let sheet_border = theme::sheet_border_color(&self.ui_state.appearance, focused, is_dark);
+        let pane_bg = if multi_pane_sheets {
+            theme::sheet_surface(is_dark)
+        } else if floating_sheets {
+            gpui::transparent_black()
+        } else {
+            cx.theme().background
+        };
         let mut pane_element = v_flex()
             .id(format!("session-group-pane-{pane_id}"))
             .size_full()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(cx.theme().background)
+            .bg(pane_bg)
             // The frame is a card edge, not a second divider. A split stacks
             // three hairlines on one seam — this pane's border, its neighbour's
             // and the resize handle's line — so the resting weight is a third
@@ -7676,7 +7681,7 @@ impl VibexWorkbench {
                 .gap_3()
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(cx.theme().border.opacity(0.80))
+                .border_color(theme::popover_border_color(cx.theme()))
                 .bg(cx.theme().popover)
                 .p_3()
                 .shadow_lg()
@@ -11684,7 +11689,7 @@ impl VibexWorkbench {
             .id(format!("{menu_id}-scroll"))
             .rounded(px(COMPOSER_RUNTIME_CARD_RADIUS))
             .border_1()
-            .border_color(cx.theme().border.opacity(0.70))
+            .border_color(theme::popover_border_color(cx.theme()))
             .bg(cx.theme().popover)
             .p(px(6.0))
             .scroll_gutter()

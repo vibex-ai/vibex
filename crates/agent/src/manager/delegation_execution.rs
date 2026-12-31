@@ -202,14 +202,14 @@ impl AgentManager {
 
     async fn observe_execution(self: &Arc<Self>, id: &VibexExecutionId) -> VibexResult<()> {
         let execution =
-            VibexUseExecutionRepository::get(&self.open_migrated()?, id)?.ok_or_else(|| {
+            VibexUseExecutionRepository::get(&*self.open_migrated()?, id)?.ok_or_else(|| {
                 VibexError::storage("vibex_use_execution_missing", "execution was not found")
             })?;
         if execution.is_settled() {
             // Replaying a settled round still folds the seeded task phase (the
             // process may have died between the two commits), so the parent's
             // card is drawn from it afterwards like any other settlement.
-            vibex_db::settle_vibex_use_execution(&mut self.open_migrated()?, &execution)?;
+            vibex_db::settle_vibex_use_execution(&mut *self.open_migrated()?, &execution)?;
             if let Some(task_id) = execution.task_ref.as_ref().and_then(VibexUseRef::task_id)
                 && let Err(error) = self.sync_agent_delegation_card(&task_id)
             {

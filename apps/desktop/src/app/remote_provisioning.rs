@@ -2240,6 +2240,7 @@ impl VibexWorkbench {
         self.sync_agent_tool_state(cx);
         self.attach_remote_event_stream(backend, cx);
         self.load_agent_overview(cx);
+        self.sync_bots_from_backend(cx);
         if restored_workbench {
             // Re-bind the restored session's workspace immediately so parked
             // code tabs, expanded file trees, and editor buffers paint on frame
@@ -2322,7 +2323,6 @@ impl VibexWorkbench {
                         .detach();
                     }
                     this.sync_timeline_display_settings_to_runtime(cx);
-                    this.sync_bots_from_backend(cx);
                     this.refresh_plugin_slots(cx);
                 });
             },
@@ -4060,8 +4060,7 @@ impl VibexWorkbench {
             workbench.set_ui_surface_browser_transport(None, cx);
         });
         self.management_view.update(cx, |management, cx| {
-            management.set_backend(facade.clone(), cx);
-            management.set_runtime(runtime.clone(), cx);
+            management.set_local_authority(facade.clone(), runtime.clone(), cx);
         });
         self.backend = Some(facade);
         let restored_local =
@@ -4605,7 +4604,7 @@ impl VibexWorkbench {
     pub(in crate::app) fn park_local_runtime(&mut self, cx: &mut Context<Self>) {
         self.home_owner_parked
             .store(true, std::sync::atomic::Ordering::Release);
-        self.disconnect_local_attached(cx);
+        self.local_attached_watch_task = None;
         self.computer_attention_task = None;
         self.browser_control_task = None;
         self.phone_control_task = None;
@@ -4664,57 +4663,88 @@ impl VibexWorkbench {
     ) {
         self.home_owner_parked
             .store(false, std::sync::atomic::Ordering::Release);
-        if self.home_owner_control.is_some() {
+        if self.home_owner_control.is_some() || self.home_owner_install_task.is_some() {
             return;
         }
         let Some(config) = self.config.clone() else {
             return;
         };
         let (yield_tx, yield_rx) = std::sync::mpsc::channel::<DesktopHomeYieldMessage>();
+        let tokio_handle = gpui_tokio::Tokio::handle(cx);
         let hooks = Arc::new(DesktopHomeControlHooks {
             runtime: runtime.clone(),
             application_id: config.application_id.clone(),
-            tokio_handle: gpui_tokio::Tokio::handle(cx),
+            tokio_handle: tokio_handle.clone(),
             parked: self.home_owner_parked.clone(),
             yield_tx,
         });
-        match HomeOwnerControlHandle::install(
-            HomeOwnerControlConfig {
-                home_dir: config.home_dir.clone(),
-                owner_kind: HomeOwnerKind::Desktop,
-                application_id: config.application_id.clone(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                local_gateway: runtime.local_gateway_record(),
-                supervisor: None,
-            },
-            hooks,
-        ) {
-            Ok(handle) => {
-                runtime.set_home_owner_gateway_publisher(Some(handle.gateway_publisher()));
-                self.home_owner_control = Some(handle);
-                self.home_yield_task = Some(cx.spawn(
-                    async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                        let received = cx
-                            .background_executor()
-                            .spawn(async move { yield_rx.recv().ok() })
-                            .await;
-                        if let Some((requester, ack_tx)) = received {
-                            let _ = entity.update(cx, |this, cx| {
-                                this.handle_home_yield_request(requester, ack_tx, cx);
-                            });
+        let control_config = HomeOwnerControlConfig {
+            home_dir: config.home_dir.clone(),
+            owner_kind: HomeOwnerKind::Desktop,
+            application_id: config.application_id.clone(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            local_gateway: runtime.local_gateway_record(),
+            supervisor: None,
+        };
+        // Binding the loopback control listener and flushing the owner metadata
+        // file with `sync_all` are blocking OS operations; run them off the UI
+        // thread so the startup loading surface stays responsive to input.
+        let installer = tokio_handle
+            .spawn_blocking(move || HomeOwnerControlHandle::install(control_config, hooks));
+        let install_runtime = runtime.clone();
+        self.home_owner_install_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = installer.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.home_owner_install_task = None;
+                    let still_active_runtime = this
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &install_runtime));
+                    match outcome {
+                        Ok(Ok(handle)) => {
+                            if !still_active_runtime || this.home_owner_control.is_some() {
+                                let _ = std::thread::Builder::new()
+                                    .name("vibex-home-owner-drop".to_string())
+                                    .spawn(move || drop(handle));
+                                return;
+                            }
+                            install_runtime
+                                .set_home_owner_gateway_publisher(Some(handle.gateway_publisher()));
+                            this.home_owner_control = Some(handle);
+                            this.home_yield_task = Some(cx.spawn(
+                                async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                                    let received = cx
+                                        .background_executor()
+                                        .spawn(async move { yield_rx.recv().ok() })
+                                        .await;
+                                    if let Some((requester, ack_tx)) = received {
+                                        let _ = entity.update(cx, |this, cx| {
+                                            this.handle_home_yield_request(requester, ack_tx, cx);
+                                        });
+                                    }
+                                },
+                            ));
                         }
-                    },
-                ));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    target: "vibex_desktop",
-                    error_code = %error.code,
-                    error_message = %error.message,
-                    "Could not start cooperative home-owner control channel"
-                );
-            }
-        }
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                target: "vibex_desktop",
+                                error_code = %error.code,
+                                error_message = %error.message,
+                                "Could not start cooperative home-owner control channel"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "vibex_desktop",
+                                error = %error,
+                                "Cooperative home-owner control setup task failed"
+                            );
+                        }
+                    }
+                });
+            },
+        ));
     }
 
     pub(in crate::app) fn handle_home_yield_request(
@@ -4728,6 +4758,7 @@ impl VibexWorkbench {
             .as_ref()
             .map(|handle| handle.instance_id().to_string());
         let control_handle = self.home_owner_control.take();
+        self.home_owner_install_task = None;
         self.home_yield_task = None;
         let was_parked = !self.runtime_registry.is_local_active();
         if !was_parked {
@@ -5039,10 +5070,6 @@ impl VibexWorkbench {
         let _ = self.ensure_local_speech_service(cx);
         self.sync_agent_tool_state(cx);
         self.backend = Some(facade);
-        self.sync_bots_from_backend(cx);
-        self.attach_remote_event_stream(backend, cx);
-        self.refresh_plugin_slots(cx);
-        self.load_agent_overview(cx);
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = Some(format!(
             "{} · {}",
@@ -5050,6 +5077,10 @@ impl VibexWorkbench {
             home_owner_kind_display_label(Some(owner_kind.as_str())),
         ));
         self.mark_runtime_active(LOCAL_RUNTIME_ID, cx);
+        self.sync_bots_from_backend(cx);
+        self.attach_remote_event_stream(backend, cx);
+        self.refresh_plugin_slots(cx);
+        self.load_agent_overview(cx);
         self.reset_settings_for_authority_switch(cx);
         self.finish_startup_loading(cx);
 
@@ -5226,6 +5257,13 @@ impl VibexWorkbench {
         ));
     }
 
+    /// True when the workbench is driving another runtime over the remote
+    /// transport — either a paired remote host (`remote_client`) or a local
+    /// same-machine owner (`local_attached`).
+    pub(in crate::app) fn has_remote_authority(&self) -> bool {
+        self.remote_client.is_some() || self.local_attached.is_some()
+    }
+
     /// The embedded runtime, but only while it is the authority on screen.
     ///
     /// Switching to a remote runtime *parks* the embedded one instead of
@@ -5326,7 +5364,23 @@ impl VibexWorkbench {
         self.mark_runtime_active(LOCAL_RUNTIME_ID, cx);
         match self.runtime.clone() {
             Some(runtime) => self.install_local_runtime(runtime, cx),
-            None => self.boot_local_runtime(cx),
+            None => {
+                if let Some(attached) = self.local_attached.take() {
+                    if matches!(
+                        attached.backend.connection_state().state,
+                        RemoteConnectionState::Revoked | RemoteConnectionState::Incompatible
+                    ) {
+                        gpui_tokio::Tokio::handle(cx).spawn(async move {
+                            let _ = attached.backend.disconnect().await;
+                        });
+                        self.boot_local_runtime(cx);
+                    } else {
+                        self.install_local_attached_runtime(attached, cx);
+                    }
+                } else {
+                    self.boot_local_runtime(cx);
+                }
+            }
         }
     }
 
@@ -6098,6 +6152,7 @@ impl VibexWorkbench {
     /// the runtime down explicitly releases the lock even while other clones
     /// are still alive.
     pub(in crate::app) fn retire_local_runtime(&mut self, cx: &mut Context<Self>) {
+        self.disconnect_local_attached(cx);
         self.computer_attention_task = None;
         self.browser_control_task = None;
         self.phone_control_task = None;
@@ -6106,6 +6161,7 @@ impl VibexWorkbench {
         self.runtime_heartbeat_task = None;
         self.agent_load_task = None;
         self.agent_projection_task = None;
+        self.home_owner_install_task = None;
         self.home_yield_task = None;
         if let Some(control_handle) = self.home_owner_control.take() {
             let _ = std::thread::Builder::new()
@@ -6721,7 +6777,10 @@ impl VibexWorkbench {
             }
         };
 
-        let popover_bg = crate::topbar_nsh::elevated_popover_surface(cx);
+        let border_color = theme::popover_border_color(cx.theme());
+        // `RuntimeManagerRoot` paints `theme.shell_bg()` full-bleed inside the
+        // embedded NSH view; keep the outer GPUI frame transparent so frosted
+        // glass does not double-composite two translucent popover layers.
         let panel = v_flex()
             .id("runtime-manager-content")
             .role(Role::ListBox)
@@ -6732,8 +6791,8 @@ impl VibexWorkbench {
             .overflow_hidden()
             .rounded(px(12.0))
             .border_1()
-            .border_color(cx.theme().border)
-            .bg(popover_bg)
+            .border_color(border_color)
+            .bg(gpui::transparent_black())
             .shadow_xl()
             .child(div().size_full().child(nsh_view));
         runtime_menu_motion(
@@ -9837,7 +9896,21 @@ impl VibexWorkbench {
         if self.local_sidebar_pump_task.is_some() {
             return;
         }
-        let Some(local_runtime) = self.runtime.clone() else {
+        enum LocalPumpSource {
+            Embedded(Arc<DesktopRuntime>),
+            Attached {
+                backend: Arc<WebRemoteBackend>,
+                facade: Box<BackendFacade>,
+            },
+        }
+        let source = if let Some(local_runtime) = self.runtime.clone() {
+            LocalPumpSource::Embedded(local_runtime)
+        } else if let Some(attached) = self.local_attached.as_ref() {
+            LocalPumpSource::Attached {
+                backend: attached.backend.clone(),
+                facade: Box::new(attached.facade.clone()),
+            }
+        } else {
             return;
         };
         struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -9863,182 +9936,295 @@ impl VibexWorkbench {
         let display_name = self.local_runtime_label();
         let (tx, mut rx) = mpsc::channel::<LocalPumpSignal>(16);
         let pump_guard = AbortOnDrop(gpui_tokio::Tokio::handle(cx).spawn(async move {
-            let facade = Arc::new(NativeBackend::new(local_runtime.clone())).facade();
-            let (mirror_res, bot_mirror_res) = tokio::join!(
-                fetch_runtime_sidebar_mirror(
-                    LOCAL_RUNTIME_ID.to_string(),
-                    display_name.clone(),
-                    &facade,
-                    unix_timestamp_ms(),
-                ),
-                fetch_runtime_bot_mirror(&facade),
-            );
-            if let Ok(mirror) = mirror_res
-                && tx
-                    .send(LocalPumpSignal::Mirror(Box::new(mirror)))
-                    .await
-                    .is_err()
-            {
-                return;
-            }
-            if let Ok(bot_mirror) = bot_mirror_res
-                && tx
-                    .send(LocalPumpSignal::BotMirror(Box::new(bot_mirror)))
-                    .await
-                    .is_err()
-            {
-                return;
-            }
-            let mut events = local_runtime.subscribe();
-            let mut bot_subscription = facade.bot().subscribe_bot_events().ok();
-            let mut last_refresh = std::time::Instant::now();
-            loop {
-                enum LocalPumpWake {
-                    Desktop(
-                        Result<DesktopEvent, vibex_desktop_runtime::DesktopEventReceiverClosed>,
-                    ),
-                    Bot(vibex_backend::BackendResult<Option<vibex_core::BotEvent>>),
-                }
-                let wake = tokio::select! {
-                    event = events.recv() => LocalPumpWake::Desktop(event),
-                    event = async {
-                        match bot_subscription.as_mut() {
-                            Some(sub) => sub.next().await,
-                            None => std::future::pending().await,
-                        }
-                    } => LocalPumpWake::Bot(event),
-                };
-                match wake {
-                    LocalPumpWake::Desktop(Ok(DesktopEvent::Shutdown)) => return,
-                    LocalPumpWake::Desktop(Ok(DesktopEvent::Timeline(e)))
-                        if timeline_live_event_is_streaming_only(&e) =>
+            match source {
+                LocalPumpSource::Embedded(local_runtime) => {
+                    let facade = Arc::new(NativeBackend::new(local_runtime.clone())).facade();
+                    let (mirror_res, bot_mirror_res) = tokio::join!(
+                        fetch_runtime_sidebar_mirror(
+                            LOCAL_RUNTIME_ID.to_string(),
+                            display_name.clone(),
+                            &facade,
+                            unix_timestamp_ms(),
+                        ),
+                        fetch_runtime_bot_mirror(&facade),
+                    );
+                    if let Ok(mirror) = mirror_res
+                        && tx
+                            .send(LocalPumpSignal::Mirror(Box::new(mirror)))
+                            .await
+                            .is_err()
                     {
-                        continue;
+                        return;
                     }
-                    LocalPumpWake::Desktop(Ok(DesktopEvent::Timeline(e))) => {
-                        if timeline_live_event_is_well_formed(&e)
-                            && matches!(
-                                &e.item.payload,
-                                TimelinePayload::AgentMessage(message) if message.is_final
-                            )
-                            && local_runtime
-                                .bots()
-                                .get_bot_session_link(&e.session_id)
-                                .ok()
-                                .flatten()
-                                .is_none()
-                            && tx
-                                .send(LocalPumpSignal::UnreadCompleted {
-                                    session_id: e.session_id.as_str().to_string(),
-                                    watermark: e.sequence,
-                                })
-                                .await
-                                .is_err()
-                        {
-                            return;
+                    if let Ok(bot_mirror) = bot_mirror_res
+                        && tx
+                            .send(LocalPumpSignal::BotMirror(Box::new(bot_mirror)))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                    let mut events = local_runtime.subscribe();
+                    let mut bot_subscription = facade.bot().subscribe_bot_events().ok();
+                    let mut last_refresh = std::time::Instant::now();
+                    loop {
+                        enum LocalPumpWake {
+                            Desktop(
+                                Result<
+                                    DesktopEvent,
+                                    vibex_desktop_runtime::DesktopEventReceiverClosed,
+                                >,
+                            ),
+                            Bot(vibex_backend::BackendResult<Option<vibex_core::BotEvent>>),
                         }
-                    }
-                    LocalPumpWake::Desktop(Ok(DesktopEvent::SessionUpdated(session))) => {
-                        let display_state = session.display_state();
-                        if display_state == AgentSessionState::Running {
-                            if tx
-                                .send(LocalPumpSignal::UnreadCleared {
-                                    session_ids: vec![session.id.as_str().to_string()],
-                                    prune_watermarks: false,
-                                })
-                                .await
-                                .is_err()
+                        let wake = tokio::select! {
+                            event = events.recv() => LocalPumpWake::Desktop(event),
+                            event = async {
+                                match bot_subscription.as_mut() {
+                                    Some(sub) => sub.next().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => LocalPumpWake::Bot(event),
+                        };
+                        match wake {
+                            LocalPumpWake::Desktop(Ok(DesktopEvent::Shutdown)) => return,
+                            LocalPumpWake::Desktop(Ok(DesktopEvent::Timeline(e)))
+                                if timeline_live_event_is_streaming_only(&e) =>
                             {
-                                return;
+                                continue;
                             }
-                        } else if session.is_terminal()
-                            && let Some(completed_at_ms) = session
-                                .terminal
-                                .as_deref()
-                                .and_then(|facts| facts.completed_at_ms)
-                            && completed_at_ms > 0
-                            && !session_display_state_suppresses_unread(display_state)
-                            && local_runtime
-                                .bots()
-                                .get_bot_session_link(&session.id)
-                                .ok()
-                                .flatten()
-                                .is_none()
+                            LocalPumpWake::Desktop(Ok(DesktopEvent::Timeline(e))) => {
+                                if timeline_live_event_is_well_formed(&e)
+                                    && matches!(
+                                        &e.item.payload,
+                                        TimelinePayload::AgentMessage(message) if message.is_final
+                                    )
+                                    && local_runtime
+                                        .bots()
+                                        .get_bot_session_link(&e.session_id)
+                                        .ok()
+                                        .flatten()
+                                        .is_none()
+                                    && tx
+                                        .send(LocalPumpSignal::UnreadCompleted {
+                                            session_id: e.session_id.as_str().to_string(),
+                                            watermark: e.sequence,
+                                        })
+                                        .await
+                                        .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            LocalPumpWake::Desktop(Ok(DesktopEvent::SessionUpdated(session))) => {
+                                let display_state = session.display_state();
+                                if display_state == AgentSessionState::Running {
+                                    if tx
+                                        .send(LocalPumpSignal::UnreadCleared {
+                                            session_ids: vec![session.id.as_str().to_string()],
+                                            prune_watermarks: false,
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                } else if session.is_terminal()
+                                    && let Some(completed_at_ms) = session
+                                        .terminal
+                                        .as_deref()
+                                        .and_then(|facts| facts.completed_at_ms)
+                                    && completed_at_ms > 0
+                                    && !session_display_state_suppresses_unread(display_state)
+                                    && local_runtime
+                                        .bots()
+                                        .get_bot_session_link(&session.id)
+                                        .ok()
+                                        .flatten()
+                                        .is_none()
+                                    && tx
+                                        .send(LocalPumpSignal::UnreadCompleted {
+                                            session_id: session.id.as_str().to_string(),
+                                            watermark: completed_at_ms,
+                                        })
+                                        .await
+                                        .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            LocalPumpWake::Desktop(Ok(DesktopEvent::SessionsRemoved(
+                                session_ids,
+                            ))) => {
+                                let ids = session_ids
+                                    .into_iter()
+                                    .map(|id| id.as_str().to_string())
+                                    .collect::<Vec<_>>();
+                                if !ids.is_empty()
+                                    && tx
+                                        .send(LocalPumpSignal::UnreadCleared {
+                                            session_ids: ids,
+                                            prune_watermarks: true,
+                                        })
+                                        .await
+                                        .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            LocalPumpWake::Desktop(Ok(_)) => {}
+                            LocalPumpWake::Desktop(Err(_)) => return,
+                            LocalPumpWake::Bot(Ok(Some(
+                                vibex_core::BotEvent::ManagedSessionUpdated { .. }
+                                | vibex_core::BotEvent::BotUpdated { .. }
+                                | vibex_core::BotEvent::BotCreated { .. }
+                                | vibex_core::BotEvent::BotDeleted { .. }
+                                | vibex_core::BotEvent::BotExpressionChanged { .. }
+                                | vibex_core::BotEvent::NeedsYouUpdated { .. }
+                                | vibex_core::BotEvent::RoomReplyCompleted { .. },
+                            ))) => {}
+                            LocalPumpWake::Bot(Ok(Some(_))) => continue,
+                            LocalPumpWake::Bot(Ok(None) | Err(_)) => {
+                                bot_subscription = None;
+                                continue;
+                            }
+                        }
+                        let elapsed = last_refresh.elapsed();
+                        let min_gap = Duration::from_millis(400);
+                        if elapsed < min_gap {
+                            tokio::time::sleep(min_gap - elapsed).await;
+                        }
+                        last_refresh = std::time::Instant::now();
+                        let (mirror_res, bot_mirror_res) = tokio::join!(
+                            fetch_runtime_sidebar_mirror(
+                                LOCAL_RUNTIME_ID.to_string(),
+                                display_name.clone(),
+                                &facade,
+                                unix_timestamp_ms(),
+                            ),
+                            fetch_runtime_bot_mirror(&facade),
+                        );
+                        if let Ok(mirror) = mirror_res
                             && tx
-                                .send(LocalPumpSignal::UnreadCompleted {
-                                    session_id: session.id.as_str().to_string(),
-                                    watermark: completed_at_ms,
-                                })
+                                .send(LocalPumpSignal::Mirror(Box::new(mirror)))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                        if let Ok(bot_mirror) = bot_mirror_res
+                            && tx
+                                .send(LocalPumpSignal::BotMirror(Box::new(bot_mirror)))
                                 .await
                                 .is_err()
                         {
                             return;
                         }
                     }
-                    LocalPumpWake::Desktop(Ok(DesktopEvent::SessionsRemoved(session_ids))) => {
-                        let ids = session_ids
-                            .into_iter()
-                            .map(|id| id.as_str().to_string())
-                            .collect::<Vec<_>>();
-                        if !ids.is_empty()
+                }
+                LocalPumpSource::Attached { backend, facade } => {
+                    let (mirror_res, bot_mirror_res) = tokio::join!(
+                        fetch_runtime_sidebar_mirror(
+                            LOCAL_RUNTIME_ID.to_string(),
+                            display_name.clone(),
+                            &facade,
+                            unix_timestamp_ms(),
+                        ),
+                        fetch_runtime_bot_mirror(&facade),
+                    );
+                    if let Ok(mirror) = mirror_res
+                        && tx
+                            .send(LocalPumpSignal::Mirror(Box::new(mirror)))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                    if let Ok(bot_mirror) = bot_mirror_res
+                        && tx
+                            .send(LocalPumpSignal::BotMirror(Box::new(bot_mirror)))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                    let Ok(mut subscription) = backend.subscribe() else {
+                        return;
+                    };
+                    let mut bot_subscription = facade.bot().subscribe_bot_events().ok();
+                    let mut last_refresh = std::time::Instant::now();
+                    loop {
+                        enum AttachedPumpWake {
+                            Backend(vibex_backend::BackendResult<Option<BackendEvent>>),
+                            Bot(vibex_backend::BackendResult<Option<vibex_core::BotEvent>>),
+                        }
+                        let wake = tokio::select! {
+                            event = subscription.next() => AttachedPumpWake::Backend(event),
+                            event = async {
+                                match bot_subscription.as_mut() {
+                                    Some(sub) => sub.next().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => AttachedPumpWake::Bot(event),
+                        };
+                        match wake {
+                            AttachedPumpWake::Backend(Ok(Some(BackendEvent::Disconnected))) => {
+                                tokio::time::sleep(REMOTE_EVENT_RETRY_DELAY).await;
+                                continue;
+                            }
+                            AttachedPumpWake::Backend(Ok(Some(event))) => {
+                                if !backend_event_invalidates_sidebar(&event) {
+                                    continue;
+                                }
+                            }
+                            AttachedPumpWake::Backend(Ok(None) | Err(_)) => return,
+                            AttachedPumpWake::Bot(Ok(Some(
+                                vibex_core::BotEvent::ManagedSessionUpdated { .. }
+                                | vibex_core::BotEvent::BotUpdated { .. }
+                                | vibex_core::BotEvent::BotCreated { .. }
+                                | vibex_core::BotEvent::BotDeleted { .. }
+                                | vibex_core::BotEvent::BotExpressionChanged { .. }
+                                | vibex_core::BotEvent::NeedsYouUpdated { .. }
+                                | vibex_core::BotEvent::RoomReplyCompleted { .. },
+                            ))) => {}
+                            AttachedPumpWake::Bot(Ok(Some(_))) => continue,
+                            AttachedPumpWake::Bot(Ok(None) | Err(_)) => {
+                                bot_subscription = None;
+                                continue;
+                            }
+                        }
+                        let elapsed = last_refresh.elapsed();
+                        let min_gap = Duration::from_millis(400);
+                        if elapsed < min_gap {
+                            tokio::time::sleep(min_gap - elapsed).await;
+                        }
+                        last_refresh = std::time::Instant::now();
+                        let (mirror_res, bot_mirror_res) = tokio::join!(
+                            fetch_runtime_sidebar_mirror(
+                                LOCAL_RUNTIME_ID.to_string(),
+                                display_name.clone(),
+                                &facade,
+                                unix_timestamp_ms(),
+                            ),
+                            fetch_runtime_bot_mirror(&facade),
+                        );
+                        if let Ok(mirror) = mirror_res
                             && tx
-                                .send(LocalPumpSignal::UnreadCleared {
-                                    session_ids: ids,
-                                    prune_watermarks: true,
-                                })
+                                .send(LocalPumpSignal::Mirror(Box::new(mirror)))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                        if let Ok(bot_mirror) = bot_mirror_res
+                            && tx
+                                .send(LocalPumpSignal::BotMirror(Box::new(bot_mirror)))
                                 .await
                                 .is_err()
                         {
                             return;
                         }
                     }
-                    LocalPumpWake::Desktop(Ok(_)) => {}
-                    LocalPumpWake::Desktop(Err(_)) => return,
-                    LocalPumpWake::Bot(Ok(Some(
-                        vibex_core::BotEvent::ManagedSessionUpdated { .. }
-                        | vibex_core::BotEvent::BotUpdated { .. }
-                        | vibex_core::BotEvent::BotCreated { .. }
-                        | vibex_core::BotEvent::BotDeleted { .. }
-                        | vibex_core::BotEvent::BotExpressionChanged { .. }
-                        | vibex_core::BotEvent::NeedsYouUpdated { .. }
-                        | vibex_core::BotEvent::RoomReplyCompleted { .. },
-                    ))) => {}
-                    LocalPumpWake::Bot(Ok(Some(_))) => continue,
-                    LocalPumpWake::Bot(Ok(None) | Err(_)) => {
-                        bot_subscription = None;
-                        continue;
-                    }
-                }
-                let elapsed = last_refresh.elapsed();
-                let min_gap = Duration::from_millis(400);
-                if elapsed < min_gap {
-                    tokio::time::sleep(min_gap - elapsed).await;
-                }
-                last_refresh = std::time::Instant::now();
-                let (mirror_res, bot_mirror_res) = tokio::join!(
-                    fetch_runtime_sidebar_mirror(
-                        LOCAL_RUNTIME_ID.to_string(),
-                        display_name.clone(),
-                        &facade,
-                        unix_timestamp_ms(),
-                    ),
-                    fetch_runtime_bot_mirror(&facade),
-                );
-                if let Ok(mirror) = mirror_res
-                    && tx
-                        .send(LocalPumpSignal::Mirror(Box::new(mirror)))
-                        .await
-                        .is_err()
-                {
-                    return;
-                }
-                if let Ok(bot_mirror) = bot_mirror_res
-                    && tx
-                        .send(LocalPumpSignal::BotMirror(Box::new(bot_mirror)))
-                        .await
-                        .is_err()
-                {
-                    return;
                 }
             }
         }));
@@ -10240,7 +10426,8 @@ impl VibexWorkbench {
         if target.is_empty() {
             return;
         }
-        let in_bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        let in_bot_mode = self.is_bot_sidebar_active();
+        let bot_stage_open = self.is_bot_stage_open();
         let in_tabs_view = self.is_sidebar_instance_tabs_view_active();
         if restore_scroll
             && in_tabs_view
@@ -10261,7 +10448,7 @@ impl VibexWorkbench {
         }
         let target_differs_from_focal = target != self.runtime_registry.active_runtime_id()
             || (target != LOCAL_RUNTIME_ID && self.remote_client.is_none());
-        let should_sync_bot_canvas = in_bot_mode
+        let should_sync_bot_canvas = bot_stage_open
             && in_tabs_view
             && target_differs_from_focal
             && self.runtime_switch_pending.is_none()
@@ -10270,7 +10457,7 @@ impl VibexWorkbench {
                 || self.runtime_pool.has_online_client(target));
         let should_switch_focal_runtime = restore_scroll
             && in_tabs_view
-            && !in_bot_mode
+            && !bot_stage_open
             && target_differs_from_focal
             && self.runtime_switch_pending.is_none();
         let current_tab = self

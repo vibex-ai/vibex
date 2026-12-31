@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -220,6 +221,10 @@ pub struct WebRemoteBackend {
     /// Offers dismissed via the legacy `MarkInboxState` fallback against older
     /// remote runtimes that do not yet recognize `RemoteBotAction::DismissOffer`.
     fallback_dismissed_offers: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
+    /// Set once a remote runtime omits `search_notice` for a non-ASCII or
+    /// short MCP market query, enabling client-side ASCII keyword expansion
+    /// against older `vibex-server` / local-attached runtimes.
+    legacy_mcp_market_search: Arc<AtomicBool>,
     /// Monotonic per-(terminal, generation) sequence counter for low-latency
     /// binary `TerminalInput` frames.
     terminal_input_sequences: Arc<Mutex<BTreeMap<(String, u64), u64>>>,
@@ -416,6 +421,7 @@ impl Clone for WebRemoteBackend {
             rpc_gate: self.rpc_gate.clone(),
             session_catalog: self.session_catalog.clone(),
             fallback_dismissed_offers: self.fallback_dismissed_offers.clone(),
+            legacy_mcp_market_search: self.legacy_mcp_market_search.clone(),
             terminal_input_sequences: self.terminal_input_sequences.clone(),
             auth: self.auth.clone(),
         }
@@ -433,9 +439,108 @@ impl WebRemoteBackend {
             unknown_mutation_queries: Arc::new(Mutex::new(BTreeMap::new())),
             disconnect_drain: Arc::new(Mutex::new(DisconnectDrainState::default())),
             fallback_dismissed_offers: Arc::new(Mutex::new(BTreeMap::new())),
+            legacy_mcp_market_search: Arc::new(AtomicBool::new(false)),
             terminal_input_sequences: Arc::new(Mutex::new(BTreeMap::new())),
             auth,
         }
+    }
+
+    async fn search_mcp_market_rpc(
+        &self,
+        request: vibex_core::McpMarketSearchRequest,
+    ) -> BackendResult<vibex_core::McpMarketSearchResponse> {
+        let payload = RemoteProviderRequest::McpMarketSearch(
+            vibex_core::RemoteProviderMcpMarketSearchRequest {
+                auth: self.auth(),
+                request,
+            },
+        );
+        // A catalog search reaches several remote sources, so it gets the
+        // long-running class rather than the standard round-trip budget.
+        let value = self
+            .rpc(
+                RemoteOperationKind::ProviderSettings,
+                payload,
+                None,
+                None,
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await?;
+        Ok(decode::<vibex_core::RemoteProviderMcpMarketSearchResponse>(value)?.result)
+    }
+
+    async fn search_mcp_market_expanded_legacy(
+        &self,
+        request: &vibex_core::McpMarketSearchRequest,
+        plan: &vibex_core::McpQueryPlan,
+    ) -> BackendResult<vibex_core::McpMarketSearchResponse> {
+        if plan.upstream_queries.len() == 1 {
+            let mut rewritten = request.clone();
+            rewritten.query = Some(plan.upstream_queries[0].clone());
+            let mut response = self.search_mcp_market_rpc(rewritten).await?;
+            response.entries.sort_by(|a, b| {
+                vibex_core::expanded_entry_boost(b, plan)
+                    .cmp(&vibex_core::expanded_entry_boost(a, plan))
+            });
+            response.effective_queries = plan.effective_queries();
+            response.search_notice = plan.notice;
+            return Ok(response);
+        }
+
+        let limit = request.limit.unwrap_or(20).clamp(1, 500) as usize;
+        let offset = request.offset.unwrap_or(0) as usize;
+        let futures = plan.upstream_queries.iter().map(|term| {
+            let sub_request = vibex_core::McpMarketSearchRequest {
+                query: Some(term.clone()),
+                limit: Some(100),
+                offset: Some(0),
+                cursor: None,
+                transport: request.transport,
+            };
+            self.search_mcp_market_rpc(sub_request)
+        });
+        let results = futures_util::future::join_all(futures).await;
+
+        let mut batches = Vec::with_capacity(results.len());
+        let mut first_error = None;
+        let mut succeeded = 0usize;
+        for result in results {
+            match result {
+                Ok(page) => {
+                    succeeded += 1;
+                    batches.push(page.entries);
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    batches.push(Vec::new());
+                }
+            }
+        }
+        if succeeded == 0
+            && let Some(error) = first_error
+        {
+            return Err(error);
+        }
+
+        let merged = vibex_core::merge_expanded_mcp_entries(batches, plan, request.transport);
+        let total_matches = merged.len();
+        let window = merged
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
+        let has_more = total_matches > offset + window.len();
+        Ok(vibex_core::McpMarketSearchResponse {
+            entries: window,
+            has_more,
+            next_cursor: None,
+            total_matches,
+            total_is_exact: true,
+            effective_queries: plan.effective_queries(),
+            search_notice: plan.notice,
+        })
     }
 
     fn record_fallback_dismissed_offer(&self, bot_id: &vibex_core::BotId, offer_key: &str) {
@@ -9697,24 +9802,41 @@ impl ManagementBackend for WebRemoteBackend {
     ) -> BackendFuture<'_, vibex_core::McpMarketSearchResponse> {
         let this = self.clone();
         Box::pin(async move {
-            let payload = RemoteProviderRequest::McpMarketSearch(
-                vibex_core::RemoteProviderMcpMarketSearchRequest {
-                    auth: this.auth(),
-                    request,
-                },
-            );
-            // A catalog search reaches several remote sources, so it gets the
-            // long-running class rather than the standard round-trip budget.
-            let value = this
-                .rpc(
-                    RemoteOperationKind::ProviderSettings,
-                    payload,
-                    None,
-                    None,
-                    vibex_core::RemoteTimeoutClass::LongRunning,
-                )
-                .await?;
-            Ok(decode::<vibex_core::RemoteProviderMcpMarketSearchResponse>(value)?.result)
+            let plan = vibex_core::plan_mcp_market_query(request.query.as_deref());
+            // Even an older remote runtime cannot match an unmappable
+            // non-ASCII query against the ASCII-only official registry.
+            if plan.is_search && plan.upstream_queries.is_empty() {
+                return Ok(vibex_core::McpMarketSearchResponse {
+                    entries: Vec::new(),
+                    has_more: false,
+                    next_cursor: None,
+                    total_matches: 0,
+                    total_is_exact: true,
+                    effective_queries: Vec::new(),
+                    search_notice: plan.notice,
+                });
+            }
+
+            let legacy_known = this.legacy_mcp_market_search.load(Ordering::Relaxed);
+            if !legacy_known || !plan.rewritten {
+                let mut response = this.search_mcp_market_rpc(request.clone()).await?;
+                if plan.notice.is_none()
+                    || response.search_notice.is_some()
+                    || !response.effective_queries.is_empty()
+                {
+                    return Ok(response);
+                }
+                // Remote runtime omitted `search_notice` for a short or
+                // non-ASCII query, indicating a legacy server build.
+                this.legacy_mcp_market_search.store(true, Ordering::Relaxed);
+                if !plan.rewritten {
+                    response.search_notice = plan.notice;
+                    return Ok(response);
+                }
+            }
+
+            this.search_mcp_market_expanded_legacy(&request, &plan)
+                .await
         })
     }
 
@@ -13947,15 +14069,132 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
     fn list_bot_statuses(&self) -> BackendFuture<'_, Vec<vibex_core::BotStatusSnapshot>> {
         let this = self.clone();
         Box::pin(async move {
-            let mut statuses = this
+            match this
                 .bot_rpc::<Vec<vibex_core::BotStatusSnapshot>>(
                     vibex_core::RemoteBotAction::ListBotStatuses,
                 )
-                .await?;
-            for status in &mut statuses {
-                this.filter_fallback_dismissed_offers(status);
+                .await
+            {
+                Ok(mut statuses) => {
+                    for status in &mut statuses {
+                        this.filter_fallback_dismissed_offers(status);
+                    }
+                    Ok(statuses)
+                }
+                Err(list_err) => {
+                    if matches!(
+                        list_err.kind,
+                        vibex_backend::BackendErrorKind::Offline
+                            | vibex_backend::BackendErrorKind::Permission
+                            | vibex_backend::BackendErrorKind::Unsupported
+                            | vibex_backend::BackendErrorKind::Loading
+                    ) {
+                        return Err(list_err);
+                    }
+                    // Compatibility fallback for older runtimes whose bulk
+                    // `ListBotStatuses` aborts when a single Bot's rows contain
+                    // a newer schema variant (for example `bot_sessions.kind`):
+                    // list active Bots and hydrate statuses individually,
+                    // synthesizing a degraded snapshot only for Bots whose
+                    // per-Bot status still fails.
+                    let bots = match this
+                        .bot_rpc::<Vec<vibex_core::BotRecord>>(
+                            vibex_core::RemoteBotAction::ListBots {
+                                include_archived: false,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(bots) => bots,
+                        Err(_) => return Err(list_err),
+                    };
+                    let active_bots: Vec<vibex_core::BotRecord> = bots
+                        .into_iter()
+                        .filter(|bot| bot.archived_at_ms.is_none())
+                        .collect();
+                    if active_bots.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let status_futs = active_bots.into_iter().map(|bot| {
+                        let client = this.clone();
+                        let bot_id = bot.id.clone();
+                        async move {
+                            let res = client
+                                .bot_rpc::<vibex_core::BotStatusSnapshot>(
+                                    vibex_core::RemoteBotAction::GetBotStatus { bot_id },
+                                )
+                                .await;
+                            (bot, res)
+                        }
+                    });
+                    let results = futures_util::future::join_all(status_futs).await;
+                    let any_succeeded = results.iter().any(|(_, res)| res.is_ok());
+                    if !any_succeeded
+                        && results.iter().any(|(_, res)| {
+                            res.as_ref().is_err_and(|err| {
+                                matches!(
+                                    err.kind,
+                                    vibex_backend::BackendErrorKind::Offline
+                                        | vibex_backend::BackendErrorKind::Permission
+                                        | vibex_backend::BackendErrorKind::Loading
+                                )
+                            })
+                        })
+                    {
+                        return Err(list_err);
+                    }
+                    let (default_host_label, default_is_headless) = results
+                        .iter()
+                        .find_map(|(_, res)| {
+                            res.as_ref()
+                                .ok()
+                                .map(|s| (s.authority_host_label.clone(), s.is_headless_server))
+                        })
+                        .unwrap_or_else(|| {
+                            this.transport
+                                .server_info()
+                                .map(|info| {
+                                    (
+                                        info.server_display_name,
+                                        info.server_kind == vibex_core::RemoteServerKind::Headless,
+                                    )
+                                })
+                                .unwrap_or_default()
+                        });
+                    let mut statuses = Vec::with_capacity(results.len());
+                    for (bot, res) in results {
+                        match res {
+                            Ok(mut status) => {
+                                this.filter_fallback_dismissed_offers(&mut status);
+                                statuses.push(status);
+                            }
+                            Err(_) => {
+                                let expression = if bot.paused {
+                                    vibex_core::BotExpressionState::Paused
+                                } else {
+                                    vibex_core::BotExpressionState::Idle
+                                };
+                                statuses.push(vibex_core::BotStatusSnapshot {
+                                    bot,
+                                    expression,
+                                    active_workers: Vec::new(),
+                                    managed_sessions: Vec::new(),
+                                    needs_you: Vec::new(),
+                                    pending_waits: Vec::new(),
+                                    open_items: Vec::new(),
+                                    unread_count: 0,
+                                    first_look: None,
+                                    authority_host_label: default_host_label.clone(),
+                                    is_headless_server: default_is_headless,
+                                    quota_resume_at_ms: None,
+                                    pending_offers: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    Ok(statuses)
+                }
             }
-            Ok(statuses)
         })
     }
 
@@ -13963,7 +14202,88 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         &self,
         bot_id: Option<vibex_core::BotId>,
     ) -> BackendFuture<'_, Vec<vibex_core::BotNeedsYouEntry>> {
-        self.bot_rpc(vibex_core::RemoteBotAction::ListNeedsYou { bot_id })
+        if bot_id.is_some() {
+            return self.bot_rpc(vibex_core::RemoteBotAction::ListNeedsYou { bot_id });
+        }
+        let this = self.clone();
+        Box::pin(async move {
+            match this
+                .bot_rpc::<Vec<vibex_core::BotNeedsYouEntry>>(
+                    vibex_core::RemoteBotAction::ListNeedsYou { bot_id: None },
+                )
+                .await
+            {
+                Ok(entries) => Ok(entries),
+                Err(list_err) => {
+                    if matches!(
+                        list_err.kind,
+                        vibex_backend::BackendErrorKind::Offline
+                            | vibex_backend::BackendErrorKind::Permission
+                            | vibex_backend::BackendErrorKind::Unsupported
+                            | vibex_backend::BackendErrorKind::Loading
+                    ) {
+                        return Err(list_err);
+                    }
+                    let bots = match this
+                        .bot_rpc::<Vec<vibex_core::BotRecord>>(
+                            vibex_core::RemoteBotAction::ListBots {
+                                include_archived: false,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(bots) => bots,
+                        Err(_) => return Err(list_err),
+                    };
+                    let active_bots: Vec<vibex_core::BotRecord> = bots
+                        .into_iter()
+                        .filter(|bot| bot.archived_at_ms.is_none())
+                        .collect();
+                    if active_bots.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let entry_futs = active_bots.into_iter().map(|bot| {
+                        let client = this.clone();
+                        async move {
+                            client
+                                .bot_rpc::<Vec<vibex_core::BotNeedsYouEntry>>(
+                                    vibex_core::RemoteBotAction::ListNeedsYou {
+                                        bot_id: Some(bot.id),
+                                    },
+                                )
+                                .await
+                        }
+                    });
+                    let results = futures_util::future::join_all(entry_futs).await;
+                    let any_succeeded = results.iter().any(Result::is_ok);
+                    if !any_succeeded
+                        && results.iter().any(|res| {
+                            res.as_ref().is_err_and(|err| {
+                                matches!(
+                                    err.kind,
+                                    vibex_backend::BackendErrorKind::Offline
+                                        | vibex_backend::BackendErrorKind::Permission
+                                        | vibex_backend::BackendErrorKind::Loading
+                                )
+                            })
+                        })
+                    {
+                        return Err(list_err);
+                    }
+                    let mut seen_ids = BTreeSet::new();
+                    let mut entries = Vec::new();
+                    for bot_entries in results.into_iter().flatten() {
+                        for entry in bot_entries {
+                            if seen_ids.insert(entry.id.clone()) {
+                                entries.push(entry);
+                            }
+                        }
+                    }
+                    entries.sort_by_key(|entry| std::cmp::Reverse(entry.created_at_ms));
+                    Ok(entries)
+                }
+            }
+        })
     }
 
     fn mark_inbox_state(
@@ -14510,9 +14830,9 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
 
     fn list_remote_discoverable_peer_bots(
         &self,
-        _instance_id: String,
+        instance_id: String,
     ) -> BackendFuture<'_, Vec<vibex_core::DiscoverablePeerBotSummary>> {
-        self.bot_rpc(vibex_core::RemoteBotAction::ListDiscoverablePeerBots)
+        self.bot_rpc(vibex_core::RemoteBotAction::ListRemoteDiscoverablePeerBots { instance_id })
     }
 
     fn list_peer_workspaces(
@@ -18476,6 +18796,176 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test]
+    async fn list_bot_statuses_and_needs_you_fall_back_per_bot_on_legacy_row_mapping_error() {
+        use vibex_backend::BotBackend as _;
+
+        let make_bot = |slug: &str, name: &str, paused: bool| vibex_core::BotRecord {
+            id: vibex_core::BotId::new(),
+            slug: slug.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
+            template_id: None,
+            avatar: vibex_core::BotAvatar::default(),
+            reply_style: vibex_core::BotReplyStyle::Concise,
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: vibex_core::BotAutonomyPreset::Cautious,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: vibex_core::SessionToolSettings::default(),
+            execution_policy: vibex_core::BotExecutionPolicy::DelegateCodeWork,
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: vibex_core::WorkspaceId::new(),
+            home_session_id: Some(vibex_core::VibexSessionId::new()),
+            accepted_offers: Vec::new(),
+            memory_config: vibex_core::BotMemoryConfig::default(),
+            look_around: vibex_core::BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+            archived_at_ms: None,
+        };
+
+        let bot_ok = make_bot("bot-ok", "Healthy Bot", false);
+        let bot_skewed = make_bot("bot-skewed", "Cloud Mirror Bot", true);
+        let needs_you_entry = vibex_core::BotNeedsYouEntry {
+            id: "item:item_1".to_string(),
+            bot_id: bot_ok.id.clone(),
+            bot_name: bot_ok.name.clone(),
+            item_id: None,
+            item_number: Some(1),
+            session_id: bot_ok.home_session_id.clone().unwrap(),
+            worker_session_id: None,
+            title: "Approve release".to_string(),
+            detail: "Waiting for confirmation".to_string(),
+            question_detail: None,
+            linked_pr_url: None,
+            options: Vec::new(),
+            approval_request_id: None,
+            source_instance_id: None,
+            source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
+            cloud_action: None,
+            unread: true,
+            created_at_ms: 1_700_000_100_000,
+        };
+        let status_ok = vibex_core::BotStatusSnapshot {
+            bot: bot_ok.clone(),
+            expression: vibex_core::BotExpressionState::NeedsYou,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: vec![needs_you_entry.clone()],
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 1,
+            first_look: None,
+            authority_host_label: "dev".to_string(),
+            is_headless_server: true,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+        };
+
+        let row_map_error = || vibex_core::RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: None,
+            error: Some(vibex_core::RemoteProtocolError::from_error(
+                vibex_core::VibexError::storage(
+                    "bot_session_list_failed",
+                    "failed to map bot_sessions row",
+                ),
+            )),
+            metadata: Default::default(),
+            completed_at_ms: unix_timestamp_ms(),
+        };
+        let offline_error = vibex_core::RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: None,
+            error: Some(vibex_core::RemoteProtocolError::from_error(
+                vibex_core::VibexError::new(
+                    vibex_core::ErrorCategory::Remote,
+                    "remote_offline",
+                    "runtime offline",
+                ),
+            )),
+            metadata: Default::default(),
+            completed_at_ms: unix_timestamp_ms(),
+        };
+
+        let transport = Arc::new(MockTransport::with_responses([
+            // 1. Bulk ListBotStatuses fails on legacy server due to bot_skewed's row.
+            row_map_error(),
+            // 2. Fallback ListBots returns both active bots.
+            rpc_ok(serde_json::to_value(vec![bot_ok.clone(), bot_skewed.clone()]).unwrap()),
+            // 3. Per-bot GetBotStatus for bot_ok succeeds.
+            rpc_ok(serde_json::to_value(&status_ok).unwrap()),
+            // 4. Per-bot GetBotStatus for bot_skewed still fails with row_map_error.
+            row_map_error(),
+            // 5. Offline error on ListBotStatuses must propagate directly without fallback.
+            offline_error,
+            // 6. Global ListNeedsYou fails on legacy server due to bot_skewed's row.
+            row_map_error(),
+            // 7. Fallback ListBots returns both active bots.
+            rpc_ok(serde_json::to_value(vec![bot_ok.clone(), bot_skewed.clone()]).unwrap()),
+            // 8. Per-bot ListNeedsYou for bot_ok succeeds.
+            rpc_ok(serde_json::to_value(vec![needs_you_entry.clone()]).unwrap()),
+            // 9. Per-bot ListNeedsYou for bot_skewed fails and is skipped.
+            row_map_error(),
+        ]));
+        let backend = WebRemoteBackend::new(
+            transport.clone(),
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "test-token".to_string(),
+            },
+        );
+
+        let statuses = backend
+            .list_bot_statuses()
+            .await
+            .expect("list_bot_statuses should recover via per-bot fallback");
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses[0].bot.id, bot_ok.id);
+        assert_eq!(
+            statuses[0].expression,
+            vibex_core::BotExpressionState::NeedsYou
+        );
+        assert_eq!(statuses[0].needs_you.len(), 1);
+        assert_eq!(statuses[1].bot.id, bot_skewed.id);
+        assert_eq!(
+            statuses[1].expression,
+            vibex_core::BotExpressionState::Paused
+        );
+        assert_eq!(statuses[1].authority_host_label, "dev");
+        assert!(statuses[1].is_headless_server);
+
+        let err = backend
+            .list_bot_statuses()
+            .await
+            .expect_err("offline error must not fall back");
+        assert_eq!(err.code, "remote_offline");
+
+        let needs_you = backend
+            .list_needs_you(None)
+            .await
+            .expect("list_needs_you(None) should recover via per-bot fallback");
+        assert_eq!(needs_you.len(), 1);
+        assert_eq!(needs_you[0].id, needs_you_entry.id);
+        assert_eq!(transport.requests().len(), 9);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
     async fn inline_local_image_attachments_skips_dir_empty_oversize_and_inlines_regular_files() {
         let dir = std::env::temp_dir().join(format!(
             "vibex-remote-inline-img-{}-{}",
@@ -18823,5 +19313,162 @@ mod tests {
             "failed binary send must roll back its sequence so subsequent frames remain contiguous"
         );
         assert_eq!(frames[2].payload, b"id\n");
+    }
+
+    #[tokio::test]
+    async fn search_mcp_market_expands_chinese_queries_against_legacy_remote_server() {
+        let sample_entry = |id: &str, name: &str| vibex_core::McpMarketEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: Some(format!("{name} description")),
+            homepage: None,
+            transport: vibex_core::McpServerTransportKind::Stdio,
+            command: Some("npx".to_string()),
+            args: Vec::new(),
+            url: None,
+            env: Vec::new(),
+            version: None,
+            author: None,
+            repository: None,
+            package_kind: Some("npm".to_string()),
+            status: Some("active".to_string()),
+            updated_at: None,
+            icon_url: None,
+        };
+        let rpc_ok = |resp: vibex_core::McpMarketSearchResponse| vibex_core::RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: Some(
+                serde_json::to_value(vibex_core::RemoteProviderMcpMarketSearchResponse {
+                    result: resp,
+                })
+                .expect("serialize response"),
+            ),
+            error: None,
+            metadata: Default::default(),
+            completed_at_ms: unix_timestamp_ms(),
+        };
+
+        // 1. Legacy server silently ignores 2-char Chinese query `飞书`
+        //    (returns default browse page with `search_notice: None`).
+        // 2 & 3. Client detects legacy server and re-queries `feishu` & `lark`.
+        let transport = Arc::new(MockTransport::with_responses(vec![
+            rpc_ok(vibex_core::McpMarketSearchResponse {
+                entries: vec![sample_entry("ac.anticheat/ocean", "Ocean Anti-Cheat")],
+                has_more: true,
+                next_cursor: None,
+                total_matches: 100,
+                total_is_exact: false,
+                effective_queries: Vec::new(),
+                search_notice: None,
+            }),
+            rpc_ok(vibex_core::McpMarketSearchResponse {
+                entries: vec![sample_entry("io.github.a/feishu-mcp", "Feishu MCP")],
+                has_more: false,
+                next_cursor: None,
+                total_matches: 1,
+                total_is_exact: true,
+                effective_queries: Vec::new(),
+                search_notice: None,
+            }),
+            rpc_ok(vibex_core::McpMarketSearchResponse {
+                entries: vec![
+                    sample_entry("io.github.a/feishu-mcp", "Feishu MCP"),
+                    sample_entry("io.github.b/lark-mcp", "Lark MCP"),
+                ],
+                has_more: false,
+                next_cursor: None,
+                total_matches: 2,
+                total_is_exact: true,
+                effective_queries: Vec::new(),
+                search_notice: None,
+            }),
+        ]));
+
+        let backend = WebRemoteBackend::new(transport.clone(), test_auth());
+        let response = backend
+            .search_mcp_market(vibex_core::McpMarketSearchRequest {
+                query: Some("飞书".to_string()),
+                limit: Some(20),
+                offset: Some(0),
+                cursor: None,
+                transport: None,
+            })
+            .await
+            .expect("legacy fallback should succeed");
+
+        let ids: Vec<&str> = response.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["io.github.a/feishu-mcp", "io.github.b/lark-mcp"]);
+        assert_eq!(response.effective_queries, vec!["feishu", "lark"]);
+        assert_eq!(
+            response.search_notice,
+            Some(vibex_core::McpMarketSearchNotice::TranslatedKeywords)
+        );
+        assert_eq!(transport.requests.lock().unwrap().len(), 3);
+
+        // Unmappable non-ASCII query returns explicit empty notice without RPC.
+        let unmappable = backend
+            .search_mcp_market(vibex_core::McpMarketSearchRequest {
+                query: Some("天気".to_string()),
+                limit: Some(20),
+                offset: Some(0),
+                cursor: None,
+                transport: None,
+            })
+            .await
+            .expect("unmappable non-ASCII should return empty notice");
+        assert!(unmappable.entries.is_empty());
+        assert_eq!(
+            unmappable.search_notice,
+            Some(vibex_core::McpMarketSearchNotice::NonAsciiUnsupported)
+        );
+        assert_eq!(transport.requests.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn search_mcp_market_trusts_modern_remote_server_in_one_rpc() {
+        let rpc_ok = |resp: vibex_core::McpMarketSearchResponse| vibex_core::RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: Some(
+                serde_json::to_value(vibex_core::RemoteProviderMcpMarketSearchResponse {
+                    result: resp,
+                })
+                .expect("serialize response"),
+            ),
+            error: None,
+            metadata: Default::default(),
+            completed_at_ms: unix_timestamp_ms(),
+        };
+        let transport = Arc::new(MockTransport::with_responses(vec![rpc_ok(
+            vibex_core::McpMarketSearchResponse {
+                entries: Vec::new(),
+                has_more: false,
+                next_cursor: None,
+                total_matches: 0,
+                total_is_exact: true,
+                effective_queries: vec!["feishu".to_string(), "lark".to_string()],
+                search_notice: Some(vibex_core::McpMarketSearchNotice::TranslatedKeywords),
+            },
+        )]));
+
+        let backend = WebRemoteBackend::new(transport.clone(), test_auth());
+        let response = backend
+            .search_mcp_market(vibex_core::McpMarketSearchRequest {
+                query: Some("飞书".to_string()),
+                limit: Some(20),
+                offset: Some(0),
+                cursor: None,
+                transport: None,
+            })
+            .await
+            .expect("modern server response should pass through");
+
+        assert_eq!(response.effective_queries, vec!["feishu", "lark"]);
+        assert_eq!(
+            response.search_notice,
+            Some(vibex_core::McpMarketSearchNotice::TranslatedKeywords)
+        );
+        assert_eq!(transport.requests.lock().unwrap().len(), 1);
     }
 }

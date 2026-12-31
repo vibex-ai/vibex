@@ -89,8 +89,8 @@ impl AgentManager {
         request: SessionCloneExportRequest,
     ) -> VibexResult<SessionCloneBundle> {
         request.validate()?;
-        let db_path = self.database_path().to_path_buf();
-        tokio::task::spawn_blocking(move || export_bundle_blocking(&db_path, request))
+        let db_pool = self.database_pool().clone();
+        tokio::task::spawn_blocking(move || export_bundle_blocking(&db_pool, request))
             .await
             .map_err(|error| {
                 VibexError::process(
@@ -147,9 +147,9 @@ impl AgentManager {
         request: SessionCloneImportRequest,
     ) -> VibexResult<SessionCloneImportResult> {
         request.validate()?;
-        let db_path = self.database_path().to_path_buf();
+        let db_pool = self.database_pool().clone();
         let imported =
-            tokio::task::spawn_blocking(move || import_bundle_blocking(&db_path, request))
+            tokio::task::spawn_blocking(move || import_bundle_blocking(&db_pool, request))
                 .await
                 .map_err(|error| {
                     VibexError::process(
@@ -177,11 +177,11 @@ struct BlockingImportOutcome {
 }
 
 fn export_bundle_blocking(
-    db_path: &Path,
+    db_pool: &vibex_db::DbConnectionPool,
     request: SessionCloneExportRequest,
 ) -> VibexResult<SessionCloneBundle> {
-    let mut conn = vibex_db::open_database(db_path)?;
-    vibex_db::apply_migrations(&mut conn)?;
+    let db_path = db_pool.db_path();
+    let conn = db_pool.open_migrated()?;
 
     let mut seen_ids = HashSet::new();
     let mut source_project_id = None;
@@ -317,11 +317,11 @@ fn resolve_target_workspace_dir(raw: &str, home_dir: Option<&Path>) -> VibexResu
 }
 
 fn import_bundle_blocking(
-    db_path: &Path,
+    db_pool: &vibex_db::DbConnectionPool,
     request: SessionCloneImportRequest,
 ) -> VibexResult<BlockingImportOutcome> {
-    let mut conn = vibex_db::open_database(db_path)?;
-    vibex_db::apply_migrations(&mut conn)?;
+    let db_path = db_pool.db_path();
+    let mut conn = db_pool.open_migrated()?;
 
     let target_dir =
         resolve_target_workspace_dir(&request.target_workspace_root, dirs::home_dir().as_deref())?;

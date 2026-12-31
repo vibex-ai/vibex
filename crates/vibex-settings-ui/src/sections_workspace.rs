@@ -3242,31 +3242,11 @@ pub fn render_repo_hub_page(
     let wb = &snap.workbench;
 
     let default_tab_opts = [
-        (
-            RepoHubDefaultTab::ChangeRequests,
-            "change_requests",
-            locale.tr("Pull Requests", "拉取请求", "拉取請求"),
-        ),
-        (
-            RepoHubDefaultTab::Issues,
-            "issues",
-            locale.tr("Issues", "议题", "議題"),
-        ),
-        (
-            RepoHubDefaultTab::CiRuns,
-            "ci_runs",
-            locale.tr("CI Runs", "CI 运行", "CI 執行"),
-        ),
-        (
-            RepoHubDefaultTab::Releases,
-            "releases",
-            locale.tr("Releases", "发布版本", "發佈版本"),
-        ),
-        (
-            RepoHubDefaultTab::Projects,
-            "projects",
-            locale.tr("Projects", "项目看板", "專案看板"),
-        ),
+        (RepoHubDefaultTab::Issues, "issues", "Issues"),
+        (RepoHubDefaultTab::ChangeRequests, "change_requests", "PR"),
+        (RepoHubDefaultTab::CiRuns, "ci_runs", "Actions"),
+        (RepoHubDefaultTab::Projects, "projects", "Projects"),
+        (RepoHubDefaultTab::Releases, "releases", "Releases"),
         (
             RepoHubDefaultTab::Automation,
             "automation",
@@ -3277,7 +3257,7 @@ pub fn render_repo_hub_page(
         .iter()
         .find(|(tab, _, _)| *tab == wb.repo_hub_default_tab)
         .map(|(_, key, label)| (*key, *label))
-        .unwrap_or(("change_requests", default_tab_opts[0].2));
+        .unwrap_or(("change_requests", "PR"));
     let tab_dropdown_opts: Vec<DropdownOption> = default_tab_opts
         .iter()
         .map(|(_, key, label)| DropdownOption::new(*key, *label))

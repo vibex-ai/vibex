@@ -8382,6 +8382,7 @@ impl VibexWorkbench {
             self.sync_current_navigation_entry();
             self.usage_session_filter = None;
             self.ui_state.workbench.active_tab = "agent".to_string();
+            self.sync_activity_rail_stage_auto_collapse(false);
             self.queue_ui_state();
         }
         self.select_session_with_history(session_id.clone(), !primary_tab_changed, cx);
@@ -8574,7 +8575,7 @@ impl VibexWorkbench {
             });
         }
         if !navigation_changed
-            && (self.bot_shell.bot_mode
+            && (self.is_bot_stage_open()
                 || !should_defer_timeline_streaming_work(
                     &self.ui_state.workbench.active_tab,
                     self.new_session_open,
@@ -8965,7 +8966,7 @@ impl VibexWorkbench {
                                     cx,
                                 );
                             }
-                            if this.bot_shell.bot_mode
+                            if this.is_bot_stage_open()
                                 || !should_defer_timeline_streaming_work(
                                     &this.ui_state.workbench.active_tab,
                                     this.new_session_open,
@@ -8980,10 +8981,18 @@ impl VibexWorkbench {
                             }
                         }
                         Ok(Err(error)) => {
-                            this.agent_error = Some(format!("{}: {}", error.code, error.message));
+                            let message = format!("{}: {}", error.code, error.message);
+                            if this.active_bot_direct_session_id().as_ref() == Some(&session_id) {
+                                this.bot_shell.set_action_error(message.clone());
+                            }
+                            this.agent_error = Some(message);
                         }
                         Err(error) => {
-                            this.agent_error = Some(format!("Agent action failed: {error}"));
+                            let message = format!("Agent action failed: {error}");
+                            if this.active_bot_direct_session_id().as_ref() == Some(&session_id) {
+                                this.bot_shell.set_action_error(message.clone());
+                            }
+                            this.agent_error = Some(message);
                         }
                     }
                     cx.notify();
@@ -9166,7 +9175,7 @@ impl VibexWorkbench {
                                     cx,
                                 );
                             }
-                            if this.bot_shell.bot_mode
+                            if this.is_bot_stage_open()
                                 || !should_defer_timeline_streaming_work(
                                     &this.ui_state.workbench.active_tab,
                                     this.new_session_open,
@@ -9174,7 +9183,7 @@ impl VibexWorkbench {
                             {
                                 this.rebuild_timeline_sizes();
                             }
-                            if this.bot_shell.bot_mode
+                            if this.is_bot_stage_open()
                                 || !should_defer_timeline_streaming_work(
                                     &this.ui_state.workbench.active_tab,
                                     this.new_session_open,
@@ -9939,7 +9948,7 @@ impl VibexWorkbench {
                                         }
                                     }
                                     if selected_projection_changed
-                                        && (this.bot_shell.bot_mode
+                                        && (this.is_bot_stage_open()
                                             || !should_defer_timeline_streaming_work(
                                                 &this.ui_state.workbench.active_tab,
                                                 this.new_session_open,
@@ -9948,7 +9957,9 @@ impl VibexWorkbench {
                                         this.refresh_last_timeline_size();
                                     }
                                     RuntimeUiRepaint::from_bool(
-                                        (this.bot_shell.bot_mode && (changed || bot_topic_changed))
+                                        (this.is_bot_stage_open()
+                                            && (changed || bot_topic_changed))
+                                            || (this.is_bot_sidebar_active() && bot_topic_changed)
                                             || session_update_should_repaint(
                                                 &this.ui_state.workbench.active_tab,
                                                 this.new_session_open,
@@ -10009,7 +10020,7 @@ impl VibexWorkbench {
         events: Vec<TimelineLiveEvent>,
         cx: &mut Context<Self>,
     ) -> RuntimeUiRepaint {
-        let defer_streaming_work = !self.bot_shell.bot_mode
+        let defer_streaming_work = !self.is_bot_stage_open()
             && should_defer_timeline_streaming_work(
                 &self.ui_state.workbench.active_tab,
                 self.new_session_open,
@@ -10267,9 +10278,12 @@ impl VibexWorkbench {
             }
         }
         // Embedded NSH Bot Space renders from `VibexWorkbench::render` ->
-        // `ensure_bot_nsh_host`, so streaming timeline updates in Bot mode must
-        // request a shell repaint to push live chunks into the NSH bridge.
-        if self.bot_shell.bot_mode && (timeline_changed || refetch_pending || bot_unread_changed) {
+        // `ensure_bot_nsh_host`, so streaming timeline updates in Bot stage (or
+        // unread updates while the Bot sidebar is visible behind a stage page)
+        // must request a shell repaint to push updates into the NSH bridge.
+        if (self.is_bot_stage_open() && (timeline_changed || refetch_pending || bot_unread_changed))
+            || (self.is_bot_sidebar_active() && bot_unread_changed)
+        {
             return RuntimeUiRepaint::shell();
         }
         let mut repaint = timeline_batch_repaint_narrowed(
@@ -10976,7 +10990,7 @@ impl VibexWorkbench {
                         })
                     && self.clear_turn_scoped_active_controls(session_id.as_str());
                 if selected_projection_changed
-                    && (self.bot_shell.bot_mode
+                    && (self.is_bot_stage_open()
                         || !should_defer_timeline_streaming_work(
                             &self.ui_state.workbench.active_tab,
                             self.new_session_open,
@@ -10984,7 +10998,8 @@ impl VibexWorkbench {
                 {
                     self.refresh_last_timeline_size();
                 }
-                (self.bot_shell.bot_mode && (changed || control_cleared || bot_topic_changed))
+                (self.is_bot_stage_open() && (changed || control_cleared || bot_topic_changed))
+                    || (self.is_bot_sidebar_active() && bot_topic_changed)
                     || session_update_should_repaint(
                         &self.ui_state.workbench.active_tab,
                         self.new_session_open,
@@ -11249,7 +11264,7 @@ impl VibexWorkbench {
                 skipped,
                 refetch,
             } => {
-                let defer_streaming_work = !self.bot_shell.bot_mode
+                let defer_streaming_work = !self.is_bot_stage_open()
                     && should_defer_timeline_streaming_work(
                         &self.ui_state.workbench.active_tab,
                         self.new_session_open,
@@ -11486,21 +11501,16 @@ impl VibexWorkbench {
             .iter()
             .map(|turn| turn.id.clone())
             .collect();
-        // `gpui::list` throws every item's height hint away when its width or
-        // padding changes, and its first layout always finds one of them
-        // changed. Seeding on that same frame only feeds the wipe, and a pane
-        // being dragged narrower moves the width on every frame, so the width
-        // is taken as settled first and the hints are seeded after it.
+        // Once `gpui-fast`'s list has been seeded at a non-zero width, a later
+        // width change does NOT lose item height hints: `ItemHeightHint` is
+        // retained across width changes and `Measure(true)` lists enter
+        // `DeferredMeasure` (4ms/frame incremental re-measurement with
+        // proportional estimate rescaling and anchor preservation). Re-seeding
+        // with `reset_with_uniform_height` + synchronous `measure_all()` would
+        // destroy those scaled estimates and stall a full frame.
         if width_changed {
             self.timeline_list_seen_width = width;
-            self.timeline_list_hint_width = None;
-            self.timeline_list_seed_pending = true;
-            // A pane animating its width — a session opening, a split sliding in —
-            // moves it on every frame, and this is where that costs the reader
-            // their place: a seed rebuilds the whole document from one hint and
-            // re-derives the anchor from it, once per animation frame. The count
-            // is still kept in step, by splicing, which leaves every measured row
-            // alone; the hints are seeded once the width holds still.
+            let already_seeded = self.timeline_list_hint_width.is_some() && width > px(0.0);
             if rows > count {
                 let added = rows - count;
                 let previous = &self.timeline_list_synced_turn_ids;
@@ -11519,7 +11529,23 @@ impl VibexWorkbench {
                         .clone()
                         .with_uniform_item_height(hint.max(px(1.0)));
                 }
+                if already_seeded {
+                    self.timeline_list_hint_width = Some(width);
+                    self.timeline_list_seed_pending = false;
+                } else {
+                    self.timeline_list_hint_width = None;
+                    self.timeline_list_seed_pending = true;
+                }
+                self.timeline_list_synced_turn_ids = turn_ids;
+                return;
             }
+            if already_seeded && rows == count && turn_ids == self.timeline_list_synced_turn_ids {
+                self.timeline_list_hint_width = Some(width);
+                self.timeline_list_seed_pending = false;
+                return;
+            }
+            self.timeline_list_hint_width = None;
+            self.timeline_list_seed_pending = true;
             self.timeline_list_synced_turn_ids = turn_ids;
             return;
         }
@@ -11786,6 +11812,28 @@ impl VibexWorkbench {
         });
     }
 
+    /// Proactively aligns the borrowed session view's `timeline_layout_width`
+    /// with a known target width before the timeline renders this frame so
+    /// `session_content_insets` and `user_message_body_max_width` are exact on
+    /// frame 0 with zero one-frame reflow lag.
+    pub(in crate::app) fn prepare_timeline_layout_width_for_frame(&mut self, width: f32) {
+        if !width.is_finite() || width <= 0.0 {
+            return;
+        }
+        let width = width.round();
+        if !timeline_layout_width_changed(self.timeline_layout_width, Some(width)) {
+            return;
+        }
+        let previous = self.estimated_timeline_content_width();
+        self.timeline_layout_width = Some(width);
+        if timeline_layout_width_changed(
+            Some(previous),
+            Some(self.estimated_timeline_content_width()),
+        ) {
+            self.retarget_timeline_layout_width();
+        }
+    }
+
     pub(in crate::app) fn sync_timeline_layout_width(
         &mut self,
         width: f32,
@@ -11796,17 +11844,23 @@ impl VibexWorkbench {
         }
         let width = width.round();
         let previous = self.estimated_timeline_content_width();
+        let previous_insets = self.session_content_insets();
         self.timeline_layout_width = Some(width);
-        // A sidebar toggle can move the pane without changing its capped
-        // content box. Keep the row table and reading position in that case.
-        if !timeline_layout_width_changed(
+        let content_changed = timeline_layout_width_changed(
             Some(previous),
             Some(self.estimated_timeline_content_width()),
-        ) {
+        );
+        let insets_changed = self.session_content_insets() != previous_insets;
+        // A sidebar or right-panel toggle can move the pane without changing
+        // its capped content box or rail pinning. Keep the row table and
+        // reading position untouched in that case.
+        if !content_changed && !insets_changed {
             return;
         }
-        self.retarget_timeline_layout_width();
-        cx.notify();
+        if content_changed {
+            self.retarget_timeline_layout_width();
+        }
+        self.notify_timeline_and_composer_surfaces(cx);
     }
 
     /// Re-points the timeline's row table at a new pane width.

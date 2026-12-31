@@ -6,10 +6,11 @@
 //! is wiped. Command text beyond the redacted summary, environment values and
 //! output are never stored here.
 
+use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use vibex_core::{VibexResult, unix_timestamp_ms};
 
-use crate::{collect_rows, migration_applied, storage_err};
+use crate::{AppliedMigrations, collect_rows, storage_err};
 
 const VERSION: i64 = 105;
 const NAME: &str = "compute_jobs";
@@ -37,9 +38,9 @@ CREATE INDEX IF NOT EXISTS idx_compute_jobs_created ON compute_jobs(created_at_m
 
 pub(crate) fn apply_compute_jobs(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -62,7 +63,7 @@ pub(crate) fn apply_compute_jobs(
         "migration_commit_failed",
         "failed to commit compute job ledger migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -122,12 +123,12 @@ impl ComputeJobRepository {
         record: &ComputeJobLedgerRecord,
     ) -> VibexResult<(ComputeJobLedgerRecord, bool)> {
         let inserted =
-            conn.execute(
-                &format!(
-                    "INSERT OR IGNORE INTO compute_jobs ({COLUMNS}) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
-                ),
-                params![
+            conn.prepare_cached(&format!(
+                "INSERT OR IGNORE INTO compute_jobs ({COLUMNS}) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+            ))
+            .and_then(|mut stmt| {
+                stmt.execute(params![
                     record.job_id,
                     record.session_id,
                     record.device_id,
@@ -142,14 +143,14 @@ impl ComputeJobRepository {
                     record.created_at_ms,
                     record.updated_at_ms,
                     record.finished_at_ms,
-                ],
-            )
+                ])
+            })
             .map_err(storage_err(
                 "compute_job_insert_failed",
                 "failed to record a compute job",
             ))? == 1;
         let stored = conn
-            .query_row(
+            .query_row_cached_fixed_sql(
                 &format!(
                     "SELECT {COLUMNS} FROM compute_jobs \
                      WHERE session_id = ?1 AND idempotency_key = ?2"
@@ -165,7 +166,7 @@ impl ComputeJobRepository {
     }
 
     pub fn get(conn: &Connection, job_id: &str) -> VibexResult<Option<ComputeJobLedgerRecord>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &format!("SELECT {COLUMNS} FROM compute_jobs WHERE job_id = ?1"),
             params![job_id],
             map_record,
@@ -182,7 +183,7 @@ impl ComputeJobRepository {
         session_id: &str,
         idempotency_key: &str,
     ) -> VibexResult<Option<ComputeJobLedgerRecord>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &format!(
                 "SELECT {COLUMNS} FROM compute_jobs WHERE session_id = ?1 AND idempotency_key = ?2"
             ),
@@ -198,7 +199,7 @@ impl ComputeJobRepository {
 
     /// Writes every mutable field of `record`.
     pub fn update(conn: &Connection, record: &ComputeJobLedgerRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE compute_jobs SET worker_job_id = ?2, state = ?3, exit_code = ?4, \
              error_code = ?5, receipt_json = ?6, updated_at_ms = ?7, finished_at_ms = ?8 \
              WHERE job_id = ?1",
@@ -242,7 +243,7 @@ impl ComputeJobRepository {
     }
 
     pub fn session_has_jobs(conn: &Connection, session_id: &str) -> VibexResult<bool> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT 1 FROM compute_jobs WHERE session_id = ?1 LIMIT 1",
             params![session_id],
             |_| Ok(()),
@@ -260,7 +261,7 @@ impl ComputeJobRepository {
         sql: &str,
         params: impl rusqlite::Params,
     ) -> VibexResult<Vec<ComputeJobLedgerRecord>> {
-        let mut statement = conn.prepare(sql).map_err(storage_err(
+        let mut statement = conn.prepare_cached(sql).map_err(storage_err(
             "compute_job_list_failed",
             "failed to list compute jobs",
         ))?;

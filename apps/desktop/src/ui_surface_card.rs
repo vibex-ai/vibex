@@ -1461,7 +1461,7 @@ impl VibexWorkbench {
             let outcome = runner.await;
             let _ = entity.update_in(cx, |this, window, cx| {
                 let still_active = if for_bot {
-                    this.bot_shell.bot_mode
+                    this.is_bot_stage_open()
                         && this.active_bot_direct_session_id().as_ref()
                             == Some(&expected_session_id)
                 } else {
@@ -1587,7 +1587,7 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.bot_shell.bot_mode
+        if self.is_bot_stage_open()
             && let Some(scope_key) = self.active_bot_composer_scope_key()
         {
             let excerpt = reference

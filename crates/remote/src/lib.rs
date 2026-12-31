@@ -82,11 +82,13 @@ use vibex_core::{
     WorkspaceAggregateStatus, WorkspaceId, WorkspaceMode, unix_timestamp_ms,
 };
 use vibex_db::{
-    DbConnection, GitSnapshotRepository, RecentFileRepository, RemoteAuditRepository,
-    RemoteDeviceRecord, RemoteDeviceRepository, RemotePairingCodeRecord,
-    RemotePairingCodeRepository, RuntimeIdentityRepository, SessionRepository,
-    TerminalSessionRepository, WorkspaceRepository, apply_migrations, open_database,
+    DbConnection, DbConnectionPool, GitSnapshotRepository, PooledDbConnection,
+    RecentFileRepository, RemoteAuditRepository, RemoteDeviceRecord, RemoteDeviceRepository,
+    RemotePairingCodeRecord, RemotePairingCodeRepository, RuntimeIdentityRepository,
+    SessionRepository, TerminalSessionRepository, WorkspaceRepository,
 };
+#[cfg(test)]
+use vibex_db::{apply_migrations, open_database};
 use vibex_fs::WorkspaceFileService;
 use vibex_terminal::TerminalManager;
 
@@ -1591,6 +1593,7 @@ pub struct RemoteDispatcher {
 #[derive(Clone)]
 pub struct RemoteWorkbenchRuntime {
     db_path: PathBuf,
+    pub(crate) db_pool: DbConnectionPool,
     /// Root the authority hands to a session that has no project of its own.
     /// Derived from the database location, so it follows the runtime home
     /// rather than the operating system's temporary directory.
@@ -1611,6 +1614,12 @@ pub struct RemoteWorkbenchRuntime {
 impl RemoteWorkbenchRuntime {
     pub fn new(db_path: impl Into<PathBuf>, terminals: TerminalManager) -> Self {
         let db_path = db_path.into();
+        let db_pool = DbConnectionPool::new(&db_path);
+        Self::with_pool(db_pool, terminals)
+    }
+
+    pub fn with_pool(db_pool: DbConnectionPool, terminals: TerminalManager) -> Self {
+        let db_path = db_pool.db_path().to_path_buf();
         let temp_session_root = temporary_session_root_for_database(&db_path);
         let browse_roots = db_path
             .parent()
@@ -1621,12 +1630,17 @@ impl RemoteWorkbenchRuntime {
                 project_port::staging_root_for_database(&db_path),
             ),
             db_path,
+            db_pool,
             temp_session_root,
             browse_roots,
             terminals,
             worktrees: None,
             worktree_lifecycle: None,
         }
+    }
+
+    pub fn database_pool(&self) -> &DbConnectionPool {
+        &self.db_pool
     }
 
     /// Overrides where Project Port exports are staged. Deployments use
@@ -1683,7 +1697,7 @@ impl RemoteWorkbenchRuntime {
 
 #[derive(Clone)]
 pub struct RemoteProviderRuntime {
-    db_path: PathBuf,
+    db_pool: DbConnectionPool,
     /// The runtime-owned service carries profile-change listeners. When it is
     /// absent (legacy router builders and tests) a plain service is opened on
     /// the same database.
@@ -1692,13 +1706,18 @@ pub struct RemoteProviderRuntime {
 
 impl RemoteProviderRuntime {
     pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        Self::with_pool(DbConnectionPool::new(db_path))
+    }
+
+    pub fn with_pool(db_pool: DbConnectionPool) -> Self {
         Self {
-            db_path: db_path.into(),
+            db_pool,
             service: None,
         }
     }
 
     pub fn with_config_service(mut self, service: ProviderConfigService) -> Self {
+        self.db_pool = service.database_pool().clone();
         self.service = Some(service);
         self
     }
@@ -1706,7 +1725,7 @@ impl RemoteProviderRuntime {
     fn service(&self) -> ProviderConfigService {
         self.service
             .clone()
-            .unwrap_or_else(|| ProviderConfigService::new(self.db_path.clone()))
+            .unwrap_or_else(|| ProviderConfigService::with_pool(self.db_pool.clone()))
     }
 }
 
@@ -1792,7 +1811,7 @@ impl RemoteRouterState {
         agent_manager: Arc<AgentManager>,
         workbench: RemoteWorkbenchRuntime,
     ) -> Self {
-        let provider = RemoteProviderRuntime::new(workbench.db_path.clone());
+        let provider = RemoteProviderRuntime::with_pool(workbench.db_pool.clone());
         Self {
             config,
             capabilities: RemoteCapabilitySummary::with_agent_workbench_and_provider(),
@@ -1837,7 +1856,7 @@ impl RemoteRouterState {
         message_submission: Arc<MessageSubmissionCoordinator>,
         workbench: RemoteWorkbenchRuntime,
     ) -> Self {
-        let provider = RemoteProviderRuntime::new(workbench.db_path.clone());
+        let provider = RemoteProviderRuntime::with_pool(workbench.db_pool.clone());
         Self {
             config,
             capabilities: RemoteCapabilitySummary::with_agent_workbench_and_provider(),
@@ -8985,8 +9004,8 @@ async fn dispatch_agent_request_part_2(
                 Some(request_id),
                 correlation_id,
             )?;
-            let hits = search_sessions_in_database(
-                manager.database_path(),
+            let hits = search_sessions_in_database_with_pool(
+                manager.database_pool(),
                 &request.query,
                 request.limit.unwrap_or(40),
             )?;
@@ -9930,7 +9949,7 @@ async fn dispatch_agent_request_part_4(
             let is_bot_session = if let Some(bot_service) = state.bot_service.as_ref() {
                 bot_service.is_bot_session(&session_id)?
             } else {
-                let conn = open_migrated_database(manager.database_path())?;
+                let conn = manager.database_pool().open_migrated()?;
                 vibex_db::BotSessionRepository::is_bot_session(&conn, &session_id)?
             };
             let result = if is_bot_session {
@@ -10479,7 +10498,7 @@ fn classify_requested_workspace(
     workspace_root: &str,
     workspace_mode: vibex_core::WorkspaceMode,
 ) -> VibexResult<RequestedWorkspace> {
-    let conn = open_migrated_database(manager.database_path())?;
+    let conn = manager.database_pool().open_migrated()?;
     let workspaces = WorkspaceRepository::list(&conn)?;
     let requested_root = Path::new(workspace_root);
     let requested_canonical = requested_root.canonicalize().ok();
@@ -10756,7 +10775,7 @@ async fn dispatch_workbench_request_part_1(
                 Some(request_id),
                 correlation_id,
             )?;
-            let conn = open_migrated_database(&runtime.db_path)?;
+            let conn = runtime.db_pool.open_migrated()?;
             let bot_home_workspace_ids: std::collections::HashSet<vibex_core::WorkspaceId> =
                 vibex_db::BotRepository::list(&conn, true)
                     .unwrap_or_default()
@@ -10824,7 +10843,7 @@ async fn dispatch_workbench_request_part_1(
             let root = ensure_temporary_session_root(runtime.temp_session_root())?;
             // Publish the root before a create can target it: a remote client
             // may only create sessions in workspaces the authority knows.
-            let connection = open_migrated_database(&runtime.db_path)?;
+            let connection = runtime.db_pool.open_migrated()?;
             WorkspaceRepository::ensure(&connection, &root, WorkspaceMode::CurrentCheckout)?;
             state.catalog.record([CatalogChangeKind::Workspaces]);
             serde_json::to_value(RemoteWorkbenchTemporarySessionRootResponse { root })
@@ -10860,7 +10879,7 @@ async fn dispatch_workbench_request_part_1(
                 Some(request_id.clone()),
                 correlation_id.clone(),
             )?;
-            let mut conn = open_migrated_database(&runtime.db_path)?;
+            let mut conn = runtime.db_pool.open_migrated()?;
             let result = WorkspaceRepository::delete_workspace(&mut conn, &request.workspace_id);
             audit_workbench_mutation(
                 runtime,
@@ -10885,7 +10904,7 @@ async fn dispatch_workbench_request_part_1(
                 Some(request_id.clone()),
                 correlation_id.clone(),
             )?;
-            let mut conn = open_migrated_database(&runtime.db_path)?;
+            let mut conn = runtime.db_pool.open_migrated()?;
             let result = WorkspaceRepository::delete_project(&mut conn, &request.project_id);
             audit_workbench_mutation(
                 runtime,
@@ -10910,7 +10929,7 @@ async fn dispatch_workbench_request_part_1(
                 Some(request_id.clone()),
                 correlation_id.clone(),
             )?;
-            let mut conn = open_migrated_database(&runtime.db_path)?;
+            let mut conn = runtime.db_pool.open_migrated()?;
             let result =
                 WorkspaceRepository::rename_project(&mut conn, &request.project_id, &request.name);
             audit_workbench_mutation(
@@ -10937,7 +10956,7 @@ async fn dispatch_workbench_request_part_1(
                 correlation_id,
             )?;
             let (_conn, service) =
-                file_service_for_workspace(&runtime.db_path, &request.request.workspace_id)?;
+                file_service_for_workspace(&runtime.db_pool, &request.request.workspace_id)?;
             let entries = service.list_tree(&request.request)?;
             serde_json::to_value(RemoteFileTreeResponse { entries })
                 .map_err(remote_payload_encode_error)
@@ -10951,7 +10970,7 @@ async fn dispatch_workbench_request_part_1(
                 correlation_id,
             )?;
             let (conn, service) =
-                file_service_for_workspace(&runtime.db_path, &request.request.workspace_id)?;
+                file_service_for_workspace(&runtime.db_pool, &request.request.workspace_id)?;
             let mut read = request.request;
             // The largest read a current client asks for; the response says
             // `truncated` past it, as it does past the default.
@@ -10970,7 +10989,7 @@ async fn dispatch_workbench_request_part_1(
                 correlation_id,
             )?;
             let (_conn, service) =
-                file_service_for_workspace(&runtime.db_path, &request.request.workspace_id)?;
+                file_service_for_workspace(&runtime.db_pool, &request.request.workspace_id)?;
             let results = service.search(&request.request)?;
             serde_json::to_value(RemoteFileSearchResponse { results })
                 .map_err(remote_payload_encode_error)
@@ -10984,7 +11003,7 @@ async fn dispatch_workbench_request_part_1(
                 correlation_id.clone(),
             )?;
             let (conn, service) =
-                file_service_for_workspace(&runtime.db_path, &request.request.workspace_id)?;
+                file_service_for_workspace(&runtime.db_pool, &request.request.workspace_id)?;
             let result = service.write_file(&request.request);
             audit_workbench_mutation(
                 runtime,
@@ -11026,7 +11045,7 @@ async fn dispatch_workbench_request_part_1(
                 ));
             }
             let (conn, service) =
-                file_service_for_workspace(&runtime.db_path, &request.request.workspace_id)?;
+                file_service_for_workspace(&runtime.db_pool, &request.request.workspace_id)?;
             let result = service.write_bytes(
                 &request.request.workspace_id,
                 &request.request.path,
@@ -11067,7 +11086,7 @@ async fn dispatch_workbench_request_part_1(
                 correlation_id.clone(),
             )?;
             let (_conn, service) =
-                file_service_for_workspace(&runtime.db_path, &request.request.workspace_id)?;
+                file_service_for_workspace(&runtime.db_pool, &request.request.workspace_id)?;
             let result = service.delete_path(&request.request);
             audit_workbench_mutation(
                 runtime,
@@ -11092,7 +11111,7 @@ async fn dispatch_workbench_request_part_1(
                 correlation_id.clone(),
             )?;
             let (_conn, service) =
-                file_service_for_workspace(&runtime.db_path, &request.request.workspace_id)?;
+                file_service_for_workspace(&runtime.db_pool, &request.request.workspace_id)?;
             let result = service.rename_path(&request.request);
             audit_workbench_mutation(
                 runtime,
@@ -11121,7 +11140,7 @@ async fn dispatch_workbench_request_part_1(
                 correlation_id.clone(),
             )?;
             let (_conn, service) =
-                file_service_for_workspace(&runtime.db_path, &request.request.workspace_id)?;
+                file_service_for_workspace(&runtime.db_pool, &request.request.workspace_id)?;
             let result = service.create_directory(&request.request);
             audit_workbench_mutation(
                 runtime,
@@ -11146,7 +11165,7 @@ async fn dispatch_workbench_request_part_1(
                 correlation_id.clone(),
             )?;
             let (_conn, service) =
-                file_service_for_workspace(&runtime.db_path, &request.request.workspace_id)?;
+                file_service_for_workspace(&runtime.db_pool, &request.request.workspace_id)?;
             let result = service.copy_path(&request.request);
             audit_workbench_mutation(
                 runtime,
@@ -11175,7 +11194,7 @@ async fn dispatch_workbench_request_part_1(
                 correlation_id.clone(),
             )?;
             let (_conn, service) =
-                file_service_for_workspace(&runtime.db_path, &request.workspace_id)?;
+                file_service_for_workspace(&runtime.db_pool, &request.workspace_id)?;
             let result = service.trash_paths(&request.workspace_id, &request.paths);
             audit_workbench_mutation(
                 runtime,
@@ -11200,7 +11219,7 @@ async fn dispatch_workbench_request_part_1(
                 correlation_id,
             )?;
             let (_conn, service) =
-                file_service_for_workspace(&runtime.db_path, &request.request.workspace_id)?;
+                file_service_for_workspace(&runtime.db_pool, &request.request.workspace_id)?;
             let workspace_root = service.root().to_path_buf();
             let req = request.request;
             let formatted = format_remote_workspace_code(
@@ -11940,7 +11959,7 @@ async fn dispatch_workbench_request_part_3(
                 correlation_id,
             )?;
             let terminal = terminal?;
-            let conn = open_migrated_database(&runtime.db_path)?;
+            let conn = runtime.db_pool.open_migrated()?;
             TerminalSessionRepository::upsert(&conn, &terminal)?;
             serde_json::to_value(RemoteTerminalCreateResponse { terminal })
                 .map_err(remote_payload_encode_error)
@@ -11954,7 +11973,7 @@ async fn dispatch_workbench_request_part_3(
                 correlation_id,
             )?;
             let mut snapshot = runtime.terminals.snapshot(&request.terminal_id)?;
-            let conn = open_migrated_database(&runtime.db_path)?;
+            let conn = runtime.db_pool.open_migrated()?;
             TerminalSessionRepository::upsert(&conn, &snapshot.session)?;
             keep_newest_terminal_output(&mut snapshot.chunks, REMOTE_TERMINAL_SNAPSHOT_MAX_BYTES);
             serde_json::to_value(RemoteTerminalSnapshotResponse { snapshot })
@@ -12003,7 +12022,7 @@ async fn dispatch_workbench_request_part_3(
                 correlation_id,
             )?;
             let terminal = terminal?;
-            let conn = open_migrated_database(&runtime.db_path)?;
+            let conn = runtime.db_pool.open_migrated()?;
             TerminalSessionRepository::upsert(&conn, &terminal)?;
             serde_json::to_value(RemoteTerminalResizeResponse { terminal })
                 .map_err(remote_payload_encode_error)
@@ -12031,7 +12050,7 @@ async fn dispatch_workbench_request_part_3(
                 correlation_id,
             )?;
             let terminal = terminal?;
-            let conn = open_migrated_database(&runtime.db_path)?;
+            let conn = runtime.db_pool.open_migrated()?;
             TerminalSessionRepository::upsert(&conn, &terminal)?;
             serde_json::to_value(vibex_core::RemoteTerminalSwitchShellResponse { terminal })
                 .map_err(remote_payload_encode_error)
@@ -12068,7 +12087,7 @@ async fn dispatch_workbench_request_part_3(
                 correlation_id,
             )?;
             let terminal = terminal?;
-            let conn = open_migrated_database(&runtime.db_path)?;
+            let conn = runtime.db_pool.open_migrated()?;
             TerminalSessionRepository::upsert(&conn, &terminal)?;
             serde_json::to_value(RemoteTerminalKillResponse { terminal })
                 .map_err(remote_payload_encode_error)
@@ -12167,7 +12186,7 @@ fn authorize_workbench_action(
     request_id: Option<RequestId>,
     correlation_id: Option<vibex_core::CorrelationId>,
 ) -> VibexResult<RemoteAuthContext> {
-    let conn = open_migrated_database(&runtime.db_path)?;
+    let conn = runtime.db_pool.open_migrated()?;
     RemoteTrustService::authorize_request(&conn, proof, action, request_id, correlation_id)
 }
 
@@ -12178,7 +12197,7 @@ fn authorize_provider_action(
     request_id: Option<RequestId>,
     correlation_id: Option<vibex_core::CorrelationId>,
 ) -> VibexResult<RemoteAuthContext> {
-    let conn = open_migrated_database(&runtime.db_path)?;
+    let conn = runtime.db_pool.open_migrated()?;
     RemoteTrustService::authorize_request(&conn, proof, action, request_id, correlation_id)
 }
 
@@ -12193,6 +12212,7 @@ fn agent_install_source(
     })
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct VerifiedSchemaKey {
     path: PathBuf,
@@ -12200,6 +12220,7 @@ struct VerifiedSchemaKey {
     file_id: Option<(u64, u64)>,
 }
 
+#[cfg(test)]
 impl VerifiedSchemaKey {
     fn for_path(path: &Path) -> Self {
         #[cfg(unix)]
@@ -12217,6 +12238,7 @@ impl VerifiedSchemaKey {
     }
 }
 
+#[cfg(test)]
 fn verified_schema_keys() -> &'static std::sync::Mutex<std::collections::HashSet<VerifiedSchemaKey>>
 {
     static VERIFIED: std::sync::OnceLock<
@@ -12225,6 +12247,7 @@ fn verified_schema_keys() -> &'static std::sync::Mutex<std::collections::HashSet
     VERIFIED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
+#[cfg(test)]
 fn open_migrated_database(path: &Path) -> VibexResult<DbConnection> {
     let mut conn = open_database(path)?;
     let key = VerifiedSchemaKey::for_path(path);
@@ -12277,7 +12300,7 @@ fn workspace_root_for_id(
     runtime: &RemoteWorkbenchRuntime,
     workspace_id: &WorkspaceId,
 ) -> VibexResult<PathBuf> {
-    let conn = open_migrated_database(&runtime.db_path)?;
+    let conn = runtime.db_pool.open_migrated()?;
     workspace_root(&conn, workspace_id)
 }
 
@@ -12288,10 +12311,10 @@ fn workspace_root(conn: &DbConnection, workspace_id: &WorkspaceId) -> VibexResul
 }
 
 fn file_service_for_workspace(
-    db_path: &Path,
+    db_pool: &DbConnectionPool,
     workspace_id: &WorkspaceId,
-) -> VibexResult<(DbConnection, WorkspaceFileService)> {
-    let conn = open_migrated_database(db_path)?;
+) -> VibexResult<(PooledDbConnection, WorkspaceFileService)> {
+    let conn = db_pool.open_migrated()?;
     let root = workspace_root(&conn, workspace_id)?;
     let service = WorkspaceFileService::new(root, workspace_id.clone())?;
     Ok((conn, service))
@@ -12302,7 +12325,7 @@ fn open_workspace_summary(
     request: OpenWorkspaceRequest,
 ) -> VibexResult<ProjectWorkspaceSummary> {
     let root = canonical_workspace_root(&request.root_path)?;
-    let mut conn = open_migrated_database(&runtime.db_path)?;
+    let mut conn = runtime.db_pool.open_migrated()?;
     let (project, workspace) = WorkspaceRepository::ensure(
         &conn,
         &root,
@@ -12388,7 +12411,7 @@ fn persist_git_snapshot_for_status(
     runtime: &RemoteWorkbenchRuntime,
     status: &vibex_core::GitStatusSummary,
 ) -> VibexResult<()> {
-    let conn = open_migrated_database(&runtime.db_path)?;
+    let conn = runtime.db_pool.open_migrated()?;
     persist_git_snapshot(&conn, status)
 }
 
@@ -12460,7 +12483,7 @@ fn terminal_list_for_workspace(
     runtime: &RemoteWorkbenchRuntime,
     workspace_id: &WorkspaceId,
 ) -> VibexResult<Vec<vibex_core::TerminalSession>> {
-    let conn = open_migrated_database(&runtime.db_path)?;
+    let conn = runtime.db_pool.open_migrated()?;
     let stored = TerminalSessionRepository::list(&conn, workspace_id)?;
     let live = runtime.terminals.list(workspace_id)?;
     let live_by_id: std::collections::HashMap<_, _> = live
@@ -12602,7 +12625,7 @@ fn audit_workbench_mutation(
     request_id: Option<RequestId>,
     correlation_id: Option<vibex_core::CorrelationId>,
 ) -> VibexResult<()> {
-    let conn = open_migrated_database(&runtime.db_path)?;
+    let conn = runtime.db_pool.open_migrated()?;
     RemoteTrustService::insert_audit(
         &conn,
         Some(auth.device_id.clone()),
@@ -12633,7 +12656,7 @@ fn audit_provider_mutation(
     request_id: Option<RequestId>,
     correlation_id: Option<vibex_core::CorrelationId>,
 ) -> VibexResult<()> {
-    let conn = open_migrated_database(&runtime.db_path)?;
+    let conn = runtime.db_pool.open_migrated()?;
     RemoteTrustService::insert_audit(
         &conn,
         Some(auth.device_id.clone()),
@@ -12662,7 +12685,7 @@ fn authorize_agent_action(
     request_id: Option<RequestId>,
     correlation_id: Option<vibex_core::CorrelationId>,
 ) -> VibexResult<RemoteAuthContext> {
-    let conn = open_migrated_database(manager.database_path())?;
+    let conn = manager.database_pool().open_migrated()?;
     RemoteTrustService::authorize_request(&conn, proof, action, request_id, correlation_id)
 }
 
@@ -12672,15 +12695,15 @@ pub(crate) fn resolve_verified_peer_origin(
     manager: &AgentManager,
     auth: &RemoteAuthContext,
 ) -> String {
-    resolve_verified_peer_origin_from_db(manager.database_path(), auth)
+    resolve_verified_peer_origin_from_pool(manager.database_pool(), auth)
 }
 
-pub(crate) fn resolve_verified_peer_origin_from_db(
-    database_path: &std::path::Path,
+pub(crate) fn resolve_verified_peer_origin_from_pool(
+    db_pool: &DbConnectionPool,
     auth: &RemoteAuthContext,
 ) -> String {
     let device_id_str = auth.device_id.as_str();
-    if let Ok(conn) = open_migrated_database(database_path)
+    if let Ok(conn) = db_pool.open_migrated()
         && let Ok(peers) = vibex_db::PeerInstanceRepository::list(&conn, false)
         && let Some(peer) = peers.into_iter().find(|peer| {
             peer.enabled
@@ -12695,8 +12718,17 @@ pub(crate) fn resolve_verified_peer_origin_from_db(
 /// Returns whether a connected `PeerInstance` must be tenant-filtered on
 /// `bot_events.v1` (always true for `PeerBotOnly`, or when the peer is
 /// registered as `RestrictedPeer` / not registered as `SameOwner`).
+#[cfg(test)]
 pub(crate) fn peer_requires_colleague_event_isolation(
     database_path: Option<&std::path::Path>,
+    auth: &RemoteAuthContext,
+) -> bool {
+    let pool = database_path.map(DbConnectionPool::new);
+    peer_requires_colleague_event_isolation_with_pool(pool.as_ref(), auth)
+}
+
+pub(crate) fn peer_requires_colleague_event_isolation_with_pool(
+    db_pool: Option<&DbConnectionPool>,
     auth: &RemoteAuthContext,
 ) -> bool {
     if auth.permission_level == RemoteDevicePermissionLevel::PeerBotOnly {
@@ -12705,11 +12737,11 @@ pub(crate) fn peer_requires_colleague_event_isolation(
     if auth.device_role != RemoteDeviceRole::PeerInstance {
         return false;
     }
-    let Some(db_path) = database_path else {
+    let Some(db_pool) = db_pool else {
         return true;
     };
     let device_id_str = auth.device_id.as_str();
-    if let Ok(conn) = open_migrated_database(db_path)
+    if let Ok(conn) = db_pool.open_migrated()
         && let Ok(peers) = vibex_db::PeerInstanceRepository::list(&conn, false)
         && let Some(peer) = peers.into_iter().find(|peer| {
             peer.enabled
@@ -12765,7 +12797,7 @@ fn audit_agent_mutation(
     request_id: Option<RequestId>,
     correlation_id: Option<vibex_core::CorrelationId>,
 ) -> VibexResult<()> {
-    let conn = open_migrated_database(manager.database_path())?;
+    let conn = manager.database_pool().open_migrated()?;
     RemoteTrustService::insert_audit(
         &conn,
         device_id,
@@ -13495,8 +13527,18 @@ fn invalid_envelope_response() -> RemoteResponseEnvelope {
     )
 }
 
+#[cfg(test)]
 fn search_sessions_in_database(
     database_path: &Path,
+    raw_query: &str,
+    limit: u32,
+) -> VibexResult<Vec<vibex_core::RemoteAgentSessionSearchHit>> {
+    let pool = DbConnectionPool::new(database_path);
+    search_sessions_in_database_with_pool(&pool, raw_query, limit)
+}
+
+fn search_sessions_in_database_with_pool(
+    db_pool: &DbConnectionPool,
     raw_query: &str,
     limit: u32,
 ) -> VibexResult<Vec<vibex_core::RemoteAgentSessionSearchHit>> {
@@ -13514,9 +13556,9 @@ fn search_sessions_in_database(
         return Ok(Vec::new());
     }
     let capped_limit = (limit.clamp(1, 80)) as usize;
-    let conn = open_migrated_database(database_path)?;
+    let conn = db_pool.open_migrated()?;
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT t.session_id, t.sequence, t.payload_json
              FROM agent_timeline_items t
              INNER JOIN agent_sessions s ON s.session_id = t.session_id

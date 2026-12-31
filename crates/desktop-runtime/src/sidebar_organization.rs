@@ -75,7 +75,7 @@ impl SidebarOrganizationRequest {
 pub struct SidebarOrganizationBridge {
     sender: Mutex<Option<mpsc::UnboundedSender<SidebarOrganizationRequest>>>,
     ui_state_path: Option<PathBuf>,
-    db_path: Option<PathBuf>,
+    db_pool: Option<vibex_db::DbConnectionPool>,
 }
 
 fn shell_unavailable() -> VibexError {
@@ -1422,15 +1422,22 @@ impl SidebarOrganizationBridge {
         Arc::new(Self {
             sender: Mutex::new(None),
             ui_state_path: Some(ui_state_path),
-            db_path: None,
+            db_pool: None,
         })
     }
 
     pub fn with_paths(ui_state_path: PathBuf, db_path: PathBuf) -> Arc<Self> {
+        Self::with_paths_and_pool(ui_state_path, vibex_db::DbConnectionPool::new(&db_path))
+    }
+
+    pub fn with_paths_and_pool(
+        ui_state_path: PathBuf,
+        db_pool: vibex_db::DbConnectionPool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             sender: Mutex::new(None),
             ui_state_path: Some(ui_state_path),
-            db_path: Some(db_path),
+            db_pool: Some(db_pool),
         })
     }
 
@@ -1468,12 +1475,12 @@ impl SidebarOrganizationBridge {
             snapshot.repo_hub_enabled = true;
             snapshot.workflows_enabled = loaded.state.developer.workflows_beta;
         }
-        if let Some(db_path) = self.db_path.clone()
+        if let Some(db_pool) = self.db_pool.clone()
             && let Ok(Some(db_links)) = tokio::task::spawn_blocking(move || {
-                if !db_path.exists() {
+                if !db_pool.db_path().exists() {
                     return None;
                 }
-                let conn = vibex_db::open_database(&db_path).ok()?;
+                let conn = db_pool.open().ok()?;
                 vibex_db::SessionSideChatRepository::list_all(&conn).ok()
             })
             .await

@@ -611,6 +611,8 @@ impl ManagementCenter {
             market_total: self.mcp_market_total,
             market_loading: self.mcp_market_loading,
             market_error: self.mcp_market_error.clone(),
+            market_effective_queries: self.mcp_market_effective_queries.clone(),
+            market_search_notice: self.mcp_market_search_notice,
             market_install_target: self.mcp_market_install_target.clone(),
             market_install_nonce: self.nsh.mcp_install_nonce,
             market_install_agents: self.mcp_market_install_agents.clone(),

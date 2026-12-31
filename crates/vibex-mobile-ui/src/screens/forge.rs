@@ -66,17 +66,17 @@ pub enum ForgeTabView {
 
 impl ForgeTabView {
     pub const ALL: [Self; 4] = [
-        Self::PullRequests,
         Self::Issues,
+        Self::PullRequests,
         Self::CiRuns,
         Self::Automation,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::PullRequests => copy::text("PR", "PR", "PR"),
-            Self::Issues => copy::text("Issues", "Issues", "Issues"),
-            Self::CiRuns => copy::text("Actions", "Actions", "Actions"),
+            Self::Issues => "Issues",
+            Self::PullRequests => "PR",
+            Self::CiRuns => "Actions",
             Self::Automation => copy::text("Automation", "自动化", "自動化"),
         }
     }
@@ -4407,8 +4407,8 @@ mod tests {
         assert_eq!(
             ForgeTabView::ALL,
             [
-                ForgeTabView::PullRequests,
                 ForgeTabView::Issues,
+                ForgeTabView::PullRequests,
                 ForgeTabView::CiRuns,
                 ForgeTabView::Automation,
             ]
@@ -4416,16 +4416,22 @@ mod tests {
 
         let previous = copy::preference();
         copy::set_preference(copy::LanguagePreference::English);
-        assert_eq!(ForgeTabView::PullRequests.label(), "PR");
         assert_eq!(ForgeTabView::Issues.label(), "Issues");
+        assert_eq!(ForgeTabView::PullRequests.label(), "PR");
         assert_eq!(ForgeTabView::CiRuns.label(), "Actions");
         assert_eq!(ForgeTabView::Automation.label(), "Automation");
 
         copy::set_preference(copy::LanguagePreference::SimplifiedChinese);
-        assert_eq!(ForgeTabView::PullRequests.label(), "PR");
         assert_eq!(ForgeTabView::Issues.label(), "Issues");
+        assert_eq!(ForgeTabView::PullRequests.label(), "PR");
         assert_eq!(ForgeTabView::CiRuns.label(), "Actions");
         assert_eq!(ForgeTabView::Automation.label(), "自动化");
+
+        copy::set_preference(copy::LanguagePreference::French);
+        assert_eq!(ForgeTabView::Issues.label(), "Issues");
+        assert_eq!(ForgeTabView::PullRequests.label(), "PR");
+        assert_eq!(ForgeTabView::CiRuns.label(), "Actions");
+        assert_eq!(ForgeTabView::Automation.label(), "Automatisation");
         copy::set_preference(previous);
     }
 

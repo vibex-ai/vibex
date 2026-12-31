@@ -213,7 +213,8 @@ impl VibexWorkbench {
             .iter()
             .map(|section| section.runtime_id.clone())
             .collect();
-        let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
+        let frosted_glass =
+            self.ui_state.appearance.sidebar_frosted_glass || theme::wallpaper_backdrop_active();
         let active_bg = if frosted_glass {
             theme::sidebar_frosted_control_surface(is_dark)
         } else if is_dark {
@@ -981,16 +982,25 @@ impl VibexWorkbench {
                             ),
                         );
                     }
-                    self.runtime_note = Some(
-                        locale::text(
-                            "Driving a remote runtime",
-                            "正在驱动远程运行时",
-                            "正在驅動遠端執行階段",
-                        )
-                        .to_string(),
-                    );
+                    self.runtime_note =
+                        Some(if let Some(attached) = self.local_attached.as_ref() {
+                            format!(
+                                "{} · {}",
+                                locale::text("Attached locally", "已本地附着", "已本機附著"),
+                                home_owner_kind_display_label(Some(attached.owner_kind.as_str())),
+                            )
+                        } else {
+                            locale::text(
+                                "Driving a remote runtime",
+                                "正在驱动远程运行时",
+                                "正在驅動遠端執行階段",
+                            )
+                            .to_string()
+                        });
                     self.sync_connections_live_status(cx);
                     self.request_agent_overview_refresh(AgentOverviewTrigger::Reconnected, cx);
+                    self.refresh_bots_snapshot(cx);
+                    self.start_bot_event_stream(cx);
                     repaint.merge(RuntimeUiRepaint::shell());
                 }
                 RuntimeUiSignal::RuntimeRenamed(display_name) => {
@@ -1885,7 +1895,7 @@ impl VibexWorkbench {
                             }
                             let mut sidebar_installed = remote_sidebar_organization.is_none();
                             if let Some(snapshot) = remote_sidebar_organization.as_ref()
-                                && this.remote_client.is_some()
+                                && this.has_remote_authority()
                                 && this.sidebar_store.mutation_epoch(&overview_runtime_id)
                                     == sidebar_mutation_epoch
                                 && !this
@@ -1902,7 +1912,7 @@ impl VibexWorkbench {
                                 sidebar_installed = true;
                             } else if !sidebar_installed
                                 && remote_sidebar_organization.is_some()
-                                && this.remote_client.is_some()
+                                && this.has_remote_authority()
                             {
                                 if this
                                     .sidebar_store
@@ -1930,6 +1940,20 @@ impl VibexWorkbench {
                                 .is_some_and(|sid| this.is_side_chat_session_id(sid.as_str()))
                             {
                                 preferred = this.sessions.first().map(|session| session.id.clone());
+                            }
+                            if !this.bot_shell.bot_mode
+                                && preferred
+                                    .as_ref()
+                                    .is_some_and(|sid| this.is_bot_session(sid))
+                            {
+                                preferred = this
+                                    .sessions
+                                    .iter()
+                                    .find(|session| {
+                                        !this.is_bot_session(&session.id)
+                                            && !this.is_bot_home_workspace_id(&session.workspace_id)
+                                    })
+                                    .map(|session| session.id.clone());
                             }
                             this.reconcile_sidebar_state();
                             let valid_cached_project =
@@ -2048,11 +2072,13 @@ impl VibexWorkbench {
                             if !this.initial_new_session_panel_handled {
                                 this.initial_new_session_panel_handled = true;
                                 let was_new_session = this.new_session_open;
-                                this.new_session_open = resolve_initial_new_session_open(
-                                    this.new_session_open,
-                                    sessions_empty,
-                                    this.ui_state.desktop_behavior.startup_destination,
-                                );
+                                if !(this.ui_state.bot_sidebar.enabled && this.bot_shell.bot_mode) {
+                                    this.new_session_open = resolve_initial_new_session_open(
+                                        this.new_session_open,
+                                        sessions_empty,
+                                        this.ui_state.desktop_behavior.startup_destination,
+                                    );
+                                }
                                 if !this.new_session_open {
                                     this.home_arena.update(cx, |arena, cx| arena.close(cx));
                                 } else if !was_new_session {
@@ -2092,7 +2118,9 @@ impl VibexWorkbench {
                                     this.bot_shell.last_non_bot_session_id =
                                         Some(session_id.clone());
                                 }
-                                this.agent_loading = false;
+                                if this.timeline_load_updates.upgrade().is_none() {
+                                    this.agent_loading = false;
+                                }
                                 this.finish_startup_loading(cx);
                             } else if let Some(session_id) = preferred {
                                 this.select_session_with_history(session_id, false, cx);

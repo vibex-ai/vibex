@@ -253,6 +253,27 @@ impl McpMarketTransportFilter {
     }
 }
 
+/// Advisory status explaining how the runtime interpreted an MCP catalog query.
+///
+/// The official MCP registry only matches ASCII reverse-DNS server names of at
+/// least three characters (`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`). Carrying this
+/// classification on the search response lets desktop and TUI surfaces explain
+/// keyword expansion, short-query browse fallback, or unsupported non-ASCII
+/// input instead of silently returning the default catalog page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpMarketSearchNotice {
+    /// A non-ASCII query was expanded into one or more ASCII registry terms
+    /// via built-in alias / pinyin mapping.
+    TranslatedKeywords,
+    /// The query was shorter than the registry's three-character minimum and
+    /// could not be expanded, so the default catalog browse page was returned.
+    QueryTooShort,
+    /// The query contained non-ASCII characters that could not be mapped to a
+    /// searchable ASCII term for the official registry.
+    NonAsciiUnsupported,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpMarketSearchResponse {
@@ -279,6 +300,15 @@ pub struct McpMarketSearchResponse {
     /// stops after a bounded walk, so the count there is what was read.
     #[serde(default)]
     pub total_is_exact: bool,
+    /// Effective ASCII search terms sent upstream when the caller's query was
+    /// rewritten (for example Chinese keyword or pinyin expansion). Empty when
+    /// the original query was sent verbatim or when browsing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective_queries: Vec<String>,
+    /// Optional advisory notice explaining query translation, short-query
+    /// fallback, or non-ASCII registry limitations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_notice: Option<McpMarketSearchNotice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

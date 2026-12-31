@@ -11,6 +11,7 @@
 //! `RegQueryValueExW` with a buffer sized from the registry itself, so length
 //! is not a failure mode.
 
+pub mod cli_proxy;
 pub mod path;
 
 #[cfg(windows)]

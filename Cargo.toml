@@ -227,6 +227,8 @@ strip = "symbols"
 # 1. Frame rendering, scene batching, layout, and vector geometry
 gpui-fast = { opt-level = 3 }
 gpui-fast-wgpu = { opt-level = 3 }
+gpui-fast-d3d11 = { opt-level = 3 }
+gpui-fast-windows = { opt-level = 3 }
 gpui-fast-scheduler = { opt-level = 3 }
 gpui_sum_tree = { opt-level = 3 }
 taffy = { opt-level = 3 }

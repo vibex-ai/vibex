@@ -33,7 +33,7 @@ use vibex_workspace_snapshot::{ManagedWorktreeHint, PackOptions, TransferOwner};
 
 use crate::{
     RemoteWorkbenchRuntime, audit_workbench_mutation, authorize_workbench_action,
-    open_migrated_database, remote_payload_encode_error,
+    remote_payload_encode_error,
 };
 
 /// Directory under the runtime home that holds snapshot staging.
@@ -60,7 +60,7 @@ fn authorize(
     if auth.permission_level != RemoteDevicePermissionLevel::FullControl {
         return Err(full_control_required());
     }
-    let conn = open_migrated_database(&runtime.db_path)?;
+    let conn = runtime.db_pool.open_migrated()?;
     let device = RemoteDeviceRepository::get(&conn, &auth.device_id)?.ok_or_else(|| {
         VibexError::new(
             ErrorCategory::Permission,
@@ -80,7 +80,7 @@ fn project_source(
     runtime: &RemoteWorkbenchRuntime,
     request: &ProjectPortExportStartRequest,
 ) -> VibexResult<ProjectSource> {
-    let conn = open_migrated_database(&runtime.db_path)?;
+    let conn = runtime.db_pool.open_migrated()?;
     let project =
         WorkspaceRepository::get_project(&conn, &request.project_id)?.ok_or_else(|| {
             VibexError::validation("project_not_found", "the project does not exist")

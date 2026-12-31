@@ -968,6 +968,8 @@ pub struct ManagementCenter {
     skill_market_icon_pending: BTreeSet<String>,
     mcp_market_loading: bool,
     mcp_market_error: Option<String>,
+    mcp_market_effective_queries: Vec<String>,
+    mcp_market_search_notice: Option<vibex_core::McpMarketSearchNotice>,
     /// Bumped for every market request, so a reply that lost the race cannot
     /// overwrite a newer one, and so the indexing poll stops with the view.
     mcp_market_generation: u64,
@@ -1350,6 +1352,8 @@ impl ManagementCenter {
             skill_market_icon_pending: BTreeSet::new(),
             mcp_market_loading: false,
             mcp_market_error: None,
+            mcp_market_effective_queries: Vec::new(),
+            mcp_market_search_notice: None,
             mcp_market_generation: 0,
             mcp_market_auto_search_task: None,
             mcp_market_auto_search_generation: 0,
@@ -1589,6 +1593,8 @@ impl ManagementCenter {
         self.mcp_market_page = 1;
         self.mcp_market_has_more = false;
         self.mcp_market_next_cursor = None;
+        self.mcp_market_effective_queries.clear();
+        self.mcp_market_search_notice = None;
         self.mcp_market_icon_pending.clear();
         self.mcp_market_loading = false;
         self.mcp_market_error = None;
@@ -1851,6 +1857,19 @@ impl ManagementCenter {
     }
 
     pub fn set_runtime(&mut self, runtime: Arc<DesktopRuntime>, cx: &mut Context<Self>) {
+        let local_facade = Arc::new(vibex_backend::NativeBackend::new(runtime.clone())).facade();
+        self.set_local_authority(local_facade, runtime, cx);
+    }
+
+    /// Binds a local runtime together with its already-constructed facade in a
+    /// single authority switch, avoiding a redundant reset and database refresh
+    /// that calling `set_backend` followed by `set_runtime` would trigger.
+    pub fn set_local_authority(
+        &mut self,
+        backend: BackendFacade,
+        runtime: Arc<DesktopRuntime>,
+        cx: &mut Context<Self>,
+    ) {
         // A local authority serves the sign-in terminal from the in-process
         // manager; installing the runtime therefore replaces the transport a
         // preceding `set_backend` installed for a paired authority.
@@ -1861,8 +1880,7 @@ impl ManagementCenter {
             .runtime
             .as_ref()
             .is_none_or(|current| !Arc::ptr_eq(current, &runtime));
-        let local_facade = Arc::new(vibex_backend::NativeBackend::new(runtime.clone())).facade();
-        self.backend = Some(local_facade);
+        self.backend = Some(backend);
         if runtime_changed {
             self.reset_for_instance_switch(cx);
         }
@@ -6442,6 +6460,8 @@ impl ManagementCenter {
         self.mcp_market_page = 1;
         self.mcp_market_transport = None;
         self.mcp_market_next_cursor = None;
+        self.mcp_market_effective_queries.clear();
+        self.mcp_market_search_notice = None;
         self.mcp_market_icon_pending.clear();
         self.cancel_mcp_market_auto_search();
         self.nsh.bump_mcp_market_query();
@@ -6514,6 +6534,9 @@ impl ManagementCenter {
             self.mcp_market_loading = true;
             self.mcp_market_page = 1;
             self.mcp_market_next_cursor = None;
+            self.mcp_market_effective_queries.clear();
+            self.mcp_market_search_notice = None;
+            cx.notify();
         }
         self.mcp_market_error = None;
         self.mcp_market_generation = self.mcp_market_generation.wrapping_add(1);
@@ -6570,6 +6593,8 @@ impl ManagementCenter {
                         this.mcp_market_total = response.total_matches;
                         this.mcp_market_has_more = response.has_more;
                         this.mcp_market_next_cursor = response.next_cursor;
+                        this.mcp_market_effective_queries = response.effective_queries;
+                        this.mcp_market_search_notice = response.search_notice;
                         this.load_mcp_market_icons(cx);
                     }
                     Ok(Err(error)) => {

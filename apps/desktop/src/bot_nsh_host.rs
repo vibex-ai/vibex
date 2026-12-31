@@ -1177,7 +1177,7 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.bot_shell.bot_mode
+        if !self.is_bot_stage_open()
             || self.command_palette_open
             || self.settings_open
             || self.runtime_manager_open
@@ -2339,6 +2339,7 @@ impl VibexWorkbench {
         self.bot_shell.bot_mode = true;
         self.settings_open = false;
         self.new_session_open = false;
+        self.return_to_bot_stage(cx);
         self.sync_agent_streaming_surface_visibility();
         self.bot_shell.action_error = None;
         self.bot_shell.nsh_file_preview = None;
@@ -2485,10 +2486,12 @@ impl VibexWorkbench {
                 self.select_bot_space_room(room_id, cx);
             }
             BotSpaceCommand::OpenNewGroup => {
+                self.dismiss_sidebar_for_navigation();
                 self.bot_shell.nsh_subview = None;
                 self.bot_shell.nsh_file_preview = None;
                 self.bot_shell.action_error = None;
                 self.bot_shell.space_target = Some(BotSpaceTarget::NewGroup);
+                self.return_to_bot_stage(cx);
                 self.refresh_peer_catalog(cx);
                 cx.notify();
             }
@@ -3648,7 +3651,7 @@ impl VibexWorkbench {
             desired_runtime.or_else(|| self.resolve_active_bot_runtime(&bot_id));
 
         if let Some(sid) = target_session_id.as_ref() {
-            let viewing_this_topic = self.bot_shell.bot_mode
+            let viewing_this_topic = self.is_bot_stage_open()
                 && self.bot_shell.space_target.as_ref()
                     == Some(&BotSpaceTarget::Bot(bot_id.clone()))
                 && self.bot_shell.active_session_id_for_bot(&bot_id).as_ref() == Some(sid);
@@ -3718,7 +3721,7 @@ impl VibexWorkbench {
                             if task_sid.is_none() {
                                 this.register_bot_home_session(&task_bot_id, &sid);
                             }
-                            let viewing_this_topic = this.bot_shell.bot_mode
+                            let viewing_this_topic = this.is_bot_stage_open()
                                 && this.bot_shell.space_target.as_ref()
                                     == Some(&BotSpaceTarget::Bot(task_bot_id.clone()))
                                 && this
@@ -5750,7 +5753,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
         has_ui_surface_hint: Option<bool>,
     ) {
-        if !self.bot_shell.bot_mode {
+        if !self.is_bot_stage_open() {
             return;
         }
         let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() else {
@@ -9975,7 +9978,7 @@ impl VibexWorkbench {
         bot_id: &BotId,
         cx: &gpui::App,
     ) -> Option<crate::bot_live_pill::BotLiveFlightAnchor> {
-        if !self.bot_shell.bot_mode
+        if !self.is_bot_stage_open()
             || self.bot_shell.nsh_subview.is_some()
             || self.bot_stage_is_fullscreen()
             || crate::motion::reduced_motion(cx)

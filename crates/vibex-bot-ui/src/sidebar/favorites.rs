@@ -27,9 +27,10 @@ use crate::{
 };
 
 use super::{
-    BotSidebarSignals, SidebarContextMenuState, SidebarContextTarget, bot_passes_extra_filters,
+    BotSidebarCategory, BotSidebarSignals, SidebarContextMenuState, SidebarContextTarget,
+    bot_matches_category, bot_passes_extra_filters, compute_sidebar_category_tabs,
     hover_card::{clear_hover_immediately, schedule_hover_clear, schedule_hover_preview},
-    render_inline_tag_pill, room_passes_extra_filters,
+    render_inline_tag_pill, resolve_effective_category, room_passes_extra_filters,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,7 +99,11 @@ pub(crate) fn build_favorites_memo(
 ) -> Option<FavoritesMemo> {
     let query_raw = signals.search_query.get();
     let query = query_raw.trim().to_ascii_lowercase();
-    let active_filter = signals.filter_tab.get().min(2);
+    let tabs = compute_sidebar_category_tabs(snap);
+    let active_category = resolve_effective_category(signals.active_category.get(), &tabs);
+    if active_category == BotSidebarCategory::Linked {
+        return None;
+    }
     let hide_paused = signals.hide_paused.get();
     let active_only = signals.active_only.get();
 
@@ -114,14 +119,21 @@ pub(crate) fn build_favorites_memo(
                     let room_by_id: HashMap<&str, &BotRoomRecord> =
                         section.rooms.iter().map(|r| (r.id.as_str(), r)).collect();
 
-                    let matching_bot_ids: HashSet<&BotId> = if active_filter == 2 {
+                    let matching_bot_ids: HashSet<&BotId> = if !matches!(
+                        active_category,
+                        BotSidebarCategory::All
+                            | BotSidebarCategory::Bots
+                            | BotSidebarCategory::Cloud
+                    ) {
                         HashSet::new()
                     } else {
                         section
                             .statuses
                             .iter()
                             .filter(|s| {
-                                if !bot_passes_extra_filters(s, hide_paused, active_only) {
+                                if !bot_matches_category(s, active_category)
+                                    || !bot_passes_extra_filters(s, hide_paused, active_only)
+                                {
                                     return false;
                                 }
                                 if query.is_empty() {
@@ -138,7 +150,10 @@ pub(crate) fn build_favorites_memo(
                             .map(|s| &s.bot.id)
                             .collect()
                     };
-                    let matching_room_ids: HashSet<&str> = if active_filter == 1 {
+                    let matching_room_ids: HashSet<&str> = if !matches!(
+                        active_category,
+                        BotSidebarCategory::All | BotSidebarCategory::Groups
+                    ) {
                         HashSet::new()
                     } else {
                         section
@@ -245,13 +260,18 @@ pub(crate) fn build_favorites_memo(
     let room_by_id: HashMap<&str, &BotRoomRecord> =
         snap.rooms.iter().map(|r| (r.id.as_str(), r)).collect();
 
-    let matching_bot_ids: HashSet<&BotId> = if active_filter == 2 {
+    let matching_bot_ids: HashSet<&BotId> = if !matches!(
+        active_category,
+        BotSidebarCategory::All | BotSidebarCategory::Bots | BotSidebarCategory::Cloud
+    ) {
         HashSet::new()
     } else {
         snap.statuses
             .iter()
             .filter(|s| {
-                if !bot_passes_extra_filters(s, hide_paused, active_only) {
+                if !bot_matches_category(s, active_category)
+                    || !bot_passes_extra_filters(s, hide_paused, active_only)
+                {
                     return false;
                 }
                 if query.is_empty() {
@@ -268,7 +288,10 @@ pub(crate) fn build_favorites_memo(
             .map(|s| &s.bot.id)
             .collect()
     };
-    let matching_room_ids: HashSet<&str> = if active_filter == 1 {
+    let matching_room_ids: HashSet<&str> = if !matches!(
+        active_category,
+        BotSidebarCategory::All | BotSidebarCategory::Groups
+    ) {
         HashSet::new()
     } else {
         snap.rooms

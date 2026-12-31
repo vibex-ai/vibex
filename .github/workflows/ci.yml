@@ -50,15 +50,33 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: taiki-e/install-action@b3d649289db282fb5cba0b1d9b6407de2aa43a04 # nextest
+        if: runner.os != 'Windows'
       - name: Configure mold linker on Linux
         if: runner.os == 'Linux'
         run: |
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+      - name: Configure lld-link linker on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $lld = (Get-Command lld-link.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+          if (-not $lld -and (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe")) {
+            $lld = "C:\Program Files\LLVM\bin\lld-link.exe"
+          }
+          if (-not $lld) {
+            $sysroot = (& rustc --print sysroot).Trim()
+            $candidate = Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-msvc\bin\gcc-ld\lld-link.exe"
+            if (Test-Path $candidate) { $lld = $candidate }
+          }
+          if ($lld) {
+            Write-Host "Using Windows linker: $lld"
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: stage0-default-check
-          env-vars: CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS
+          env-vars: CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER
           cache-on-failure: "true"
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -103,9 +121,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
+      - name: Configure lld-link linker on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $lld = (Get-Command lld-link.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+          if (-not $lld -and (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe")) {
+            $lld = "C:\Program Files\LLVM\bin\lld-link.exe"
+          }
+          if (-not $lld) {
+            $sysroot = (& rustc --print sysroot).Trim()
+            $candidate = Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-msvc\bin\gcc-ld\lld-link.exe"
+            if (Test-Path $candidate) { $lld = $candidate }
+          }
+          if ($lld) {
+            Write-Host "Using Windows linker: $lld"
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: stage0-browser-smoke
+          env-vars: CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER
           cache-on-failure: "true"
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'

@@ -428,8 +428,9 @@ impl ImChannelService {
                 resolution,
             })
             .await?;
+        let conn = self.open()?;
         self.audit(
-            &self.open()?,
+            &conn,
             &binding.channel_id,
             Some(&principal.principal_id),
             "elicitation_answered",
@@ -658,8 +659,9 @@ impl ImChannelService {
             }
         };
         self.close_ui_surface(surface_id.as_str()).await?;
+        let conn = self.open()?;
         self.audit(
-            &self.open()?,
+            &conn,
             &binding.channel_id,
             Some(&principal.principal_id),
             audit_action,

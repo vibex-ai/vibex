@@ -1164,7 +1164,9 @@ fn render_connection_entry_row(
 ) -> impl IntoElement {
     let kind = entry.kind;
     let disabled = entry.unavailable;
-    let selected_bg = if theme.dark {
+    let selected_bg = if theme.is_frosted_shell() {
+        with_alpha(theme.fg, if theme.dark { 0.095 } else { 0.065 })
+    } else if theme.dark {
         mix_hsla(theme.shell_bg(), theme.fg, 0.085)
     } else {
         theme.card_bg()

@@ -115,7 +115,7 @@ use vibex_db::{
     AgentAuthContextRepository, AgentAuthModelCatalogRepository,
     AgentAuthenticationOperationRepository, AgentModelProviderBindingRepository,
     AgentReportedModeOutcome, AgentRuntimeOptionSnapshotRepository, AgentRuntimeProbeRepository,
-    AgentRuntimeProfileRepository, AgentSessionRuntimeRepository,
+    AgentRuntimeProfileRepository, AgentSessionRuntimeRepository, DbConnectionPool,
     ProviderModelRuntimeOptionSnapshotRepository, ProviderRuntimeOptionSnapshotRepository,
     RuntimeBindingRepository, SessionRepository, SwitchOperationRecord, apply_migrations,
     open_database,
@@ -12681,6 +12681,7 @@ impl Drop for AcpProcessShutdownGuard {
 /// process serves each active session and stays alive across turns.
 pub struct AcpRuntimeClient {
     pub(crate) config_service: ProviderConfigService,
+    pub(crate) db_pool: DbConnectionPool,
     attachment_router: Arc<AcpAttachmentRouter>,
     legacy_attachment_identities: Mutex<HashMap<String, LegacyAttachmentIdentity>>,
     runtime_config_states: Arc<Mutex<HashMap<RuntimeBindingId, SessionRuntimeConfigState>>>,
@@ -12724,6 +12725,7 @@ struct EffectiveAdapterIdentity {
 /// every attachment method can rebuild from the durable intent and binding.
 pub struct AcpRuntimeSwitchBridge {
     db_path: PathBuf,
+    db_pool: DbConnectionPool,
     client: Arc<AcpRuntimeClient>,
     manager: Arc<AgentManager>,
     context_bridge: ContextBridgeService,
@@ -12781,9 +12783,12 @@ impl AcpRuntimeSwitchBridge {
         let db_path = db_path.into();
         let mut conn = open_database(&db_path)?;
         apply_migrations(&mut conn)?;
+        drop(conn);
+        let db_pool = DbConnectionPool::new(&db_path);
         let context_bridge = ContextBridgeService::new(db_path.clone())?;
         Ok(Self {
             db_path,
+            db_pool,
             client,
             manager,
             context_bridge,
@@ -12896,7 +12901,7 @@ impl AcpRuntimeSwitchBridge {
         session_id: &VibexSessionId,
         selection: &SessionRuntimeSelection,
     ) -> VibexResult<AcpSwitchTargetContext> {
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         let session = SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
             VibexError::validation("session_not_found", "Agent session was not found")
         })?;
@@ -13139,7 +13144,7 @@ impl AcpRuntimeSwitchBridge {
     }
 
     fn target_generation(&self, intent: &SwitchIntent) -> VibexResult<i64> {
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         if let Some(binding_id) = intent.target_binding_id.as_ref()
             && let Some(binding) = RuntimeBindingRepository::get(&conn, binding_id)?
         {
@@ -13191,7 +13196,7 @@ impl AcpRuntimeSwitchBridge {
         let Some(binding_id) = intent.source_binding_id.as_ref() else {
             return Ok(None);
         };
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         RuntimeBindingRepository::get(&conn, binding_id)
     }
 
@@ -13203,7 +13208,7 @@ impl AcpRuntimeSwitchBridge {
         let Some(provider_profile_id) = intent.target_selection.provider_profile_id() else {
             return Ok(ProviderProjectionSwitchAssessment::default());
         };
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         let Some(binding) =
             AgentModelProviderBindingRepository::get_by_legacy_profile(&conn, provider_profile_id)?
         else {
@@ -13318,7 +13323,7 @@ impl AcpRuntimeSwitchBridge {
         context: &AcpSwitchTargetContext,
         source: Option<&RuntimeBinding>,
     ) -> VibexResult<Option<RuntimeBinding>> {
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         let mut candidates = RuntimeBindingRepository::list_by_session(&conn, &intent.session_id)?;
         let source_binding_id = source.map(|value| value.binding_id.clone());
         candidates.retain(|binding| {
@@ -13657,7 +13662,7 @@ impl AcpRuntimeSwitchBridge {
         binding_id: &RuntimeBindingId,
         activation_generation: i64,
     ) -> VibexResult<()> {
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         AgentSessionRuntimeRepository::mark_materialized_current_runtime_ready(
             &conn,
             session_id,
@@ -13702,7 +13707,7 @@ impl AcpRuntimeSwitchBridge {
             // `model_route_not_launchable` when the member had no launchable
             // Profile of its own.
             RuntimeAuthSource::ModelRoute { model_route_id } => {
-                let conn = open_database(&self.db_path)?;
+                let conn = self.db_pool.open()?;
                 let profile = vibex_db::legacy_profile_for_route(&conn, agent_id, model_route_id)?
                     .ok_or_else(|| {
                         VibexError::validation(
@@ -13714,7 +13719,7 @@ impl AcpRuntimeSwitchBridge {
                 Ok(profile.launch_revision())
             }
             RuntimeAuthSource::AgentAccount { auth_context_id } => {
-                let conn = open_database(&self.db_path)?;
+                let conn = self.db_pool.open()?;
                 Ok(AgentAuthContextRepository::get_by_id(&conn, auth_context_id)?
                     .ok_or_else(|| {
                         VibexError::validation(
@@ -13761,23 +13766,26 @@ impl AcpRuntimeSwitchBridge {
         &self,
         session_id: &VibexSessionId,
     ) -> VibexResult<AcpAttachmentHandle> {
-        let conn = open_database(&self.db_path)?;
-        let runtime_state = AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id)?
-            .ok_or_else(|| {
-                VibexError::validation("session_not_found", "Agent session was not found")
+        let (runtime_state, binding_id, binding) = {
+            let conn = self.db_pool.open()?;
+            let runtime_state =
+                AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id)?.ok_or_else(
+                    || VibexError::validation("session_not_found", "Agent session was not found"),
+                )?;
+            let binding_id = runtime_state.current_binding_id.clone().ok_or_else(|| {
+                VibexError::conflict(
+                    "runtime_not_materialized",
+                    "Agent session has no durable current runtime binding",
+                )
             })?;
-        let binding_id = runtime_state.current_binding_id.clone().ok_or_else(|| {
-            VibexError::conflict(
-                "runtime_not_materialized",
-                "Agent session has no durable current runtime binding",
-            )
-        })?;
-        let binding = RuntimeBindingRepository::get(&conn, &binding_id)?.ok_or_else(|| {
-            VibexError::storage(
-                "runtime_current_binding_missing",
-                "durable current runtime binding is missing",
-            )
-        })?;
+            let binding = RuntimeBindingRepository::get(&conn, &binding_id)?.ok_or_else(|| {
+                VibexError::storage(
+                    "runtime_current_binding_missing",
+                    "durable current runtime binding is missing",
+                )
+            })?;
+            (runtime_state, binding_id, binding)
+        };
         if binding.session_id != *session_id || binding.binding_state != BindingState::Current {
             return Err(VibexError::conflict(
                 "runtime_current_binding_stale",
@@ -14011,7 +14019,7 @@ impl AcpRuntimeSwitchBridge {
                 replay_failure.as_ref(),
             ));
         };
-        let cas = open_database(&self.db_path).and_then(|mut conn| {
+        let cas = self.db_pool.open().and_then(|mut conn| {
             AgentSessionRuntimeRepository::advance_current_activation_generation(
                 &mut conn,
                 session_id,
@@ -14095,7 +14103,7 @@ impl AcpRuntimeSwitchBridge {
         generation: i64,
         next: &SessionRuntimeConfigState,
     ) -> VibexResult<()> {
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         RuntimeBindingRepository::compare_and_set_session_runtime_config_state(
             &conn, binding_id, previous, generation, next,
         )
@@ -14251,7 +14259,7 @@ impl AcpRuntimeSwitchBridge {
         model_id: Option<&str>,
     ) -> Option<AgentSessionConfigProbe> {
         let model_scoped_required = agent_id.as_str() == CLAUDE_AGENT_ID && model_id.is_some();
-        if let Ok(conn) = open_database(&self.db_path) {
+        if let Ok(conn) = self.db_pool.open() {
             if let Some(model_id) = model_id
                 && let Ok(records) = ProviderModelRuntimeOptionSnapshotRepository::list(&conn)
                 && let Some(probe) = records.into_iter().find_map(|record| {
@@ -14370,7 +14378,7 @@ impl RuntimeSelectionResolver for AcpRuntimeSwitchBridge {
             None => None,
         };
         let account_snapshot = if let Some(auth_context_id) = selection.auth_context_id() {
-            let conn = open_database(&self.db_path)?;
+            let conn = self.db_pool.open()?;
             let catalog_fingerprint =
                 context
                     .account_catalog_fingerprint
@@ -15045,8 +15053,11 @@ impl SwitchTargetExecutor for AcpRuntimeSwitchBridge {
         operation: &SwitchOperationRecord,
     ) -> VibexResult<PreparedAttachment> {
         if let Some(binding_id) = intent.target_binding_id.as_ref() {
-            let conn = open_database(&self.db_path)?;
-            if let Some(binding) = RuntimeBindingRepository::get(&conn, binding_id)? {
+            let binding = {
+                let conn = self.db_pool.open()?;
+                RuntimeBindingRepository::get(&conn, binding_id)?
+            };
+            if let Some(binding) = binding {
                 let handle = self.acquire_durable_binding(intent, &binding).await?;
                 self.protect_switch_attachment(intent, &handle).await?;
                 return Ok(Self::prepared_attachment(
@@ -15396,7 +15407,7 @@ impl ActiveWorkGate for AcpRuntimeSwitchBridge {
         if let Some(handle) = self.client.attachment_router.registry.current(session_id)? {
             return Ok(handle.payload().active_work_snapshot());
         }
-        let conn = open_database(&self.db_path)?;
+        let conn = self.db_pool.open()?;
         let session = SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
             VibexError::validation("session_not_found", "Agent session was not found")
         })?;
@@ -16312,7 +16323,7 @@ impl RuntimeLifecycleBackend for AcpRuntimeLifecycleBackend {
     }
 
     fn snapshot(&self, session_id: &VibexSessionId) -> VibexResult<RuntimeBackendSnapshot> {
-        let conn = open_database(&self.bridge.db_path)?;
+        let conn = self.bridge.db_pool.open()?;
         if SessionRepository::get(&conn, session_id)?.is_none() {
             return Err(VibexError::validation(
                 "session_not_found",
@@ -16789,8 +16800,10 @@ impl AcpRuntimeClient {
         config_service: ProviderConfigService,
         observability: Arc<RuntimeObservability>,
     ) -> Self {
+        let db_pool = DbConnectionPool::new(config_service.database_path());
         Self {
             config_service,
+            db_pool,
             attachment_router: Arc::new(AcpAttachmentRouter::with_observability(
                 observability.clone(),
             )),
@@ -16834,8 +16847,10 @@ impl AcpRuntimeClient {
         terminal_host: Arc<dyn AcpTerminalHost>,
         observability: Arc<RuntimeObservability>,
     ) -> Self {
+        let db_pool = DbConnectionPool::new(config_service.database_path());
         Self {
             config_service,
+            db_pool,
             attachment_router: Arc::new(AcpAttachmentRouter::with_observability(
                 observability.clone(),
             )),
@@ -17153,20 +17168,21 @@ impl AcpRuntimeClient {
         &self,
         context: &AgentAuthContext,
     ) -> VibexResult<AgentAuthModelCatalogSnapshot> {
-        let mut conn = open_database(self.config_service.database_path())?;
-        apply_migrations(&mut conn)?;
-        let current =
-            AgentAuthContextRepository::get_by_id(&conn, &context.id)?.ok_or_else(|| {
-                VibexError::validation(
-                    "agent_auth_context_not_found",
-                    "Agent authentication context was not found",
-                )
-            })?;
-        if current.agent_id != context.agent_id || current.revision != context.revision {
-            return Err(VibexError::conflict(
-                "agent_auth_context_revision_conflict",
-                "Agent authentication context changed before model discovery",
-            ));
+        {
+            let conn = self.db_pool.open_migrated()?;
+            let current =
+                AgentAuthContextRepository::get_by_id(&conn, &context.id)?.ok_or_else(|| {
+                    VibexError::validation(
+                        "agent_auth_context_not_found",
+                        "Agent authentication context was not found",
+                    )
+                })?;
+            if current.agent_id != context.agent_id || current.revision != context.revision {
+                return Err(VibexError::conflict(
+                    "agent_auth_context_revision_conflict",
+                    "Agent authentication context changed before model discovery",
+                ));
+            }
         }
         let config = self
             .config_service
@@ -18553,7 +18569,7 @@ impl AcpRuntimeClient {
                 let Some(agent_id) = agent_id else {
                     return Ok(None);
                 };
-                let conn = open_database(self.config_service.database_path())?;
+                let conn = self.db_pool.open()?;
                 Ok(
                     vibex_db::legacy_profile_for_route(&conn, agent_id, model_route_id)?
                         .map(|profile| profile.id),
@@ -20306,7 +20322,7 @@ impl AcpRuntimeClient {
         );
         if result.is_ok()
             && let RuntimeAuthSource::AgentAccount { auth_context_id } = &process.auth_source
-            && let Ok(conn) = open_database(self.config_service.database_path())
+            && let Ok(conn) = self.db_pool.open()
         {
             let _ = AgentAuthContextRepository::promote_optimistic_session(
                 &conn,
@@ -21101,11 +21117,14 @@ impl AcpRuntimeClient {
     /// unrestricted host CLI default mode (e.g. `bypassPermissions` or
     /// `danger-full-access`) when the Vibex session's safety ceiling is lower.
     async fn apply_mode_ceiling_to_attachment(&self, attachment: &AcpAttachmentHandle) {
-        let Ok(conn) = open_database(self.config_service.database_path()) else {
-            return;
-        };
-        let Ok(Some(session)) = vibex_db::SessionRepository::get(&conn, attachment.session_id())
-        else {
+        let Some(session) = ({
+            let Ok(conn) = self.db_pool.open() else {
+                return;
+            };
+            vibex_db::SessionRepository::get(&conn, attachment.session_id())
+                .ok()
+                .flatten()
+        }) else {
             return;
         };
         let ceiling = vibex_core::AgentModeRank::from_safety(&session.safety);
@@ -22193,7 +22212,7 @@ impl AcpRuntimeClient {
                 (profile.agent_id, auth_source_revision, config, Vec::new())
             }
             RuntimeAuthSource::AgentAccount { auth_context_id } => {
-                let conn = open_database(self.config_service.database_path())?;
+                let conn = self.db_pool.open()?;
                 let context = AgentAuthContextRepository::get_by_id(&conn, auth_context_id)?
                     .ok_or_else(|| {
                         VibexError::validation(
@@ -22440,7 +22459,7 @@ impl AcpRuntimeClient {
                 }
             }
             RuntimeAuthSource::AgentAccount { auth_context_id } => {
-                let conn = open_database(self.config_service.database_path())?;
+                let conn = self.db_pool.open()?;
                 Ok(
                     AgentAuthContextRepository::get_by_id(&conn, auth_context_id)?.is_some_and(
                         |context| {
@@ -26513,7 +26532,7 @@ async fn launch_agent_auth_process(
             let config = client
                 .config_service
                 .get_agent_acp_runtime_config(agent_id)?;
-            let conn = open_database(client.config_service.database_path())?;
+            let conn = client.db_pool.open()?;
             let context = AgentAuthContextRepository::ensure_default(&conn, agent_id)?;
             let cwd = AcpRuntimeClient::resolve_probe_cwd(&config, None)?;
             (
@@ -28750,8 +28769,10 @@ impl AcpClient for AcpRuntimeClient {
         agent_id: &AgentId,
     ) -> VibexResult<AcpRuntimeSessionProbe> {
         let config = self.config_service.get_agent_acp_runtime_config(agent_id)?;
-        let conn = open_database(self.config_service.database_path())?;
-        let context = AgentAuthContextRepository::ensure_default(&conn, agent_id)?;
+        let context = {
+            let conn = self.db_pool.open()?;
+            AgentAuthContextRepository::ensure_default(&conn, agent_id)?
+        };
         let env_unsets = self.agent_account_env_unsets(agent_id);
         let env_unset_set = env_unsets.iter().collect::<BTreeSet<_>>();
         let env_overlays = agent_probe_env_overlays(&config)

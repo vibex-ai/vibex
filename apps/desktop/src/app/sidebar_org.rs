@@ -3406,8 +3406,15 @@ impl VibexWorkbench {
 
         let agent_monitor = runtime.agent_updates();
         agent_monitor.set_settings(self.ui_state.desktop_behavior.agent_updates.clone());
-        agent_monitor.reconcile_all_from_db();
-        let _ = agent_monitor.start_background_loop(&gpui_tokio::Tokio::handle(cx));
+        let tokio_handle = gpui_tokio::Tokio::handle(cx);
+        let reconcile_monitor = agent_monitor.clone();
+        // `reconcile_all_from_db` opens SQLite with a 15-second busy timeout;
+        // run it on the blocking pool so startup write contention never stalls
+        // the UI message loop. The watch subscriber below picks up the result.
+        tokio_handle.spawn_blocking(move || {
+            reconcile_monitor.reconcile_all_from_db();
+        });
+        let _ = agent_monitor.start_background_loop(&tokio_handle);
         let mut agent_updates = agent_monitor.subscribe();
         self.apply_agent_update_snapshot(agent_updates.borrow_and_update().clone(), cx);
         let (agent_signal_tx, mut agent_signal_rx) = mpsc::channel(8);
@@ -4782,10 +4789,13 @@ impl VibexWorkbench {
                                         ))
                                         .disabled(current_home.is_empty())
                                         .on_click(move |_, window, cx| {
+                                            // `InputState::set_value` notifies `home`, which this
+                                            // `open_dialog` builder reads directly so `WindowState`
+                                            // re-renders without invalidating cached subtrees via
+                                            // `window.refresh()`.
                                             clear_home.update(cx, |input, cx| {
                                                 input.set_value("", window, cx)
                                             });
-                                            window.refresh();
                                         }),
                                 ),
                         ),
@@ -4925,7 +4935,6 @@ impl VibexWorkbench {
                             home_input.update(cx, |input, cx| {
                                 input.set_value(path_for_click.clone(), window, cx)
                             });
-                            window.refresh();
                         })
                         .into_any_element()
                 });
@@ -5000,12 +5009,11 @@ impl VibexWorkbench {
                             )
                         }),
                 )
-                .on_click(move |_, window, cx| {
+                .on_click(move |_, _, cx| {
                     let _ = workbench_for_toggle.update(cx, |this, cx| {
                         this.runtime_edit.advanced_expanded = !this.runtime_edit.advanced_expanded;
                         cx.notify();
                     });
-                    window.refresh();
                 });
 
             let mut advanced_section = v_flex().w_full().gap_1p5().child(advanced_toggle);
@@ -5185,11 +5193,15 @@ impl VibexWorkbench {
                             ),
                         ),
                 )
-                .on_ok(move |_, window, cx| {
+                .on_ok(move |_, _, cx| {
                     let saved = workbench_for_save
                         .update(cx, |workbench, cx| {
                             workbench.save_ssh_profile_edit(cx);
-                            workbench.runtime_edit.pending.is_none()
+                            let saved = workbench.runtime_edit.pending.is_none();
+                            if !saved {
+                                cx.notify();
+                            }
+                            saved
                         })
                         .unwrap_or(false);
                     if saved
@@ -5199,9 +5211,6 @@ impl VibexWorkbench {
                             this.reload_connections_profiles();
                             cx.notify();
                         });
-                    }
-                    if !saved {
-                        window.refresh();
                     }
                     saved
                 })

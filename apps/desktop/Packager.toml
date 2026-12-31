@@ -32,10 +32,12 @@ path = "vibex-desktop"
 main = true
 
 # Windows release builds set `windows_subsystem = "windows"` on `vibex-desktop`,
-# so Windows keeps this standalone console `vibex.exe` beside the GUI. macOS
-# packaging strips this entry in `scripts/package-desktop-release.mjs` and
-# creates a relative `Contents/MacOS/vibex -> vibex-desktop` multicall symlink
-# before bundle signing.
+# so Windows packages stage the thin console-subsystem `vibex-cli-proxy.exe` as
+# `vibex.exe` beside the GUI (`scripts/package-desktop-release.mjs`), forwarding
+# to `vibex-desktop.exe --vibex-cli` without duplicating the static runtime.
+# macOS packaging strips this entry and creates a relative
+# `Contents/MacOS/vibex -> vibex-desktop` multicall symlink before bundle
+# signing.
 [[binaries]]
 path = "vibex"
 main = false
@@ -69,8 +71,9 @@ files = { "packaging/dev.vibex.desktop.preview.desktop" = "/usr/share/applicatio
 
 [nsis]
 installMode = "currentUser"
-# Solid LZMA matches Linux deb's xz compression for large Rust/GPUI binaries
-# and deduplicates shared runtime code across vibex-desktop.exe and vibex.exe.
+# Solid LZMA with a 32 MiB dictionary matches Linux deb's xz compression for
+# large static Rust/GPUI binaries while staying well within 32-bit makensis and
+# user-side installation RAM budgets.
 compression = "lzma"
 # The vendored template adds the install directory to the user PATH on install
 # and removes it on uninstall; see the header comment in the file for the two

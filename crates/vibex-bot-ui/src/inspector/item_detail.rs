@@ -23,6 +23,7 @@ use crate::{
         icon_btn, pill_button, section_header,
     },
     icons,
+    inline_token::render_compact_bot_markdown,
     theme::{SpaceTheme, bot_palette, with_alpha},
 };
 
@@ -861,17 +862,50 @@ pub(crate) fn render_bot_item_detail_view(
             .map(|q| crate::colleague_link::sanitize_peer_needs_you_text(&q.prompt))
             .filter(|s| !s.is_empty())
         {
-            peer_card = peer_card.child(
-                text(prompt)
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg),
-            );
+            peer_card = peer_card.child(render_compact_bot_markdown(
+                &prompt,
+                12.5,
+                18.5,
+                theme.fg,
+                bridge.clone(),
+            ));
         }
 
         match action_kind {
             vibex_core::PeerNeedsYouActionKind::ReviewOutboundDraft
             | vibex_core::PeerNeedsYouActionKind::AnswerColleagueQuestion => {
+                if action_kind == vibex_core::PeerNeedsYouActionKind::ReviewOutboundDraft {
+                    let cid_preview = collab_id.clone();
+                    let b_preview = bridge.clone();
+                    peer_card = peer_card.child(dynamic(move || {
+                        let draft = sig
+                            .peer_reply_drafts
+                            .with(|m| m.get(&cid_preview).cloned().unwrap_or_default());
+                        if draft.trim().is_empty() {
+                            return view().into_element();
+                        }
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(theme.surface_card)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(scroll().w_full().min_w(px(0.0)).max_h(px(180.0)).child(
+                                render_compact_bot_markdown(
+                                    &draft,
+                                    12.0,
+                                    18.5,
+                                    theme.fg,
+                                    b_preview.clone(),
+                                ),
+                            ))
+                            .into_element()
+                    }));
+                }
+
                 let cid_val = collab_id.clone();
                 let cid_chg = collab_id.clone();
                 let cid_sub = collab_id.clone();
@@ -893,6 +927,7 @@ pub(crate) fn render_bot_item_detail_view(
                                     .w_full()
                                     .min_w(px(0.0))
                                     .min_h(px(54.0))
+                                    .max_h(px(160.0))
                                     .multiline(true)
                                     .submit_behavior(|| SubmitBehavior::Newline)
                                     .value(move || {
@@ -1048,12 +1083,13 @@ pub(crate) fn render_bot_item_detail_view(
                         .border_1()
                         .border_color(theme.border_subtle)
                         .gap(px(5.0))
-                        .child(
-                            text(prop.summary.clone())
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.fg),
-                        );
+                        .child(render_compact_bot_markdown(
+                            &prop.summary,
+                            12.0,
+                            18.5,
+                            theme.fg,
+                            bridge.clone(),
+                        ));
                     if !prop.responder_actions.is_empty() {
                         prop_box = prop_box.child(
                             text(format!(
@@ -1511,19 +1547,22 @@ pub(crate) fn render_bot_item_detail_view(
                 );
 
             if let Some(prompt) = question_prompt {
-                qa_card = qa_card.child(
-                    text(prompt)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg),
-                );
+                qa_card = qa_card.child(render_compact_bot_markdown(
+                    &prompt,
+                    12.5,
+                    18.5,
+                    theme.fg,
+                    bridge.clone(),
+                ));
             }
             if let Some(detail_txt) = question_detail {
-                qa_card = qa_card.child(
-                    text(detail_txt)
-                        .text_size(px(11.5))
-                        .text_color(theme.fg_secondary),
-                );
+                qa_card = qa_card.child(render_compact_bot_markdown(
+                    &detail_txt,
+                    11.5,
+                    17.5,
+                    theme.fg_secondary,
+                    bridge.clone(),
+                ));
             }
 
             if let Some(req_id) = approval_request_id
@@ -1645,42 +1684,31 @@ pub(crate) fn render_bot_item_detail_view(
     }
 
     // 5. Full summary & context card
+    let summary_body: AnyElement = if let Some(summary_txt) = item
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        render_compact_bot_markdown(summary_txt, 12.0, 18.5, theme.fg_secondary, bridge.clone())
+            .into_element()
+    } else {
+        text(locale.tr(
+            "No additional summary recorded yet.",
+            "暂无补充摘要。",
+            "尚無補充摘要。",
+        ))
+        .text_size(px(12.0))
+        .text_color(theme.fg_muted)
+        .into_element()
+    };
     body = body.child(
         card_box(theme)
             .child(section_header(
                 locale.tr("Summary", "摘要与上下文", "摘要與上下文"),
                 theme,
             ))
-            .child(
-                text(
-                    item.summary
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| {
-                            locale
-                                .tr(
-                                    "No additional summary recorded yet.",
-                                    "暂无补充摘要。",
-                                    "尚無補充摘要。",
-                                )
-                                .to_string()
-                        }),
-                )
-                .text_size(px(12.0))
-                .text_color(
-                    if item
-                        .summary
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty())
-                    {
-                        theme.fg_secondary
-                    } else {
-                        theme.fg_muted
-                    },
-                ),
-            ),
+            .child(summary_body),
     );
 
     // 6. Pinned bottom reply bar for open items

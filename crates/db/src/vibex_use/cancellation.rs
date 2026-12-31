@@ -22,7 +22,7 @@ pub fn vibex_use_origin_task(
             return Ok(Some(task.id));
         }
         let active: Option<Option<String>> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT e.origin_task_id FROM vibex_use_executions e
              JOIN agent_message_submissions s ON s.submission_id = e.submission_id
              WHERE e.session_id = ?1 AND e.outcome = 'running'
@@ -40,7 +40,7 @@ pub fn vibex_use_origin_task(
             return origin.map(AgentDelegationId::parse).transpose();
         }
         let edge: Option<(String, Option<String>)> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT parent_session_id, created_by_task_id FROM session_ownership_edges
              WHERE child_session_id = ?1",
                 params![current.as_str()],
@@ -87,7 +87,7 @@ impl VibexUseCancellationRepository {
                 tasks.push(task);
             }
             let parent: Option<String> = conn
-                .query_row(
+                .query_row_cached(
                     "SELECT parent_task_id FROM agent_delegations WHERE delegation_id = ?1",
                     params![id.as_str()],
                     |row| row.get(0),
@@ -111,7 +111,7 @@ impl VibexUseCancellationRepository {
         cascade: bool,
     ) -> VibexResult<Vec<AgentDelegation>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "WITH RECURSIVE subtree(task_id) AS (
                 SELECT delegation_id FROM agent_delegations WHERE delegation_id = ?1
                 UNION SELECT d.delegation_id FROM agent_delegations d
@@ -150,7 +150,7 @@ impl VibexUseCancellationRepository {
         conn: &Connection,
         execution_id: &VibexExecutionId,
     ) -> VibexResult<Option<i64>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT requested_at_ms FROM vibex_use_cancellation_executions
              WHERE execution_id = ?1 ORDER BY requested_at_ms ASC LIMIT 1",
             params![execution_id.as_str()],
@@ -169,7 +169,7 @@ impl VibexUseCancellationRepository {
         source: &AgentDelegationId,
         include_origin_work: bool,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT OR IGNORE INTO vibex_use_cancellation_executions(task_id, execution_id, requested_at_ms)
              SELECT ?1, execution_id, ?4 FROM vibex_use_executions
              WHERE outcome IN ('queued', 'running', 'ambiguous')
@@ -184,7 +184,7 @@ impl VibexUseCancellationRepository {
         task_id: &AgentDelegationId,
     ) -> VibexResult<Vec<DelegationExecution>> {
         let mut statement = conn
-            .prepare(&execution_select_sql(
+            .prepare_cached(&execution_select_sql(
                 "WHERE task_id = ?1 OR execution_id IN
                 (SELECT execution_id FROM vibex_use_cancellation_executions WHERE task_id = ?1)",
             ))
@@ -206,7 +206,7 @@ impl VibexUseCancellationRepository {
     }
 
     pub fn is_requested(conn: &Connection, execution_id: &VibexExecutionId) -> VibexResult<bool> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT EXISTS(SELECT 1 FROM vibex_use_cancellation_executions WHERE execution_id = ?1)",
             params![execution_id.as_str()], |row| row.get(0),
         ).map_err(storage_err("vibex_use_cancellation_read_failed", "failed to read execution cancellation"))
@@ -322,7 +322,7 @@ impl VibexUseCancellationRepository {
         // resolved, or an interrupt later times out. Do not alter task revisions
         // or user-visible update timestamps merely because maintenance ran.
         for id in &ids {
-            conn.execute(
+            conn.execute_cached(
                 "UPDATE agent_delegations SET cancellation_last_attempt_at_ms = ?2 WHERE delegation_id = ?1",
                 params![id, now_ms],
             ).map_err(storage_err("vibex_use_cancellation_write_failed", "failed to record cancellation attempt"))?;
@@ -372,7 +372,7 @@ impl VibexUseCancellationRepository {
         execution_id: &VibexExecutionId,
     ) -> VibexResult<()> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT task_id FROM vibex_use_cancellation_executions WHERE execution_id = ?1",
             )
             .map_err(storage_err(

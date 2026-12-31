@@ -24,7 +24,12 @@ import { join } from "node:path";
 import process from "node:process";
 import test from "node:test";
 
-import { ensureLinuxAppRun, withoutBinary } from "./package-desktop-release.mjs";
+import {
+  ensureLinuxAppRun,
+  stageWindowsBinaries,
+  withoutBinary
+} from "./package-desktop-release.mjs";
+import { buildChannelCargoArgs, resolveWindowsLldLink } from "./build-channel.mjs";
 import { ensureMacosMulticallLinks } from "./sign-macos-app.mjs";
 
 const VALID_ELF_PAYLOAD = Buffer.concat([
@@ -296,4 +301,95 @@ test("Linux multicall vibex and vibex-tui launchers forward to vibex-desktop and
   const nixRun = spawnSync(vibexLauncher, ["status"], { encoding: "utf8" });
   assert.equal(nixRun.status, 0, nixRun.stderr);
   assert.equal(nixRun.stdout.trim(), "wrapped:--vibex-cli status");
+});
+
+test("stageWindowsBinaries exposes vibex-cli-proxy.exe as vibex.exe beside vibex-desktop.exe", (t) => {
+  const scratch = mkdtempSync(join(resolveTestTempRoot(), "vibex-win-stage-test-"));
+  t.after(() => {
+    rmSync(scratch, { recursive: true, force: true });
+  });
+  const sourceDir = join(scratch, "release");
+  const stageDir = join(scratch, "stage");
+  mkdirSync(sourceDir, { recursive: true });
+  writeFileSync(join(sourceDir, "vibex-desktop.exe"), "desktop-pe");
+  writeFileSync(join(sourceDir, "vibex-cli-proxy.exe"), "proxy-pe");
+  writeFileSync(join(sourceDir, "vibex-installer-env.exe"), "env-pe");
+
+  stageWindowsBinaries({ sourceDir, stageDir });
+
+  assert.deepEqual(readdirSync(stageDir).sort(), [
+    "vibex-desktop.exe",
+    "vibex-installer-env.exe",
+    "vibex.exe"
+  ]);
+  assert.equal(readFileSync(join(stageDir, "vibex.exe"), "utf8"), "proxy-pe");
+  assert.equal(readFileSync(join(stageDir, "vibex-desktop.exe"), "utf8"), "desktop-pe");
+  assert.equal(readFileSync(join(stageDir, "vibex-installer-env.exe"), "utf8"), "env-pe");
+
+  // Falls back cleanly to copyFileSync when hardlinking across filesystems fails with EXDEV.
+  const copyStageDir = join(scratch, "stage-copy");
+  stageWindowsBinaries({
+    sourceDir,
+    stageDir: copyStageDir,
+    linkFile: () => {
+      const error = new Error("cross-device link");
+      error.code = "EXDEV";
+      throw error;
+    }
+  });
+  assert.equal(readFileSync(join(copyStageDir, "vibex.exe"), "utf8"), "proxy-pe");
+
+  // Rejects an incomplete release directory.
+  rmSync(join(sourceDir, "vibex-cli-proxy.exe"));
+  assert.throws(
+    () => stageWindowsBinaries({ sourceDir, stageDir: join(scratch, "stage-missing") }),
+    /missing built Windows binary/
+  );
+});
+
+test("buildChannelCargoArgs enables lld-link + /OPT:ICF on Windows without building standalone vibex-client", () => {
+  const winArgs = buildChannelCargoArgs({
+    target: "aarch64-pc-windows-msvc",
+    platform: "win32",
+    windowsLldLink: "C:\\Program Files\\LLVM\\bin\\lld-link.exe"
+  });
+  assert.ok(winArgs.includes("vibex-desktop"));
+  assert.ok(winArgs.includes("vibex-installer-env"));
+  assert.ok(!winArgs.includes("vibex-client"));
+  assert.ok(
+    winArgs.includes(
+      'target.x86_64-pc-windows-msvc.linker="C:\\\\Program Files\\\\LLVM\\\\bin\\\\lld-link.exe"'
+    )
+  );
+  assert.ok(
+    winArgs.includes(
+      'target.aarch64-pc-windows-msvc.linker="C:\\\\Program Files\\\\LLVM\\\\bin\\\\lld-link.exe"'
+    )
+  );
+  assert.ok(
+    winArgs.includes(
+      'target.aarch64-pc-windows-msvc.rustflags=["-C", "link-arg=/OPT:REF", "-C", "link-arg=/OPT:ICF"]'
+    )
+  );
+
+  // Explicit override wins in resolveWindowsLldLink.
+  assert.equal(
+    resolveWindowsLldLink({
+      env: { VIBEX_WINDOWS_LINKER: "D:\\tools\\lld-link.exe" }
+    }),
+    "D:\\tools\\lld-link.exe"
+  );
+  // Falls back to rustc sysroot bundled lld-link.exe when PATH and default LLVM path miss.
+  assert.equal(
+    resolveWindowsLldLink({
+      env: {},
+      arch: "x64",
+      fileExists: (candidate) => candidate.includes("gcc-ld"),
+      runCommand: (command) =>
+        command === "where"
+          ? { status: 1, stdout: "" }
+          : { status: 0, stdout: "/fake/sysroot\n" }
+    }),
+    "/fake/sysroot/lib/rustlib/x86_64-pc-windows-msvc/bin/gcc-ld/lld-link.exe"
+  );
 });

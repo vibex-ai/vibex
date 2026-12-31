@@ -3361,7 +3361,7 @@ impl Render for RemoteAccessPairing {
             .min_h_0()
             .rounded(px(DIALOG_RADIUS))
             .overflow_hidden()
-            .child(nsh_view)
+            .child(nsh_view.cached(gpui::StyleRefinement::default().size_full()))
     }
 }
 

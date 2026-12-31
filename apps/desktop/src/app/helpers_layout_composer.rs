@@ -4875,7 +4875,11 @@ pub(in crate::app) fn sidebar_selected_session_background_for(
 }
 
 pub(in crate::app) fn sidebar_selected_session_background(accent: Hsla, is_dark: bool) -> Hsla {
-    sidebar_selected_session_background_for(accent, is_dark, theme::sidebar_frosted_glass_enabled())
+    sidebar_selected_session_background_for(
+        accent,
+        is_dark,
+        theme::sidebar_frosted_glass_enabled() || theme::wallpaper_backdrop_active(),
+    )
 }
 
 pub(in crate::app) fn sidebar_move_selected_background_for(
@@ -4894,7 +4898,11 @@ pub(in crate::app) fn sidebar_move_selected_background_for(
 }
 
 pub(in crate::app) fn sidebar_move_selected_background(accent: Hsla, is_dark: bool) -> Hsla {
-    sidebar_move_selected_background_for(accent, is_dark, theme::sidebar_frosted_glass_enabled())
+    sidebar_move_selected_background_for(
+        accent,
+        is_dark,
+        theme::sidebar_frosted_glass_enabled() || theme::wallpaper_backdrop_active(),
+    )
 }
 
 pub(in crate::app) fn sidebar_workspace_focus_border(accent: Hsla, is_dark: bool) -> Hsla {
@@ -11931,9 +11939,13 @@ pub(in crate::app) struct SettingsNshHostState {
     pub(in crate::app) _command_task: Task<()>,
     pub(in crate::app) last_dark: bool,
     pub(in crate::app) last_theme_overrides: Option<String>,
+    pub(in crate::app) last_theme_overrides_key: Option<crate::nsh_host::NshThemeOverridesKey>,
     pub(in crate::app) last_ui_scale: f32,
     pub(in crate::app) last_font_scale: f32,
     pub(in crate::app) last_nsh_locale: Option<nsh_core::platform::Locale>,
+    pub(in crate::app) last_font_table_generation: u64,
+    pub(in crate::app) last_theme_font_family: SharedString,
+    pub(in crate::app) last_theme_mono_font_family: SharedString,
     pub(in crate::app) text_system_font_count: usize,
     pub(in crate::app) last_pushed_normalized: Option<SettingsSnapshot>,
     pub(in crate::app) snapshot_revision: u64,

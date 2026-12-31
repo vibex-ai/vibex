@@ -9,6 +9,7 @@ pub(in crate::app) struct FoundationSettings {
     pub(in crate::app) home_dir: Option<PathBuf>,
     pub(in crate::app) font_families: Arc<[String]>,
     pub(in crate::app) available_shells: Arc<[(String, String)]>,
+    pub(in crate::app) host_catalogs_loaded: bool,
     pub(in crate::app) theme_palette_cards: Arc<[ThemePaletteCardSnapshot]>,
     pub(in crate::app) nsh_host: Option<SettingsNshHostState>,
     pub(in crate::app) closing_dialog: bool,
@@ -210,15 +211,14 @@ impl FoundationSettings {
         _window: &mut Window,
         cx: &mut Context<VibexWorkbench>,
     ) -> Entity<Self> {
-        let families: Arc<[String]> = Arc::from(crate::platform::system_font_families(cx));
-        let shells: Arc<[(String, String)]> = Arc::from(available_shells());
         let theme_palette_cards = build_theme_palette_cards();
         cx.new(|cx| Self {
             workbench,
             focus_handle: cx.focus_handle(),
             home_dir,
-            font_families: families,
-            available_shells: shells,
+            font_families: Arc::from([]),
+            available_shells: Arc::from([]),
+            host_catalogs_loaded: false,
             theme_palette_cards,
             nsh_host: None,
             closing_dialog: false,
@@ -291,8 +291,18 @@ impl FoundationSettings {
         })
     }
 
+    pub(in crate::app) fn ensure_host_catalogs_loaded(&mut self, cx: &App) {
+        if self.host_catalogs_loaded {
+            return;
+        }
+        self.host_catalogs_loaded = true;
+        self.font_families = Arc::from(crate::platform::system_font_families(cx));
+        self.available_shells = Arc::from(available_shells());
+    }
+
     pub(in crate::app) fn prepare_for_open(&mut self, cx: &mut Context<Self>) {
         self.closing_dialog = false;
+        self.ensure_host_catalogs_loaded(cx);
         self.open_seq = self.open_seq.wrapping_add(1);
         self.shortcut_note = None;
         self.scroll_to_target = None;
@@ -5018,15 +5028,35 @@ impl FoundationSettings {
         if self.closing_dialog && self.nsh_host.is_some() {
             return;
         }
+        self.ensure_host_catalogs_loaded(cx);
 
-        let text_system_font_count = cx.text_system().all_font_names().len();
-        if self
-            .nsh_host
-            .as_ref()
-            .is_some_and(|host| host.text_system_font_count != text_system_font_count)
-            && let Some(old_host) = self.nsh_host.take()
-        {
-            old_host.nsh_view.read(cx).stop();
+        // Guard the `all_font_names()` allocation behind the monotonic font
+        // table generation and active theme font family names so steady-state
+        // render frames avoid cloning hundreds of OS font family strings.
+        let font_table_generation = crate::platform::font_table_generation();
+        let theme_font_family = cx.theme().font_family.clone();
+        let theme_mono_font_family = cx.theme().mono_font_family.clone();
+        let should_probe_font_count = self.nsh_host.as_ref().is_some_and(|host| {
+            host.last_font_table_generation != font_table_generation
+                || host.last_theme_font_family != theme_font_family
+                || host.last_theme_mono_font_family != theme_mono_font_family
+        });
+        let mut probed_font_count = None;
+        if should_probe_font_count {
+            let text_system_font_count = cx.text_system().all_font_names().len();
+            probed_font_count = Some(text_system_font_count);
+            if self
+                .nsh_host
+                .as_ref()
+                .is_some_and(|host| host.text_system_font_count != text_system_font_count)
+                && let Some(old_host) = self.nsh_host.take()
+            {
+                old_host.nsh_view.read(cx).stop();
+            } else if let Some(host) = self.nsh_host.as_mut() {
+                host.last_font_table_generation = font_table_generation;
+                host.last_theme_font_family = theme_font_family.clone();
+                host.last_theme_mono_font_family = theme_mono_font_family.clone();
+            }
         }
 
         let normalized = self.build_settings_snapshot(cx);
@@ -5035,10 +5065,24 @@ impl FoundationSettings {
         let ui_scale = normalized.ui_appearance.ui_scale();
         let font_scale = normalized.ui_appearance.font_scale();
         let nsh_locale = settings_locale_to_nsh_locale(normalized.locale);
-        let theme_overrides_json =
-            build_settings_nsh_theme_overrides_json(&normalized.ui_appearance, cx);
+        let (override_colors, font_sans, font_mono) =
+            resolve_settings_nsh_theme_override_parts(&normalized.ui_appearance, cx);
 
         if self.nsh_host.is_none() {
+            let text_system_font_count =
+                probed_font_count.unwrap_or_else(|| cx.text_system().all_font_names().len());
+            let theme_overrides_json = build_settings_nsh_theme_overrides_json_from_parts(
+                &override_colors,
+                font_sans,
+                font_mono,
+            );
+            let theme_overrides_key = crate::nsh_host::NshThemeOverridesKey::from_parts(
+                is_dark,
+                true,
+                override_colors,
+                font_sans,
+                font_mono,
+            );
             let mut initial = normalized.clone();
             initial.revision = 1;
             initial.now_ms = unix_timestamp_ms();
@@ -5100,9 +5144,13 @@ impl FoundationSettings {
                 _command_task: command_task,
                 last_dark: is_dark,
                 last_theme_overrides: Some(theme_overrides_json),
+                last_theme_overrides_key: Some(theme_overrides_key),
                 last_ui_scale: ui_scale,
                 last_font_scale: font_scale,
                 last_nsh_locale: nsh_locale,
+                last_font_table_generation: font_table_generation,
+                last_theme_font_family: theme_font_family,
+                last_theme_mono_font_family: theme_mono_font_family,
                 text_system_font_count,
                 last_pushed_normalized: Some(normalized),
                 snapshot_revision: 1,
@@ -5125,10 +5173,24 @@ impl FoundationSettings {
                 });
             }
 
-            if host.last_theme_overrides.as_deref() != Some(theme_overrides_json.as_str()) {
-                host.last_theme_overrides = Some(theme_overrides_json.clone());
+            if let Some(theme_overrides_json) = crate::nsh_host::sync_cached_theme_overrides(
+                &mut host.last_theme_overrides_key,
+                &mut host.last_theme_overrides,
+                is_dark,
+                true,
+                override_colors,
+                font_sans,
+                font_mono,
+                || {
+                    build_settings_nsh_theme_overrides_json_from_parts(
+                        &override_colors,
+                        font_sans,
+                        font_mono,
+                    )
+                },
+            ) {
                 host.nsh_view.update(cx, |v, cx| {
-                    let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
+                    let _ = v.set_theme_overrides(Some(theme_overrides_json), cx);
                 });
             }
 
@@ -6784,7 +6846,11 @@ impl Render for FoundationSettings {
             .on_action(cx.listener(|this, _: &OpenConversationFind, window, cx| {
                 this.focus_settings_search(window, cx);
             }))
-            .child(host.nsh_view.clone())
+            .child(
+                host.nsh_view
+                    .clone()
+                    .cached(gpui::StyleRefinement::default().size_full()),
+            )
             .into_any_element()
     }
 }
@@ -7030,6 +7096,7 @@ pub(in crate::app) fn startup_loading_wordmark(show_shimmer: bool, cx: &App) -> 
 
 pub(in crate::app) fn startup_loading_overlay(
     show_loading_indicator: bool,
+    window: &Window,
     cx: &App,
 ) -> AnyElement {
     // The loading page is the window's first full cover, not a container that
@@ -7039,6 +7106,12 @@ pub(in crate::app) fn startup_loading_overlay(
     // plate the window itself is painted from, so startup reads as a solid
     // page until the workbench is ready to draw.
     let plate = theme::page_plate(cx.theme().is_dark());
+    let chrome = crate::onboarding::render_cover_window_chrome_strip(
+        "startup-loading-title-bar",
+        "startup-loading-drag-region",
+        window,
+        cx,
+    );
     div()
         .id("startup-loading-overlay")
         .absolute()
@@ -7049,6 +7122,15 @@ pub(in crate::app) fn startup_loading_overlay(
         .justify_center()
         .bg(plate)
         .text_color(cx.theme().foreground)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(TITLE_BAR_HEIGHT))
+                .child(chrome),
+        )
         .child(startup_loading_wordmark(show_loading_indicator, cx))
         .into_any_element()
 }
@@ -7089,7 +7171,10 @@ impl Render for VibexWorkbench {
             let workbench = cx.weak_entity();
             window.defer(cx, move |window, cx| {
                 let _ = workbench.update(cx, |this, cx| {
-                    if this.new_session_open && !this.new_session_draft_initialized {
+                    if this.new_session_open
+                        && !this.new_session_draft_initialized
+                        && !this.bot_shell.bot_mode
+                    {
                         this.open_new_session(None, window, cx);
                     }
                 });
@@ -7280,7 +7365,7 @@ impl Render for VibexWorkbench {
         let strings = self.strings();
         let startup_loading = self
             .startup_loading
-            .then(|| startup_loading_overlay(self.startup_loading_indicator_visible, cx));
+            .then(|| startup_loading_overlay(self.startup_loading_indicator_visible, window, cx));
         if !self.onboarding.open {
             self.onboarding.stop_nsh_host(cx);
         }
@@ -7461,7 +7546,7 @@ impl Render for VibexWorkbench {
                     wp_state.blur_percent
                 };
                 let render_path = if wp_state.file.is_some() && effective_blur > 0 {
-                    self.resolve_blurred_wallpaper_path(effective_blur, cx)
+                    self.resolve_blurred_wallpaper_path(effective_blur, is_dark, cx)
                         .unwrap_or(original_path)
                 } else {
                     original_path
@@ -7584,7 +7669,7 @@ impl Render for VibexWorkbench {
                         modifiers.control && !modifiers.platform
                     };
                 if is_copy_shortcut
-                    && this.bot_shell.bot_mode
+                    && this.is_bot_stage_open()
                     && this.copy_active_bot_bubble_selection(window, cx)
                 {
                     cx.stop_propagation();

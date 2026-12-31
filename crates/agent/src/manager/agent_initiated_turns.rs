@@ -14,7 +14,6 @@
 //! as a user message.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::sync::{broadcast, mpsc};
@@ -24,8 +23,8 @@ use vibex_core::{
     TimelinePayload, TimelineRedactionState, TimelineSource, VibexResult, VibexSessionId,
 };
 use vibex_db::{
-    DbConnection, ElicitationRepository, PermissionRepository, SessionRepository,
-    SessionTerminalRepository, TimelineRepository, open_database,
+    DbConnection, DbConnectionPool, ElicitationRepository, PermissionRepository, SessionRepository,
+    SessionTerminalRepository, TimelineRepository,
 };
 
 use super::{attention_notification, should_coalesce_provider_event};
@@ -123,7 +122,7 @@ fn ends_background_task(payload: &TimelinePayload) -> bool {
 
 /// One session's out-of-turn event pump.
 pub(super) struct SessionEventPump {
-    pub(super) db_path: PathBuf,
+    pub(super) db_pool: DbConnectionPool,
     pub(super) session_id: VibexSessionId,
     pub(super) live_events: broadcast::Sender<TimelineLiveEvent>,
     pub(super) session_events: broadcast::Sender<AgentSession>,
@@ -137,19 +136,18 @@ impl SessionEventPump {
     /// Records every event until the provider drops its last sender, then
     /// settles a turn that was still open.
     pub(super) async fn run(self, mut receiver: mpsc::UnboundedReceiver<ProviderSessionEvent>) {
-        let mut conn: Option<DbConnection> = None;
         while let Some(event) = receiver.recv().await {
-            let Some(connection) = self.connection(&mut conn) else {
+            let Ok(mut connection) = self.db_pool.open() else {
                 continue;
             };
             let outcome = match event {
                 ProviderSessionEvent::AgentTurnStarted { turn_id } => {
-                    self.begin_turn(connection, turn_id)
+                    self.begin_turn(&mut connection, turn_id)
                 }
                 ProviderSessionEvent::AgentTurnEnded { turn_id } => {
-                    self.end_turn(connection, Some(&turn_id))
+                    self.end_turn(&mut connection, Some(&turn_id))
                 }
-                ProviderSessionEvent::Event(event) => self.record(connection, event),
+                ProviderSessionEvent::Event(event) => self.record(&mut connection, event),
             };
             if let Err(error) = outcome {
                 tracing::warn!(
@@ -158,22 +156,14 @@ impl SessionEventPump {
                     error_code = %error.code,
                     "an out-of-turn provider event could not be recorded"
                 );
-                // The next event reopens the connection.
-                conn = None;
+                connection.discard();
             }
         }
         // The attachment that streamed the turn is gone, so nothing will end
         // it: settle it here rather than leave the session running.
-        if let Some(connection) = self.connection(&mut conn) {
-            let _ = self.end_turn(connection, None);
+        if let Ok(mut connection) = self.db_pool.open() {
+            let _ = self.end_turn(&mut connection, None);
         }
-    }
-
-    fn connection<'a>(&self, conn: &'a mut Option<DbConnection>) -> Option<&'a mut DbConnection> {
-        if conn.is_none() {
-            *conn = open_database(&self.db_path).ok();
-        }
-        conn.as_mut()
     }
 
     fn prompt_turn_in_flight(&self) -> bool {

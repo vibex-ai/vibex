@@ -985,15 +985,15 @@ impl McpAppBridgeService {
             .record_permission_request(request)
             .await?;
 
-        let database_path = self.agent_manager.database_path().to_path_buf();
+        let db_pool = self.agent_manager.database_pool().clone();
         let deadline = requested_at_ms + self.config.approval_ttl_ms;
         loop {
             tokio::time::sleep(Duration::from_millis(self.config.approval_poll_ms)).await;
             let resolved = tokio::task::spawn_blocking({
-                let database_path = database_path.clone();
+                let db_pool = db_pool.clone();
                 let request_id = req_id.clone();
                 move || {
-                    let connection = vibex_db::open_database(&database_path).ok()?;
+                    let connection = db_pool.open().ok()?;
                     PermissionRepository::get_request(&connection, &request_id).ok()?
                 }
             })
@@ -1017,7 +1017,7 @@ impl McpAppBridgeService {
         &self,
         session_id: &VibexSessionId,
     ) -> VibexResult<Option<vibex_core::WorkspaceId>> {
-        let conn = vibex_db::open_database(self.agent_manager.database_path())?;
+        let conn = self.agent_manager.database_pool().open()?;
         Ok(SessionRepository::get(&conn, session_id)?.map(|s| s.workspace_id))
     }
 
@@ -1025,7 +1025,7 @@ impl McpAppBridgeService {
         &self,
         session_id: &VibexSessionId,
     ) -> VibexResult<SessionRuntimeSelection> {
-        let conn = vibex_db::open_database(self.agent_manager.database_path())?;
+        let conn = self.agent_manager.database_pool().open()?;
         let session = SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
             VibexError::validation(
                 "session_not_found",

@@ -403,7 +403,7 @@ impl VibexWorkbench {
             .overflow_hidden()
             .rounded(px(COMPOSER_RUNTIME_CARD_RADIUS))
             .border_1()
-            .border_color(cx.theme().border.opacity(0.70))
+            .border_color(theme::popover_border_color(cx.theme()))
             .bg(cx.theme().popover)
             .shadow_lg()
             .child(
@@ -1889,7 +1889,7 @@ impl VibexWorkbench {
                             this.cursor_pointer()
                                 .tooltip(move |window, cx| {
                                     let image_source = tooltip_source.clone();
-                                    Tooltip::element(move |_, cx| {
+                                    Tooltip::element(move |_, _| {
                                         div()
                                             .max_w(px(preview_width
                                                 - COMPOSER_IMAGE_HOVER_PREVIEW_PADDING * 2.0))
@@ -1897,7 +1897,6 @@ impl VibexWorkbench {
                                                 - COMPOSER_IMAGE_HOVER_PREVIEW_PADDING * 2.0))
                                             .overflow_hidden()
                                             .rounded(px(9.0))
-                                            .bg(cx.theme().popover)
                                             .child(
                                                 img(image_source.clone())
                                                     .max_w_full()

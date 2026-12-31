@@ -9324,3 +9324,644 @@ fn side_chat_reasoning_and_tool_disclosures_mutate_only_side_chat_view(cx: &mut 
         );
     });
 }
+
+fn build_full_workbench_smoothness_fixture<'a>(
+    cx: &'a mut TestAppContext,
+    session_id_raw: &'static str,
+    window_size: Size<Pixels>,
+    turn_count: usize,
+) -> (
+    Entity<VibexWorkbench>,
+    VibexSessionId,
+    &'a mut VisualTestContext,
+) {
+    cx.update(gpui_component::init);
+    let session_id = VibexSessionId::parse(session_id_raw).unwrap();
+    let initial_session_id = session_id.clone();
+
+    let (workbench, cx) = cx.add_window_view(move |window, cx| {
+        let mut ui_state = DesktopUiStateV1::default();
+        ui_state.appearance.locale = LocaleMode::En;
+        ui_state.appearance.reduced_motion = false;
+        ui_state.workbench.sidebar_visible = true;
+        ui_state.session.turn_preview_rail = false;
+        ui_state.session.enhanced_command_execution_display = false;
+        let mut workbench = VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+        workbench.onboarding.open = false;
+        workbench.startup_loading = false;
+        workbench.startup_loading_indicator_visible = false;
+        workbench.startup_loading_indicator_task = None;
+        workbench.startup_loading_release_task = None;
+        workbench.agent_loading = false;
+        workbench.new_session_open = false;
+        workbench.selected_session_id = Some(initial_session_id.clone());
+        workbench.view_session_id = Some(initial_session_id.clone());
+
+        let mut items = Vec::new();
+        for turn in 0..turn_count {
+            let base = 1000 + turn as i64 * 4;
+            items.push(resume_test_timeline_item(
+                &initial_session_id,
+                base,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: format!(
+                        "Turn {turn}: please review the desktop layout animation and scrolling performance in detail."
+                    ),
+                    ..Default::default()
+                }),
+            ));
+            items.push(resume_test_timeline_item(
+                &initial_session_id,
+                base + 1,
+                TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: format!(
+                        "Detailed response for turn {turn}: {}\n\n- First wrapped bullet point explaining layout reflow costs across frames.\n- Second wrapped bullet point explaining scroll layer compositing and invalidation.",
+                        "Here is a realistic multi-sentence paragraph of markdown prose that wraps differently as the pane narrows. ".repeat(4)
+                    ),
+                    is_final: true,
+                }),
+            ));
+        }
+        workbench
+            .timeline
+            .replace_authoritative(initial_session_id, items);
+        workbench.timeline_has_older = false;
+        workbench.timeline_follow.set_following_bottom(true);
+        workbench.request_timeline_scroll_to_latest();
+        workbench.rebuild_timeline_sizes();
+        workbench
+    });
+
+    // Flush the initial deferred `begin_runtime_start` (which marks `Failed`
+    // when `config == None`), then restore `Ready` so the full workbench shell
+    // renders with sidebar, timeline, composer, and docked right panels.
+    cx.run_until_parked();
+    workbench.update(cx, |w, cx| {
+        w.runtime_status = RuntimeStatus::Ready;
+        w.startup_loading = false;
+        w.startup_loading_indicator_visible = false;
+        w.onboarding.open = false;
+        w.new_session_open = false;
+        cx.notify();
+    });
+    cx.simulate_resize(window_size);
+    for _ in 0..8 {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            let _ = window.draw(cx);
+        });
+    }
+    (workbench, session_id, cx)
+}
+
+#[gpui::test]
+fn docked_right_panel_open_locks_conversation_width_without_mid_slide_rewrap_or_live_chase(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, session_id, cx) = build_full_workbench_smoothness_fixture(
+        cx,
+        "session_dock_smooth_probe",
+        size(px(1280.0), px(820.0)),
+        3,
+    );
+    let (timeline_view, surface_view, composer_view, start_w) = workbench.read_with(cx, |w, _| {
+        (
+            w.timeline_view.clone().expect("timeline view"),
+            w.timeline_surface_views
+                .get(session_id.as_str())
+                .cloned()
+                .expect("surface view"),
+            w.composer_views
+                .get(session_id.as_str())
+                .cloned()
+                .expect("composer view"),
+            f32::from(w.timeline_scroll.viewport_bounds().size.width),
+        )
+    });
+
+    // --- Part 1: Medium window (1280x820) where prose wraps narrower ---
+    let tv_before = timeline_view.read_with(cx, |v, _| v.render_count.get());
+    let sv_before = surface_view.read_with(cx, |v, _| v.render_count.get());
+    let cv_before = composer_view.read_with(cx, |v, _| v.render_count.get());
+    cx.update(|window, _| window.reset_layout_stats());
+
+    workbench.update(cx, |w, cx| {
+        w.set_preview_visible_flag(true);
+        cx.notify();
+    });
+    let mut distinct_widths = Vec::new();
+    let mut distinct_origins_x = Vec::new();
+    let mut live_chase_armed = false;
+    for _ in 0..16 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            let _ = window.draw(cx);
+        });
+        let (list_origin_x, list_w, smooth_active) = workbench.read_with(cx, |w, _| {
+            let bounds = w.timeline_scroll.viewport_bounds();
+            (
+                f32::from(bounds.origin.x).round(),
+                f32::from(bounds.size.width).round(),
+                w.timeline_smooth_scroll.is_active(),
+            )
+        });
+        if distinct_widths.last().copied() != Some(list_w) {
+            distinct_widths.push(list_w);
+        }
+        if distinct_origins_x.last().copied() != Some(list_origin_x) {
+            distinct_origins_x.push(list_origin_x);
+        }
+        live_chase_armed |= smooth_active;
+    }
+    let tv_panel = timeline_view.read_with(cx, |v, _| v.render_count.get()) - tv_before;
+    let sv_panel = surface_view.read_with(cx, |v, _| v.render_count.get()) - sv_before;
+    let cv_panel = composer_view.read_with(cx, |v, _| v.render_count.get()) - cv_before;
+    assert_eq!(
+        distinct_widths.len(),
+        1,
+        "conversation list width must stay locked to its final endpoint across the entire 200ms slide: {distinct_widths:?}"
+    );
+    assert!(
+        distinct_widths[0] < start_w - 200.0,
+        "docked right panel must narrow the conversation column (start={start_w}, end={:?})",
+        distinct_widths
+    );
+    assert_eq!(
+        distinct_origins_x.len(),
+        1,
+        "when prose wraps narrower on a right-panel open, the locked column must anchor to the stationary left edge without right-then-left whiplash: {distinct_origins_x:?}"
+    );
+    assert!(
+        !live_chase_armed,
+        "narrowing a finished conversation must never arm LiveChase smooth bottom bounce"
+    );
+    assert!(
+        sv_panel < tv_panel,
+        "stationary locked TimelineSurfaceView must remain retained across intermediate animation frames instead of rebuilding on every slide frame (sv={sv_panel}, tv={tv_panel}, cv={cv_panel})"
+    );
+    assert!(
+        workbench.read_with(cx, |w, _| w.timeline_dock_locked_width.is_none()),
+        "width lock must release cleanly once the 200ms slide settles"
+    );
+
+    // --- Part 2: Wide window (1920x900) where prose stays capped at 820px ---
+    workbench.update(cx, |w, cx| {
+        w.set_preview_visible_flag(false);
+        cx.notify();
+    });
+    cx.simulate_resize(size(px(1920.0), px(900.0)));
+    for _ in 0..16 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            let _ = window.draw(cx);
+        });
+    }
+    let wide_start_w = workbench.read_with(cx, |w, _| {
+        f32::from(w.timeline_scroll.viewport_bounds().size.width)
+    });
+    cx.update(|window, _| window.reset_layout_stats());
+    workbench.update(cx, |w, cx| {
+        w.set_preview_visible_flag(true);
+        cx.notify();
+    });
+    let mut wide_widths = Vec::new();
+    let mut wide_origins_x = Vec::new();
+    let mut wide_live_chase = false;
+    for _ in 0..16 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            let _ = window.draw(cx);
+        });
+        let (origin_x, list_w, smooth_active) = workbench.read_with(cx, |w, _| {
+            let bounds = w.timeline_scroll.viewport_bounds();
+            (
+                f32::from(bounds.origin.x).round(),
+                f32::from(bounds.size.width).round(),
+                w.timeline_smooth_scroll.is_active(),
+            )
+        });
+        if wide_widths.last().copied() != Some(list_w) {
+            wide_widths.push(list_w);
+        }
+        if wide_origins_x.last().copied() != Some(origin_x) {
+            wide_origins_x.push(origin_x);
+        }
+        wide_live_chase |= smooth_active;
+    }
+    let wide_stats = cx.update(|window, _| window.layout_stats());
+    assert_eq!(
+        wide_widths.len(),
+        1,
+        "wide-window slide must keep a single locked list width: {wide_widths:?}"
+    );
+    assert!(
+        wide_widths[0] < wide_start_w - 200.0,
+        "docked right panel must narrow the wide conversation column (start={wide_start_w}, end={wide_widths:?})"
+    );
+    assert!(
+        wide_origins_x.len() >= 6,
+        "wide-window capped prose should glide smoothly left across frames: {wide_origins_x:?}"
+    );
+    assert!(
+        wide_origins_x.windows(2).all(|pair| pair[1] < pair[0]),
+        "wide-window glide must move strictly monotonically left without jitter: {wide_origins_x:?}"
+    );
+    assert_eq!(
+        wide_stats.lines_shaped, 0,
+        "capped prose sliding horizontally on a wide window must reshape zero text lines"
+    );
+    assert!(!wide_live_chase);
+}
+
+#[gpui::test]
+fn timeline_wheel_scroll_keeps_scroll_layer_composited_and_smooths_discrete_mouse_wheel(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, _session_id, cx) = build_full_workbench_smoothness_fixture(
+        cx,
+        "session_wheel_smooth_probe",
+        size(px(1280.0), px(820.0)),
+        24,
+    );
+    let (timeline_view, viewport) = workbench.read_with(cx, |w, _| {
+        (
+            w.timeline_view.clone().expect("timeline view"),
+            w.timeline_scroll.viewport_bounds(),
+        )
+    });
+
+    // --- Part 1: 24 consecutive trackpad pixel wheel frames stay composited ---
+    let tv_before = timeline_view.read_with(cx, |v, _| v.render_count.get());
+    cx.update(|window, _| window.reset_layout_stats());
+    for _ in 0..24 {
+        cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                    position: viewport.center(),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(40.0))),
+                    modifiers: Modifiers::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            let _ = window.draw(cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(16));
+    }
+    let scroll_stats = cx.update(|window, _| window.layout_stats());
+    let tv_scroll = timeline_view.read_with(cx, |v, _| v.render_count.get()) - tv_before;
+    assert_eq!(
+        tv_scroll, 0,
+        "continuous wheel scrolling must not rebuild TimelineView mid-gesture"
+    );
+    assert!(
+        scroll_stats.layer_frames_composited >= 20,
+        "wheel scroll must stay on gpui-fast's composited scroll layer (composited={})",
+        scroll_stats.layer_frames_composited
+    );
+    assert_eq!(
+        scroll_stats.layers_demoted, 0,
+        "wheel scroll must never demote the transcript scroll layer"
+    );
+
+    // Let inertia settle -> idle callback must surface the scroll-to-bottom control
+    // and drain any parked mid-scroll height measurements.
+    cx.executor()
+        .advance_clock(AGENT_TIMELINE_SCROLL_IDLE_DELAY + Duration::from_millis(40));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    workbench.read_with(cx, |w, _| {
+        assert!(
+            w.timeline_bottom_control.visible,
+            "scroll-to-bottom button must appear once scroll inertia settles"
+        );
+        assert!(
+            w.timeline_wheel_bridge
+                .borrow()
+                .parked_measurements
+                .is_empty(),
+            "parked mid-scroll height measurements must drain on idle"
+        );
+    });
+
+    // --- Part 2: Discrete mouse wheel (`ScrollDelta::Lines`) glides smoothly while composited ---
+    let offset_before_lines = workbench.read_with(cx, |w, _| f32::from(w.timeline_scroll_offset()));
+    cx.update(|window, _| window.reset_layout_stats());
+    cx.update(|window, cx| {
+        let _ = window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: viewport.center(),
+                delta: gpui::ScrollDelta::Lines(point(0.0, 3.0)),
+                modifiers: Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                ..Default::default()
+            }),
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let offset_frame0 = workbench.read_with(cx, |w, _| f32::from(w.timeline_scroll_offset()));
+    let mut glide_offsets = vec![offset_frame0 - offset_before_lines];
+    for _ in 0..14 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            let _ = window.draw(cx);
+        });
+        let delta = workbench.read_with(cx, |w, _| f32::from(w.timeline_scroll_offset()))
+            - offset_before_lines;
+        if glide_offsets
+            .last()
+            .is_none_or(|prev| (delta - *prev).abs() > 0.25)
+        {
+            glide_offsets.push(delta);
+        }
+    }
+    let lines_stats = cx.update(|window, _| window.layout_stats());
+    assert!(
+        glide_offsets.len() >= 4,
+        "a 3-line (60px) mouse wheel click should glide smoothly over multiple frames: {glide_offsets:?}"
+    );
+    assert!(
+        glide_offsets[0] > 10.0 && glide_offsets[0] < 35.0,
+        "first frame must respond immediately without teleporting the full 60px: {glide_offsets:?}"
+    );
+    let final_glide = *glide_offsets.last().unwrap();
+    assert!(
+        (final_glide - 60.0).abs() <= 2.0,
+        "discrete wheel glide must conserve the 60px detent distance (got {final_glide})"
+    );
+    assert!(
+        lines_stats.layer_frames_composited >= glide_offsets.len() as u64,
+        "every discrete wheel glide frame must stay composited (composited={}, steps={})",
+        lines_stats.layer_frames_composited,
+        glide_offsets.len()
+    );
+    assert_eq!(lines_stats.layers_demoted, 0);
+
+    // Direction reversal mid-glide must move downward on the very next frame.
+    cx.update(|window, cx| {
+        let _ = window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: viewport.center(),
+                delta: gpui::ScrollDelta::Lines(point(0.0, 3.0)),
+                modifiers: Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                ..Default::default()
+            }),
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let after_up = workbench.read_with(cx, |w, _| f32::from(w.timeline_scroll_offset()));
+    cx.executor().advance_clock(Duration::from_millis(16));
+    cx.update(|window, cx| {
+        let _ = window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: viewport.center(),
+                delta: gpui::ScrollDelta::Lines(point(0.0, -3.0)),
+                modifiers: Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                ..Default::default()
+            }),
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let after_reverse = workbench.read_with(cx, |w, _| f32::from(w.timeline_scroll_offset()));
+    assert!(
+        after_reverse < after_up - 10.0,
+        "reversing wheel direction must scroll downward immediately (up={after_up}, reversed={after_reverse})"
+    );
+
+    // Pixel wheel event must immediately cancel any remaining discrete wheel glide.
+    cx.executor().advance_clock(Duration::from_millis(16));
+    cx.update(|window, cx| {
+        let _ = window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: viewport.center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(20.0))),
+                modifiers: Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                ..Default::default()
+            }),
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    assert!(
+        workbench.read_with(cx, |w, _| !w
+            .timeline_wheel_bridge
+            .borrow()
+            .smoother
+            .is_active()),
+        "trackpad pixel scroll must immediately cancel discrete wheel smoothing"
+    );
+
+    // Under `reduced_motion`, discrete `ScrollDelta::Lines` must snap in 1 frame.
+    workbench.update(cx, |w, cx| {
+        w.ui_state.appearance.reduced_motion = true;
+        w.sync_timeline_wheel_bridge();
+        cx.notify();
+    });
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let before_reduced = workbench.read_with(cx, |w, _| f32::from(w.timeline_scroll_offset()));
+    cx.update(|window, cx| {
+        let _ = window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: viewport.center(),
+                delta: gpui::ScrollDelta::Lines(point(0.0, 3.0)),
+                modifiers: Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                ..Default::default()
+            }),
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let after_reduced = workbench.read_with(cx, |w, _| f32::from(w.timeline_scroll_offset()));
+    assert!(
+        (after_reduced - before_reduced - 60.0).abs() <= 2.0,
+        "reduced_motion must snap discrete wheel clicks in a single frame (delta={})",
+        after_reduced - before_reduced
+    );
+}
+
+#[gpui::test]
+fn discrete_mouse_wheel_on_fresh_session_does_not_panic_during_layer_promotion(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, session_id, cx) = build_full_workbench_smoothness_fixture(
+        cx,
+        "session_wheel_fresh_promotion",
+        size(px(1280.0), px(820.0)),
+        24,
+    );
+    // Populate realistic coding turns with multiple interactive tool rows so
+    // overscan rows carry more dispatch nodes than the trailing composer/rail.
+    workbench.update(cx, |w, cx| {
+        let mut items = Vec::new();
+        for turn in 0..24_usize {
+            let base = 2000 + turn as i64 * 20;
+            items.push(resume_test_timeline_item(
+                &session_id,
+                base,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: format!("Turn {turn}: inspect workspace and run checks."),
+                    ..Default::default()
+                }),
+            ));
+            for tool in 0..8_usize {
+                items.push(resume_test_timeline_item(
+                    &session_id,
+                    base + 1 + tool as i64,
+                    TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                        tool_call_id: format!("call_{turn}_{tool}"),
+                        tool_name: "read_file".into(),
+                        status: vibex_core::ToolCallStatus::Completed,
+                        summary: format!("Read file_{turn}_{tool}.rs"),
+                        input_summary: Some(format!("path=src/mod_{turn}_{tool}.rs")),
+                        output_summary: Some("ok".into()),
+                        raw_extension: None,
+                    }),
+                ));
+            }
+            items.push(resume_test_timeline_item(
+                &session_id,
+                base + 10,
+                TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: format!(
+                        "Turn {turn} summary with links [a.rs](file:///tmp/a_{turn}.rs) [b.rs](file:///tmp/b_{turn}.rs) [c.rs](file:///tmp/c_{turn}.rs):\n\n```rust\nfn example_{turn}_1() {{ println!(\"ok\"); }}\n```\n\n```rust\nfn example_{turn}_2() {{ println!(\"ok\"); }}\n```\n\n{}",
+                        "Detailed prose line explaining the verification results across modules. "
+                            .repeat(3)
+                    ),
+                    is_final: true,
+                }),
+            ));
+        }
+        w.timeline.replace_authoritative(session_id.clone(), items);
+        w.timeline_has_older = false;
+        w.timeline_follow.set_following_bottom(true);
+        w.request_timeline_scroll_to_latest();
+        w.rebuild_timeline_sizes();
+        w.ui_state.session.turn_preview_rail = true;
+        w.turn_preview_rail_visible = true;
+        let turns = w.conversation_turns_cached();
+        for turn in turns.iter() {
+            w.timeline_process_expansion.insert(turn.id.clone(), true);
+        }
+        cx.notify();
+    });
+    for _ in 0..8 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            let _ = window.draw(cx);
+        });
+    }
+    let viewport = workbench.read_with(cx, |w, _| w.timeline_scroll.viewport_bounds());
+    let offset_before = workbench.read_with(cx, |w, _| f32::from(w.timeline_scroll_offset()));
+
+    // First interaction on an unpromoted list with a clean sibling offset reader
+    // (`TurnPreviewRailView`) is a series of discrete mouse wheel clicks
+    // (`ScrollDelta::Lines`), exercising layer promotion, multi-frame damped
+    // `on_next_frame` steps, and overscan repaints without hitting gpui-fast's
+    // `try_splice_prepaint` rollback bug (`key_dispatch.rs:179`).
+    cx.update(|window, _| window.reset_layout_stats());
+    for click in 0..4 {
+        cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                    position: viewport.center(),
+                    delta: gpui::ScrollDelta::Lines(point(0.0, 3.0)),
+                    modifiers: Modifiers::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            let _ = window.draw(cx);
+        });
+        let frames = if click == 3 { 16 } else { 4 };
+        for _ in 0..frames {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                let _ = window.draw(cx);
+            });
+        }
+    }
+    let stats = cx.update(|window, _| window.layout_stats());
+    let offset_after = workbench.read_with(cx, |w, _| f32::from(w.timeline_scroll_offset()));
+    assert!(
+        offset_after - offset_before >= 180.0,
+        "fresh discrete mouse wheel scroll must advance cleanly without panicking (delta={})",
+        offset_after - offset_before
+    );
+    assert_eq!(
+        stats.layers_demoted, 0,
+        "discrete mouse wheel glide with TurnPreviewRailView must not demote the scroll layer"
+    );
+    assert!(
+        stats.layer_frames_composited >= 8,
+        "discrete mouse wheel glide should promote and composite the list scroll layer (composited={})",
+        stats.layer_frames_composited
+    );
+
+    // Repeat after a window resize (which drops all scroll layers in gpui-fast)
+    // so fresh promotion is exercised again from a settled state.
+    cx.simulate_resize(size(px(1320.0), px(840.0)));
+    for _ in 0..8 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            let _ = window.draw(cx);
+        });
+    }
+    let viewport = workbench.read_with(cx, |w, _| w.timeline_scroll.viewport_bounds());
+    let offset_before_resize_wheel =
+        workbench.read_with(cx, |w, _| f32::from(w.timeline_scroll_offset()));
+    cx.update(|window, cx| {
+        let _ = window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: viewport.center(),
+                delta: gpui::ScrollDelta::Lines(point(0.0, 3.0)),
+                modifiers: Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                ..Default::default()
+            }),
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    for _ in 0..16 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            let _ = window.draw(cx);
+        });
+    }
+    let offset_after_resize_wheel =
+        workbench.read_with(cx, |w, _| f32::from(w.timeline_scroll_offset()));
+    assert!(
+        offset_after_resize_wheel - offset_before_resize_wheel >= 55.0,
+        "post-resize discrete mouse wheel scroll must glide cleanly without panicking (delta={})",
+        offset_after_resize_wheel - offset_before_resize_wheel
+    );
+}

@@ -2325,6 +2325,13 @@ pub(in crate::app) fn timeline_turn_conclusion_row(
 /// through to the underlying list, while wallpaper-faded backgrounds scale
 /// proportionally via `Hsla::opacity` without double-compounding alpha.
 pub(in crate::app) fn render_timeline_top_fade_veil(background: Hsla) -> AnyElement {
+    // Over a translucent wallpaper surface, damp the edge veil so it softens
+    // scrolling lines without forming a visible translucent band.
+    let background = if background.a < 0.99 {
+        background.opacity(0.20)
+    } else {
+        background
+    };
     let mut veil = v_flex()
         .absolute()
         .top_0()

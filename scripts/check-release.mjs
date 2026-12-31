@@ -274,16 +274,27 @@ function validatePackaging() {
     "the Windows NSIS installer must use lzma compression"
   );
   assert(
+    nsisTemplate.includes("SetCompressorDictSize 32"),
+    "the Windows NSIS template must configure a 32 MiB LZMA dictionary"
+  );
+  assert(
     source("scripts/build-channel.mjs").includes('"vibex-installer-env"'),
-    "the channel build does not build the Windows PATH helper"
+    "the channel build does not build the Windows PATH helper and CLI proxy crate"
   );
   assert(
-    source("scripts/package-desktop-release.mjs").includes('path = "vibex-installer-env"'),
-    "the Windows package does not ship the PATH helper"
+    !source("scripts/build-channel.mjs").includes('"vibex-client"'),
+    "the channel build still compiles a duplicate standalone vibex-client binary on Windows"
   );
   assert(
-    existsSync(path("crates/installer-env/Cargo.toml")),
-    "the installer PATH helper crate is missing"
+    source("scripts/package-desktop-release.mjs").includes('path = "vibex-installer-env"') &&
+      source("scripts/package-desktop-release.mjs").includes("stageWindowsBinaries") &&
+      source("scripts/package-desktop-release.mjs").includes('"vibex-cli-proxy.exe"'),
+    "the Windows package must stage the PATH helper and thin vibex-cli-proxy launcher"
+  );
+  assert(
+    existsSync(path("crates/installer-env/Cargo.toml")) &&
+      source("crates/installer-env/Cargo.toml").includes('name = "vibex-cli-proxy"'),
+    "the installer PATH helper / Windows CLI proxy crate is missing vibex-cli-proxy"
   );
   const installerEnv = source("crates/installer-env/src/registry.rs");
   for (const required of [
@@ -359,8 +370,8 @@ function validatePackaging() {
     ["linux", "aarch64", "ubuntu-24.04", "aarch64-unknown-linux-gnu"],
     ["macos", "x86_64", "macos-15", "x86_64-apple-darwin"],
     ["macos", "aarch64", "macos-15", "aarch64-apple-darwin"],
-    ["windows", "x86_64", "windows-2022", "x86_64-pc-windows-msvc"],
-    ["windows", "aarch64", "windows-2022", "aarch64-pc-windows-msvc"]
+    ["windows", "x86_64", "windows-2025", "x86_64-pc-windows-msvc"],
+    ["windows", "aarch64", "windows-2025", "aarch64-pc-windows-msvc"]
   ];
   for (const [platform, arch, runner, target] of releaseMatrix) {
     const matrixEntry = `platform: ${platform}\n            runner: ${runner}\n            arch: ${arch}\n            target: ${target}`;
@@ -954,6 +965,18 @@ function validatePackaging() {
     assert(
       buildChannelScript.includes(required),
       `channel build script is missing Linux lld/ICF wiring ${required}`
+    );
+  }
+  for (const required of [
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "lld-link.exe",
+    "link-arg=/OPT:REF",
+    "link-arg=/OPT:ICF"
+  ]) {
+    assert(
+      buildChannelScript.includes(required),
+      `channel build script is missing Windows lld-link/ICF wiring ${required}`
     );
   }
 }

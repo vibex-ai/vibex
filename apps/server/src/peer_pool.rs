@@ -22,7 +22,7 @@ use vibex_core::{
     SessionRuntimeOptionCatalog, SteerAgentMessageRequest, SteerAgentMessageResult, TimelineItem,
     TimelinePage, VibexError, VibexSessionId, normalize_peer_instance_id, unix_timestamp_ms,
 };
-use vibex_db::{PeerInstanceRepository, RuntimeIdentityRepository, open_database};
+use vibex_db::{DbConnectionPool, PeerInstanceRepository, RuntimeIdentityRepository};
 use vibex_desktop_runtime::{
     PeerBotEventSubscription, PeerEventSubscription, PeerFuture, PeerLiveEvent, PeerPoolHandle,
     PeerRuntimeClient, PeerRuntimePool,
@@ -478,7 +478,7 @@ struct PeerSupervisorContext {
     backend: Arc<WebRemoteBackend>,
     slots: Arc<RwLock<BTreeMap<String, ServerPeerSlot>>>,
     handle: PeerPoolHandle,
-    db_path: PathBuf,
+    db_pool: DbConnectionPool,
 }
 
 fn is_terminal_peer_connect_error(error: &BackendError) -> bool {
@@ -506,8 +506,8 @@ fn sanitize_peer_display_name(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn resolve_local_peer_display_name(db_path: &Path) -> String {
-    if let Ok(conn) = open_database(db_path)
+fn resolve_local_peer_display_name(db_pool: &DbConnectionPool) -> String {
+    if let Ok(conn) = db_pool.open()
         && let Ok(Some(name)) = RuntimeIdentityRepository::display_name(&conn)
         && let Some(clean) = sanitize_peer_display_name(&name)
     {
@@ -574,7 +574,7 @@ fn spawn_peer_supervisor(
                         .map(|info| info.server_display_name)
                         .filter(|name| !name.trim().is_empty());
                     if let Some(ref name) = observed_name
-                        && let Ok(conn) = open_database(&ctx.db_path)
+                        && let Ok(conn) = ctx.db_pool.open()
                     {
                         let _ = PeerInstanceRepository::update_display_name_if_placeholder(
                             &conn,
@@ -753,7 +753,7 @@ fn spawn_peer_supervisor(
 
 pub struct ServerPeerPool {
     home_dir: PathBuf,
-    db_path: PathBuf,
+    db_pool: DbConnectionPool,
     tokio_handle: tokio::runtime::Handle,
     peer_pool_handle: PeerPoolHandle,
     slots: Arc<RwLock<BTreeMap<String, ServerPeerSlot>>>,
@@ -766,9 +766,10 @@ impl ServerPeerPool {
         tokio_handle: tokio::runtime::Handle,
         peer_pool_handle: PeerPoolHandle,
     ) -> Arc<Self> {
+        let db_pool = DbConnectionPool::new(&db_path);
         let pool = Arc::new(Self {
             home_dir,
-            db_path,
+            db_pool,
             tokio_handle,
             peer_pool_handle,
             slots: Arc::new(RwLock::new(BTreeMap::new())),
@@ -846,7 +847,7 @@ impl PeerRuntimePool for ServerPeerPool {
     }
 
     fn refresh_from_registry(&self) {
-        let Ok(conn) = open_database(&self.db_path) else {
+        let Ok(conn) = self.db_pool.open() else {
             return;
         };
         let Ok(records) = PeerInstanceRepository::list(&conn, true) else {
@@ -900,7 +901,7 @@ impl PeerRuntimePool for ServerPeerPool {
                                     backend,
                                     slots: Arc::clone(&self.slots),
                                     handle: self.peer_pool_handle.clone(),
-                                    db_path: self.db_path.clone(),
+                                    db_pool: self.db_pool.clone(),
                                 },
                             ));
                         }
@@ -928,7 +929,7 @@ impl PeerRuntimePool for ServerPeerPool {
                             backend: b,
                             slots: Arc::clone(&self.slots),
                             handle: self.peer_pool_handle.clone(),
-                            db_path: self.db_path.clone(),
+                            db_pool: self.db_pool.clone(),
                         },
                     )),
                     _ => None,
@@ -974,7 +975,7 @@ impl PeerRuntimePool for ServerPeerPool {
         sender_display_name: Option<String>,
         default_preset: vibex_core::BotPeerLinkPreset,
     ) -> PeerFuture<'_, PeerInstanceRecord> {
-        let db_path = self.db_path.clone();
+        let db_pool = self.db_pool.clone();
         let home_dir = self.home_dir.clone();
         let slots = Arc::clone(&self.slots);
         let peer_pool_handle = self.peer_pool_handle.clone();
@@ -1044,7 +1045,7 @@ impl PeerRuntimePool for ServerPeerPool {
             });
             let identity =
                 ClientDeviceIdentity::generate(DeviceId::new()).map_err(backend_error_to_vibex)?;
-            let local_label = resolve_local_peer_display_name(&db_path);
+            let local_label = resolve_local_peer_display_name(&db_pool);
             let request = pairing_claim_request(
                 &offer,
                 &local_label,
@@ -1157,7 +1158,7 @@ impl PeerRuntimePool for ServerPeerPool {
                     format!("failed to encode reciprocal peer endpoint: {err}"),
                 )
             })?;
-            let conn = open_database(&db_path)?;
+            let conn = db_pool.open()?;
             let record = PeerInstanceRepository::upsert(
                 &conn,
                 &UpsertPeerInstanceRequest {
@@ -1194,7 +1195,7 @@ impl PeerRuntimePool for ServerPeerPool {
                         backend: Arc::clone(&backend),
                         slots: Arc::clone(&slots),
                         handle: peer_pool_handle.clone(),
-                        db_path: db_path.clone(),
+                        db_pool: db_pool.clone(),
                     },
                 );
                 let displaced = {
@@ -1321,7 +1322,7 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("vibex.db");
-        let mut conn = open_database(&db_path).unwrap();
+        let mut conn = vibex_db::open_database(&db_path).unwrap();
         vibex_db::apply_migrations(&mut conn).unwrap();
         PeerInstanceRepository::upsert(
             &conn,
@@ -1514,13 +1515,16 @@ mod tests {
     fn resolve_local_peer_display_name_prefers_runtime_identity_from_db() {
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("vibex.db");
-        let mut conn = open_database(&db_path).unwrap();
+        let mut conn = vibex_db::open_database(&db_path).unwrap();
         vibex_db::apply_migrations(&mut conn).unwrap();
         RuntimeIdentityRepository::set_display_name(&conn, "dev-home", unix_timestamp_ms())
             .unwrap();
         drop(conn);
 
-        assert_eq!(resolve_local_peer_display_name(&db_path), "dev-home");
+        assert_eq!(
+            resolve_local_peer_display_name(&DbConnectionPool::new(&db_path)),
+            "dev-home"
+        );
     }
 
     #[test]

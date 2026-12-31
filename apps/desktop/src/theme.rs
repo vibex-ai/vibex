@@ -97,9 +97,36 @@ static WALLPAPER: AtomicBool = AtomicBool::new(false);
 
 /// Whether the docked left sidebar currently uses a frosted-glass / acrylic
 /// surface. Mirrored here so paint helpers without `VibexWorkbench` access
-/// (selected-row and sidebar button variants) stay aligned with the active
-/// appearance.
+/// (selected-row, sidebar button variants, and frosted secondary surfaces)
+/// stay aligned with the active appearance.
 static SIDEBAR_FROSTED_GLASS: AtomicBool = AtomicBool::new(false);
+
+/// Whether high-contrast mode is currently active. Mirrored alongside
+/// [`SIDEBAR_FROSTED_GLASS`] so paint-time frosted secondary surfaces keep
+/// their elevated contrast floor without needing an `AppearanceUiState` handle.
+static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
+
+/// Fixed high-coverage frosted-glass tint opacity for secondary floating
+/// surfaces (dropdowns, context menus, popovers, tooltips, and command panels)
+/// when frosted glass is enabled.
+///
+/// In-window popups sit directly over sharp text and icons inside the same
+/// window without per-element backdrop blur, so the tint stays near-opaque
+/// (`0.97` dark / `0.98` light) to prevent underlying text ghosting while
+/// keeping frosted specular rims, elevation shadows, and translucent inner
+/// overlay chrome active. Decoupled from `sidebar_frosted_glass_opacity_percent`
+/// so lowering the sidebar slider never degrades overlay legibility.
+pub const FROSTED_POPOVER_OPACITY_DARK: f32 = 0.97;
+pub const FROSTED_POPOVER_OPACITY_LIGHT: f32 = 0.98;
+pub const FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_DARK: f32 = 1.0;
+pub const FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_LIGHT: f32 = 1.0;
+
+/// Fixed high-coverage frosted-glass tint opacity for floating sidebar overlays
+/// (hover-peek and narrow-window drawer) when frosted glass is enabled.
+pub const FROSTED_FLOATING_SIDEBAR_OPACITY_DARK: f32 = 0.96;
+pub const FROSTED_FLOATING_SIDEBAR_OPACITY_LIGHT: f32 = 0.97;
+pub const FROSTED_FLOATING_SIDEBAR_OPACITY_HIGH_CONTRAST_DARK: f32 = 1.0;
+pub const FROSTED_FLOATING_SIDEBAR_OPACITY_HIGH_CONTRAST_LIGHT: f32 = 1.0;
 
 /// Whether the docked left sidebar currently renders on a frosted-glass surface.
 pub fn sidebar_frosted_glass_enabled() -> bool {
@@ -109,6 +136,84 @@ pub fn sidebar_frosted_glass_enabled() -> bool {
 /// Synchronizes the process-wide frosted-sidebar flag.
 pub fn set_sidebar_frosted_glass_active(enabled: bool) {
     SIDEBAR_FROSTED_GLASS.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether high-contrast mode is currently mirrored for paint-time helpers.
+pub fn high_contrast_enabled() -> bool {
+    HIGH_CONTRAST.load(Ordering::Relaxed)
+}
+
+/// Fixed frosted-glass tint alpha for secondary floating surfaces (dropdowns,
+/// context menus, popovers, tooltips, and command palettes).
+pub fn frosted_popover_opacity(is_dark: bool, high_contrast: bool) -> f32 {
+    match (is_dark, high_contrast) {
+        (true, true) => FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_DARK,
+        (false, true) => FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_LIGHT,
+        (true, false) => FROSTED_POPOVER_OPACITY_DARK,
+        (false, false) => FROSTED_POPOVER_OPACITY_LIGHT,
+    }
+}
+
+/// Secondary floating surface fill (`popover`) resolved for an explicit
+/// [`AppearanceUiState`].
+///
+/// When frosted glass is enabled, applies the fixed high-legibility frosted
+/// glass density regardless of `sidebar_frosted_glass_opacity_percent`.
+pub fn popover_surface(appearance: &AppearanceUiState, is_dark: bool) -> Hsla {
+    let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "popover");
+    if appearance.sidebar_frosted_glass {
+        authored.alpha(frosted_popover_opacity(is_dark, appearance.high_contrast))
+    } else if wallpaper_backdrop() {
+        vibex_ui::wallpaper_surface("popover", authored, is_dark)
+    } else {
+        authored
+    }
+}
+
+/// Popover / dropdown surface fill inside the opaque Settings modal.
+///
+/// Keeps Settings dropdowns and overflow menus aligned with the fixed frosted
+/// glass density when frosted glass is enabled, while staying solid opaque over
+/// wallpapers when frosted glass is off.
+pub fn settings_popover_surface(is_dark: bool) -> Hsla {
+    let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "popover").alpha(1.0);
+    if sidebar_frosted_glass_enabled() {
+        authored.alpha(frosted_popover_opacity(is_dark, high_contrast_enabled()))
+    } else {
+        authored
+    }
+}
+
+/// Surface fill for floating sidebar overlays (hover-preview and drawer) when
+/// frosted glass is enabled, using a fixed readable tint density independent
+/// of the docked sidebar opacity slider.
+pub fn floating_sidebar_surface(appearance: &AppearanceUiState, is_dark: bool) -> Hsla {
+    if !appearance.sidebar_frosted_glass {
+        return semantic_color("sidebar", is_dark);
+    }
+    let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "sidebar");
+    let alpha = match (is_dark, appearance.high_contrast) {
+        (true, true) => FROSTED_FLOATING_SIDEBAR_OPACITY_HIGH_CONTRAST_DARK,
+        (false, true) => FROSTED_FLOATING_SIDEBAR_OPACITY_HIGH_CONTRAST_LIGHT,
+        (true, false) => FROSTED_FLOATING_SIDEBAR_OPACITY_DARK,
+        (false, false) => FROSTED_FLOATING_SIDEBAR_OPACITY_LIGHT,
+    };
+    authored.alpha(alpha)
+}
+
+/// Outer 1 px border color for secondary floating surfaces (dropdowns, custom
+/// popovers, and command panels).
+///
+/// When frosted glass is enabled (outside high-contrast mode, which raises
+/// `theme.border` directly), paints a subtle specular glass rim aligned with
+/// the frosted sidebar chrome.
+pub fn popover_border_color(theme: &Theme) -> Hsla {
+    if sidebar_frosted_glass_enabled() && !high_contrast_enabled() {
+        return theme
+            .foreground
+            .alpha(if theme.is_dark() { 0.14 } else { 0.11 });
+    }
+    theme.border
 }
 
 /// Active unscaled window zoom (`window_scale_percent`, 75–200) and unscaled
@@ -159,6 +264,12 @@ fn set_wallpaper_backdrop(backdrop: Backdrop) {
 
 fn wallpaper_backdrop() -> bool {
     WALLPAPER.load(Ordering::Relaxed)
+}
+
+/// Whether a custom or theme-pack wallpaper is currently painted behind the
+/// workbench surfaces.
+pub fn wallpaper_backdrop_active() -> bool {
+    wallpaper_backdrop()
 }
 
 fn mode_slot(mode: GpuiThemeMode) -> &'static AtomicUsize {
@@ -287,6 +398,7 @@ fn effective_interface_font_selection_with<'a>(
     Some(family)
 }
 
+#[cfg(test)]
 fn resolve_interface_font_family_with(
     configured: Option<&str>,
     require_installed_bundled_inter: bool,
@@ -302,6 +414,34 @@ fn resolve_interface_font_family_with(
     .into()
 }
 
+static BUNDLED_INTERFACE_FONT_AVAILABLE_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<Option<(u64, bool)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+fn bundled_interface_font_available(cx: &App) -> bool {
+    let generation = crate::platform::font_table_generation();
+    #[cfg(not(test))]
+    {
+        let cached = *BUNDLED_INTERFACE_FONT_AVAILABLE_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_generation, available)) = cached
+            && cached_generation == generation
+        {
+            return available;
+        }
+    }
+    let available = cx
+        .text_system()
+        .all_font_names()
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(INTERFACE_TYPOGRAPHY.family));
+    *BUNDLED_INTERFACE_FONT_AVAILABLE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((generation, available));
+    available
+}
+
 fn resolve_interface_font_family(configured: Option<&str>, cx: &App) -> gpui::SharedString {
     let Some(family) = configured
         .map(str::trim)
@@ -312,8 +452,11 @@ fn resolve_interface_font_family(configured: Option<&str>, cx: &App) -> gpui::Sh
     if cfg!(any(target_os = "windows", target_os = "linux"))
         && family.eq_ignore_ascii_case(INTERFACE_TYPOGRAPHY.family)
     {
-        let available = cx.text_system().all_font_names();
-        return resolve_interface_font_family_with(Some(family), true, &available);
+        return if bundled_interface_font_available(cx) {
+            family.to_string().into()
+        } else {
+            SYSTEM_UI_FONT_FAMILY.into()
+        };
     }
     family.to_string().into()
 }
@@ -325,12 +468,20 @@ fn shared_code_font_family() -> gpui::SharedString {
     }
 }
 
-/// Load user theme files from `home` into the shared catalog.
+/// Load user theme files from `<home>/themes` into the shared catalog without
+/// touching `vibex.db`.
 ///
-/// Called once at startup, before the persisted selection is applied, so a
-/// saved custom theme resolves on the first frame. A file that does not
-/// compile is reported and skipped — it never keeps the app from starting, and
-/// never hides the themes in its valid siblings.
+/// Called on the startup UI thread so local theme files resolve on the first
+/// frame without blocking on SQLite before the runtime acquires the home lock.
+pub fn install_user_theme_files(home: &std::path::Path) {
+    let _ = reload_user_and_plugin_themes(home, Vec::new());
+}
+
+/// Load user theme files from `home` and enabled plugin themes from `vibex.db`
+/// into the shared catalog.
+///
+/// A file that does not compile is reported and skipped — it never keeps the
+/// app from starting, and never hides the themes in its valid siblings.
 pub fn install_user_themes(home: &std::path::Path) {
     let _ = reload_installed_themes(home);
 }
@@ -1315,6 +1466,7 @@ fn apply_appearance_inner(
     };
     set_wallpaper_backdrop(effective_backdrop);
     set_sidebar_frosted_glass_active(appearance.sidebar_frosted_glass);
+    HIGH_CONTRAST.store(appearance.high_contrast, Ordering::Relaxed);
     // Keep gpui's global animation flag in step with the user preference: the
     // vendored gpui snaps every `with_animation` element (modal slides, menu
     // fades, entrance lifts) to its end state and schedules no frames while it
@@ -1459,6 +1611,12 @@ fn apply_appearance_inner(
         // `semantic_color`; setting the same alpha again lands on one color.
         if effective_backdrop.is_wallpaper() {
             vibex_ui::let_wallpaper_through(theme, is_dark);
+            // Keep secondary floating surfaces at their fixed frosted-glass
+            // legibility floor rather than dropping to the wallpaper raised
+            // tier when frosted glass is enabled.
+            if appearance.sidebar_frosted_glass {
+                apply_semantic_popover_colors(theme, is_dark);
+            }
         }
         // Unified modal entrance & exit motion: calm 220ms quintic ease-out
         // (quick start, long gentle settle, zero overshoot) with a subtle 6px
@@ -1698,7 +1856,7 @@ pub fn left_activity_rail_surface(
     };
 
     if floating_sheets {
-        if appearance.sidebar_frosted_glass {
+        if appearance.sidebar_frosted_glass || has_wallpaper {
             let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "sidebar");
             let tint = shift_lightness(authored, 0.025, 0.04);
             let overlay_alpha = if appearance.high_contrast {
@@ -1768,7 +1926,16 @@ pub fn window_controls_divider_color(
 
 /// Elevated `Sheet` paper fill placed over the `Desk` baseplate in
 /// `WorkspaceSurfaceStyle::FloatingSheets` mode.
+///
+/// Over a wallpaper, the `Desk` baseplate already paints the first translucent
+/// layer across the window, so the `Sheet` adds a calibrated lift step rather
+/// than compounding a second full base layer on top of it.
 pub fn sheet_surface(is_dark: bool) -> Hsla {
+    if wallpaper_backdrop() {
+        let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "background");
+        let surfaces = vibex_ui::WallpaperSurfaces::for_appearance(is_dark);
+        return authored.alpha(surfaces.sheet_lift);
+    }
     semantic_color("background", is_dark)
 }
 
@@ -1779,7 +1946,13 @@ pub fn sheet_border_color(appearance: &AppearanceUiState, focused: bool, is_dark
     if appearance.high_contrast {
         return fg.alpha(if focused { 0.62 } else { 0.34 });
     }
-    let base = fg.alpha(if is_dark { 0.095 } else { 0.085 });
+    let glass_rim = appearance.sidebar_frosted_glass || wallpaper_backdrop();
+    let base = fg.alpha(match (is_dark, glass_rim) {
+        (true, true) => 0.14,
+        (false, true) => 0.11,
+        (true, false) => 0.095,
+        (false, false) => 0.085,
+    });
     if focused {
         let primary = semantic_color("primary", is_dark);
         mix(base, primary.alpha(if is_dark { 0.56 } else { 0.46 }), 0.62)
@@ -1801,6 +1974,9 @@ pub fn scaled_font_size(size: u16, window_scale_percent: u16) -> gpui::Pixels {
 /// palette authored.
 pub(crate) fn semantic_color(name: &str, dark: bool) -> Hsla {
     let color = semantic_color_for(&active_theme(model_mode(dark)), name);
+    if name == "popover" && sidebar_frosted_glass_enabled() {
+        return color.alpha(frosted_popover_opacity(dark, high_contrast_enabled()));
+    }
     if wallpaper_backdrop() {
         return vibex_ui::wallpaper_surface(name, color, dark);
     }
@@ -1877,6 +2053,7 @@ mod tests {
         dark: usize,
         wallpaper: bool,
         frosted_sidebar: bool,
+        high_contrast: bool,
     }
 
     impl SlotRestore {
@@ -1886,6 +2063,7 @@ mod tests {
                 dark: mode_slot(GpuiThemeMode::Dark).load(Ordering::Relaxed),
                 wallpaper: wallpaper_backdrop(),
                 frosted_sidebar: sidebar_frosted_glass_enabled(),
+                high_contrast: high_contrast_enabled(),
             }
         }
     }
@@ -1896,6 +2074,7 @@ mod tests {
             mode_slot(GpuiThemeMode::Dark).store(self.dark, Ordering::Relaxed);
             WALLPAPER.store(self.wallpaper, Ordering::Relaxed);
             SIDEBAR_FROSTED_GLASS.store(self.frosted_sidebar, Ordering::Relaxed);
+            HIGH_CONTRAST.store(self.high_contrast, Ordering::Relaxed);
         }
     }
 
@@ -2113,22 +2292,26 @@ mod tests {
                     authored_alpha("muted-foreground"),
                     "{mode:?}: ink is never a container"
                 );
-                if dark {
-                    // A dark appearance separates its page from its plates by
-                    // tone already, so the plates keep the authored color.
-                    assert_eq!(semantic_color("card", dark).a, authored_alpha("card"));
-                    assert_eq!(
-                        semantic_color("composer-surface", dark).a,
-                        authored_alpha("composer-surface")
-                    );
-                } else {
-                    assert_eq!(
-                        semantic_color("card", dark).a,
-                        surfaces.raised,
-                        "{mode:?}: a light plate the color of the page has to fade"
-                    );
-                    assert_eq!(semantic_color("composer-surface", dark).a, surfaces.raised);
-                }
+                assert_eq!(
+                    semantic_color("card", dark).a,
+                    surfaces.elevated,
+                    "{mode:?}: focal card plates use the elevated glass tier"
+                );
+                assert_eq!(
+                    semantic_color("composer-surface", dark).a,
+                    surfaces.elevated,
+                    "{mode:?}: composer uses the elevated glass tier"
+                );
+                assert_eq!(
+                    sheet_surface(dark).a,
+                    surfaces.sheet_lift,
+                    "{mode:?}: floating sheet adds a calibrated lift step over the desk"
+                );
+                let rim = sheet_border_color(&appearance, false, dark);
+                assert!(
+                    (rim.a - if dark { 0.14 } else { 0.11 }).abs() < 1e-4,
+                    "{mode:?}: floating sheet carries a crisp glass rim over a wallpaper"
+                );
 
                 assert_eq!(
                     page_plate(dark),
@@ -2439,6 +2622,8 @@ mod tests {
 
     #[test]
     fn semantic_popover_colors_cover_custom_and_component_menu_paths() {
+        let _guard = slot_guard();
+        let _slots = SlotRestore::capture();
         for is_dark in [false, true] {
             let mut theme = Theme::default();
             apply_semantic_popover_colors(&mut theme, is_dark);
@@ -2657,6 +2842,130 @@ mod tests {
         for is_dark in [true, false] {
             let hc_divider = window_controls_divider_color(&high_contrast, true, is_dark);
             assert!(hc_divider.a > 0.20 && hc_divider.a < 0.35);
+        }
+    }
+
+    #[gpui::test]
+    fn frosted_secondary_surfaces_keep_fixed_legible_opacity(cx: &mut gpui::TestAppContext) {
+        let _guard = slot_guard();
+        let _slots = SlotRestore::capture();
+        let _native = NativeAppearanceRestore::capture();
+        cx.update(gpui_component::init);
+
+        for (mode, is_dark, expected_alpha, expected_hc_alpha, expected_floating_alpha) in [
+            (
+                ThemeMode::Dark,
+                true,
+                FROSTED_POPOVER_OPACITY_DARK,
+                FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_DARK,
+                FROSTED_FLOATING_SIDEBAR_OPACITY_DARK,
+            ),
+            (
+                ThemeMode::Light,
+                false,
+                FROSTED_POPOVER_OPACITY_LIGHT,
+                FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_LIGHT,
+                FROSTED_FLOATING_SIDEBAR_OPACITY_LIGHT,
+            ),
+        ] {
+            // Even when the user drops the sidebar frosted slider all the way
+            // down (20%) or raises it (95%), secondary overlays keep their
+            // fixed calibrated frosted density so text stays legible.
+            for sidebar_opacity in [20_u16, 65_u16, 95_u16] {
+                let appearance = AppearanceUiState {
+                    theme: mode,
+                    sidebar_frosted_glass: true,
+                    sidebar_frosted_glass_opacity_percent: sidebar_opacity,
+                    high_contrast: false,
+                    ..Default::default()
+                };
+                cx.update(|cx| apply_appearance(&appearance, Backdrop::Theme, None, cx));
+                cx.update(|cx| {
+                    let theme = Theme::global(cx);
+                    assert!(
+                        (theme.popover.a - expected_alpha).abs() < 1e-4,
+                        "{mode:?} sidebar={sidebar_opacity}%: theme.popover.a={} expected={expected_alpha}",
+                        theme.popover.a
+                    );
+                    assert!(
+                        (theme.tokens.popover.color.a - expected_alpha).abs() < 1e-4,
+                        "{mode:?} sidebar={sidebar_opacity}%: theme.tokens.popover must match"
+                    );
+                    assert!(
+                        (semantic_color("popover", is_dark).a - expected_alpha).abs() < 1e-4,
+                        "{mode:?}: semantic_color(popover) must match fixed frosted density"
+                    );
+                    assert!(
+                        (popover_surface(&appearance, is_dark).a - expected_alpha).abs() < 1e-4
+                    );
+                    assert!(
+                        (settings_popover_surface(is_dark).a - expected_alpha).abs() < 1e-4
+                    );
+                    assert!(
+                        (floating_sidebar_surface(&appearance, is_dark).a
+                            - expected_floating_alpha)
+                            .abs()
+                            < 1e-4
+                    );
+                    // Foreground text on popovers always stays full opacity.
+                    assert_eq!(theme.popover_foreground.a, 1.0);
+                    // High-coverage glass blocks underlying text ghosting while
+                    // staying below 0.99 so frosted inner chrome stays active.
+                    assert!(theme.popover.a >= 0.96 && theme.popover.a < 0.99);
+                    let border = popover_border_color(theme);
+                    assert!(border.a > 0.10 && border.a < 0.16);
+                });
+            }
+
+            // Wallpaper mode with frosted glass on preserves the fixed
+            // legibility floor rather than dropping to wallpaper's lower alpha.
+            let frosted_wp = AppearanceUiState {
+                theme: mode,
+                sidebar_frosted_glass: true,
+                sidebar_frosted_glass_opacity_percent: 25,
+                high_contrast: false,
+                ..Default::default()
+            };
+            cx.update(|cx| apply_appearance(&frosted_wp, Backdrop::Wallpaper, None, cx));
+            cx.update(|cx| {
+                let theme = Theme::global(cx);
+                assert!(
+                    (theme.popover.a - expected_alpha).abs() < 1e-4,
+                    "{mode:?}: frosted popover over wallpaper keeps fixed readable alpha"
+                );
+            });
+
+            // High-contrast raises the fixed secondary density floor.
+            let hc = AppearanceUiState {
+                theme: mode,
+                sidebar_frosted_glass: true,
+                sidebar_frosted_glass_opacity_percent: 20,
+                high_contrast: true,
+                ..Default::default()
+            };
+            cx.update(|cx| apply_appearance(&hc, Backdrop::Theme, None, cx));
+            cx.update(|cx| {
+                let theme = Theme::global(cx);
+                assert!(
+                    (theme.popover.a - expected_hc_alpha).abs() < 1e-4,
+                    "{mode:?}: high-contrast frosted popover must use elevated density"
+                );
+            });
+
+            // Disabling frosted glass restores opaque popovers cleanly.
+            let solid = AppearanceUiState {
+                theme: mode,
+                sidebar_frosted_glass: false,
+                ..Default::default()
+            };
+            cx.update(|cx| apply_appearance(&solid, Backdrop::Theme, None, cx));
+            cx.update(|cx| {
+                let theme = Theme::global(cx);
+                assert_eq!(theme.popover.a, 1.0);
+                assert_eq!(theme.tokens.popover.color.a, 1.0);
+                assert_eq!(settings_popover_surface(is_dark).a, 1.0);
+                assert_eq!(floating_sidebar_surface(&solid, is_dark).a, 1.0);
+            });
         }
     }
 
@@ -3106,5 +3415,51 @@ mod tests {
 
             revert_live_plugin_theme_preview(&home, None, cx);
         });
+    }
+
+    #[test]
+    fn install_user_theme_files_skips_database_access() {
+        let _guard = slot_guard();
+        let _slots = SlotRestore::capture();
+        let base = std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || std::fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let root = tempfile::Builder::new()
+            .prefix("vibex-user-theme-files-")
+            .tempdir_in(base)
+            .unwrap();
+        let home = root.path();
+        std::fs::create_dir_all(home.join("themes")).unwrap();
+        std::fs::write(
+            home.join("themes/local-startup-test.json"),
+            r##"{
+                "schemaVersion": "vibex-theme-file.v1",
+                "themes": [
+                    {
+                        "id": "local-startup-file-theme",
+                        "name": "Local Startup File Theme",
+                        "mode": "dark",
+                        "semanticColors": {
+                            "background": "#10141c",
+                            "foreground": "#f3f6fc",
+                            "primary": "#60a5fa"
+                        }
+                    }
+                ]
+            }"##,
+        )
+        .unwrap();
+        // Place invalid bytes at `vibex.db`: `install_user_theme_files` must
+        // never attempt to open SQLite on the startup UI thread.
+        std::fs::write(home.join("vibex.db"), b"not-a-sqlite-database").unwrap();
+
+        install_user_theme_files(home);
+        assert!(
+            vibex_ui::themes_for(GpuiThemeMode::Dark)
+                .any(|def| def.id.as_ref() == "local-startup-file-theme"),
+            "file-based user themes should load on frame 1 without opening vibex.db"
+        );
+        let _ = vibex_ui::reload_dynamic_themes(Vec::new(), Vec::new());
     }
 }

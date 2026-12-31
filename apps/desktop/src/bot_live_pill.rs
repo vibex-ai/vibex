@@ -2181,6 +2181,10 @@ impl Render for BotLivePillSurface {
             None
         };
 
+        let cached_nsh_view = self
+            .nsh_view
+            .clone()
+            .cached(gpui::StyleRefinement::default().size_full());
         let content_layer = if self.canvas_overlay_mode {
             div()
                 .absolute()
@@ -2188,9 +2192,9 @@ impl Render for BotLivePillSurface {
                 .top(px(origin_y))
                 .w(px(PILL_EXPANDED_WIDTH_PX * ui_scale))
                 .h(px(PILL_EXPANDED_HEIGHT_PX * ui_scale))
-                .child(self.nsh_view.clone())
+                .child(cached_nsh_view)
         } else {
-            div().size_full().child(self.nsh_view.clone())
+            div().size_full().child(cached_nsh_view)
         };
 
         let handle_abs_x = origin_x + handle_x;

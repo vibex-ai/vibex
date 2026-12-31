@@ -77,14 +77,14 @@ embeds the other product's assets.
 
 ## Terminal Client Rules
 
-- On Linux and macOS, the desktop package ships a single multicall
-  `vibex-desktop` binary rather than a second ~200 MiB static copy of the
-  runtime. Both platforms dispatch `vibex` into the shared `vibex_client::cli`
-  entry point before any GUI initialization, and it still answers from the
-  channel that package was built as (`VIBEX_CHANNEL` is exported by
-  `scripts/build-channel.mjs` before cargo runs). `VIBEX_CHANNEL` still
-  overrides it at runtime, and `--channel` is the one-run flag; `--home` wins
-  over all of them.
+- On Linux, macOS, and Windows, the desktop package ships a single multicall
+  `vibex-desktop` binary rather than a second ~140–200 MiB static copy of the
+  runtime. All three platforms dispatch `vibex` into the shared
+  `vibex_client::cli` entry point before any GUI initialization, and it still
+  answers from the channel that package was built as (`VIBEX_CHANNEL` is
+  exported by `scripts/build-channel.mjs` before cargo runs). `VIBEX_CHANNEL`
+  still overrides it at runtime, and `--channel` is the one-run flag; `--home`
+  wins over all of them.
 - On Linux, `apps/desktop/packaging/vibex` (`/usr/bin/vibex`) forwards to the
   sibling `vibex-desktop` binary (preferring `.vibex-desktop-wrapped` on NixOS)
   with `--vibex-cli`, and `apps/desktop/packaging/vibex-tui`
@@ -97,16 +97,21 @@ embeds the other product's assets.
   signing, so the signature seals the bundle and `argv[0]` dispatches directly
   into CLI mode. macOS still does not install a PATH entry: a dmg is a
   drag-to-Applications bundle with no installer script of its own.
-- On Windows, the release GUI binary sets `windows_subsystem = "windows"` and
-  cannot host a console cleanly, so Windows keeps a standalone `vibex.exe`
-  binary (built from `vibex-client` by `scripts/build-channel.mjs` for Windows
-  targets) beside `vibex-desktop.exe`, plus `apps/desktop/packaging/vibex-tui.cmd`
-  forwarding to `vibex.exe`. Standalone `cargo build -p vibex-client` remains
-  supported on every platform.
+- On Windows, the release GUI binary sets `windows_subsystem = "windows"` so
+  GUI launches never open a console window, while `scripts/build-channel.mjs`
+  builds the thin console-subsystem `vibex-cli-proxy` launcher in
+  `crates/installer-env` and `scripts/package-desktop-release.mjs` stages it as
+  `vibex.exe` beside `vibex-desktop.exe` (plus
+  `apps/desktop/packaging/vibex-tui.cmd` forwarding to `vibex.exe`). The proxy
+  forwards all arguments to `vibex-desktop.exe --vibex-cli`, where
+  `vibex-desktop.exe` attaches to the parent console while preserving any
+  redirected pipe/file standard handles. Standalone `cargo build -p vibex-client`
+  remains supported on every platform.
 - Windows reaches PATH through the vendored `apps/desktop/packaging/nsis/installer.nsi`,
   which adds the per-user install directory on install and removes it on
   uninstall. Re-sync that file when `CARGO_PACKAGER_VERSION` moves; only the two
-  PATH functions differ from cargo-packager's template.
+  PATH functions, deep-link fixes, and LZMA dictionary directive differ from
+  cargo-packager's template.
 
 ## Windows PATH Rules
 
@@ -122,28 +127,35 @@ embeds the other product's assets.
 - The installer stays `installMode = "currentUser"` because the helper edits
   `HKCU`. A per-machine installer would need a separate implementation.
 - The NSIS configuration sets `compression = "lzma"` (`SetCompressor /SOLID
-  "lzma"`) so the Windows installer compresses large static Rust/GPUI binaries
-  and deduplicates shared runtime code across `vibex-desktop.exe` and
-  `vibex.exe`, mirroring Linux deb's xz compression. The unmodified NSIS 3.09
-  LZMA module's licensing terms (CPL-1.0 with NSIS COPYING's linking exception)
-  are tracked in `docs/licenses/desktop-policy.json`, and `pnpm check:release`
-  enforces `compression = "lzma"`.
-- `scripts/build-channel.mjs` builds the helper for Windows targets and
-  `scripts/package-desktop-release.mjs` adds it to the generated Packager
+  "lzma"` with `SetCompressorDictSize 32`) so the Windows installer compresses
+  the large static Rust/GPUI binary with a 32 MiB LZMA dictionary while staying
+  within 32-bit `makensis` and end-user installation RAM budgets, mirroring
+  Linux deb's xz compression. The unmodified NSIS 3.09 LZMA module's licensing
+  terms (CPL-1.0 with NSIS COPYING's linking exception) are tracked in
+  `docs/licenses/desktop-policy.json`, and `pnpm check:release` enforces
+  `compression = "lzma"` and `SetCompressorDictSize 32`.
+- `scripts/build-channel.mjs` builds `vibex-installer-env` (which emits both
+  `vibex-installer-env.exe` and `vibex-cli-proxy.exe`) for Windows targets and
+  `scripts/package-desktop-release.mjs` stages them into the generated Packager
   config. `pnpm check:release` rejects a template that reintroduces
   `ReadRegStr`/`WriteRegStr` for `HKCU\Environment`, and checks this wiring.
 
-## Linux Binary Linking Rules
+## Binary Linking Rules
 
 - Linux `x86_64` and `aarch64` release links run through lld with `--icf=all`
   from `scripts/build-channel.mjs`: identical code folding removes the duplicate
   monomorphised bodies, which the GNU bfd linker rustc reaches by default
   cannot do because it has no ICF implementation.
-- The flags are scoped to `x86_64-unknown-linux-gnu` and
-  `aarch64-unknown-linux-gnu`, so macOS and Windows links are unchanged, and
-  the packaging host needs `ld.lld` (the `lld` package on Debian/Ubuntu, plus
-  the target-scoped `ld.lld` symlink for cross `aarch64-linux-gnu-gcc`) before
-  a release build can link.
+- The Linux flags are scoped to `x86_64-unknown-linux-gnu` and
+  `aarch64-unknown-linux-gnu`, and the packaging host needs `ld.lld` (the `lld`
+  package on Debian/Ubuntu, plus the target-scoped `ld.lld` symlink for cross
+  `aarch64-linux-gnu-gcc`) before a release build can link.
+- Windows `x86_64` and `aarch64` release links resolve `lld-link.exe` (via
+  `VIBEX_WINDOWS_LINKER`, `PATH`, the standard LLVM path, or the bundled
+  toolchain `gcc-ld\lld-link.exe`) and pass `/OPT:REF` and `/OPT:ICF` from
+  `scripts/build-channel.mjs`, overriding rustc's default `/OPT:NOICF` to fold
+  duplicate monomorphised functions and their `.pdata`/`.xdata` unwind metadata
+  while eliminating single-threaded MSVC `link.exe` bottlenecks.
 
 ## Headless Server Packaging Rules
 

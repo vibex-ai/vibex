@@ -5,11 +5,11 @@
 //! hover-revealed tools, and lossless Markdown/table fallback).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque, hash_map::DefaultHasher};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ::markdown::{Constructs, ParseOptions, mdast};
@@ -54,6 +54,7 @@ use crate::markdown::{
 
 const REPLY_CARD_NODE_NAME: &str = "vibex-reply-card";
 const MAX_REPLY_CARD_SELECTION_SURFACES: usize = 64;
+const INLINE_MARKDOWN_CACHE_CAPACITY: usize = 512;
 
 /// How a selectable text run joins with a preceding run on the same visual row
 /// when copied to the clipboard.
@@ -473,12 +474,149 @@ impl InlineStyleFlags {
     }
 }
 
+type InlineSpanSlice = Arc<[(Range<usize>, InlineStyleFlags)]>;
+type InlineCodeRangeSlice = Arc<[Range<usize>]>;
+type InlineLinkSlice = Arc<[(Range<usize>, String)]>;
+
+fn empty_inline_spans() -> InlineSpanSlice {
+    static EMPTY: OnceLock<InlineSpanSlice> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+fn empty_inline_code_ranges() -> InlineCodeRangeSlice {
+    static EMPTY: OnceLock<InlineCodeRangeSlice> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+fn empty_inline_links() -> InlineLinkSlice {
+    static EMPTY: OnceLock<InlineLinkSlice> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedInlineMarkdown {
+    text: SharedString,
+    spans: InlineSpanSlice,
+    code_ranges: InlineCodeRangeSlice,
+    links: InlineLinkSlice,
+}
+
+impl ParsedInlineMarkdown {
+    fn plain(raw: &str) -> Self {
+        Self {
+            text: SharedString::from(raw.to_string()),
+            spans: empty_inline_spans(),
+            code_ranges: empty_inline_code_ranges(),
+            links: empty_inline_links(),
+        }
+    }
+}
+
+struct ParsedInlineMarkdownBuilder {
     text: String,
     spans: Vec<(Range<usize>, InlineStyleFlags)>,
     code_ranges: Vec<Range<usize>>,
     links: Vec<(Range<usize>, String)>,
+}
+
+impl ParsedInlineMarkdownBuilder {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            text: String::with_capacity(cap),
+            spans: Vec::new(),
+            code_ranges: Vec::new(),
+            links: Vec::new(),
+        }
+    }
+
+    fn finish(self) -> ParsedInlineMarkdown {
+        ParsedInlineMarkdown {
+            text: SharedString::from(self.text),
+            spans: if self.spans.is_empty() {
+                empty_inline_spans()
+            } else {
+                Arc::from(self.spans)
+            },
+            code_ranges: if self.code_ranges.is_empty() {
+                empty_inline_code_ranges()
+            } else {
+                Arc::from(self.code_ranges)
+            },
+            links: if self.links.is_empty() {
+                empty_inline_links()
+            } else {
+                Arc::from(self.links)
+            },
+        }
+    }
+}
+
+struct InlineMarkdownLruCache {
+    capacity: usize,
+    clock: u64,
+    entries: HashMap<String, (ParsedInlineMarkdown, u64)>,
+}
+
+impl InlineMarkdownLruCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get(&mut self, raw: &str) -> Option<ParsedInlineMarkdown> {
+        let stamp = self.tick();
+        let (parsed, last_used) = self.entries.get_mut(raw)?;
+        *last_used = stamp;
+        Some(parsed.clone())
+    }
+
+    fn insert(&mut self, raw: String, parsed: ParsedInlineMarkdown) {
+        let stamp = self.tick();
+        if let Some(entry) = self.entries.get_mut(&raw) {
+            *entry = (parsed, stamp);
+            return;
+        }
+        if self.entries.len() >= self.capacity
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(raw, (parsed, stamp));
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.clock = 0;
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+thread_local! {
+    static INLINE_MARKDOWN_CACHE: RefCell<InlineMarkdownLruCache> =
+        RefCell::new(InlineMarkdownLruCache::new(INLINE_MARKDOWN_CACHE_CAPACITY));
+}
+
+#[cfg(test)]
+thread_local! {
+    static INLINE_MARKDOWN_AST_PARSE_COUNT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 fn contains_inline_markdown_syntax(raw: &str) -> bool {
@@ -534,7 +672,7 @@ fn inline_markdown_parse_options() -> ParseOptions {
 }
 
 fn push_inline_leaf(
-    out: &mut ParsedInlineMarkdown,
+    out: &mut ParsedInlineMarkdownBuilder,
     raw_piece: &str,
     strip_cjk_marks: bool,
     flags: InlineStyleFlags,
@@ -574,7 +712,7 @@ fn push_inline_leaf(
 
 fn collect_inline_mdast(
     node: &mdast::Node,
-    out: &mut ParsedInlineMarkdown,
+    out: &mut ParsedInlineMarkdownBuilder,
     strip_cjk_marks: bool,
     flags: InlineStyleFlags,
     link_url: Option<&str>,
@@ -674,33 +812,17 @@ fn collect_inline_mdast(
     }
 }
 
-fn parse_inline_markdown(raw: &str) -> ParsedInlineMarkdown {
-    if raw.is_empty() || !contains_inline_markdown_syntax(raw) {
-        return ParsedInlineMarkdown {
-            text: raw.to_string(),
-            spans: Vec::new(),
-            code_ranges: Vec::new(),
-            links: Vec::new(),
-        };
-    }
+fn parse_inline_markdown_uncached(raw: &str) -> ParsedInlineMarkdown {
+    #[cfg(test)]
+    INLINE_MARKDOWN_AST_PARSE_COUNT.with(|count| count.set(count.get() + 1));
 
     let (marked, marks) = mark_cjk_emphasis(raw);
     let strip_cjk_marks = !marks.is_empty();
     let Ok(root) = ::markdown::to_mdast(&marked, &inline_markdown_parse_options()) else {
-        return ParsedInlineMarkdown {
-            text: raw.to_string(),
-            spans: Vec::new(),
-            code_ranges: Vec::new(),
-            links: Vec::new(),
-        };
+        return ParsedInlineMarkdown::plain(raw);
     };
 
-    let mut out = ParsedInlineMarkdown {
-        text: String::with_capacity(raw.len()),
-        spans: Vec::new(),
-        code_ranges: Vec::new(),
-        links: Vec::new(),
-    };
+    let mut out = ParsedInlineMarkdownBuilder::with_capacity(raw.len());
     collect_inline_mdast(
         &root,
         &mut out,
@@ -711,7 +833,83 @@ fn parse_inline_markdown(raw: &str) -> ParsedInlineMarkdown {
     if out.text.is_empty() && !raw.is_empty() {
         out.text = raw.to_string();
     }
-    out
+    out.finish()
+}
+
+fn parse_inline_markdown(raw: &str) -> ParsedInlineMarkdown {
+    if raw.is_empty() || !contains_inline_markdown_syntax(raw) {
+        return ParsedInlineMarkdown::plain(raw);
+    }
+
+    if let Some(cached) = INLINE_MARKDOWN_CACHE.with(|cache| cache.borrow_mut().get(raw)) {
+        return cached;
+    }
+
+    let parsed = parse_inline_markdown_uncached(raw);
+    INLINE_MARKDOWN_CACHE.with(|cache| {
+        cache.borrow_mut().insert(raw.to_string(), parsed.clone());
+    });
+    parsed
+}
+
+fn prewarm_inline_markdown_str(raw: &str) {
+    if !raw.is_empty() && contains_inline_markdown_syntax(raw) {
+        let _ = parse_inline_markdown(raw);
+    }
+}
+
+/// Pre-warms the bounded thread-local inline Markdown LRU cache for every text
+/// field on `card` during [`ReplyCardMarkdownPlugin::parse`] so hover and
+/// text-selection drag redraws perform zero `::markdown::to_mdast` parses.
+fn prewarm_reply_card_inline_markdown(card: &ReplyCard) {
+    if let Some(title) = card.title() {
+        prewarm_inline_markdown_str(title);
+    }
+    if let Some(caption) = card.caption() {
+        prewarm_inline_markdown_str(caption);
+    }
+    if let Some(recommended) = card.recommended() {
+        prewarm_inline_markdown_str(recommended);
+    }
+    if let Some(unit) = card.unit() {
+        prewarm_inline_markdown_str(unit);
+    }
+    if let Some(baseline) = card.baseline() {
+        prewarm_inline_markdown_str(baseline);
+    }
+    if let Some(recipient) = card.recipient() {
+        prewarm_inline_markdown_str(recipient);
+    }
+    if let Some(subject) = card.subject() {
+        prewarm_inline_markdown_str(subject);
+    }
+    if let Some(action) = card.action_label() {
+        prewarm_inline_markdown_str(action);
+    }
+    if let Some(headers) = card.headers.as_ref() {
+        for header in headers {
+            prewarm_inline_markdown_str(header);
+        }
+    }
+    for row in &card.rows {
+        for cell in row {
+            prewarm_inline_markdown_str(cell);
+        }
+        if card.kind == ReplyCardKind::Survey
+            && let Some(options_cell) = row.get(1)
+        {
+            for option in split_option_list(options_cell) {
+                prewarm_inline_markdown_str(&option);
+            }
+        }
+        if card.headers.as_ref().is_none_or(Vec::is_empty) && row.len() > 1 {
+            let joined = row.join(" · ");
+            prewarm_inline_markdown_str(&joined);
+        }
+    }
+    for line in &card.fallback_text {
+        prewarm_inline_markdown_str(line);
+    }
 }
 
 fn link_at_position<'a>(
@@ -759,7 +957,7 @@ impl<'a> CardTextRenderCtx<'a> {
 
         let mut highlights: Vec<(Range<usize>, HighlightStyle)> =
             Vec::with_capacity(parsed.spans.len());
-        for (range, flags) in parsed.spans {
+        for (range, flags) in parsed.spans.iter() {
             let mut style = HighlightStyle::default();
             if flags.bold {
                 style.font_weight = Some(FontWeight::SEMIBOLD);
@@ -785,7 +983,7 @@ impl<'a> CardTextRenderCtx<'a> {
             {
                 style.color = Some(fg);
             }
-            highlights.push((range, style));
+            highlights.push((range.clone(), style));
         }
 
         let font_overrides: Vec<(Range<usize>, SharedString)> = parsed
@@ -820,9 +1018,9 @@ struct CardSelectableText {
     text: SharedString,
     styled_text: StyledText,
     join: CardRunJoin,
-    code_ranges: Vec<Range<usize>>,
+    code_ranges: InlineCodeRangeSlice,
     code_bg: Option<Hsla>,
-    links: Vec<(Range<usize>, String)>,
+    links: InlineLinkSlice,
     on_link_click: Option<ReplyCardWindowAction>,
 }
 
@@ -839,9 +1037,9 @@ impl CardSelectableText {
             text,
             styled_text,
             join: CardRunJoin::Tab,
-            code_ranges: Vec::new(),
+            code_ranges: empty_inline_code_ranges(),
             code_bg: None,
-            links: Vec::new(),
+            links: empty_inline_links(),
             on_link_click: None,
         }
     }
@@ -928,7 +1126,7 @@ impl Element for CardSelectableText {
         if visible.size.width > Pixels::ZERO && visible.size.height > Pixels::ZERO {
             state.text_bounds.push(visible);
         }
-        for (range, url) in &self.links {
+        for (range, url) in self.links.iter() {
             state.links.push(PaintedInlineLink {
                 bounds,
                 layout: layout.clone(),
@@ -960,7 +1158,7 @@ impl Element for CardSelectableText {
         {
             let layout_bounds = layout.bounds();
             let line_height = layout.line_height();
-            for range in &self.code_ranges {
+            for range in self.code_ranges.iter() {
                 if range.is_empty()
                     || range.end > self.text.len()
                     || !self.text.is_char_boundary(range.start)
@@ -1041,7 +1239,7 @@ impl Element for CardSelectableText {
             if let Some(on_link) = self.on_link_click.clone() {
                 let down_hitbox = hitbox.clone();
                 let down_layout = layout.clone();
-                let down_links = self.links.clone();
+                let down_links = Arc::clone(&self.links);
                 let down_painted = active_painted.clone();
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
                     if !phase.bubble()
@@ -1064,7 +1262,7 @@ impl Element for CardSelectableText {
 
                 let up_hitbox = hitbox.clone();
                 let up_layout = layout;
-                let up_links = self.links.clone();
+                let up_links = Arc::clone(&self.links);
                 let up_painted = active_painted;
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                     if !phase.bubble() || event.button != MouseButton::Left {
@@ -1229,6 +1427,7 @@ impl MarkdownPlugin for ReplyCardMarkdownPlugin {
         };
         let meta = extract_reply_card_fence_meta(code.lang.as_deref(), code.meta.as_deref())?;
         let card = parse_reply_card(meta, &code.value, !self.streaming);
+        prewarm_reply_card_inline_markdown(&card);
         let summary = card.plain_summary();
         let markdown = cx
             .node_source(node)
@@ -4779,9 +4978,11 @@ mod tests {
     use vibex_core::IntelligentUiMode;
 
     use super::{
-        ReplyCardCallbacks, ReplyCardMarkdownPlugin, ReplyCardMenuContext, ReplyCardRowMenuAction,
-        ReplyCardSelectionStore, ReplyCardStore, build_reply_card_context_menu,
-        parse_inline_markdown, render_reply_card_frame,
+        INLINE_MARKDOWN_AST_PARSE_COUNT, INLINE_MARKDOWN_CACHE, InlineMarkdownLruCache,
+        ParsedInlineMarkdown, ReplyCardCallbacks, ReplyCardMarkdownPlugin, ReplyCardMenuContext,
+        ReplyCardRowMenuAction, ReplyCardSelectionStore, ReplyCardStore,
+        build_reply_card_context_menu, parse_inline_markdown, prewarm_reply_card_inline_markdown,
+        render_reply_card_frame,
     };
     use crate::locale::ResolvedLocale;
     use vibex_ui::reply_cards::parse_reply_card;
@@ -5233,6 +5434,105 @@ mod tests {
                 .spans
                 .iter()
                 .any(|(range, flags)| flags.italic && &hash_title.text[range.clone()] == "blur")
+        );
+    }
+
+    #[test]
+    fn inline_markdown_cache_reuses_parsed_ast_and_skips_plain_text() {
+        INLINE_MARKDOWN_CACHE.with(|cache| cache.borrow_mut().clear());
+        INLINE_MARKDOWN_AST_PARSE_COUNT.with(|count| count.set(0));
+
+        // Plain text without inline Markdown syntax bypasses both AST parsing and cache insertion.
+        let plain = parse_inline_markdown("Release 0.12.0 ready with low regression risk");
+        assert_eq!(plain.text, "Release 0.12.0 ready with low regression risk");
+        assert!(plain.spans.is_empty());
+        assert_eq!(
+            INLINE_MARKDOWN_AST_PARSE_COUNT.with(std::cell::Cell::get),
+            0
+        );
+        assert_eq!(INLINE_MARKDOWN_CACHE.with(|cache| cache.borrow().len()), 0);
+
+        // Formatted text parses once and serves subsequent frames from shared Arc slices.
+        let raw =
+            "**Direct hit** in [session/mod.rs](file:///work/session/mod.rs#L5555) (`top_glass`)";
+        let first = parse_inline_markdown(raw);
+        assert_eq!(
+            INLINE_MARKDOWN_AST_PARSE_COUNT.with(std::cell::Cell::get),
+            1
+        );
+        assert_eq!(INLINE_MARKDOWN_CACHE.with(|cache| cache.borrow().len()), 1);
+
+        for _ in 0..8 {
+            let hit = parse_inline_markdown(raw);
+            assert_eq!(hit, first);
+            assert!(Arc::ptr_eq(&hit.spans, &first.spans));
+            assert!(Arc::ptr_eq(&hit.code_ranges, &first.code_ranges));
+            assert!(Arc::ptr_eq(&hit.links, &first.links));
+        }
+        assert_eq!(
+            INLINE_MARKDOWN_AST_PARSE_COUNT.with(std::cell::Cell::get),
+            1
+        );
+    }
+
+    #[test]
+    fn inline_markdown_lru_cache_evicts_least_recently_used_entry() {
+        let mut cache = InlineMarkdownLruCache::new(2);
+        cache.insert("a".to_string(), ParsedInlineMarkdown::plain("a"));
+        cache.insert("b".to_string(), ParsedInlineMarkdown::plain("b"));
+        // Touch "a" so "b" becomes the least recently used entry.
+        assert!(cache.get("a").is_some());
+        cache.insert("c".to_string(), ParsedInlineMarkdown::plain("c"));
+
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("a").is_some());
+        assert!(cache.get("c").is_some());
+        assert!(cache.get("b").is_none());
+    }
+
+    #[test]
+    fn prewarm_reply_card_inline_markdown_eliminates_render_ast_parses() {
+        INLINE_MARKDOWN_CACHE.with(|cache| cache.borrow_mut().clear());
+        INLINE_MARKDOWN_AST_PARSE_COUNT.with(|count| count.set(0));
+
+        let card = parse_reply_card(
+            Some("survey"),
+            concat!(
+                "title: **Deploy** `0.12.1` Plan\n",
+                "caption: See [release notes](https://example.com/notes)\n",
+                "| *Question* | `Options` |\n",
+                "| --- | --- |\n",
+                "| Target **channel** | `stable` / **canary** |\n",
+            ),
+            true,
+        );
+        prewarm_reply_card_inline_markdown(&card);
+        let parses_after_prewarm = INLINE_MARKDOWN_AST_PARSE_COUNT.with(std::cell::Cell::get);
+        assert!(
+            parses_after_prewarm >= 4,
+            "expected prewarm to parse formatted title, caption, headers, and cells; got {parses_after_prewarm}"
+        );
+
+        // Simulate repeated render / hover / selection-drag frames reading every card field.
+        for _ in 0..5 {
+            let _ = parse_inline_markdown(card.title().unwrap());
+            let _ = parse_inline_markdown(card.caption().unwrap());
+            for header in card.headers.as_ref().unwrap() {
+                let _ = parse_inline_markdown(header);
+            }
+            for row in &card.rows {
+                for cell in row {
+                    let _ = parse_inline_markdown(cell);
+                }
+                for opt in vibex_ui::reply_cards::split_option_list(&row[1]) {
+                    let _ = parse_inline_markdown(&opt);
+                }
+            }
+        }
+        assert_eq!(
+            INLINE_MARKDOWN_AST_PARSE_COUNT.with(std::cell::Cell::get),
+            parses_after_prewarm,
+            "subsequent render frames must perform zero additional inline Markdown AST parses"
         );
     }
 

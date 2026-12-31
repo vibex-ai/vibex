@@ -321,7 +321,6 @@ pub(crate) fn render_create_menu_overlay(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_filter_menu_overlay(
-    active_filter: usize,
     hide_paused: bool,
     active_only: bool,
     active_sort: BotSidebarSort,
@@ -337,8 +336,7 @@ pub(crate) fn render_filter_menu_overlay(
         .on_press_down(move |_ev: &PressEvent| signals.filter_menu_open.set(false))
         .on_context_menu(move |_ev: &ContextMenuEvent| signals.filter_menu_open.set(false));
 
-    let has_resettable = active_filter != 0
-        || hide_paused
+    let has_resettable = hide_paused
         || active_only
         || active_sort != BotSidebarSort::Created
         || active_topic_sort != BotTopicSort::Created;
@@ -363,48 +361,6 @@ pub(crate) fn render_filter_menu_overlay(
         .w_full()
         .p(px(6.0))
         .gap(px(2.0))
-        .child(
-            view().px(px(8.0)).pt(px(2.0)).pb(px(4.0)).child(
-                text(locale.tr("Show", "显示会话", "顯示會話"))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg_muted),
-            ),
-        )
-        .child(render_menu_row(
-            locale.tr("All", "全部", "全部"),
-            None,
-            active_filter == 0,
-            false,
-            theme,
-            move || {
-                signals.filter_tab.set(0);
-                signals.filter_menu_open.set(false);
-            },
-        ))
-        .child(render_menu_row(
-            locale.tr("Bots", "单聊", "單聊"),
-            None,
-            active_filter == 1,
-            false,
-            theme,
-            move || {
-                signals.filter_tab.set(1);
-                signals.filter_menu_open.set(false);
-            },
-        ))
-        .child(render_menu_row(
-            locale.tr("Groups", "群聊", "群聊"),
-            None,
-            active_filter == 2,
-            false,
-            theme,
-            move || {
-                signals.filter_tab.set(2);
-                signals.filter_menu_open.set(false);
-            },
-        ))
-        .child(render_menu_divider(theme))
         .child(
             view().px(px(8.0)).pt(px(2.0)).pb(px(4.0)).child(
                 text(locale.tr("Status filter", "状态筛选", "狀態篩選"))
@@ -1671,7 +1627,6 @@ pub(crate) fn render_sidebar_overlays(
         let snap = snapshot.get_untracked();
         let theme = SpaceTheme::from_snapshot(&snap);
         let locale = snap.locale;
-        let active_filter = signals.filter_tab.get().min(2);
         let hide_paused = signals.hide_paused.get();
         let active_only = signals.active_only.get();
         let (active_sort, active_topic_sort) = snapshot.with(|s| (s.sort_mode, s.topic_sort_mode));
@@ -1698,7 +1653,6 @@ pub(crate) fn render_sidebar_overlays(
         let mut layer = view().absolute().inset(px(0.0)).z_index(30);
         if filter_open {
             layer = layer.child(render_filter_menu_overlay(
-                active_filter,
                 hide_paused,
                 active_only,
                 active_sort,
@@ -1944,7 +1898,6 @@ mod tests {
                 signals.filter_menu_open.set(true);
                 let theme = SpaceTheme::for_mode(false);
                 view().size_full().child(render_filter_menu_overlay(
-                    0,
                     false,
                     false,
                     BotSidebarSort::Created,
@@ -2003,9 +1956,18 @@ mod tests {
         );
 
         let labels: Vec<&str> = ordered_texts.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(labels.contains(&"状态筛选"));
         assert!(labels.contains(&"列表排序"));
         assert!(labels.contains(&"话题排序"));
         assert!(labels.contains(&"手动排序"));
+        assert!(
+            !labels.contains(&"显示会话"),
+            "category switcher moved to top pill bar; filter popover must not duplicate Show section"
+        );
+        assert!(
+            !labels.contains(&"单聊"),
+            "filter popover must not duplicate category choices"
+        );
 
         // Click "手动排序" (Manual order) in List sort section.
         let mut cur = ordered_texts

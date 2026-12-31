@@ -55,6 +55,18 @@ pub(crate) const SIDEBAR_FROSTED_WALLPAPER_BLUR_PERCENT: u16 = 45;
 /// JPEG quality used when encoding an opaque blurred wallpaper proxy.
 const BACKGROUND_IMAGE_BLUR_JPEG_QUALITY: u8 = 88;
 
+/// Subtle chroma lift applied to blurred glass wallpaper proxies so colors
+/// remain luminous rather than turning muted grey behind translucent surfaces.
+const GLASS_BACKDROP_SATURATION_BOOST: f32 = 1.22;
+
+/// Gentle shadow floor applied to light-mode glass wallpaper proxies so deep
+/// shadows in dark photography or illustrations do not bleed through as muddy
+/// charcoal grey behind dark typography.
+const LIGHT_GLASS_SHADOW_FLOOR: f32 = 0.14;
+
+/// Cache filename revision tag for glass-enhanced blurred proxies.
+const GLASS_BLUR_CACHE_VERSION: &str = "v2";
+
 /// The largest source file the importer accepts.
 ///
 /// A wallpaper is a photograph or a piece of artwork, so the ceiling is generous
@@ -633,6 +645,7 @@ struct BlurCacheKey {
     home: PathBuf,
     file_name: String,
     blur_percent: u16,
+    is_dark: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -784,22 +797,32 @@ pub(crate) fn effective_sidebar_blur_percent(
     }
 }
 
+fn glass_tone_tag(is_dark: bool) -> &'static str {
+    if is_dark { "d" } else { "l" }
+}
+
 fn blurred_cache_candidates(
     home: &Path,
     file_name: &str,
     blur_percent: u16,
+    is_dark: bool,
 ) -> Option<[PathBuf; 2]> {
     let blur_percent = blur_percent.min(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
     if blur_percent == 0 || !background_image_file_name_is_valid(file_name) {
         return None;
     }
     let (digest, _) = file_name.rsplit_once('.')?;
+    let tone = glass_tone_tag(is_dark);
     let dir = home
         .join(BACKGROUND_IMAGE_DIRECTORY)
         .join(BACKGROUND_IMAGE_BLUR_SUBDIRECTORY);
     Some([
-        dir.join(format!("{digest}-b{blur_percent}.jpg")),
-        dir.join(format!("{digest}-b{blur_percent}.png")),
+        dir.join(format!(
+            "{digest}-b{blur_percent}-{tone}-{GLASS_BLUR_CACHE_VERSION}.jpg"
+        )),
+        dir.join(format!(
+            "{digest}-b{blur_percent}-{tone}-{GLASS_BLUR_CACHE_VERSION}.png"
+        )),
     ])
 }
 
@@ -809,6 +832,7 @@ pub(crate) fn resolve_blurred_cached(
     home: &Path,
     file_name: &str,
     blur_percent: u16,
+    is_dark: bool,
 ) -> Option<PathBuf> {
     let blur_percent = blur_percent.min(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
     if blur_percent == 0 || !background_image_file_name_is_valid(file_name) {
@@ -818,6 +842,7 @@ pub(crate) fn resolve_blurred_cached(
         home: home.to_path_buf(),
         file_name: file_name.to_string(),
         blur_percent,
+        is_dark,
     };
     {
         let mut cache = lock_blur_cache();
@@ -832,7 +857,7 @@ pub(crate) fn resolve_blurred_cached(
             None => {}
         }
     }
-    let candidates = blurred_cache_candidates(home, file_name, blur_percent)?;
+    let candidates = blurred_cache_candidates(home, file_name, blur_percent, is_dark)?;
     for candidate in candidates {
         if is_non_empty_file(&candidate) {
             lock_blur_cache().insert_settled(key, BlurCacheEntry::Ready(candidate.clone()));
@@ -846,27 +871,85 @@ pub(crate) fn resolve_blurred_cached(
 ///
 /// Returns `true` only when the variant is neither ready on disk, already in
 /// flight, nor known to be unsupported (such as an animated GIF/WebP).
-pub(crate) fn claim_blur_generation(home: &Path, file_name: &str, blur_percent: u16) -> bool {
+pub(crate) fn claim_blur_generation(
+    home: &Path,
+    file_name: &str,
+    blur_percent: u16,
+    is_dark: bool,
+) -> bool {
     let blur_percent = blur_percent.min(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
     if blur_percent == 0 || !background_image_file_name_is_valid(file_name) {
         return false;
     }
-    if resolve_blurred_cached(home, file_name, blur_percent).is_some() {
+    if resolve_blurred_cached(home, file_name, blur_percent, is_dark).is_some() {
         return false;
     }
     let key = BlurCacheKey {
         home: home.to_path_buf(),
         file_name: file_name.to_string(),
         blur_percent,
+        is_dark,
     };
     lock_blur_cache().insert_pending(key)
+}
+
+/// Enhances a blurred wallpaper proxy for translucent glass compositing:
+/// gently boosts chroma to counter neutral-veil desaturation, and in light mode
+/// lifts deep shadows slightly so dark areas soften instead of muddying.
+fn enhance_glass_backdrop(image: image::DynamicImage, is_dark: bool) -> image::DynamicImage {
+    fn adjust_rgb(r: u8, g: u8, b: u8, is_dark: bool) -> [u8; 3] {
+        let rf = f32::from(r) / 255.0;
+        let gf = f32::from(g) / 255.0;
+        let bf = f32::from(b) / 255.0;
+        let luma = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+        let mut channels = [
+            (luma + (rf - luma) * GLASS_BACKDROP_SATURATION_BOOST).clamp(0.0, 1.0),
+            (luma + (gf - luma) * GLASS_BACKDROP_SATURATION_BOOST).clamp(0.0, 1.0),
+            (luma + (bf - luma) * GLASS_BACKDROP_SATURATION_BOOST).clamp(0.0, 1.0),
+        ];
+        if !is_dark {
+            for channel in &mut channels {
+                *channel = LIGHT_GLASS_SHADOW_FLOOR + *channel * (1.0 - LIGHT_GLASS_SHADOW_FLOOR);
+            }
+        }
+        [
+            (channels[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (channels[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (channels[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+        ]
+    }
+
+    if has_transparency(&image) {
+        let mut rgba = image.to_rgba8();
+        for pixel in rgba.pixels_mut() {
+            let [r, g, b] = adjust_rgb(pixel[0], pixel[1], pixel[2], is_dark);
+            pixel[0] = r;
+            pixel[1] = g;
+            pixel[2] = b;
+        }
+        image::DynamicImage::ImageRgba8(rgba)
+    } else {
+        let mut rgb = image.to_rgb8();
+        for pixel in rgb.pixels_mut() {
+            let [r, g, b] = adjust_rgb(pixel[0], pixel[1], pixel[2], is_dark);
+            pixel[0] = r;
+            pixel[1] = g;
+            pixel[2] = b;
+        }
+        image::DynamicImage::ImageRgb8(rgb)
+    }
 }
 
 /// Generates and atomically caches a blurred proxy for a static wallpaper.
 ///
 /// Intended to run on a background worker thread. Animated wallpapers return
 /// `None` and are marked unsupported so they continue playing smoothly as-is.
-pub(crate) fn generate_blurred(home: &Path, file_name: &str, blur_percent: u16) -> Option<PathBuf> {
+pub(crate) fn generate_blurred(
+    home: &Path,
+    file_name: &str,
+    blur_percent: u16,
+    is_dark: bool,
+) -> Option<PathBuf> {
     let blur_percent = blur_percent.min(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
     if blur_percent == 0 || !background_image_file_name_is_valid(file_name) {
         return None;
@@ -875,13 +958,14 @@ pub(crate) fn generate_blurred(home: &Path, file_name: &str, blur_percent: u16) 
         home: home.to_path_buf(),
         file_name: file_name.to_string(),
         blur_percent,
+        is_dark,
     };
     let guard = BlurPendingGuard {
         key,
         settled: false,
     };
 
-    let candidates = blurred_cache_candidates(home, file_name, blur_percent)?;
+    let candidates = blurred_cache_candidates(home, file_name, blur_percent, is_dark)?;
     for candidate in &candidates {
         if is_non_empty_file(candidate) {
             guard.settle(BlurCacheEntry::Ready(candidate.clone()));
@@ -941,23 +1025,24 @@ pub(crate) fn generate_blurred(home: &Path, file_name: &str, blur_percent: u16) 
         decoded
     };
 
-    let blurred = proxy.fast_blur(blur_sigma(blur_percent));
+    let blurred = enhance_glass_backdrop(proxy.fast_blur(blur_sigma(blur_percent)), is_dark);
     let Ok((encoded, extension)) = encode_blurred(&blurred) else {
         guard.settle(BlurCacheEntry::Unsupported);
         return None;
     };
 
     let (digest, _) = file_name.rsplit_once('.')?;
+    let tone = glass_tone_tag(is_dark);
     let directory = home
         .join(BACKGROUND_IMAGE_DIRECTORY)
         .join(BACKGROUND_IMAGE_BLUR_SUBDIRECTORY);
     if std::fs::create_dir_all(&directory).is_err() {
         return None;
     }
-    let destination = directory.join(format!("{digest}-b{blur_percent}.{extension}"));
+    let stem = format!("{digest}-b{blur_percent}-{tone}-{GLASS_BLUR_CACHE_VERSION}");
+    let destination = directory.join(format!("{stem}.{extension}"));
     if !is_non_empty_file(&destination) {
-        let prefix = format!("{digest}-b{blur_percent}");
-        let Ok((temporary, mut file)) = create_unique_sibling_temp(&directory, &prefix) else {
+        let Ok((temporary, mut file)) = create_unique_sibling_temp(&directory, &stem) else {
             return None;
         };
         let write_result = file.write_all(&encoded).and_then(|()| file.sync_all());
@@ -1550,18 +1635,21 @@ mod tests {
         canvas.save(&source_path).unwrap();
 
         let file_name = import(&source_path, home.path()).unwrap();
-        assert_eq!(resolve_blurred_cached(home.path(), &file_name, 45), None);
-        assert!(claim_blur_generation(home.path(), &file_name, 45));
+        assert_eq!(
+            resolve_blurred_cached(home.path(), &file_name, 45, true),
+            None
+        );
+        assert!(claim_blur_generation(home.path(), &file_name, 45, true));
         assert!(
-            !claim_blur_generation(home.path(), &file_name, 45),
+            !claim_blur_generation(home.path(), &file_name, 45, true),
             "duplicate concurrent claims for the same blur key must coalesce"
         );
 
-        let blurred_path =
-            generate_blurred(home.path(), &file_name, 45).expect("static wallpaper should blur");
+        let blurred_path = generate_blurred(home.path(), &file_name, 45, true)
+            .expect("static wallpaper should blur");
         assert!(blurred_path.is_file());
         assert_eq!(
-            resolve_blurred_cached(home.path(), &file_name, 45),
+            resolve_blurred_cached(home.path(), &file_name, 45, true),
             Some(blurred_path.clone())
         );
 
@@ -1570,6 +1658,36 @@ mod tests {
         assert!(
             (40..=215).contains(&seam),
             "Gaussian blur must soften the hard edge across x=32, got luminance {seam}"
+        );
+
+        // Light-mode glass proxy lifts pure-black shadows gently while keeping
+        // a distinct cache entry from dark mode.
+        let light_blurred_path = generate_blurred(home.path(), &file_name, 45, false)
+            .expect("light-mode glass proxy should blur");
+        assert_ne!(light_blurred_path, blurred_path);
+        let light_blurred = image::open(&light_blurred_path).unwrap().to_rgb8();
+        let dark_shadow = blurred.get_pixel(0, 16)[0];
+        let light_shadow = light_blurred.get_pixel(0, 16)[0];
+        assert!(
+            light_shadow >= 28 && light_shadow > dark_shadow + 20,
+            "light glass proxy must lift pure-black shadow ({dark_shadow} -> {light_shadow})"
+        );
+    }
+
+    #[test]
+    fn glass_backdrop_enhancement_boosts_chroma_without_crushing_highlights() {
+        let mut src = image::RgbImage::new(4, 4);
+        for pixel in src.pixels_mut() {
+            *pixel = image::Rgb([70, 130, 190]);
+        }
+        let enhanced_dark =
+            enhance_glass_backdrop(image::DynamicImage::ImageRgb8(src.clone()), true).to_rgb8();
+        let p = enhanced_dark.get_pixel(0, 0);
+        let orig_spread = 190_i32 - 70_i32;
+        let new_spread = i32::from(p[2]) - i32::from(p[0]);
+        assert!(
+            new_spread > orig_spread,
+            "chroma spread should increase for glass vibrancy ({orig_spread} -> {new_spread})"
         );
     }
 
@@ -1607,6 +1725,7 @@ mod tests {
                 home: home.clone(),
                 file_name: format!("pending-{idx}.png"),
                 blur_percent: 45,
+                is_dark: true,
             })
             .collect();
         for key in &pending_keys {
@@ -1621,6 +1740,7 @@ mod tests {
                 home: home.clone(),
                 file_name: format!("settled-{idx}.png"),
                 blur_percent: ((idx % 100) + 1) as u16,
+                is_dark: idx % 2 == 0,
             };
             let entry = if idx % 3 == 0 {
                 BlurCacheEntry::Unsupported
@@ -1646,11 +1766,13 @@ mod tests {
             home: home.clone(),
             file_name: "settled-0.png".to_string(),
             blur_percent: 1,
+            is_dark: true,
         }));
         assert!(cache.entries.contains_key(&BlurCacheKey {
             home: home.clone(),
             file_name: format!("settled-{}.png", total_settled - 1),
             blur_percent: (((total_settled - 1) % 100) + 1) as u16,
+            is_dark: (total_settled - 1).is_multiple_of(2),
         }));
 
         // Settling an in-flight Pending entry keeps settled count bounded at MAX_BLUR_CACHE_ENTRIES.
@@ -1735,12 +1857,15 @@ mod tests {
         // ignores it and `generate_blurred` repairs it without leaving `.tmp` files.
         let blur_dir = bg_dir.join(BACKGROUND_IMAGE_BLUR_SUBDIRECTORY);
         std::fs::create_dir_all(&blur_dir).unwrap();
-        let zero_blur = blur_dir.join(format!("{digest}-b45.jpg"));
+        let zero_blur = blur_dir.join(format!("{digest}-b45-d-{GLASS_BLUR_CACHE_VERSION}.jpg"));
         std::fs::write(&zero_blur, b"").unwrap();
-        assert_eq!(resolve_blurred_cached(home.path(), &imported, 45), None);
+        assert_eq!(
+            resolve_blurred_cached(home.path(), &imported, 45, true),
+            None
+        );
 
-        let blurred_path =
-            generate_blurred(home.path(), &imported, 45).expect("blur generation repairs 0-byte");
+        let blurred_path = generate_blurred(home.path(), &imported, 45, true)
+            .expect("blur generation repairs 0-byte");
         assert!(is_non_empty_file(&blurred_path));
         for entry in std::fs::read_dir(&blur_dir).unwrap() {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();

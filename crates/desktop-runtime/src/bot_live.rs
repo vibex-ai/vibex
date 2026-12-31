@@ -47,7 +47,7 @@ use vibex_core::{
     TimelinePayload, TimelineRedactionState, TimelineSource, VibexError, VibexResult,
     VibexSessionId, bot_live_codes, encode_live_summary_notice, unix_timestamp_ms,
 };
-use vibex_db::{TimelineRepository, open_database};
+use vibex_db::{DbConnectionPool, TimelineRepository};
 use vibex_model_gateway::ModelGatewayService;
 use vibex_realtime::{
     ACTIVE_CADENCE_MS, AudioBackend, ComposedBackendConfig, ComposedBrainEndpoint,
@@ -244,7 +244,7 @@ struct ActiveLiveLease {
 
 /// Authoritative coordinator for Bot Live Co-Pilot inside `DesktopRuntime`.
 pub struct BotLiveCoPilotRuntime {
-    db_path: PathBuf,
+    db_pool: DbConnectionPool,
     bots: BotHandle,
     computer: Arc<ComputerRuntime>,
     model_gateway: Arc<ModelGatewayService>,
@@ -264,9 +264,14 @@ impl BotLiveCoPilotRuntime {
         providers: ProviderHandle,
         speech: Arc<vibex_speech::SpeechService>,
     ) -> Arc<Self> {
+        let db_pool = if model_gateway.database_path() == db_path {
+            model_gateway.database_pool().clone()
+        } else {
+            DbConnectionPool::new(&db_path)
+        };
         let (events, _) = broadcast::channel(256);
         Arc::new(Self {
-            db_path,
+            db_pool,
             bots,
             computer,
             model_gateway,
@@ -2256,7 +2261,7 @@ impl BotLiveCoPilotRuntime {
         home_session_id: &VibexSessionId,
         summary: &BotLiveSummary,
     ) -> VibexResult<()> {
-        let mut conn = open_database(&self.db_path)?;
+        let mut conn = self.db_pool.open()?;
         let correlation = format!(
             "{BOT_LIVE_SUMMARY_CORRELATION_PREFIX}{}",
             summary.session_id.as_str()

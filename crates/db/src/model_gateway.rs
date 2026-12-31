@@ -10,6 +10,7 @@
 //! The ledger never stores prompt text, reply text, image bytes, or Key
 //! material. `model_gateway_request_log` is pruned to a rolling week.
 
+use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use vibex_core::{
@@ -37,7 +38,7 @@ impl ModelGatewaySettingsRepository {
             updated_at_ms: unix_timestamp_ms().max(1),
             ..ModelGatewaySettings::default()
         };
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO model_gateway_settings (
                 settings_id, display_name, port, upstreams_json, policy_json,
@@ -74,7 +75,7 @@ impl ModelGatewaySettingsRepository {
 
     pub fn get(conn: &Connection) -> VibexResult<Option<ModelGatewaySettings>> {
         let row = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT display_name, port, policy_json,
                        revision, updated_at_ms
@@ -136,7 +137,7 @@ impl ModelGatewaySettingsRepository {
         }
         let updated_at_ms = unix_timestamp_ms().max(settings.updated_at_ms.saturating_add(1));
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE model_gateway_settings
                 SET display_name = ?1,
@@ -177,7 +178,7 @@ impl ModelGatewaySettingsRepository {
     /// This is not a user edit and must not advance the user-visible revision,
     /// because a revision bump would invalidate every editor holding the row.
     pub fn store_bound_port(conn: &Connection, port: u16) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE model_gateway_settings
             SET port = ?1, updated_at_ms = ?2
@@ -201,7 +202,7 @@ impl ModelProviderAccountStateRepository {
         profile: &ModelProviderProfileId,
     ) -> VibexResult<Vec<ModelProviderAccountState>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT credential_id, enabled, priority, cooldown_until_ms,
                        cooldown_reason, consecutive_failures, updated_at_ms
@@ -261,7 +262,7 @@ impl ModelProviderAccountStateRepository {
     }
 
     pub fn upsert(conn: &Connection, state: &ModelProviderAccountState) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO model_provider_account_state (
                 model_provider_profile_id, credential_id, enabled, priority,
@@ -300,7 +301,7 @@ impl ModelProviderAccountStateRepository {
         profile: &ModelProviderProfileId,
         credential: &RequestId,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE model_provider_account_state
             SET cooldown_until_ms = NULL,
@@ -366,7 +367,7 @@ impl GatewayTokenWindowRepository {
         let start = window_start(window, now_ms);
         let end = start.saturating_add(window.duration_ms());
         let window_id = format!("{}:{}:{}", profile.as_str(), window.id(), start);
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO model_provider_token_window (
                 window_id, model_provider_profile_id, window_kind,
@@ -405,7 +406,7 @@ impl GatewayTokenWindowRepository {
     ) -> VibexResult<Option<GatewayTokenWindowUsage>> {
         let start = window_start(window, now_ms);
         let used = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT used_tokens, window_end_ms
                 FROM model_provider_token_window
@@ -451,7 +452,7 @@ pub struct GatewayConversationPinRepository;
 
 impl GatewayConversationPinRepository {
     pub fn get(conn: &Connection, key: &str) -> VibexResult<Option<GatewayConversationPin>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT model_provider_profile_id, credential_id, chosen_at_ms, expires_at_ms
             FROM model_gateway_conversation_pin
@@ -485,7 +486,7 @@ impl GatewayConversationPinRepository {
     }
 
     pub fn upsert(conn: &Connection, pin: &GatewayConversationPin) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO model_gateway_conversation_pin (
                 conversation_key, model_provider_profile_id, credential_id,
@@ -514,7 +515,7 @@ impl GatewayConversationPinRepository {
     }
 
     pub fn delete(conn: &Connection, key: &str) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM model_gateway_conversation_pin WHERE conversation_key = ?1",
             params![key],
         )
@@ -528,7 +529,7 @@ impl GatewayConversationPinRepository {
     /// Drops expired pins, and the oldest ones above `keep`.
     pub fn prune(conn: &Connection, now_ms: i64, keep: usize) -> VibexResult<usize> {
         let mut removed = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM model_gateway_conversation_pin WHERE expires_at_ms <= ?1",
                 params![now_ms],
             )
@@ -537,7 +538,7 @@ impl GatewayConversationPinRepository {
                 "failed to prune the gateway conversation pins",
             ))?;
         removed += conn
-            .execute(
+            .execute_cached(
                 "
                 DELETE FROM model_gateway_conversation_pin
                 WHERE conversation_key IN (
@@ -561,7 +562,7 @@ pub struct ModelGatewayRequestLogRepository;
 
 impl ModelGatewayRequestLogRepository {
     pub fn insert(conn: &Connection, log: &ModelGatewayRequestLog) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO model_gateway_request_log (
                 request_id, agent_id, model_provider_profile_id, credential_id,
@@ -629,7 +630,7 @@ impl ModelGatewayRequestLogRepository {
         limit: usize,
     ) -> VibexResult<Vec<ModelGatewayRequestLog>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT request_id, agent_id, model_provider_profile_id, credential_id,
                        model_requested, model_served, wire_in, wire_out, status,
@@ -721,7 +722,7 @@ impl ModelGatewayRequestLogRepository {
     /// Drops ledger rows older than the retention window.
     pub fn prune(conn: &Connection, now_ms: i64) -> VibexResult<usize> {
         let cutoff = now_ms.saturating_sub(ModelGatewayRequestLog::RETENTION_MS);
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM model_gateway_request_log WHERE created_at_ms < ?1",
             params![cutoff],
         )
@@ -733,7 +734,7 @@ impl ModelGatewayRequestLogRepository {
 
     /// Deletes every ledger row, as the settings action asks.
     pub fn clear(conn: &Connection) -> VibexResult<usize> {
-        conn.execute("DELETE FROM model_gateway_request_log", [])
+        conn.execute_cached("DELETE FROM model_gateway_request_log", [])
             .map_err(storage_err(
                 "model_gateway_request_log_clear_failed",
                 "failed to clear the gateway request log",
@@ -742,10 +743,13 @@ impl ModelGatewayRequestLogRepository {
 }
 
 /// Creates the gateway tables.
-pub(crate) fn migrate(conn: &mut DbConnection, applied: &mut Vec<String>) -> VibexResult<()> {
+pub(crate) fn migrate(
+    conn: &mut DbConnection,
+    migrations: &mut crate::AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 64;
     const NAME: &str = "model_gateway";
-    if crate::migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -850,7 +854,7 @@ pub(crate) fn migrate(conn: &mut DbConnection, applied: &mut Vec<String>) -> Vib
         "migration_commit_failed",
         "failed to commit the model gateway migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -863,11 +867,11 @@ pub(crate) fn migrate(conn: &mut DbConnection, applied: &mut Vec<String>) -> Vib
 /// check is the guard.
 pub(crate) fn migrate_route_trace(
     conn: &mut DbConnection,
-    applied: &mut Vec<String>,
+    migrations: &mut crate::AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 65;
     const NAME: &str = "model_gateway_route_trace";
-    if crate::migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     conn.execute_batch("ALTER TABLE model_gateway_request_log ADD COLUMN route_trace TEXT NULL;")
@@ -883,7 +887,7 @@ pub(crate) fn migrate_route_trace(
         "migration_record_failed",
         "failed to record the gateway route trace migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -896,11 +900,11 @@ pub(crate) fn migrate_route_trace(
 /// back.
 pub(crate) fn migrate_gateway_agents(
     conn: &mut DbConnection,
-    applied: &mut Vec<String>,
+    migrations: &mut crate::AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 66;
     const NAME: &str = "model_gateway_agents";
-    if crate::migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     conn.execute_batch(
@@ -941,7 +945,7 @@ pub(crate) fn migrate_gateway_agents(
         "migration_record_failed",
         "failed to record the gateway Agent migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -962,11 +966,11 @@ pub(crate) fn migrate_gateway_agents(
 ///   a route group, which is the one switch and lives with the route.
 pub(crate) fn migrate_retire_gateway_inputs(
     conn: &mut DbConnection,
-    applied: &mut Vec<String>,
+    migrations: &mut crate::AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 77;
     const NAME: &str = "retire_gateway_inputs";
-    if crate::migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -1045,7 +1049,7 @@ pub(crate) fn migrate_retire_gateway_inputs(
         "migration_transaction_failed",
         "failed to commit the gateway inputs retirement",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -1062,7 +1066,7 @@ impl GatewayEndpointProtocolRepository {
         profile: &ModelProviderProfileId,
         endpoint_id: &str,
     ) -> VibexResult<Option<String>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT wire_protocol_id FROM model_gateway_endpoint_protocol \
              WHERE model_provider_profile_id = ?1 AND endpoint_id = ?2",
             params![profile.as_str(), endpoint_id],
@@ -1082,7 +1086,7 @@ impl GatewayEndpointProtocolRepository {
         wire_protocol_id: &str,
         now_ms: i64,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO model_gateway_endpoint_protocol (
                 model_provider_profile_id, endpoint_id, wire_protocol_id, learned_at_ms
              )
@@ -1105,7 +1109,7 @@ impl GatewayEndpointProtocolRepository {
         profile: &ModelProviderProfileId,
         endpoint_id: &str,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM model_gateway_endpoint_protocol \
              WHERE model_provider_profile_id = ?1 AND endpoint_id = ?2",
             params![profile.as_str(), endpoint_id],
@@ -1121,11 +1125,11 @@ impl GatewayEndpointProtocolRepository {
 /// Creates the table that remembers what an undeclared endpoint speaks.
 pub(crate) fn migrate_endpoint_protocol(
     conn: &mut DbConnection,
-    applied: &mut Vec<String>,
+    migrations: &mut crate::AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 79;
     const NAME: &str = "model_gateway_endpoint_protocol";
-    if crate::migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -1161,7 +1165,7 @@ pub(crate) fn migrate_endpoint_protocol(
         "migration_commit_failed",
         "failed to commit the endpoint protocol migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 

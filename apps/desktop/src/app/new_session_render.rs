@@ -1,3 +1,6 @@
+use super::timeline_surface_state::{
+    handle_timeline_wheel_bubble, try_smooth_discrete_timeline_wheel,
+};
 use super::*;
 
 impl VibexWorkbench {
@@ -1277,7 +1280,7 @@ impl VibexWorkbench {
             .overflow_hidden()
             .rounded(px(COMPOSER_RUNTIME_CARD_RADIUS))
             .border_1()
-            .border_color(cx.theme().border.opacity(0.70))
+            .border_color(theme::popover_border_color(cx.theme()))
             .bg(cx.theme().popover)
             .shadow_lg()
             .child(menu_content);
@@ -4362,6 +4365,8 @@ impl VibexWorkbench {
         TimelineShellSnapshot {
             session_id: live_session_id,
             passthrough_safe: self.last_timeline_shell_passthrough_safe,
+            floating_sheets: self.is_floating_sheets_style(),
+            locked_content_width: self.timeline_dock_locked_width,
             timeline_scroll: self.timeline_scroll.clone(),
             surface_view,
             composer_view,
@@ -4429,6 +4434,7 @@ impl VibexWorkbench {
                 self.schedule_deferred_timeline_surface_flush(session_id.as_str(), true, cx);
             }
         }
+        self.sync_timeline_wheel_bridge();
         let strings = self.strings();
         let content_max_width = session_content_max_width(self.ui_state.session.content_width);
         let content_insets = self.session_content_insets();
@@ -4471,6 +4477,16 @@ impl VibexWorkbench {
             .as_ref()
             .map(|session_id| SharedString::from(session_id.as_str()));
         let timeline_render_session_id = self.timeline.session_id.clone();
+        let wheel_bridge = self.timeline_wheel_bridge.clone();
+        let wheel_scroll = self.timeline_scroll.clone();
+        let wheel_entity = cx.weak_entity();
+        let wheel_surface_owner = self
+            .timeline
+            .session_id
+            .as_ref()
+            .and_then(|sid| self.timeline_surface_views.get(sid.as_str()))
+            .map(Entity::entity_id);
+        let wheel_primary_timeline_view = self.timeline_view.as_ref().map(Entity::downgrade);
         let timeline_surface = div()
             .relative()
             .flex_1()
@@ -4549,23 +4565,28 @@ impl VibexWorkbench {
                         .min_h_0()
                         .min_w_0()
                         .overflow_hidden()
-                        .on_scroll(cx.listener({
-                            // The wheel is routed to the pane under the pointer,
-                            // so the follow state it clears has to be that
-                            // pane's: writing it into the borrowed view left the
-                            // scrolled pane still following its own stream, and
-                            // it snapped back to the bottom on the next chunk.
+                        .on_scroll({
+                            // Route repeated wheel events through the per-session
+                            // interior-mutable wheel bridge instead of calling
+                            // `VibexWorkbench::update` on every event, so
+                            // `gpui-fast` keeps the list's scroll layer composited
+                            // throughout the gesture.
                             let scroll_session_id = timeline_render_session_id.clone();
-                            move |this, event: &ScrollEvent, window, cx| {
-                                let line_height = window.line_height();
-                                this.with_session_view_for_render(
+                            let wheel_bridge = wheel_bridge.clone();
+                            let wheel_scroll = wheel_scroll.clone();
+                            let wheel_entity = wheel_entity.clone();
+                            move |event: &ScrollEvent, window, cx| {
+                                handle_timeline_wheel_bubble(
+                                    &wheel_bridge,
+                                    &wheel_scroll,
+                                    &wheel_entity,
                                     scroll_session_id.as_ref(),
-                                    |this| {
-                                        this.handle_timeline_scroll_wheel(event, line_height, cx)
-                                    },
+                                    event,
+                                    window,
+                                    cx,
                                 );
                             }
-                        }))
+                        })
                         .child(
                             // The transcript renders through `gpui::list`, not
                             // `v_virtual_list`: only `gpui::list` carries
@@ -4591,6 +4612,12 @@ impl VibexWorkbench {
                                     let Some(entity) = render_entity.upgrade() else {
                                         return div().into_any_element();
                                     };
+                                    let row_wheel_bridge = wheel_bridge.clone();
+                                    let row_wheel_scroll = wheel_scroll.clone();
+                                    let row_wheel_entity = wheel_entity.clone();
+                                    let row_wheel_primary_timeline_view =
+                                        wheel_primary_timeline_view.clone();
+                                    let row_scroll_session_id = timeline_render_session_id.clone();
                                     let hover_owner = window.current_view();
                                     motion::with_hover_owner(hover_owner, || {
                                         entity.update(cx, |this, cx| {
@@ -4653,6 +4680,17 @@ impl VibexWorkbench {
                                                                 settled_geometry_fingerprint,
                                                             )
                                                         };
+                                                        let lock_row_height = used_cached_turn
+                                                            || !timeline_turn_finished(turn)
+                                                            || hangs_from_bottom
+                                                            || this.timeline_disclosure_animating
+                                                            || this.timeline_disclosure_settle_frames
+                                                                > 0
+                                                            || this
+                                                                .timeline_streaming_shrink_candidates
+                                                                .contains_key(&turn.id);
+                                                        let prepaint_wheel_bridge =
+                                                            row_wheel_bridge.clone();
                                                         h_flex()
                                                                 // A turn keeps its layout node by id
                                                                 // when older history is prepended and
@@ -4669,7 +4707,14 @@ impl VibexWorkbench {
                                                                     .into(),
                                                                 ))
                                                                 .w_full()
-                                                                .h(row_height)
+                                                                .when_else(
+                                                                    lock_row_height,
+                                                                    |row| {
+                                                                        row.h(row_height)
+                                                                            .overflow_hidden()
+                                                                    },
+                                                                    |row| row.min_h(row_height),
+                                                                )
                                                                 .justify_center()
                                                                 // `h_flex` defaults to items_center; rows must
                                                                 // top-align so estimation slack stays below the
@@ -4679,7 +4724,26 @@ impl VibexWorkbench {
                                                                     |row| row.items_end(),
                                                                     |row| row.items_start(),
                                                                 )
-                                                                .overflow_hidden()
+                                                                // Intercept discrete mouse-wheel line detents
+                                                                // in bubble phase (after nested code/tool
+                                                                // scrollers, before `gpui::list`'s instant
+                                                                // 60px jump) and glide via the composited
+                                                                // scrollbar-offset path.
+                                                                .on_scroll(move |event: &ScrollEvent, window, cx| {
+                                                                    if try_smooth_discrete_timeline_wheel(
+                                                                        &row_wheel_bridge,
+                                                                        &row_wheel_scroll,
+                                                                        wheel_surface_owner,
+                                                                        &row_wheel_primary_timeline_view,
+                                                                        &row_wheel_entity,
+                                                                        row_scroll_session_id.as_ref(),
+                                                                        event,
+                                                                        window,
+                                                                        cx,
+                                                                    ) {
+                                                                        cx.stop_propagation();
+                                                                    }
+                                                                })
                                                                 .child(
                                                                     div()
                                                                         .w_full()
@@ -4778,6 +4842,35 @@ impl VibexWorkbench {
                                                                                     if already_settled {
                                                                                         return;
                                                                                     }
+                                                                                    // A settled turn painted at natural height
+                                                                                    // already gave `gpui::list` its exact extent on
+                                                                                    // frame 0. Park its height in the wheel bridge
+                                                                                    // during an active scroll gesture so we never
+                                                                                    // write to `VibexWorkbench` mid-scroll or bust
+                                                                                    // scroll-layer compositing; scroll idle drains
+                                                                                    // the parked batch in one pass.
+                                                                                    if !lock_row_height
+                                                                                        && let Some(geometry_fingerprint) =
+                                                                                            settled_geometry_fingerprint
+                                                                                        && prepaint_wheel_bridge
+                                                                                            .borrow()
+                                                                                            .is_scrolling()
+                                                                                    {
+                                                                                        prepaint_wheel_bridge
+                                                                                            .borrow_mut()
+                                                                                            .parked_measurements
+                                                                                            .insert(
+                                                                                                index,
+                                                                                                crate::timeline_motion::ParkedTimelineTurnMeasurement {
+                                                                                                    turn_id: measured_turn_id
+                                                                                                        .clone(),
+                                                                                                    measured_height,
+                                                                                                    settled_geometry_fingerprint:
+                                                                                                        geometry_fingerprint,
+                                                                                                },
+                                                                                            );
+                                                                                        return;
+                                                                                    }
                                                                                     let session_id =
                                                                                         measured_session_id
                                                                                             .clone();
@@ -4843,6 +4936,7 @@ impl VibexWorkbench {
         // is drawing on time. See [`timeline_activity::LiveLabelFrameGate`].
         self.live_label_frame_gate
             .observe(cx.background_executor().now(), window.refresh_interval(cx));
+        self.timeline_wheel_bridge.borrow_mut().host_view = Some(window.current_view());
         #[cfg(test)]
         {
             self.markdown_surfaces_built = 0;
@@ -4974,6 +5068,10 @@ impl VibexWorkbench {
             self.timeline_scroll.max_offset_for_scrollbar().y > px(0.0),
             cx,
         );
+        self.sync_timeline_wheel_bridge();
+        let locked_width = include_composer
+            .then_some(self.timeline_dock_locked_width)
+            .flatten();
         let timeline_bottom_control_visible = self.timeline_bottom_control.visible;
         let timeline_bottom_control_mounted = self.timeline_bottom_control.mounted;
         // The rail is the pane's reading lane, not the conversation viewport's.
@@ -5026,8 +5124,35 @@ impl VibexWorkbench {
                 )
             })
             .child(
-                self.ensure_timeline_surface_view(live_session_id.as_ref(), cx)
-                    .cached(StyleRefinement::default().size_full()),
+                match locked_width.map(|lock| lock.align) {
+                    Some(TimelineDockLockAlign::Start) => h_flex().justify_start(),
+                    Some(TimelineDockLockAlign::End) => h_flex().justify_end(),
+                    _ => h_flex().justify_center(),
+                }
+                .size_full()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .when_else(
+                            locked_width.is_some(),
+                            |el| {
+                                el.w(px(locked_width.map(|lock| lock.width).unwrap_or_default()))
+                                    .flex_none()
+                            },
+                            |el| el.flex_1().min_w_0(),
+                        )
+                        .child(
+                            self.ensure_timeline_surface_view(live_session_id.as_ref(), cx)
+                                .cached(StyleRefinement::default().size_full()),
+                        ),
+                ),
             )
             // Keep the scrollbar overlay outside `TimelineSurfaceView` so
             // `Scrollbar`'s scroll-offset reads never land in
@@ -5057,10 +5182,6 @@ impl VibexWorkbench {
         let conversation_find = include_composer
             .then(|| self.render_conversation_find(cx))
             .flatten();
-        let composer = include_composer.then(|| {
-            self.ensure_composer_view(live_session_id.as_ref(), true, false, cx)
-                .into_any_element()
-        });
         // Terminal mode routes its own near-fullscreen expansion through the
         // same timeline-collapse path as the input composer's expanded state.
         let composer_fullscreen = if self.composer_terminal_mode {
@@ -5068,6 +5189,36 @@ impl VibexWorkbench {
         } else {
             self.composer_expanded
         };
+        let composer = include_composer.then(|| {
+            let composer_view = self
+                .ensure_composer_view(live_session_id.as_ref(), true, false, cx)
+                .into_any_element();
+            if composer_fullscreen {
+                composer_view
+            } else {
+                match locked_width.map(|lock| lock.align) {
+                    Some(TimelineDockLockAlign::Start) => h_flex().justify_start(),
+                    Some(TimelineDockLockAlign::End) => h_flex().justify_end(),
+                    _ => h_flex().justify_center(),
+                }
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .child(
+                    div()
+                        .when_else(
+                            locked_width.is_some(),
+                            |el| {
+                                el.w(px(locked_width.map(|lock| lock.width).unwrap_or_default()))
+                                    .flex_none()
+                            },
+                            |el| el.flex_1().min_w_0(),
+                        )
+                        .child(composer_view),
+                )
+                .into_any_element()
+            }
+        });
         // The follow-the-agent affordance floats over the timeline instead of
         // occupying a row above the composer. A reserved row shortened the
         // timeline viewport by its full height, so the band it painted hid the
@@ -5162,7 +5313,12 @@ impl VibexWorkbench {
             .min_w_0()
             .justify_end()
             .overflow_hidden()
-            .bg(cx.theme().background)
+            // In FloatingSheets mode, the enclosing Sheet card owns the glass
+            // surface fill; painting a second background layer here would
+            // double-composite over a wallpaper and smother translucency.
+            .when(!self.is_floating_sheets_style(), |this| {
+                this.bg(cx.theme().background)
+            })
             .child(
                 v_flex()
                     .relative()

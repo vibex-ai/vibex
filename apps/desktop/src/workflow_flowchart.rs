@@ -2161,7 +2161,12 @@ impl Render for WorkflowFlowchartView {
         let content = self
             .nsh_host
             .as_ref()
-            .map(|host| host.view.clone().into_any_element())
+            .map(|host| {
+                host.view
+                    .clone()
+                    .cached(gpui::StyleRefinement::default().size_full())
+                    .into_any_element()
+            })
             .unwrap_or_else(|| div().size_full().into_any_element());
         div().size_full().min_w_0().min_h_0().child(content)
     }

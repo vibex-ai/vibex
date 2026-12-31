@@ -100,9 +100,11 @@ use vibex_core::{
     VibexResult, VibexSessionId, WorkspaceId, WorkspaceMode, WorkspaceRecord, unix_timestamp_ms,
 };
 use vibex_db::{
-    TerminalSessionRepository, WorkspaceRepository, apply_migrations, default_database_path,
-    open_database,
+    DbConnectionPool, PooledDbConnection, TerminalSessionRepository, WorkspaceRepository,
+    default_database_path,
 };
+#[cfg(test)]
+use vibex_db::{apply_migrations, open_database};
 use vibex_desktop_model::DesktopPollingPolicy;
 use vibex_diagnostics::{DiagnosticBundleService, DiagnosticBundleServiceConfig};
 use vibex_model_catalog::CatalogCache;
@@ -1329,6 +1331,7 @@ impl RemoteAgentRuntimeProbeSource for ProviderHandle {
 #[derive(Clone)]
 pub struct WorkspaceHandle {
     db_path: PathBuf,
+    db_pool: DbConnectionPool,
     home_dir: PathBuf,
     /// Announces the sessions a workspace or project deletion removes, since
     /// the deletion soft-deletes them behind the manager's back.
@@ -1343,7 +1346,7 @@ impl WorkspaceHandle {
     }
 
     pub fn list(&self) -> VibexResult<Vec<(ProjectRecord, WorkspaceRecord)>> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let bot_home_workspace_ids: std::collections::HashSet<WorkspaceId> =
             vibex_db::BotRepository::list(&connection, true)
                 .unwrap_or_default()
@@ -1367,8 +1370,7 @@ impl WorkspaceHandle {
         &self,
         request: &OpenWorkspaceRequest,
     ) -> VibexResult<(ProjectRecord, WorkspaceRecord)> {
-        let mut connection = open_database(&self.db_path)?;
-        apply_migrations(&mut connection)?;
+        let connection = self.db_pool.open_migrated()?;
         WorkspaceRepository::ensure(
             &connection,
             &request.root_path,
@@ -1377,13 +1379,13 @@ impl WorkspaceHandle {
     }
 
     pub fn get(&self, workspace_id: &WorkspaceId) -> VibexResult<(ProjectRecord, WorkspaceRecord)> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         WorkspaceRepository::get(&connection, workspace_id)?
             .ok_or_else(|| VibexError::validation("workspace_not_found", "workspace was not found"))
     }
 
     pub fn delete_workspace(&self, workspace_id: &WorkspaceId) -> VibexResult<()> {
-        let mut connection = open_database(&self.db_path)?;
+        let mut connection = self.db_pool.open()?;
         let removed = WorkspaceRepository::delete_workspace(&mut connection, workspace_id)?;
         // The sessions went with the workspace; every session list (this
         // shell's, and each paired client's catalogue) has to drop them.
@@ -1393,7 +1395,7 @@ impl WorkspaceHandle {
     }
 
     pub fn rename_project(&self, project_id: &ProjectId, name: &str) -> VibexResult<ProjectRecord> {
-        let mut connection = open_database(&self.db_path)?;
+        let mut connection = self.db_pool.open()?;
         let project = WorkspaceRepository::rename_project(&mut connection, project_id, name)?;
         // A rename from this shell reaches paired clients the way a remote
         // `RenameProject` does: as a workspace-list change in their catalogue.
@@ -1402,7 +1404,7 @@ impl WorkspaceHandle {
     }
 
     pub fn delete_project(&self, project_id: &ProjectId) -> VibexResult<()> {
-        let mut connection = open_database(&self.db_path)?;
+        let mut connection = self.db_pool.open()?;
         let removed = WorkspaceRepository::delete_project(&mut connection, project_id)?;
         self.agent_manager.announce_sessions_removed(removed);
         let _ = self.remote_gateway.publish_workspaces_changed();
@@ -1452,15 +1454,23 @@ impl PluginLifecycleHookDispatcher {
 #[derive(Clone)]
 pub struct FileHandle {
     db_path: PathBuf,
+    pub(crate) db_pool: DbConnectionPool,
     mention_cache: Arc<workbench::MentionFileIndexCache>,
     pub(crate) collaborator_cache: Arc<composer::CollaboratorCache>,
     pub(crate) plugin_hooks: Option<PluginLifecycleHookDispatcher>,
 }
 
 impl FileHandle {
+    #[cfg(test)]
     pub(crate) fn new(db_path: PathBuf) -> Self {
+        Self::with_pool(DbConnectionPool::new(db_path))
+    }
+
+    pub(crate) fn with_pool(db_pool: DbConnectionPool) -> Self {
+        let db_path = db_pool.db_path().to_path_buf();
         Self {
             db_path,
+            db_pool,
             mention_cache: Arc::new(workbench::MentionFileIndexCache::default()),
             collaborator_cache: Arc::new(composer::CollaboratorCache::default()),
             plugin_hooks: None,
@@ -1480,6 +1490,7 @@ impl FileHandle {
 #[derive(Clone)]
 pub struct GitHandle {
     db_path: PathBuf,
+    pub(crate) db_pool: DbConnectionPool,
     mutation_claims: Arc<Mutex<std::collections::BTreeSet<String>>>,
     worktrees: Arc<WorktreeCoordinator>,
     pub(crate) plugin_hooks: Option<PluginLifecycleHookDispatcher>,
@@ -2041,6 +2052,14 @@ impl ManagementSnapshotSource {
             runtime_cell,
         )
     }
+
+    fn open_db(&self, fallback_path: &Path) -> VibexResult<PooledDbConnection> {
+        if let Some(runtime) = self.runtime.get().and_then(Weak::upgrade) {
+            runtime.db_pool.open_migrated()
+        } else {
+            DbConnectionPool::with_capacity(fallback_path, 0, 0).open_migrated()
+        }
+    }
 }
 
 fn load_desktop_speech_state(runtime: &DesktopRuntime) -> vibex_desktop_model::SpeechUiState {
@@ -2311,96 +2330,97 @@ impl vibex_remote::RemoteManagementSnapshotSource for ManagementSnapshotSource {
         })?;
         let service = management.model_gateway();
         let provider = management.providers().service();
-        let mut connection = open_database(service.database_path())?;
-        apply_migrations(&mut connection)?;
-        let current = vibex_db::ModelGatewaySettingsRepository::get_or_create(&connection)?;
-        // A Key command names a Provider and a Key; both have to be real and
-        // still named by an enabled group before anything is written. The
-        // group list is the gateway's only upstream set.
-        let profiles = provider.list_model_provider_profiles()?;
-        let route_members = provider.gateway_route_members().unwrap_or_default();
-        for update in &request.account_updates {
-            update.validate()?;
-            if !route_members.contains(&update.model_provider_profile_id) {
-                return Err(VibexError::validation(
-                    "model_gateway_account_upstream_unknown",
-                    "the account update names a Provider that no enabled route group uses",
-                ));
-            }
-            let profile = profiles
-                .iter()
-                .find(|profile| profile.id == update.model_provider_profile_id)
-                .ok_or_else(|| {
-                    VibexError::validation(
-                        "model_gateway_account_provider_unknown",
-                        "the account update names a Provider that does not exist",
-                    )
-                })?;
-            if !profile
-                .credentials
-                .iter()
-                .any(|credential| credential.id == update.credential_id)
-            {
-                return Err(VibexError::validation(
-                    "model_gateway_account_key_unknown",
-                    "the account update names a Key that this Provider does not have",
-                ));
-            }
-        }
-        let mut policy = current.policy.clone();
-        policy.token_limit = request.token_limit;
-        policy.account_limits = request.account_limits;
-        policy.translate = request.translate;
-        if let Some(user_agent_mode) = request.user_agent_mode {
-            policy.user_agent_mode = user_agent_mode;
-        }
-        policy.error_rate_warn_percent = request.error_rate_warn_percent;
-        policy.latency_warn_ms = request.latency_warn_ms;
-        policy.default_connect_timeout_ms = request.default_connect_timeout_ms;
-        policy.default_request_timeout_ms = request.default_request_timeout_ms;
-        policy.default_stream_idle_timeout_ms = request.default_stream_idle_timeout_ms;
-        policy.cooldown_overrides_ms = request.cooldown_overrides_ms.clone();
-        for update in &request.account_updates {
-            match update.preferred {
-                Some(true) => {
-                    policy.preferred_keys.insert(
-                        update.model_provider_profile_id.clone(),
-                        update.credential_id.clone(),
-                    );
+        {
+            let connection = self.open_db(service.database_path())?;
+            let current = vibex_db::ModelGatewaySettingsRepository::get_or_create(&connection)?;
+            // A Key command names a Provider and a Key; both have to be real and
+            // still named by an enabled group before anything is written. The
+            // group list is the gateway's only upstream set.
+            let profiles = provider.list_model_provider_profiles()?;
+            let route_members = provider.gateway_route_members().unwrap_or_default();
+            for update in &request.account_updates {
+                update.validate()?;
+                if !route_members.contains(&update.model_provider_profile_id) {
+                    return Err(VibexError::validation(
+                        "model_gateway_account_upstream_unknown",
+                        "the account update names a Provider that no enabled route group uses",
+                    ));
                 }
-                Some(false)
-                    if policy.preferred_keys.get(&update.model_provider_profile_id)
-                        == Some(&update.credential_id) =>
+                let profile = profiles
+                    .iter()
+                    .find(|profile| profile.id == update.model_provider_profile_id)
+                    .ok_or_else(|| {
+                        VibexError::validation(
+                            "model_gateway_account_provider_unknown",
+                            "the account update names a Provider that does not exist",
+                        )
+                    })?;
+                if !profile
+                    .credentials
+                    .iter()
+                    .any(|credential| credential.id == update.credential_id)
                 {
-                    policy
-                        .preferred_keys
-                        .remove(&update.model_provider_profile_id);
+                    return Err(VibexError::validation(
+                        "model_gateway_account_key_unknown",
+                        "the account update names a Key that this Provider does not have",
+                    ));
                 }
-                // The guard covers clearing this Key's preference; a
-                // different Key's preference is left alone.
-                Some(false) | None => {}
             }
-        }
-        policy.validate()?;
-        let mut next = current.clone();
-        next.display_name = request.display_name;
-        next.policy = policy;
-        next.revision = request.expected_revision.saturating_add(1);
-        vibex_db::ModelGatewaySettingsRepository::update(
-            &connection,
-            &next,
-            request.expected_revision,
-        )?;
-        // Enabled/disabled is per-Key durable state rather than policy, so it
-        // is written beside the settings that carried the command.
-        let now = vibex_core::unix_timestamp_ms();
-        for update in &request.account_updates {
-            if update.enabled.is_some() {
-                vibex_db::ModelProviderAccountStateRepository::apply_update(
-                    &connection,
-                    update,
-                    now,
-                )?;
+            let mut policy = current.policy.clone();
+            policy.token_limit = request.token_limit;
+            policy.account_limits = request.account_limits;
+            policy.translate = request.translate;
+            if let Some(user_agent_mode) = request.user_agent_mode {
+                policy.user_agent_mode = user_agent_mode;
+            }
+            policy.error_rate_warn_percent = request.error_rate_warn_percent;
+            policy.latency_warn_ms = request.latency_warn_ms;
+            policy.default_connect_timeout_ms = request.default_connect_timeout_ms;
+            policy.default_request_timeout_ms = request.default_request_timeout_ms;
+            policy.default_stream_idle_timeout_ms = request.default_stream_idle_timeout_ms;
+            policy.cooldown_overrides_ms = request.cooldown_overrides_ms.clone();
+            for update in &request.account_updates {
+                match update.preferred {
+                    Some(true) => {
+                        policy.preferred_keys.insert(
+                            update.model_provider_profile_id.clone(),
+                            update.credential_id.clone(),
+                        );
+                    }
+                    Some(false)
+                        if policy.preferred_keys.get(&update.model_provider_profile_id)
+                            == Some(&update.credential_id) =>
+                    {
+                        policy
+                            .preferred_keys
+                            .remove(&update.model_provider_profile_id);
+                    }
+                    // The guard covers clearing this Key's preference; a
+                    // different Key's preference is left alone.
+                    Some(false) | None => {}
+                }
+            }
+            policy.validate()?;
+            let mut next = current.clone();
+            next.display_name = request.display_name;
+            next.policy = policy;
+            next.revision = request.expected_revision.saturating_add(1);
+            vibex_db::ModelGatewaySettingsRepository::update(
+                &connection,
+                &next,
+                request.expected_revision,
+            )?;
+            // Enabled/disabled is per-Key durable state rather than policy, so it
+            // is written beside the settings that carried the command.
+            let now = vibex_core::unix_timestamp_ms();
+            for update in &request.account_updates {
+                if update.enabled.is_some() {
+                    vibex_db::ModelProviderAccountStateRepository::apply_update(
+                        &connection,
+                        update,
+                        now,
+                    )?;
+                }
             }
         }
         service.invalidate_snapshot();
@@ -2484,14 +2504,15 @@ impl vibex_remote::RemoteManagementSnapshotSource for ManagementSnapshotSource {
         })?;
         let service = management.model_gateway();
         let provider = management.providers().service();
-        let mut connection = open_database(service.database_path())?;
-        apply_migrations(&mut connection)?;
-        let current = vibex_db::ModelGatewaySettingsRepository::get_or_create(&connection)?;
-        let mut next = current.clone();
-        next.policy.enabled = enabled;
-        next.revision = current.revision.saturating_add(1);
-        next.policy.validate()?;
-        vibex_db::ModelGatewaySettingsRepository::update(&connection, &next, current.revision)?;
+        {
+            let connection = self.open_db(service.database_path())?;
+            let current = vibex_db::ModelGatewaySettingsRepository::get_or_create(&connection)?;
+            let mut next = current.clone();
+            next.policy.enabled = enabled;
+            next.revision = current.revision.saturating_add(1);
+            next.policy.validate()?;
+            vibex_db::ModelGatewaySettingsRepository::update(&connection, &next, current.revision)?;
+        }
         service.invalidate_snapshot();
         let _ = service.apply_policy().await;
         match service.base_url() {
@@ -5135,6 +5156,7 @@ impl RemoteWorktreeLifecycleSource for GitHandle {
 #[derive(Clone)]
 pub struct TerminalHandle {
     db_path: PathBuf,
+    db_pool: DbConnectionPool,
     manager: TerminalManager,
     lifecycle: Arc<Mutex<()>>,
     /// What the runtime can see of a terminal-mode Agent, keyed by terminal.
@@ -5166,6 +5188,7 @@ impl TerminalHandle {
 #[derive(Clone)]
 pub struct ScheduledHandle {
     db_path: PathBuf,
+    pub(crate) db_pool: DbConnectionPool,
     mutation_guard: ManagementMutationGuard,
 }
 
@@ -5215,7 +5238,7 @@ impl BackupHandle {
 
 #[derive(Clone)]
 pub struct RemoteHandle {
-    db_path: PathBuf,
+    pub(crate) db_pool: DbConnectionPool,
     config: RemoteServiceConfig,
     router: RemoteRouter,
     dispatcher: RemoteDispatcher,
@@ -5603,6 +5626,7 @@ pub struct PluginGovernancePollEvent {
 
 pub struct DesktopRuntime {
     config: DesktopRuntimeConfig,
+    db_pool: DbConnectionPool,
     app_update: AppUpdateService,
     agent_updates: Arc<AgentUpdateMonitor>,
     agent: AgentHandle,
@@ -5842,8 +5866,9 @@ impl DesktopRuntime {
         // the Agent runtime; it only needs the database path and the runtime
         // options, both of which exist by now.
         let db_path = manager.database_path().to_path_buf();
+        let db_pool = manager.database_pool().clone();
         reconcile_legacy_side_chats_from_ui_state(
-            &db_path,
+            &db_pool,
             &config.home_dir.join(DESKTOP_UI_STATE_FILE),
         );
         let install_service = Arc::new(AgentInstallService::new_with_runtime_options(
@@ -5861,7 +5886,7 @@ impl DesktopRuntime {
             ),
         )?;
         let manager = Arc::new(manager);
-        let team_budget = vibex_use::load_budget_policy(&config.home_dir, &db_path)?;
+        let team_budget = vibex_use::load_budget_policy(&config.home_dir, &db_pool)?;
         let usage = AgentUsageService::new(db_path.clone())?;
         let agent_quota =
             AgentSubscriptionQuotaService::with_managed_installs(install_service.clone())
@@ -5939,8 +5964,9 @@ impl DesktopRuntime {
         );
         let git = GitHandle {
             db_path: db_path.clone(),
+            db_pool: db_pool.clone(),
             mutation_claims: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
-            worktrees: Arc::new(WorktreeCoordinator::new(db_path.clone())),
+            worktrees: Arc::new(WorktreeCoordinator::with_pool(db_pool.clone())),
             plugin_hooks: None,
         };
         let providers = ProviderHandle {
@@ -5955,7 +5981,7 @@ impl DesktopRuntime {
             runtime_selection.clone(),
             runtime_lifecycle.clone(),
             message_submission.clone(),
-            RemoteWorkbenchRuntime::new(db_path.clone(), terminals.clone())
+            RemoteWorkbenchRuntime::with_pool(db_pool.clone(), terminals.clone())
                 .with_browse_roots(config.workspace_browse_roots.clone())
                 .with_worktree_snapshot_source(Arc::new(git.clone()))
                 .with_worktree_lifecycle_source(Arc::new(git.clone())),
@@ -5968,9 +5994,9 @@ impl DesktopRuntime {
         let browser_source_cell;
         let phone_source_cell;
         let computer_source_cell;
-        let sidebar_organization = SidebarOrganizationBridge::with_paths(
+        let sidebar_organization = SidebarOrganizationBridge::with_paths_and_pool(
             config.home_dir.join(DESKTOP_UI_STATE_FILE),
-            db_path.clone(),
+            db_pool.clone(),
         );
         let timeline_display_settings = TimelineDisplaySettingsBridge::new();
         let composer_drafts = ComposerDraftsBridge::new();
@@ -6034,7 +6060,8 @@ impl DesktopRuntime {
         vibex_use.attach_bots(bots.clone());
         vibex_use.attach_forge(forge.clone());
         vibex_use.attach_peer_pool(peer_pool.clone());
-        let files = FileHandle::new(db_path.clone()).with_plugin_hooks(plugin_hook_dispatcher);
+        let files =
+            FileHandle::with_pool(db_pool.clone()).with_plugin_hooks(plugin_hook_dispatcher);
         let mcp_app_bridge = Arc::new(McpAppBridgeService::new(manager.clone()));
         let agent_update_monitor_cell =
             Arc::new(std::sync::OnceLock::<std::sync::Weak<AgentUpdateMonitor>>::new());
@@ -6084,6 +6111,7 @@ impl DesktopRuntime {
             .with_agent_auth_context_source(auth_contexts.clone())
             .with_scheduled_task_source(Arc::new(ScheduledTaskSource::new(ScheduledHandle {
                 db_path: db_path.clone(),
+                db_pool: db_pool.clone(),
                 mutation_guard: ManagementMutationGuard::default(),
             })))
             .with_agent_install_source(Arc::new(AgentInstallSource::new(AgentHandle {
@@ -6210,10 +6238,10 @@ impl DesktopRuntime {
             } else {
                 None
             };
-        let remote_gateway = RemoteGateway::new(
+        let remote_gateway = RemoteGateway::with_pool(
             config.remote_gateway.clone(),
             remote_dispatcher.clone(),
-            db_path.clone(),
+            db_pool.clone(),
             config.home_dir.join("relay/desktop-identity.json"),
         );
         let relay = RelayClientRuntime::with_remote_gateway(
@@ -6226,7 +6254,7 @@ impl DesktopRuntime {
             relay.clone(),
         )?;
         let remote = RemoteHandle {
-            db_path: db_path.clone(),
+            db_pool: db_pool.clone(),
             config: remote_config,
             router: build_router_with_dispatcher(remote_dispatcher.clone()),
             dispatcher: remote_dispatcher.clone(),
@@ -6254,7 +6282,7 @@ impl DesktopRuntime {
         // The gateway's event sink outlives this scope, so it gets its own
         // handle rather than borrowing the one moved into the runtime.
         let gateway_events = events.clone();
-        let im_channels = Arc::new(vibex_im_channel::ImChannelService::new(
+        let im_channels = Arc::new(vibex_im_channel::ImChannelService::with_pool(
             vibex_im_channel::ImChannelServiceConfig {
                 db_path: db_path.clone(),
                 home_dir: config.home_dir.clone(),
@@ -6269,6 +6297,7 @@ impl DesktopRuntime {
                 lark_api_base: None,
                 locale: std::env::var("VIBEX_IM_DEFAULT_LOCALE").ok(),
             },
+            db_pool.clone(),
         )?);
         let agent = AgentHandle {
             manager: manager.clone(),
@@ -6334,12 +6363,14 @@ impl DesktopRuntime {
         )));
         let workspace_handle = WorkspaceHandle {
             db_path: db_path.clone(),
+            db_pool: db_pool.clone(),
             home_dir: config.home_dir.clone(),
             agent_manager: manager.clone(),
             remote_gateway: remote.gateway.clone(),
         };
         let scheduled_handle = ScheduledHandle {
             db_path: db_path.clone(),
+            db_pool: db_pool.clone(),
             mutation_guard: ManagementMutationGuard::default(),
         };
         let operator = OperatorRuntimeController::new(
@@ -6375,6 +6406,7 @@ impl DesktopRuntime {
         let _ = bot_live_remote_cell.set(Arc::clone(&bot_live));
         let runtime = Arc::new(Self {
             config,
+            db_pool: db_pool.clone(),
             app_update,
             agent_updates,
             agent,
@@ -6390,6 +6422,7 @@ impl DesktopRuntime {
             git,
             terminals: TerminalHandle {
                 db_path: db_path.clone(),
+                db_pool: db_pool.clone(),
                 manager: terminals,
                 lifecycle: Arc::new(Mutex::new(())),
                 observations: terminal_observations,
@@ -6397,9 +6430,10 @@ impl DesktopRuntime {
             scheduled: scheduled_handle,
             automation: automation_handle,
             diagnostics: DiagnosticsHandle {
-                service: DiagnosticBundleService::new(
+                service: DiagnosticBundleService::with_pool(
                     DiagnosticBundleServiceConfig::new(db_path.clone())
                         .with_runtime_observability(observability),
+                    db_pool.clone(),
                 ),
                 mutation_guard: ManagementMutationGuard::default(),
             },
@@ -6659,7 +6693,10 @@ impl DesktopRuntime {
             let tasks = Arc::clone(&runtime);
             tokio::spawn(async move {
                 let now = vibex_core::unix_timestamp_ms();
-                if catalog.load(now).is_fresh() {
+                if matches!(
+                    catalog.status(now).availability,
+                    vibex_core::ModelCatalogAvailability::Fresh
+                ) {
                     return;
                 }
                 let client = match model_catalog_http_client() {
@@ -9519,8 +9556,7 @@ impl DesktopRuntime {
     /// `Error`, which is the honest answer: the reader sees which session did
     /// not come back instead of an empty page.
     pub fn restore_session_terminals(&self) -> VibexResult<Vec<AgentSession>> {
-        let mut connection = open_database(&self.config.database_path)?;
-        apply_migrations(&mut connection)?;
+        let connection = self.db_pool.open_migrated()?;
         let pending = vibex_db::SessionTerminalRepository::list_all(&connection)?;
         if pending.is_empty() {
             return Ok(Vec::new());
@@ -9661,8 +9697,7 @@ impl DesktopRuntime {
     pub fn list_terminals(&self, workspace_id: &WorkspaceId) -> VibexResult<Vec<TerminalSession>> {
         self.ensure_accepting_actions()?;
         let _lifecycle = self.terminals.lock_lifecycle()?;
-        let mut connection = open_database(&self.config.database_path)?;
-        apply_migrations(&mut connection)?;
+        let connection = self.db_pool.open_migrated()?;
         let stored = TerminalSessionRepository::list(&connection, workspace_id)?;
         let manager = self.terminals.manager();
         let live = manager.list(workspace_id)?;
@@ -9750,8 +9785,7 @@ impl DesktopRuntime {
         self.ensure_accepting_actions()?;
         let _lifecycle = self.terminals.lock_lifecycle()?;
         let session = self.terminals.manager().create(workspace_root, request)?;
-        let mut connection = open_database(&self.config.database_path)?;
-        apply_migrations(&mut connection)?;
+        let connection = self.db_pool.open_migrated()?;
         TerminalSessionRepository::upsert(&connection, &session)?;
         Ok(session)
     }
@@ -9762,8 +9796,7 @@ impl DesktopRuntime {
         self.ensure_accepting_actions()?;
         let _lifecycle = self.terminals.lock_lifecycle()?;
         let session = self.terminals.manager().kill(terminal_id)?;
-        let mut connection = open_database(&self.config.database_path)?;
-        apply_migrations(&mut connection)?;
+        let connection = self.db_pool.open_migrated()?;
         TerminalSessionRepository::upsert(&connection, &session)?;
         Ok(session)
     }
@@ -9777,8 +9810,7 @@ impl DesktopRuntime {
         self.ensure_accepting_actions()?;
         let _lifecycle = self.terminals.lock_lifecycle()?;
         let session = self.terminals.manager().switch_shell(request)?;
-        let mut connection = open_database(&self.config.database_path)?;
-        apply_migrations(&mut connection)?;
+        let connection = self.db_pool.open_migrated()?;
         TerminalSessionRepository::upsert(&connection, &session)?;
         Ok(session)
     }
@@ -9986,8 +10018,7 @@ impl DesktopRuntime {
             Ok(terminal_shutdown) => {
                 if !terminal_shutdown.sessions.is_empty() {
                     let persist = (|| -> VibexResult<()> {
-                        let mut connection = open_database(&self.terminals.db_path)?;
-                        apply_migrations(&mut connection)?;
+                        let connection = self.terminals.db_pool.open_migrated()?;
                         for terminal in terminal_shutdown.sessions {
                             TerminalSessionRepository::upsert(&connection, &terminal)?;
                         }
@@ -10494,7 +10525,7 @@ fn collect_eligible_background_quota_agents(
 /// authoritative in SQLite (or when an older remote client created a side chat
 /// against an upgraded host). Best-effort so a corrupt UI state file never
 /// blocks runtime boot.
-fn reconcile_legacy_side_chats_from_ui_state(db_path: &Path, ui_state_path: &Path) {
+fn reconcile_legacy_side_chats_from_ui_state(db_pool: &DbConnectionPool, ui_state_path: &Path) {
     let pairs: Vec<(VibexSessionId, VibexSessionId)> = if ui_state_path.exists() {
         match vibex_desktop_model::UiStateStore::new(ui_state_path).load_read_only() {
             Ok(loaded) => loaded
@@ -10520,15 +10551,15 @@ fn reconcile_legacy_side_chats_from_ui_state(db_path: &Path, ui_state_path: &Pat
     } else {
         Vec::new()
     };
-    match open_database(db_path) {
-        Ok(mut conn) => {
-            if let Err(error) = apply_migrations(&mut conn).and_then(|_| {
+    match db_pool.open_migrated() {
+        Ok(conn) => {
+            if let Err(error) = (|| -> VibexResult<()> {
                 vibex_db::SessionSideChatRepository::reconcile_from_grants(&conn)?;
                 if !pairs.is_empty() {
                     vibex_db::SessionSideChatRepository::reconcile_from_pairs(&conn, &pairs)?;
                 }
                 Ok(())
-            }) {
+            })() {
                 tracing::warn!(
                     target: "vibex_desktop",
                     error_code = %error.code,
@@ -10553,8 +10584,9 @@ fn build_agent_manager(
     terminal_host: Arc<dyn vibex_agent_acp::AcpTerminalHost>,
 ) -> VibexResult<(AgentManager, ProviderConfigService, Arc<AcpRuntimeClient>)> {
     let db_path = config.database_path.clone();
-    let bootstrap_config_service = ProviderConfigService::new(&db_path);
     let mut manager = AgentManager::new_with_observability(&db_path, observability.clone())?;
+    let db_pool = manager.database_pool().clone();
+    let bootstrap_config_service = ProviderConfigService::with_pool(db_pool.clone());
     let acp_runtime = Arc::new(AcpRuntimeClient::with_terminal_host_and_observability(
         bootstrap_config_service,
         terminal_host,
@@ -10563,7 +10595,7 @@ fn build_agent_manager(
     // A saved Profile may launch another adapter, so the command catalogs
     // remembered for it go with the save.
     let command_catalogs = vibex_agent_acp::CommandCatalogCache::default();
-    let acp_config_service = ProviderConfigService::new(db_path.clone())
+    let acp_config_service = ProviderConfigService::with_pool(db_pool)
         .with_profile_change_listener(acp_runtime.clone())
         .with_profile_change_listener(Arc::new(command_catalogs.clone()))
         .with_profile_change_listener(profile_change_listener);

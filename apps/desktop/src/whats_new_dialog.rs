@@ -199,7 +199,11 @@ pub fn render_whats_new_overlay(
             .absolute()
             .inset_0()
             .occlude()
-            .child(div().size_full().child(nsh_view))
+            .child(
+                div()
+                    .size_full()
+                    .child(nsh_view.cached(gpui::StyleRefinement::default().size_full())),
+            )
             .into_any_element(),
     )
 }

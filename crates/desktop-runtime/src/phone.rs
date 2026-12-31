@@ -72,7 +72,7 @@ pub struct PhoneStepSummary {
 /// `PhoneDriver` backed by `RemoteGateway` reverse device RPCs (`device.phone.*`).
 pub struct RemotePhoneDriver {
     gateway: RemoteGateway,
-    db_path: PathBuf,
+    db_pool: vibex_db::DbConnectionPool,
     allowlist: Arc<StdMutex<HashSet<String>>>,
     readiness: Arc<StdMutex<HashMap<String, CachedPhoneReadiness>>>,
     policy: Arc<PhonePolicy>,
@@ -157,7 +157,9 @@ impl RemotePhoneDriver {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
 
-        let stored = vibex_db::open_database(&self.db_path)
+        let stored = self
+            .db_pool
+            .open()
             .ok()
             .and_then(|conn| RemoteDeviceRepository::list(&conn).ok())
             .unwrap_or_default();
@@ -633,13 +635,13 @@ pub struct PhoneRuntime {
 
 impl PhoneRuntime {
     pub fn new(home_dir: PathBuf, agent: AgentHandle, gateway: RemoteGateway) -> Arc<Self> {
-        let db_path = agent.manager().database_path().to_path_buf();
+        let db_pool = agent.manager().database_pool().clone();
         let allowlist = Arc::new(StdMutex::new(load_allowlist(&home_dir)));
         let readiness = Arc::new(StdMutex::new(HashMap::new()));
         let policy = Arc::new(PhonePolicy::new());
         let driver = Arc::new(RemotePhoneDriver {
             gateway: gateway.clone(),
-            db_path,
+            db_pool,
             allowlist: Arc::clone(&allowlist),
             readiness: Arc::clone(&readiness),
             policy: Arc::clone(&policy),
@@ -1113,15 +1115,15 @@ impl PhoneRuntime {
     }
 
     async fn last_always_allow(&self, request_id: &RequestId) -> bool {
-        let database_path = self.agent.manager().database_path().to_path_buf();
+        let db_pool = self.agent.manager().database_pool().clone();
         let request_id = request_id.clone();
         tokio::task::spawn_blocking(move || {
-            let Ok(connection) = vibex_db::open_database(&database_path) else {
+            let Ok(connection) = db_pool.open() else {
                 return false;
             };
-            let Ok(mut statement) = connection
-                .prepare("SELECT resolution_json FROM permission_requests WHERE request_id = ?1")
-            else {
+            let Ok(mut statement) = connection.prepare_cached(
+                "SELECT resolution_json FROM permission_requests WHERE request_id = ?1",
+            ) else {
                 return false;
             };
             let Ok(value) =
@@ -1234,15 +1236,15 @@ impl PhoneMcpHost for PhoneRuntimeHost {
             return PhonePermissionDecision::Deny;
         }
 
-        let db_path = self.runtime.agent.manager().database_path().to_path_buf();
+        let db_pool = self.runtime.agent.manager().database_pool().clone();
         let deadline = requested_at_ms + PHONE_APPROVAL_TTL_MS;
         loop {
             tokio::time::sleep(Duration::from_millis(PHONE_APPROVAL_POLL_MS)).await;
             let resolved = tokio::task::spawn_blocking({
-                let db_path = db_path.clone();
+                let db_pool = db_pool.clone();
                 let req_id = permission.id.clone();
                 move || {
-                    let conn = vibex_db::open_database(&db_path).ok()?;
+                    let conn = db_pool.open().ok()?;
                     PermissionRepository::get_request(&conn, &req_id).ok()?
                 }
             })
@@ -1641,7 +1643,7 @@ mod frame_tests {
         );
         let driver = RemotePhoneDriver {
             gateway,
-            db_path,
+            db_pool: vibex_db::DbConnectionPool::new(&db_path),
             allowlist: Arc::new(StdMutex::new(HashSet::new())),
             readiness: Arc::new(StdMutex::new(HashMap::new())),
             policy: Arc::new(PhonePolicy::new()),

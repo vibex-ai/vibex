@@ -940,7 +940,7 @@ impl VibexWorkbench {
                     .canvas_manager
                     .pending_keys
                     .remove(&cache_key);
-                let still_active = this.bot_shell.bot_mode
+                let still_active = this.is_bot_stage_open()
                     && this.active_bot_direct_session_id().as_ref() == Some(&expected_session_id);
                 if !still_active {
                     this.bot_shell.canvas_manager.loading.remove(&sid_for_cb);
@@ -1123,7 +1123,7 @@ impl VibexWorkbench {
                     Ok((browser_session_id, tab)) => {
                         let tab_id = tab.tab_id;
                         let tab_string = tab_id.as_str().to_string();
-                        let still_active = this.bot_shell.bot_mode
+                        let still_active = this.is_bot_stage_open()
                             && this.active_bot_direct_session_id().as_ref()
                                 == Some(&expected_session_id);
                         if !still_active {

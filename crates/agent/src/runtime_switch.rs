@@ -16,11 +16,11 @@ use vibex_core::{
     VibexSessionId, unix_timestamp_ms,
 };
 use vibex_db::{
-    AgentSessionRuntimeRepository, DbConnection, MessageSubmissionRepository,
-    RequestedSwitchClaimOutcome, RuntimeBindingRepository, RuntimeSwitchCommitRequest,
-    RuntimeSwitchRecord, RuntimeSwitchRepository, RuntimeSwitchReserveRequest, SessionRepository,
-    SwitchOperationAppendRequest, SwitchOperationJournalRepository, SwitchOperationRecord,
-    apply_migrations, open_database,
+    AgentSessionRuntimeRepository, DbConnectionPool, MessageSubmissionRepository,
+    PooledDbConnection, RequestedSwitchClaimOutcome, RuntimeBindingRepository,
+    RuntimeSwitchCommitRequest, RuntimeSwitchRecord, RuntimeSwitchRepository,
+    RuntimeSwitchReserveRequest, SessionRepository, SwitchOperationAppendRequest,
+    SwitchOperationJournalRepository, SwitchOperationRecord, apply_migrations, open_database,
 };
 
 use crate::observability::{
@@ -539,6 +539,7 @@ impl Default for RuntimeSwitchCoordinatorConfig {
 
 struct RuntimeSwitchCoordinatorInner {
     db_path: PathBuf,
+    db_pool: DbConnectionPool,
     executor: Arc<dyn SwitchTargetExecutor>,
     active_work: Arc<dyn ActiveWorkGate>,
     config: RuntimeSwitchCoordinatorConfig,
@@ -597,9 +598,12 @@ impl RuntimeSwitchCoordinator {
         let db_path = db_path.into();
         let mut conn = open_database(&db_path)?;
         apply_migrations(&mut conn)?;
+        drop(conn);
+        let db_pool = DbConnectionPool::new(&db_path);
         Ok(Self {
             inner: Arc::new(RuntimeSwitchCoordinatorInner {
                 db_path,
+                db_pool,
                 executor,
                 active_work,
                 config,
@@ -611,6 +615,10 @@ impl RuntimeSwitchCoordinator {
 
     pub fn database_path(&self) -> &Path {
         &self.inner.db_path
+    }
+
+    pub(crate) fn db_pool(&self) -> &DbConnectionPool {
+        &self.inner.db_pool
     }
 
     pub fn observability(&self) -> Arc<RuntimeObservability> {
@@ -707,8 +715,10 @@ impl RuntimeSwitchCoordinator {
             record.status,
             RuntimeSwitchStatus::Requested | RuntimeSwitchStatus::WaitingForIdle
         ) {
-            let mut conn = self.open_connection()?;
-            RuntimeSwitchRepository::cancel(&mut conn, session_id, switch_id)?;
+            {
+                let mut conn = self.open_connection()?;
+                RuntimeSwitchRepository::cancel(&mut conn, session_id, switch_id)?;
+            }
             if record.status == RuntimeSwitchStatus::WaitingForIdle {
                 let _ = self
                     .inner
@@ -735,8 +745,10 @@ impl RuntimeSwitchCoordinator {
             if current.status.is_terminal() {
                 return Ok(SwitchOutcome::from(&current));
             }
-            let mut conn = self.open_connection()?;
-            RuntimeSwitchRepository::cancel(&mut conn, session_id, switch_id)?;
+            {
+                let mut conn = self.open_connection()?;
+                RuntimeSwitchRepository::cancel(&mut conn, session_id, switch_id)?;
+            }
             let intent = SwitchIntent::from_record(&current)?;
             if intent.target_binding_id != intent.source_binding_id
                 && let Some(target_binding_id) = &intent.target_binding_id
@@ -1228,8 +1240,8 @@ impl RuntimeSwitchCoordinator {
         Ok(())
     }
 
-    fn open_connection(&self) -> VibexResult<DbConnection> {
-        open_database(&self.inner.db_path)
+    fn open_connection(&self) -> VibexResult<PooledDbConnection> {
+        self.inner.db_pool.open()
     }
 
     fn encode_durable_requested_config(
@@ -2671,8 +2683,8 @@ mod tests {
         SessionRuntimeConfigState, SessionRuntimeSelectionStatus, TransportKind, WorkspaceMode,
     };
     use vibex_db::{
-        DesiredRuntimeSwitchEnqueueRequest, DesiredRuntimeSwitchEnqueueResult, SessionRepository,
-        WorkspaceRepository,
+        DbConnection, DesiredRuntimeSwitchEnqueueRequest, DesiredRuntimeSwitchEnqueueResult,
+        SessionRepository, WorkspaceRepository,
     };
 
     use super::*;

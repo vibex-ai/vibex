@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use nsh_base::{button, input};
+use nsh_base::{button, input, tooltip};
 use nsh_core::prelude::*;
 use vibex_core::BotId;
 
@@ -21,8 +21,9 @@ use crate::{
 };
 
 use super::{
-    BotSidebarSignals, BotSidebarSort, BotTopicSort, SidebarSearchHit, collect_visible_search_hits,
-    create_room_command_for_selection, menus::render_menu_row, should_show_search_bar,
+    BotSidebarCategoryTab, BotSidebarSignals, BotSidebarSort, BotTopicSort, SidebarSearchHit,
+    collect_visible_search_hits, compute_sidebar_category_tabs, create_room_command_for_selection,
+    menus::render_menu_row, resolve_effective_category, should_show_search_bar,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -95,6 +96,12 @@ fn derive_header_state(snap: &BotSpaceSnapshot) -> HeaderState {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CategoryTabsBarState {
+    locale: BotSpaceLocale,
+    tabs: Vec<BotSidebarCategoryTab>,
+}
+
 fn dispatch_search_hit(hit: SidebarSearchHit, bridge: &Arc<BotSpaceBridge>) {
     match hit {
         SidebarSearchHit::Bot {
@@ -124,13 +131,206 @@ fn dispatch_search_hit(hit: SidebarSearchHit, bridge: &Arc<BotSpaceBridge>) {
         } => {
             bridge.send(BotSpaceCommand::SelectRoom(room_id));
         }
+        SidebarSearchHit::PeerBot {
+            instance_id,
+            bot_id,
+        } => {
+            bridge.send(BotSpaceCommand::OpenPeerBotChat {
+                instance_id,
+                bot_id,
+            });
+        }
     }
 }
 
+fn render_category_pill_bar(
+    sidebar_body_memo: Memo<BotSpaceSnapshot>,
+    theme_memo: Memo<SpaceTheme>,
+    signals: BotSidebarSignals,
+) -> impl IntoElement + use<> {
+    let cat_bar_memo = computed(move || {
+        sidebar_body_memo.with(|snap| CategoryTabsBarState {
+            locale: snap.locale,
+            tabs: compute_sidebar_category_tabs(snap),
+        })
+    });
+
+    when(
+        move || !cat_bar_memo.with(|state| state.tabs.is_empty()),
+        move || {
+            view()
+                .w_full()
+                .child(scroll().horizontal().w_full().child(dynamic(move || {
+                    let state = cat_bar_memo.get();
+                    let theme = theme_memo.get();
+                    let active_cat =
+                        resolve_effective_category(signals.active_category.get(), &state.tabs);
+
+                    let mut row = view()
+                        .role(AccessibilityRole::Tablist)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.0))
+                        .py(px(1.0));
+
+                    for tab in state.tabs {
+                        let is_active = tab.category == active_cat;
+                        let label = tab.category.label(state.locale);
+                        let cat = tab.category;
+                        let bg = if is_active {
+                            theme.sidebar_category_pill_active_bg()
+                        } else {
+                            Hsla::transparent_black()
+                        };
+                        let border = if is_active {
+                            theme.sidebar_category_pill_active_border()
+                        } else {
+                            Hsla::transparent_black()
+                        };
+                        let fg = if is_active {
+                            theme.sidebar_category_pill_active_fg()
+                        } else {
+                            theme.fg_secondary
+                        };
+
+                        let mut pill = button()
+                            .role(AccessibilityRole::Tab)
+                            .selected(is_active)
+                            .on_press(move || signals.select_category(cat))
+                            .flex_shrink_0()
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(border)
+                            .bg(bg)
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.5))
+                            .cursor_pointer()
+                            .transition_all()
+                            .duration(120.0)
+                            .ease_out()
+                            .active(|s| s.scale(0.96));
+
+                        if !is_active {
+                            pill = pill.hover(move |s| s.bg(theme.sidebar_hover_surface()));
+                        }
+
+                        pill = pill.child(
+                            text(label)
+                                .text_size(px(12.0))
+                                .font_weight(if is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(fg),
+                        );
+
+                        if !is_active && tab.needs_attention > 0 {
+                            let tip_text = state.locale.tr_fmt(
+                                "{label} · {count} need you",
+                                "{label} · {count} 项待确认",
+                                "{label} · {count} 項待確認",
+                                &[
+                                    ("label", label.to_string()),
+                                    ("count", tab.needs_attention.to_string()),
+                                ],
+                            );
+                            pill = pill
+                                .child(
+                                    view()
+                                        .size(px(5.5))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(theme.warning),
+                                )
+                                .tooltip(
+                                    tooltip()
+                                        .placement(Placement::Bottom)
+                                        .delay(220.0)
+                                        .offset(Points(6.0))
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme.surface_elevated)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .shadow_md()
+                                        .child(
+                                            text(tip_text).text_size(px(11.0)).text_color(theme.fg),
+                                        ),
+                                );
+                        } else if !is_active && tab.unread_count > 0 {
+                            let badge_label = if tab.unread_count > 99 {
+                                "99+".to_string()
+                            } else {
+                                tab.unread_count.to_string()
+                            };
+                            let tip_text = state.locale.tr_fmt(
+                                "{label} · {count} unread",
+                                "{label} · {count} 条未读",
+                                "{label} · {count} 條未讀",
+                                &[
+                                    ("label", label.to_string()),
+                                    ("count", tab.unread_count.to_string()),
+                                ],
+                            );
+                            pill = pill
+                                .child(
+                                    view()
+                                        .min_w(px(15.0))
+                                        .h(px(15.0))
+                                        .px(px(4.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(theme.sidebar_category_pill_unread_bg())
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            text(badge_label)
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(
+                                                    theme.sidebar_category_pill_unread_fg(),
+                                                ),
+                                        ),
+                                )
+                                .tooltip(
+                                    tooltip()
+                                        .placement(Placement::Bottom)
+                                        .delay(220.0)
+                                        .offset(Points(6.0))
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme.surface_elevated)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .shadow_md()
+                                        .child(
+                                            text(tip_text).text_size(px(11.0)).text_color(theme.fg),
+                                        ),
+                                );
+                        }
+
+                        row = row.child(pill);
+                    }
+
+                    row
+                })))
+        },
+    )
+}
+
 /// Renders the persistent sidebar header outside the list `scroll()` viewport,
-/// so opening/closing search or dropdown menus never unmounts or jumps scroll.
+/// so opening/closing search, switching categories, or opening menus never
+/// unmounts or jumps scroll.
 pub(crate) fn render_sidebar_header(
     snapshot: Signal<Arc<BotSpaceSnapshot>>,
+    sidebar_body_memo: Memo<BotSpaceSnapshot>,
     theme_memo: Memo<SpaceTheme>,
     bridge: Arc<BotSpaceBridge>,
     signals: BotSidebarSignals,
@@ -361,7 +561,7 @@ pub(crate) fn render_sidebar_header(
                                 collect_visible_search_hits(
                                     snap,
                                     &signals.search_query.get_untracked(),
-                                    signals.filter_tab.get_untracked().min(2),
+                                    signals.active_category.get_untracked(),
                                     signals.hide_paused.get_untracked(),
                                     signals.active_only.get_untracked(),
                                     snap.sort_mode,
@@ -387,7 +587,7 @@ pub(crate) fn render_sidebar_header(
                                 collect_visible_search_hits(
                                     snap,
                                     &signals.search_query.get_untracked(),
-                                    signals.filter_tab.get_untracked().min(2),
+                                    signals.active_category.get_untracked(),
                                     signals.hide_paused.get_untracked(),
                                     signals.active_only.get_untracked(),
                                     snap.sort_mode,
@@ -476,7 +676,7 @@ pub(crate) fn render_sidebar_header(
                                 collect_visible_search_hits(
                                     snap,
                                     val,
-                                    signals.filter_tab.get_untracked().min(2),
+                                    signals.active_category.get_untracked(),
                                     signals.hide_paused.get_untracked(),
                                     signals.active_only.get_untracked(),
                                     snap.sort_mode,
@@ -607,11 +807,11 @@ pub(crate) fn render_sidebar_header(
                 let snap = snapshot.get();
                 let theme = SpaceTheme::from_snapshot(&snap);
                 let query = signals.search_query.get().trim().to_ascii_lowercase();
-                let active_filter = signals.filter_tab.get().min(2);
+                let active_category = signals.active_category.get();
                 let visible_bot_ids: Vec<BotId> = collect_visible_search_hits(
                     &snap,
                     &query,
-                    active_filter,
+                    active_category,
                     signals.hide_paused.get(),
                     signals.active_only.get(),
                     snap.sort_mode,
@@ -619,7 +819,7 @@ pub(crate) fn render_sidebar_header(
                 .into_iter()
                 .filter_map(|h| match h {
                     SidebarSearchHit::Bot { bot_id, .. } => Some(bot_id),
-                    SidebarSearchHit::Room { .. } => None,
+                    SidebarSearchHit::Room { .. } | SidebarSearchHit::PeerBot { .. } => None,
                 })
                 .collect();
                 let valid_selected_ids: Vec<BotId> = signals
@@ -641,6 +841,8 @@ pub(crate) fn render_sidebar_header(
         },
     );
 
+    let category_pill_bar = render_category_pill_bar(sidebar_body_memo, theme_memo, signals);
+
     view()
         .w_full()
         .px(px(12.0))
@@ -649,6 +851,7 @@ pub(crate) fn render_sidebar_header(
         .gap(px(6.0))
         .child(title_row)
         .child(search_bar)
+        .child(category_pill_bar)
         .child(new_group_bar)
         .child(multi_bar)
 }

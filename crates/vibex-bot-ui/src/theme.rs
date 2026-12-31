@@ -245,6 +245,72 @@ impl SpaceTheme {
         }
     }
 
+    /// Active category pill fill in the Bot sidebar top switcher.
+    #[inline]
+    pub fn sidebar_category_pill_active_bg(&self) -> Hsla {
+        if self.is_frosted_sidebar() {
+            with_alpha(self.theme_accent(), if self.dark { 0.24 } else { 0.14 })
+        } else {
+            mix_hsla(
+                self.sidebar_bg,
+                self.theme_accent(),
+                if self.dark { 0.22 } else { 0.14 },
+            )
+        }
+    }
+
+    /// Subtle hairline border framing the active sidebar category pill.
+    #[inline]
+    pub fn sidebar_category_pill_active_border(&self) -> Hsla {
+        with_alpha(self.theme_accent(), if self.dark { 0.38 } else { 0.28 })
+    }
+
+    /// WCAG AA (`>= 4.5:1`) foreground ink paired with [`Self::sidebar_category_pill_active_bg`].
+    #[inline]
+    pub fn sidebar_category_pill_active_fg(&self) -> Hsla {
+        let backdrop = if self.is_frosted_sidebar() {
+            self.canvas_bg
+        } else {
+            self.sidebar_bg
+        };
+        let base = mix_hsla(
+            self.theme_accent(),
+            self.fg,
+            if self.dark { 0.30 } else { 0.26 },
+        );
+        ensure_min_contrast_over(
+            base,
+            self.sidebar_category_pill_active_bg(),
+            backdrop,
+            self.fg,
+            4.5,
+        )
+    }
+
+    /// Compact unread badge fill inside an inactive sidebar category pill.
+    #[inline]
+    pub fn sidebar_category_pill_unread_bg(&self) -> Hsla {
+        with_alpha(self.success, if self.dark { 0.22 } else { 0.16 })
+    }
+
+    /// WCAG AA (`>= 4.5:1`) numeric ink inside [`Self::sidebar_category_pill_unread_bg`].
+    #[inline]
+    pub fn sidebar_category_pill_unread_fg(&self) -> Hsla {
+        let backdrop = if self.is_frosted_sidebar() {
+            self.canvas_bg
+        } else {
+            self.sidebar_bg
+        };
+        let base = mix_hsla(self.success, self.fg, if self.dark { 0.20 } else { 0.26 });
+        ensure_min_contrast_over(
+            base,
+            self.sidebar_category_pill_unread_bg(),
+            backdrop,
+            self.fg,
+            4.5,
+        )
+    }
+
     /// Resolve the active theme's chromatic accent color.
     ///
     /// Built-in neutral themes keep `primary` achromatic (near-black in light
@@ -945,6 +1011,44 @@ mod tests {
                 assert!(
                     pill_lum > tray_lum,
                     "dark theme `{}` inactive capsule ({pill_lum:.4}) should lift above tray ({tray_lum:.4})",
+                    def.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_category_pill_tokens_meet_wcag_aa_across_all_builtin_themes() {
+        assert!(!THEMES.is_empty());
+        for def in THEMES {
+            let mut standard = space_theme_from_builtin(def);
+            standard.sidebar_bg = token_hsla(def, "sidebar", standard.canvas_bg);
+            let mut frosted = standard;
+            frosted.sidebar_bg = Hsla::transparent_black();
+
+            for (label, theme, backdrop) in [
+                ("standard", standard, standard.sidebar_bg),
+                ("frosted", frosted, frosted.canvas_bg),
+            ] {
+                let active_ratio = wcag_contrast_ratio_over(
+                    theme.sidebar_category_pill_active_fg(),
+                    theme.sidebar_category_pill_active_bg(),
+                    backdrop,
+                );
+                assert!(
+                    active_ratio >= 4.5,
+                    "theme `{}` ({label}) sidebar_category_pill_active_fg contrast {active_ratio:.2} < 4.5",
+                    def.id
+                );
+
+                let unread_ratio = wcag_contrast_ratio_over(
+                    theme.sidebar_category_pill_unread_fg(),
+                    theme.sidebar_category_pill_unread_bg(),
+                    backdrop,
+                );
+                assert!(
+                    unread_ratio >= 4.5,
+                    "theme `{}` ({label}) sidebar_category_pill_unread_fg contrast {unread_ratio:.2} < 4.5",
                     def.id
                 );
             }

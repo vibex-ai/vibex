@@ -22,9 +22,9 @@ use vibex_core::{
     unix_timestamp_ms,
 };
 use vibex_db::{
-    ManagedWorktreeRepository, SessionRepository, TerminalSessionRepository, WorkspaceRepository,
-    WorktreeOperationClaimOutcome, WorktreeOperationRepository, WorktreeReadinessRepository,
-    open_database,
+    DbConnectionPool, ManagedWorktreeRepository, SessionRepository, TerminalSessionRepository,
+    WorkspaceRepository, WorktreeOperationClaimOutcome, WorktreeOperationRepository,
+    WorktreeReadinessRepository,
 };
 
 use crate::GitHandle;
@@ -51,6 +51,7 @@ impl WorktreeCreateContext {
 #[derive(Clone)]
 pub struct WorktreeCoordinator {
     db_path: PathBuf,
+    db_pool: DbConnectionPool,
     lease_owner: String,
     lock_registry: WorktreeLockRegistry,
     fault_injector: WorktreeFaultInjector,
@@ -58,8 +59,22 @@ pub struct WorktreeCoordinator {
 
 impl WorktreeCoordinator {
     pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        let db_path = db_path.into();
+        let db_pool = DbConnectionPool::new(&db_path);
         Self {
-            db_path: db_path.into(),
+            db_path,
+            db_pool,
+            lease_owner: format!("desktop-worktree:{}", RequestId::new().as_str()),
+            lock_registry: WorktreeLockRegistry::default(),
+            fault_injector: WorktreeFaultInjector::default(),
+        }
+    }
+
+    pub(crate) fn with_pool(db_pool: DbConnectionPool) -> Self {
+        let db_path = db_pool.db_path().to_path_buf();
+        Self {
+            db_path,
+            db_pool,
             lease_owner: format!("desktop-worktree:{}", RequestId::new().as_str()),
             lock_registry: WorktreeLockRegistry::default(),
             fault_injector: WorktreeFaultInjector::default(),
@@ -67,7 +82,7 @@ impl WorktreeCoordinator {
     }
 
     pub fn rename_branch(&self, workspace_id: &WorkspaceId, new_branch: &str) -> VibexResult<()> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (_, workspace) = workspace_record(&connection, workspace_id)?;
         if workspace.mode != WorkspaceMode::VibexWorktree {
             return Err(VibexError::validation(
@@ -92,7 +107,7 @@ impl WorktreeCoordinator {
         &self,
         workspace_id: &WorkspaceId,
     ) -> VibexResult<GitProjectEligibility> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (project, workspace) = workspace_record(&connection, workspace_id)?;
         Ok(vibex_git::project_git_eligibility(
             project.id,
@@ -104,7 +119,7 @@ impl WorktreeCoordinator {
         &self,
         workspace_id: &WorkspaceId,
     ) -> VibexResult<GitWorktreeLifecycleSnapshot> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (project, workspace) = workspace_record(&connection, workspace_id)?;
         let eligibility =
             vibex_git::project_git_eligibility(project.id.clone(), &workspace.root_path);
@@ -278,7 +293,7 @@ impl WorktreeCoordinator {
     }
 
     pub fn list(&self, workspace_id: &WorkspaceId) -> VibexResult<GitWorktreeListResponse> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (project, workspace) = workspace_record(&connection, workspace_id)?;
         let mut response = vibex_git::worktree_list(workspace.id, &workspace.root_path)?;
         let managed = ManagedWorktreeRepository::list_for_project(&connection, &project.id)?;
@@ -298,7 +313,7 @@ impl WorktreeCoordinator {
         &self,
         workspace_id: &WorkspaceId,
     ) -> VibexResult<Option<GitWorktreeReadinessRecord>> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (_, workspace) = workspace_record(&connection, workspace_id)?;
         let Some(managed) = managed_for_path(&connection, &workspace.root_path)? else {
             return Ok(None);
@@ -322,7 +337,7 @@ impl WorktreeCoordinator {
                 "users may set readiness only to working, reviewing, or ready to merge",
             ));
         }
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (_, workspace) = workspace_record(&connection, &request.workspace_id)?;
         let managed = managed_for_path(&connection, &workspace.root_path)?.ok_or_else(|| {
             VibexError::validation(
@@ -412,7 +427,7 @@ impl WorktreeCoordinator {
         workspace_id: &WorkspaceId,
         command: &str,
     ) -> VibexResult<()> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let (project, _) = workspace_record(&connection, workspace_id)?;
         let fenced = WorktreeOperationRepository::list_for_project(&connection, &project.id)?
             .into_iter()
@@ -590,7 +605,7 @@ impl WorktreeCoordinator {
         request: &GitWorktreeCreateRequest,
         context: WorktreeCreateContext,
     ) -> VibexResult<GitWorktreeCreateResult> {
-        let mut connection = open_database(&self.db_path)?;
+        let mut connection = self.db_pool.open()?;
         let (project, origin_workspace) = workspace_record(&connection, &request.workspace_id)?;
         let request_fingerprint = create_request_fingerprint(&project.id, request)?;
         let idempotency_key = context
@@ -680,7 +695,7 @@ impl WorktreeCoordinator {
                 "managed worktree target head is unavailable",
             )
         })?;
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let readiness = WorktreeReadinessRepository::get_by_worktree_id(
             &connection,
             &facts.managed.worktree_id,
@@ -734,7 +749,7 @@ impl WorktreeCoordinator {
         if !initial.preflight.allowed {
             return Err(blocked_preflight_error(&initial.preflight));
         }
-        let mut connection = open_database(&self.db_path)?;
+        let mut connection = self.db_pool.open()?;
         let operation = lifecycle_operation(
             &initial.managed,
             GitWorktreeOperationKind::MergeBack,
@@ -934,7 +949,7 @@ impl WorktreeCoordinator {
         &self,
         request: &GitWorktreeConflictResolveRequest,
     ) -> VibexResult<GitWorktreeOperationRecord> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let mut operation = self.merge_resolution_operation(
             &connection,
             &request.operation_id,
@@ -1100,7 +1115,7 @@ impl WorktreeCoordinator {
         &self,
         request: &GitWorktreeConflictStageRequest,
     ) -> VibexResult<GitWorktreeOperationRecord> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let mut operation = self.merge_resolution_operation(
             &connection,
             &request.operation_id,
@@ -1124,7 +1139,7 @@ impl WorktreeCoordinator {
         &self,
         request: &GitWorktreeAssistanceSessionRequest,
     ) -> VibexResult<GitWorktreeOperationRecord> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let initial = WorktreeOperationRepository::get(&connection, &request.operation_id)?
             .ok_or_else(|| {
                 VibexError::validation(
@@ -1185,7 +1200,7 @@ impl WorktreeCoordinator {
         &self,
         request: &GitWorktreeOperationRequest,
     ) -> VibexResult<GitWorktreeOperationRecord> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let mut operation = self.merge_resolution_operation(
             &connection,
             &request.operation_id,
@@ -1285,7 +1300,7 @@ impl WorktreeCoordinator {
         &self,
         request: &GitWorktreeOperationRequest,
     ) -> VibexResult<GitWorktreeOperationRecord> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let mut operation = self.merge_resolution_operation(
             &connection,
             &request.operation_id,
@@ -1405,7 +1420,7 @@ impl WorktreeCoordinator {
         if !initial.preflight.allowed {
             return Err(blocked_preflight_error(&initial.preflight));
         }
-        let mut connection = open_database(&self.db_path)?;
+        let mut connection = self.db_pool.open()?;
         let operation = lifecycle_operation(
             &initial.managed,
             GitWorktreeOperationKind::Archive,
@@ -1514,7 +1529,7 @@ impl WorktreeCoordinator {
         if !initial.preflight.allowed {
             return Err(blocked_preflight_error(&initial.preflight));
         }
-        let mut connection = open_database(&self.db_path)?;
+        let mut connection = self.db_pool.open()?;
         let operation = lifecycle_operation(
             &initial.managed,
             GitWorktreeOperationKind::Restore,
@@ -1634,7 +1649,7 @@ impl WorktreeCoordinator {
         if !initial.preflight.allowed {
             return Err(blocked_preflight_error(&initial.preflight));
         }
-        let mut connection = open_database(&self.db_path)?;
+        let mut connection = self.db_pool.open()?;
         let operation = lifecycle_operation(
             &initial.managed,
             GitWorktreeOperationKind::Discard,
@@ -1713,7 +1728,7 @@ impl WorktreeCoordinator {
         request: &GitWorktreeMergeRequest,
         ignored_operation: Option<&RequestId>,
     ) -> VibexResult<DestructiveFacts> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let managed = managed_for_path(&connection, &request.source_path)?.ok_or_else(|| {
             VibexError::validation("worktree_not_managed", "worktree is not managed by Vibex")
         })?;
@@ -1929,7 +1944,7 @@ impl WorktreeCoordinator {
         request: &GitWorktreeArchiveRequest,
         ignored_operation: Option<&RequestId>,
     ) -> VibexResult<DestructiveFacts> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let managed = managed_for_path(&connection, &request.worktree_path)?.ok_or_else(|| {
             VibexError::validation("worktree_not_managed", "worktree is not managed by Vibex")
         })?;
@@ -2014,7 +2029,7 @@ impl WorktreeCoordinator {
         request: &GitWorktreeRestoreRequest,
         ignored_operation: Option<&RequestId>,
     ) -> VibexResult<DestructiveFacts> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let managed = ManagedWorktreeRepository::get_by_id(&connection, &request.worktree_id)?
             .ok_or_else(|| {
                 VibexError::validation(
@@ -2096,7 +2111,7 @@ impl WorktreeCoordinator {
         request: &GitWorktreeDiscardRequest,
         ignored_operation: Option<&RequestId>,
     ) -> VibexResult<DestructiveFacts> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let managed = managed_for_path(&connection, &request.worktree_path)?.ok_or_else(|| {
             VibexError::validation("worktree_not_managed", "worktree is not managed by Vibex")
         })?;
@@ -2375,7 +2390,7 @@ impl WorktreeCoordinator {
         let _locks = self
             .lock_registry
             .claim(operation.detail.lock_keys.clone())?;
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let claim = WorktreeOperationRepository::try_claim(
             &connection,
             &operation.operation_id,
@@ -2577,7 +2592,7 @@ impl WorktreeCoordinator {
         &self,
         operation_id: &RequestId,
     ) -> VibexResult<GitWorktreeCreateResult> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let operation = WorktreeOperationRepository::get(&connection, operation_id)?
             .ok_or_else(|| incomplete_create_intent("operation"))?;
         let managed =
@@ -2620,7 +2635,7 @@ impl WorktreeCoordinator {
         operation_id: &RequestId,
         error: &VibexError,
     ) -> VibexResult<()> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let Some(operation) = WorktreeOperationRepository::get(&connection, operation_id)? else {
             return Ok(());
         };
@@ -2701,7 +2716,7 @@ impl WorktreeCoordinator {
     }
 
     pub fn reconcile_on_startup(&self) -> VibexResult<GitWorktreeReconcileReport> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let operations = WorktreeOperationRepository::list_reconcilable(&connection)?;
         drop(connection);
         let mut report = GitWorktreeReconcileReport::default();
@@ -2719,7 +2734,7 @@ impl WorktreeCoordinator {
                     "interrupted worktree creation will be resumed from durable facts",
                     true,
                 );
-                let connection = open_database(&self.db_path)?;
+                let connection = self.db_pool.open()?;
                 WorktreeOperationRepository::mark_outcome(
                     &connection,
                     &operation.operation_id,
@@ -2752,7 +2767,7 @@ impl WorktreeCoordinator {
                 }
                 Err(error) => {
                     self.record_create_failure(&operation.operation_id, &error)?;
-                    let connection = open_database(&self.db_path)?;
+                    let connection = self.db_pool.open()?;
                     let current =
                         WorktreeOperationRepository::get(&connection, &operation.operation_id)?;
                     match current.map(|record| record.status) {
@@ -2780,7 +2795,7 @@ impl WorktreeCoordinator {
         operation: &GitWorktreeOperationRecord,
         report: &mut GitWorktreeReconcileReport,
     ) -> VibexResult<()> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         if !operation_detail_is_executable(&operation.detail) {
             let diagnostic = lifecycle_diagnostic(
                 operation,
@@ -3180,7 +3195,7 @@ impl WorktreeCoordinator {
         &self,
         report: &mut GitWorktreeReconcileReport,
     ) -> VibexResult<()> {
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let records = ManagedWorktreeRepository::list_all(&connection)?;
         for mut record in records {
             report.inspected_worktrees = report.inspected_worktrees.saturating_add(1);
@@ -3342,7 +3357,7 @@ impl WorktreeCoordinator {
         if !root.is_dir() {
             return Ok(());
         }
-        let connection = open_database(&self.db_path)?;
+        let connection = self.db_pool.open()?;
         let managed = ManagedWorktreeRepository::list_all(&connection)?;
         for project_entry in read_directories(&root)? {
             for worktree_entry in read_directories(&project_entry)? {
@@ -5337,89 +5352,169 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_create_checkpoint_retries_to_one_durable_result() {
-        for checkpoint in [
-            GitWorktreeOperationCheckpoint::IntentRecorded,
-            GitWorktreeOperationCheckpoint::LocksAcquired,
-            GitWorktreeOperationCheckpoint::GitAddStarted,
-            GitWorktreeOperationCheckpoint::GitAdded,
-            GitWorktreeOperationCheckpoint::WorkspacePersisted,
-            GitWorktreeOperationCheckpoint::ManagedRecordPersisted,
-            GitWorktreeOperationCheckpoint::DatabaseCommitted,
-        ] {
-            let fixture = Fixture::new();
-            fixture.coordinator.fail_once_after(checkpoint);
-            let first = fixture
-                .coordinator
-                .create(&fixture.request, fixture.context.clone());
-            assert!(first.is_err(), "checkpoint {checkpoint:?} did not fail");
-            let recovered = fixture
-                .coordinator
-                .create(&fixture.request, fixture.context.clone())
-                .unwrap_or_else(|error| panic!("checkpoint {checkpoint:?}: {error:?}"));
-            assert_eq!(
-                recovered.operation.status,
-                GitWorktreeOperationStatus::Completed
-            );
-            fixture.assert_single_result();
-            fixture.coordinator.reconcile_on_startup().unwrap();
-            let first_snapshot = fixture
-                .coordinator
-                .lifecycle_snapshot(&fixture.workspace.id)
-                .unwrap();
-            fixture.coordinator.reconcile_on_startup().unwrap();
-            let second_snapshot = fixture
-                .coordinator
-                .lifecycle_snapshot(&fixture.workspace.id)
-                .unwrap();
-            assert_eq!(first_snapshot, second_snapshot);
-            fixture.assert_single_result();
-        }
+    fn assert_create_checkpoint_retries_to_one_durable_result(
+        checkpoint: GitWorktreeOperationCheckpoint,
+    ) {
+        let fixture = Fixture::new();
+        fixture.coordinator.fail_once_after(checkpoint);
+        let first = fixture
+            .coordinator
+            .create(&fixture.request, fixture.context.clone());
+        assert!(first.is_err(), "checkpoint {checkpoint:?} did not fail");
+        let recovered = fixture
+            .coordinator
+            .create(&fixture.request, fixture.context.clone())
+            .unwrap_or_else(|error| panic!("checkpoint {checkpoint:?}: {error:?}"));
+        assert_eq!(
+            recovered.operation.status,
+            GitWorktreeOperationStatus::Completed
+        );
+        fixture.assert_single_result();
+        fixture.coordinator.reconcile_on_startup().unwrap();
+        let first_snapshot = fixture
+            .coordinator
+            .lifecycle_snapshot(&fixture.workspace.id)
+            .unwrap();
+        fixture.coordinator.reconcile_on_startup().unwrap();
+        let second_snapshot = fixture
+            .coordinator
+            .lifecycle_snapshot(&fixture.workspace.id)
+            .unwrap();
+        assert_eq!(first_snapshot, second_snapshot);
+        fixture.assert_single_result();
     }
 
     #[test]
-    fn every_create_checkpoint_recovers_after_simulated_process_loss() {
-        for checkpoint in [
+    fn create_checkpoint_intent_recorded_retries_to_one_durable_result() {
+        assert_create_checkpoint_retries_to_one_durable_result(
             GitWorktreeOperationCheckpoint::IntentRecorded,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_locks_acquired_retries_to_one_durable_result() {
+        assert_create_checkpoint_retries_to_one_durable_result(
             GitWorktreeOperationCheckpoint::LocksAcquired,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_git_add_started_retries_to_one_durable_result() {
+        assert_create_checkpoint_retries_to_one_durable_result(
             GitWorktreeOperationCheckpoint::GitAddStarted,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_git_added_retries_to_one_durable_result() {
+        assert_create_checkpoint_retries_to_one_durable_result(
             GitWorktreeOperationCheckpoint::GitAdded,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_workspace_persisted_retries_to_one_durable_result() {
+        assert_create_checkpoint_retries_to_one_durable_result(
             GitWorktreeOperationCheckpoint::WorkspacePersisted,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_managed_record_persisted_retries_to_one_durable_result() {
+        assert_create_checkpoint_retries_to_one_durable_result(
             GitWorktreeOperationCheckpoint::ManagedRecordPersisted,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_database_committed_retries_to_one_durable_result() {
+        assert_create_checkpoint_retries_to_one_durable_result(
             GitWorktreeOperationCheckpoint::DatabaseCommitted,
-        ] {
-            let fixture = Fixture::new();
-            fixture
-                .coordinator
-                .simulate_process_loss_once_after(checkpoint);
-            let first = fixture
-                .coordinator
-                .create(&fixture.request, fixture.context.clone());
-            assert_eq!(
-                first.unwrap_err().code,
-                "worktree_test_process_loss",
-                "checkpoint {checkpoint:?} did not simulate process loss"
-            );
+        );
+    }
 
-            let restarted = WorktreeCoordinator::new(fixture.coordinator.db_path.clone());
-            let report = restarted
-                .reconcile_on_startup()
-                .unwrap_or_else(|error| panic!("checkpoint {checkpoint:?}: {error:?}"));
-            assert_eq!(report.completed_operations, 1, "checkpoint {checkpoint:?}");
-            fixture.assert_single_result();
+    fn assert_create_checkpoint_recovers_after_simulated_process_loss(
+        checkpoint: GitWorktreeOperationCheckpoint,
+    ) {
+        let fixture = Fixture::new();
+        fixture
+            .coordinator
+            .simulate_process_loss_once_after(checkpoint);
+        let first = fixture
+            .coordinator
+            .create(&fixture.request, fixture.context.clone());
+        assert_eq!(
+            first.unwrap_err().code,
+            "worktree_test_process_loss",
+            "checkpoint {checkpoint:?} did not simulate process loss"
+        );
 
-            let snapshot = restarted.lifecycle_snapshot(&fixture.workspace.id).unwrap();
-            assert_eq!(snapshot.operations.len(), 1);
-            assert_eq!(
-                snapshot.operations[0].status,
-                GitWorktreeOperationStatus::Completed
-            );
-            restarted.reconcile_on_startup().unwrap();
-            let repeated = restarted.lifecycle_snapshot(&fixture.workspace.id).unwrap();
-            assert_eq!(snapshot, repeated);
-            fixture.assert_single_result();
-        }
+        let restarted = WorktreeCoordinator::new(fixture.coordinator.db_path.clone());
+        let report = restarted
+            .reconcile_on_startup()
+            .unwrap_or_else(|error| panic!("checkpoint {checkpoint:?}: {error:?}"));
+        assert_eq!(report.completed_operations, 1, "checkpoint {checkpoint:?}");
+        fixture.assert_single_result();
+
+        let snapshot = restarted.lifecycle_snapshot(&fixture.workspace.id).unwrap();
+        assert_eq!(snapshot.operations.len(), 1);
+        assert_eq!(
+            snapshot.operations[0].status,
+            GitWorktreeOperationStatus::Completed
+        );
+        restarted.reconcile_on_startup().unwrap();
+        let repeated = restarted.lifecycle_snapshot(&fixture.workspace.id).unwrap();
+        assert_eq!(snapshot, repeated);
+        fixture.assert_single_result();
+    }
+
+    #[test]
+    fn create_checkpoint_intent_recorded_recovers_after_simulated_process_loss() {
+        assert_create_checkpoint_recovers_after_simulated_process_loss(
+            GitWorktreeOperationCheckpoint::IntentRecorded,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_locks_acquired_recovers_after_simulated_process_loss() {
+        assert_create_checkpoint_recovers_after_simulated_process_loss(
+            GitWorktreeOperationCheckpoint::LocksAcquired,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_git_add_started_recovers_after_simulated_process_loss() {
+        assert_create_checkpoint_recovers_after_simulated_process_loss(
+            GitWorktreeOperationCheckpoint::GitAddStarted,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_git_added_recovers_after_simulated_process_loss() {
+        assert_create_checkpoint_recovers_after_simulated_process_loss(
+            GitWorktreeOperationCheckpoint::GitAdded,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_workspace_persisted_recovers_after_simulated_process_loss() {
+        assert_create_checkpoint_recovers_after_simulated_process_loss(
+            GitWorktreeOperationCheckpoint::WorkspacePersisted,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_managed_record_persisted_recovers_after_simulated_process_loss() {
+        assert_create_checkpoint_recovers_after_simulated_process_loss(
+            GitWorktreeOperationCheckpoint::ManagedRecordPersisted,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_database_committed_recovers_after_simulated_process_loss() {
+        assert_create_checkpoint_recovers_after_simulated_process_loss(
+            GitWorktreeOperationCheckpoint::DatabaseCommitted,
+        );
     }
 
     #[test]
@@ -5808,6 +5903,7 @@ mod tests {
         let target_conflict_before = fs::read_to_string(fixture.repo().join("README.md")).unwrap();
         let git_handle = GitHandle {
             db_path: fixture.coordinator.db_path.clone(),
+            db_pool: fixture.coordinator.db_pool.clone(),
             mutation_claims: Arc::new(Mutex::new(BTreeSet::new())),
             worktrees: Arc::new(fixture.coordinator.clone()),
             plugin_hooks: None,
@@ -6961,6 +7057,62 @@ mod tests {
         (managed, operation)
     }
 
+    struct SeedTemplate {
+        _temp: TempDir,
+        repo: PathBuf,
+        db_path: PathBuf,
+    }
+
+    fn copy_dir_recursive(source: &Path, destination: &Path) {
+        fs::create_dir_all(destination).unwrap();
+        for entry in fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            let file_type = entry.file_type().unwrap();
+            let target = destination.join(entry.file_name());
+            if file_type.is_dir() {
+                copy_dir_recursive(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+
+    /// Initializes one real git repository and one freshly migrated SQLite
+    /// database per test binary, so each `Fixture::new()` copies isolated files
+    /// instead of spawning six `git` processes and replaying all migrations.
+    fn seed_template() -> &'static SeedTemplate {
+        static TEMPLATE: std::sync::OnceLock<SeedTemplate> = std::sync::OnceLock::new();
+        TEMPLATE.get_or_init(|| {
+            let temp = tempfile::Builder::new()
+                .prefix("vibex-worktree-seed-")
+                .tempdir()
+                .unwrap();
+            let repo = temp.path().join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-b", "main"]);
+            git(&repo, &["config", "core.autocrlf", "false"]);
+            git(&repo, &["config", "user.email", "test@example.invalid"]);
+            git(&repo, &["config", "user.name", "Vibex Test"]);
+            fs::write(repo.join("README.md"), "foundation\n").unwrap();
+            git(&repo, &["add", "README.md"]);
+            git(&repo, &["commit", "-m", "initial"]);
+
+            let db_path = temp.path().join("vibex.db");
+            let mut connection = open_database(&db_path).unwrap();
+            apply_migrations(&mut connection).unwrap();
+            // Flush WAL back into the single `.db` file so copying `db_path`
+            // alone yields a complete migrated database with no sidecars.
+            let _ = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            drop(connection);
+
+            SeedTemplate {
+                _temp: temp,
+                repo,
+                db_path,
+            }
+        })
+    }
+
     struct Fixture {
         _temp: TempDir,
         repo: PathBuf,
@@ -6972,21 +7124,15 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            let template = seed_template();
             let temp = tempfile::tempdir().unwrap();
             let repo = temp.path().join("repo");
-            fs::create_dir_all(&repo).unwrap();
-            git(&repo, &["init", "-b", "main"]);
-            git(&repo, &["config", "core.autocrlf", "false"]);
-            git(&repo, &["config", "user.email", "test@example.invalid"]);
-            git(&repo, &["config", "user.name", "Vibex Test"]);
-            fs::write(repo.join("README.md"), "foundation\n").unwrap();
-            git(&repo, &["add", "README.md"]);
-            git(&repo, &["commit", "-m", "initial"]);
+            copy_dir_recursive(&template.repo, &repo);
 
             let db_path = temp.path().join("runtime/vibex.db");
             fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-            let mut connection = open_database(&db_path).unwrap();
-            apply_migrations(&mut connection).unwrap();
+            fs::copy(&template.db_path, &db_path).unwrap();
+            let connection = open_database(&db_path).unwrap();
             let (_, workspace) =
                 WorkspaceRepository::ensure(&connection, &repo, WorkspaceMode::CurrentCheckout)
                     .unwrap();

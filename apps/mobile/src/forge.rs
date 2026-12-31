@@ -2173,8 +2173,8 @@ mod tests {
         assert_eq!(
             map_visible_tabs(&caps),
             vec![
-                ForgeTabView::PullRequests,
                 ForgeTabView::Issues,
+                ForgeTabView::PullRequests,
                 ForgeTabView::CiRuns,
                 ForgeTabView::Automation,
             ]

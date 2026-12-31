@@ -165,6 +165,13 @@ impl TopbarTheme {
         }
     }
 
+    /// Whether the floating topbar shell renders on a translucent frosted-glass
+    /// surface (`surface_elevated` alpha below full opacity).
+    #[inline]
+    pub fn is_frosted_shell(&self) -> bool {
+        self.surface_elevated.a < 0.99
+    }
+
     /// Shell background for floating topbar overlays / popovers / modals.
     #[inline]
     pub fn shell_bg(&self) -> Hsla {
@@ -174,6 +181,9 @@ impl TopbarTheme {
     /// Grouped section card sitting inside `shell_bg`.
     #[inline]
     pub fn card_bg(&self) -> Hsla {
+        if self.is_frosted_shell() {
+            return with_alpha(self.fg, if self.dark { 0.055 } else { 0.04 });
+        }
         if self.dark {
             mix_hsla(self.surface_elevated, self.fg, 0.045)
         } else {
@@ -184,6 +194,13 @@ impl TopbarTheme {
     /// Raised inner tile sitting inside a `card_bg` block.
     #[inline]
     pub fn tile_bg(&self) -> Hsla {
+        if self.is_frosted_shell() {
+            return if self.dark {
+                with_alpha(self.fg, 0.14)
+            } else {
+                with_alpha(self.surface_tile, 0.78)
+            };
+        }
         if self.dark {
             mix_hsla(self.surface_elevated, self.fg, 0.08)
         } else {
@@ -195,6 +212,13 @@ impl TopbarTheme {
     /// sits directly on `shell_bg` or nested inside a `card_bg` plate.
     #[inline]
     pub fn segmented_track(&self, on_card: bool) -> Hsla {
+        if self.is_frosted_shell() {
+            return if self.dark {
+                with_alpha(rgb(0x000000).into(), if on_card { 0.28 } else { 0.24 })
+            } else {
+                with_alpha(self.fg, if on_card { 0.08 } else { 0.065 })
+            };
+        }
         if on_card {
             if self.dark {
                 mix_hsla(self.card_bg(), self.canvas_bg, 0.55)
@@ -211,6 +235,13 @@ impl TopbarTheme {
     /// Recessed tonal fill for borderless inputs.
     #[inline]
     pub fn recessed_input_bg(&self, on_card: bool) -> Hsla {
+        if self.is_frosted_shell() {
+            return if self.dark {
+                with_alpha(rgb(0x000000).into(), if on_card { 0.26 } else { 0.22 })
+            } else {
+                with_alpha(self.fg, if on_card { 0.075 } else { 0.055 })
+            };
+        }
         if on_card {
             if self.dark {
                 mix_hsla(self.card_bg(), self.canvas_bg, 0.48)
@@ -227,6 +258,9 @@ impl TopbarTheme {
     /// Soft tonal plate tinted by a semantic color (warning / danger / primary / success).
     #[inline]
     pub fn tinted_plate(&self, accent: Hsla) -> Hsla {
+        if self.is_frosted_shell() {
+            return with_alpha(accent, if self.dark { 0.16 } else { 0.11 });
+        }
         mix_hsla(self.card_bg(), accent, if self.dark { 0.16 } else { 0.10 })
     }
 
@@ -239,6 +273,9 @@ impl TopbarTheme {
     /// Borderless tonal keycap chip background.
     #[inline]
     pub fn keycap_bg(&self) -> Hsla {
+        if self.is_frosted_shell() {
+            return with_alpha(self.fg, if self.dark { 0.10 } else { 0.07 });
+        }
         if self.dark {
             mix_hsla(self.shell_bg(), self.fg, 0.09)
         } else {
@@ -249,6 +286,13 @@ impl TopbarTheme {
     /// Tonal footer band sitting cleanly at the bottom of a floating surface.
     #[inline]
     pub fn footer_bg(&self) -> Hsla {
+        if self.is_frosted_shell() {
+            return if self.dark {
+                with_alpha(rgb(0x000000).into(), 0.16)
+            } else {
+                with_alpha(self.fg, 0.035)
+            };
+        }
         if self.dark {
             mix_hsla(self.shell_bg(), self.canvas_bg, 0.35)
         } else {
@@ -259,6 +303,9 @@ impl TopbarTheme {
     /// Active row highlight wash inside lists (Global Search, Runtime Manager).
     #[inline]
     pub fn selected_row_bg(&self) -> Hsla {
+        if self.is_frosted_shell() {
+            return with_alpha(self.primary, if self.dark { 0.18 } else { 0.11 });
+        }
         mix_hsla(
             self.shell_bg(),
             self.primary,
@@ -269,10 +316,42 @@ impl TopbarTheme {
     /// Hover row highlight wash inside lists.
     #[inline]
     pub fn hover_row_bg(&self) -> Hsla {
+        if self.is_frosted_shell() {
+            return with_alpha(self.fg, if self.dark { 0.075 } else { 0.05 });
+        }
         if self.dark {
             mix_hsla(self.shell_bg(), self.fg, 0.065)
         } else {
             mix_hsla(self.shell_bg(), self.fg, 0.045)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frosted_topbar_shell_uses_translucent_inner_chrome() {
+        for dark in [true, false] {
+            let solid = TopbarTheme::for_mode(dark);
+            assert!(!solid.is_frosted_shell());
+
+            // Mirror 8-bit `ThemeRgba` quantization at the high-coverage
+            // desktop frosted popover opacities (0.97 dark / 0.98 light).
+            let alpha_u8: u8 = if dark { 0xF7 } else { 0xFA };
+            let mut frosted = solid;
+            frosted.surface_elevated =
+                with_alpha(solid.surface_elevated, f32::from(alpha_u8) / 255.0);
+            assert!(frosted.is_frosted_shell());
+            assert!(frosted.card_bg().a < 0.25);
+            assert!(frosted.tile_bg().a < 0.85);
+            assert!(frosted.segmented_track(false).a < 0.35);
+            assert!(frosted.recessed_input_bg(false).a < 0.35);
+            assert!(frosted.footer_bg().a < 0.25);
+            assert!(frosted.hover_row_bg().a < 0.20);
+            assert!(frosted.selected_row_bg().a < 0.30);
+            assert!(frosted.keycap_bg().a < 0.20);
         }
     }
 }

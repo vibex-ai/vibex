@@ -175,7 +175,8 @@ impl ProviderConfigService {
             }
         }
         // An Agent that lost its last binding must lose its Profile too.
-        for profile in ProviderProfileRepository::list_all(&self.open_connection()?)? {
+        let conn = self.open_connection()?;
+        for profile in ProviderProfileRepository::list_all(&conn)? {
             if !is_gateway_profile(&profile) {
                 continue;
             }

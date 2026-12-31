@@ -510,9 +510,9 @@ impl ComputerRuntime {
     /// before, so a resumed session does not ask again for a reversible,
     /// remembered action.
     async fn load_remembered_grants(&self) {
-        let database_path = self.agent.manager().database_path().to_path_buf();
+        let db_pool = self.agent.manager().database_pool().clone();
         let identities = tokio::task::spawn_blocking(move || {
-            let connection = vibex_db::open_database(&database_path).ok()?;
+            let connection = db_pool.open().ok()?;
             ComputerAppGrantRepository::live_identities(&connection).ok()
         })
         .await
@@ -537,14 +537,14 @@ impl ComputerRuntime {
         if identity.is_empty() {
             return;
         }
-        let database_path = self.agent.manager().database_path().to_path_buf();
+        let db_pool = self.agent.manager().database_pool().clone();
         let grant = ComputerAppGrant {
             app_identity: identity,
             granted_at_ms: unix_timestamp_ms(),
             expires_at_ms: None,
         };
         let written = tokio::task::spawn_blocking(move || {
-            let connection = vibex_db::open_database(&database_path).ok()?;
+            let connection = db_pool.open().ok()?;
             ComputerAppGrantRepository::upsert(&connection, &grant).ok()
         })
         .await
@@ -627,10 +627,9 @@ impl ComputerRuntime {
             owner.agent_session_id.as_ref(),
             owner.workspace_id.as_ref(),
         );
-        let database_path = self.agent.manager().database_path().to_path_buf();
+        let db_pool = self.agent.manager().database_pool().clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            let mut connection = vibex_db::open_database(&database_path)?;
-            vibex_db::apply_migrations(&mut connection)?;
+            let connection = db_pool.open_migrated()?;
             ComputerAuditRepository::insert(&connection, &row)
         })
         .await;
@@ -2054,7 +2053,7 @@ impl ComputerMcpHost for RuntimeComputerHost {
             );
             return ComputerPermissionDecision::Deny;
         }
-        let database_path = self.runtime.agent.manager().database_path().to_path_buf();
+        let db_pool = self.runtime.agent.manager().database_pool().clone();
         let approval_epoch = self.runtime.service.approval_epoch();
         let deadline = requested_at_ms + COMPUTER_APPROVAL_TTL_MS;
         loop {
@@ -2069,10 +2068,10 @@ impl ComputerMcpHost for RuntimeComputerHost {
                 return ComputerPermissionDecision::Deny;
             }
             let resolved = tokio::task::spawn_blocking({
-                let database_path = database_path.clone();
+                let db_pool = db_pool.clone();
                 let request_id = permission.id.clone();
                 move || {
-                    let connection = vibex_db::open_database(&database_path).ok()?;
+                    let connection = db_pool.open().ok()?;
                     PermissionRepository::get_request(&connection, &request_id).ok()?
                 }
             })
@@ -2118,15 +2117,15 @@ impl ComputerRuntime {
     /// no accessor for it, and the computer layer is the only consumer that
     /// needs to tell a one-off approval from a session grant.
     async fn last_always_allow(&self, request_id: &RequestId) -> bool {
-        let database_path = self.agent.manager().database_path().to_path_buf();
+        let db_pool = self.agent.manager().database_pool().clone();
         let request_id = request_id.clone();
         tokio::task::spawn_blocking(move || {
-            let Ok(connection) = vibex_db::open_database(&database_path) else {
+            let Ok(connection) = db_pool.open() else {
                 return false;
             };
-            let Ok(mut statement) = connection
-                .prepare("SELECT resolution_json FROM permission_requests WHERE request_id = ?1")
-            else {
+            let Ok(mut statement) = connection.prepare_cached(
+                "SELECT resolution_json FROM permission_requests WHERE request_id = ?1",
+            ) else {
                 return false;
             };
             let Ok(value) =

@@ -5,9 +5,9 @@
 //! call audit logs inside the primary database so backups, migrations, and WAL
 //! guarantees apply uniformly.
 
+use crate::CachedConnectionExt as _;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -22,8 +22,9 @@ use vibex_core::{
 };
 
 use crate::{
-    enum_from_db_sql, enum_to_db, json_from_db, json_from_db_sql, json_to_db, migration_applied,
-    open_database, optional_json_from_db_sql, parse_id_sql, parse_optional_id_sql, storage_err,
+    AppliedMigrations, DbConnectionPool, PooledDbConnection, enum_from_db_sql, enum_to_db,
+    json_from_db, json_from_db_sql, json_to_db, open_database, optional_json_from_db_sql,
+    parse_id_sql, parse_optional_id_sql, storage_err,
 };
 
 pub const DEFAULT_OPERATOR_PRINCIPAL_TTL_DAYS: u32 = 30;
@@ -344,11 +345,11 @@ fn ensure_operator_schema_tables(conn: &mut Connection) -> VibexResult<()> {
 /// Schema migration `92:operator_access`.
 pub(crate) fn apply_operator_access(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 92;
     const NAME: &str = "operator_access";
-    if migration_applied(conn, VERSION)? && operator_tables_present(conn)? {
+    if migrations.contains(VERSION) && operator_tables_present(conn)? {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -376,7 +377,7 @@ pub(crate) fn apply_operator_access(
         "failed to initialize operator_config baseline row",
     ))?;
 
-    let already_recorded = migration_applied(&tx, VERSION)?;
+    let already_recorded = migrations.contains(VERSION);
     if !already_recorded {
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
@@ -392,7 +393,7 @@ pub(crate) fn apply_operator_access(
         "failed to commit operator access migration",
     ))?;
     if !already_recorded {
-        applied.push(format!("{VERSION}:{NAME}"));
+        migrations.record(VERSION, NAME);
     }
     Ok(())
 }
@@ -429,44 +430,10 @@ pub struct OperatorPruneSummary {
     pub expired_tokens: usize,
 }
 
-#[cfg(unix)]
-type OperatorDbFileIdentity = (u64, u64);
-
-#[cfg(not(unix))]
-type OperatorDbFileIdentity = ();
-
-fn operator_db_file_identity(path: &Path) -> Option<OperatorDbFileIdentity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let metadata = std::fs::metadata(path).ok()?;
-        Some((metadata.dev(), metadata.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Some(())
-    }
-}
-
-struct CachedOperatorDbConnection {
-    conn: Connection,
-    file_identity: Option<OperatorDbFileIdentity>,
-}
-
-impl std::fmt::Debug for CachedOperatorDbConnection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CachedOperatorDbConnection")
-            .field("file_identity", &self.file_identity)
-            .finish_non_exhaustive()
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct OperatorDb {
     db_path: PathBuf,
-    read_connection: Arc<StdMutex<Option<CachedOperatorDbConnection>>>,
+    db_pool: DbConnectionPool,
 }
 
 impl OperatorDb {
@@ -480,55 +447,32 @@ impl OperatorDb {
         // branch's migration sequence, ensure the Operator Access tables exist
         // idempotently without disturbing existing migration rows.
         ensure_operator_schema_tables(&mut conn)?;
-        Ok(Self {
-            db_path,
-            read_connection: Arc::new(StdMutex::new(None)),
-        })
+        drop(conn);
+        let db_pool = DbConnectionPool::new(&db_path);
+        Ok(Self { db_path, db_pool })
     }
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
 
-    fn conn(&self) -> VibexResult<Connection> {
-        open_database(&self.db_path)
+    fn conn(&self) -> VibexResult<PooledDbConnection> {
+        self.db_pool.open()
     }
 
-    /// Runs a short read-only query on a shared warm SQLite connection so
+    /// Runs a short read-only query on a warm pooled SQLite connection so
     /// periodic operator sync/bridge ticks do not cold-open `vibex.db` on
     /// every interval. Reopens transparently if the database file is replaced
-    /// on disk or a query returns an error.
+    /// on disk and discards the connection if a query returns an error.
     fn with_read_connection<R>(
         &self,
         f: impl FnOnce(&Connection) -> VibexResult<R>,
     ) -> VibexResult<R> {
-        let mut guard = self
-            .read_connection
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let current_identity = operator_db_file_identity(&self.db_path);
-        if guard
-            .as_ref()
-            .is_some_and(|cached| cached.file_identity != current_identity)
-        {
-            *guard = None;
-        }
-        if guard.is_none() {
-            let conn = self.conn()?;
-            conn.set_prepared_statement_cache_capacity(32);
-            let file_identity = operator_db_file_identity(&self.db_path);
-            *guard = Some(CachedOperatorDbConnection {
-                conn,
-                file_identity,
-            });
-        }
-        let cached = guard
-            .as_ref()
-            .expect("the OperatorDb read connection was opened just above");
-        match f(&cached.conn) {
+        let conn = self.conn()?;
+        match f(&conn) {
             Ok(value) => Ok(value),
             Err(error) => {
-                *guard = None;
+                conn.discard();
                 Err(error)
             }
         }
@@ -571,7 +515,7 @@ impl OperatorDb {
                 "operator_config_tx_failed",
                 "failed to begin operator config transaction",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO operator_config (id, config_json, pruned_through_seq, bridge_task_event_cursor, updated_at_ms)
             VALUES (1, ?1, 0, 0, ?2)
@@ -682,7 +626,7 @@ impl OperatorDb {
                 "operator_issue_token_tx_failed",
                 "failed to begin operator token issuance transaction",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO operator_principals (
                 principal_id, display_name, scopes_json, workspace_allowlist_json,
@@ -712,7 +656,7 @@ impl OperatorDb {
             "failed to insert operator principal",
         ))?;
 
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO operator_tokens (
                 token_id, principal_id, token_hash, token_secret, created_at_ms,
@@ -811,7 +755,7 @@ impl OperatorDb {
             .saturating_mul(1000)
             .clamp(0, MS_PER_DAY);
         if overlap_ms == 0 {
-            tx.execute(
+            tx.execute_cached(
                 "
                 UPDATE operator_tokens
                 SET revoked_at_ms = ?2, token_secret = NULL
@@ -825,7 +769,7 @@ impl OperatorDb {
             ))?;
         } else {
             let grace_deadline = now_ms.saturating_add(overlap_ms);
-            tx.execute(
+            tx.execute_cached(
                 "
                 UPDATE operator_tokens
                 SET expires_at_ms = CASE
@@ -842,7 +786,7 @@ impl OperatorDb {
             ))?;
         }
 
-        tx.execute(
+        tx.execute_cached(
             "
             UPDATE operator_principals
             SET expires_at_ms = ?2, updated_at_ms = ?3
@@ -857,7 +801,7 @@ impl OperatorDb {
 
         let token_id = OperatorTokenId::new();
         let (secret, token_hash) = generate_operator_secret();
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO operator_tokens (
                 token_id, principal_id, token_hash, token_secret, created_at_ms,
@@ -912,7 +856,7 @@ impl OperatorDb {
         let candidate_hash = operator_token_hash(trimmed);
         let conn = self.conn()?;
         let row: Option<(OperatorTokenRecord, OperatorPrincipal)> = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT
                     t.token_id, t.principal_id, t.token_hash,
@@ -977,7 +921,7 @@ impl OperatorDb {
             ));
         }
 
-        let _ = conn.execute(
+        let _ = conn.execute_cached(
             "UPDATE operator_tokens SET last_used_at_ms = ?2 WHERE token_id = ?1",
             params![token.token_id.as_str(), now_ms],
         );
@@ -1061,7 +1005,7 @@ impl OperatorDb {
         principal_id: &OperatorPrincipalId,
     ) -> VibexResult<Option<OperatorPrincipal>> {
         let mut principal = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT
                     principal_id, display_name, scopes_json, workspace_allowlist_json,
@@ -1146,7 +1090,7 @@ impl OperatorDb {
             ))?;
 
         let existing_secret: Option<(OperatorPrincipal, Option<String>)> = tx
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT
                     principal_id, display_name, scopes_json, workspace_allowlist_json,
@@ -1272,7 +1216,7 @@ impl OperatorDb {
         let agents_json = json_to_db(&agent_allowlist)?;
         let policy_json = approval_policy.as_ref().map(json_to_db).transpose()?;
 
-        tx.execute(
+        tx.execute_cached(
             "
             UPDATE operator_principals
             SET display_name = ?2,
@@ -1333,7 +1277,7 @@ impl OperatorDb {
                 "failed to begin operator revoke transaction",
             ))?;
         let updated_rows = tx
-            .execute(
+            .execute_cached(
                 "
                 UPDATE operator_principals
                 SET status = ?2, updated_at_ms = ?3
@@ -1352,7 +1296,7 @@ impl OperatorDb {
             ));
         }
 
-        tx.execute(
+        tx.execute_cached(
             "
             UPDATE operator_tokens
             SET revoked_at_ms = COALESCE(revoked_at_ms, ?2),
@@ -1404,7 +1348,7 @@ impl OperatorDb {
             ));
         }
 
-        tx.execute(
+        tx.execute_cached(
             "DELETE FROM operator_principals WHERE principal_id = ?1",
             params![principal_id.as_str()],
         )
@@ -1439,7 +1383,7 @@ impl OperatorDb {
         }
         let now_ms = unix_timestamp_ms();
         let row: Option<(String, String)> = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT token_id, token_secret
                 FROM operator_tokens
@@ -1483,7 +1427,7 @@ impl OperatorDb {
     ) -> VibexResult<Vec<OperatorTokenRecord>> {
         let conn = self.conn()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT
                     token_id, principal_id, token_hash,
@@ -1519,7 +1463,7 @@ impl OperatorDb {
         let conn = self.conn()?;
         let active = enum_to_db(&OperatorPrincipalStatus::Active)?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT
                     principal_id, display_name, scopes_json, workspace_allowlist_json,
@@ -1583,7 +1527,7 @@ impl OperatorDb {
             ))?;
         if succeeded {
             if let Some(seq) = delivered_seq {
-                tx.execute(
+                tx.execute_cached(
                     "
                     UPDATE operator_principals
                     SET webhook_failures = 0,
@@ -1598,7 +1542,7 @@ impl OperatorDb {
                     "failed to record successful operator webhook delivery",
                 ))?;
             } else {
-                tx.execute(
+                tx.execute_cached(
                     "
                     UPDATE operator_principals
                     SET webhook_failures = 0,
@@ -1613,7 +1557,7 @@ impl OperatorDb {
                 ))?;
             }
         } else {
-            tx.execute(
+            tx.execute_cached(
                 "
                 UPDATE operator_principals
                 SET webhook_failures = webhook_failures + 1,
@@ -1658,7 +1602,7 @@ impl OperatorDb {
                 "failed to begin operator idempotency transaction",
             ))?;
         let existing: Option<(String, Option<String>)> = tx
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT payload_fingerprint, response_json
                 FROM operator_idempotency
@@ -1690,7 +1634,7 @@ impl OperatorDb {
             ));
         }
 
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO operator_idempotency (
                 principal_id, tool_name, idempotency_key,
@@ -1732,7 +1676,7 @@ impl OperatorDb {
                 "operator_idempotency_store_tx_failed",
                 "failed to begin operator idempotency store transaction",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "
             UPDATE operator_idempotency
             SET response_json = ?4
@@ -1758,7 +1702,7 @@ impl OperatorDb {
         idempotency_key: &str,
     ) -> VibexResult<()> {
         let conn = self.conn()?;
-        conn.execute(
+        conn.execute_cached(
             "
             DELETE FROM operator_idempotency
             WHERE principal_id = ?1
@@ -1793,7 +1737,7 @@ impl OperatorDb {
                 "operator_event_tx_failed",
                 "failed to begin operator event transaction",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO operator_events (
                 kind, session_id, workspace_root, agent_id, payload_json, created_at_ms
@@ -1836,7 +1780,7 @@ impl OperatorDb {
     ) -> VibexResult<OperatorEventPollResponse> {
         let mut conn = self.conn()?;
         let pruned_through_seq: i64 = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT pruned_through_seq FROM operator_config WHERE id = 1",
                 [],
                 |row| row.get(0),
@@ -1866,7 +1810,7 @@ impl OperatorDb {
 
         loop {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "
                     SELECT seq, kind, session_id, workspace_root, agent_id, payload_json, created_at_ms
                     FROM operator_events
@@ -1921,7 +1865,7 @@ impl OperatorDb {
                     "operator_ack_seq_tx_failed",
                     "failed to begin operator ack cursor transaction",
                 ))?;
-            tx.execute(
+            tx.execute_cached(
                 "
                 UPDATE operator_principals
                 SET last_acked_seq = MAX(last_acked_seq, ?2),
@@ -1980,7 +1924,7 @@ impl OperatorDb {
                 "operator_bridge_cursor_tx_failed",
                 "failed to begin operator bridge cursor transaction",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO operator_config (id, config_json, pruned_through_seq, bridge_task_event_cursor, updated_at_ms)
             VALUES (1, ?1, 0, ?2, ?3)
@@ -2011,7 +1955,7 @@ impl OperatorDb {
                 "operator_audit_tx_failed",
                 "failed to begin operator audit transaction",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO operator_audit_logs (
                 audit_id, principal_id, tool_name, session_id, outcome,
@@ -2052,7 +1996,7 @@ impl OperatorDb {
         let conn = self.conn()?;
         let limit = i64::from(request.limit.unwrap_or(100)).clamp(1, 500);
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT
                     audit_id, principal_id, tool_name, session_id, outcome,
@@ -2113,7 +2057,7 @@ impl OperatorDb {
             ))?;
 
         let expired_tokens = tx
-            .execute(
+            .execute_cached(
                 "
                 DELETE FROM operator_tokens
                 WHERE revoked_at_ms IS NOT NULL
@@ -2127,7 +2071,7 @@ impl OperatorDb {
             ))?;
 
         let max_prunable_seq: Option<i64> = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT MAX(seq) FROM operator_events WHERE created_at_ms < ?1",
                 params![event_cutoff_ms],
                 |row| row.get(0),
@@ -2141,7 +2085,7 @@ impl OperatorDb {
 
         let pruned_events = if let Some(seq_watermark) = max_prunable_seq {
             let deleted = tx
-                .execute(
+                .execute_cached(
                     "DELETE FROM operator_events WHERE seq <= ?1",
                     params![seq_watermark],
                 )
@@ -2150,7 +2094,7 @@ impl OperatorDb {
                     "failed to delete expired operator events",
                 ))?;
             let default_cfg_json = json_to_db(&OperatorConfig::default())?;
-            tx.execute(
+            tx.execute_cached(
                 "
                 INSERT INTO operator_config (id, config_json, pruned_through_seq, bridge_task_event_cursor, updated_at_ms)
                 VALUES (1, ?1, ?2, 0, ?3)
@@ -2170,7 +2114,7 @@ impl OperatorDb {
         };
 
         let pruned_audits = tx
-            .execute(
+            .execute_cached(
                 "DELETE FROM operator_audit_logs WHERE created_at_ms < ?1",
                 params![audit_cutoff_ms],
             )
@@ -2180,7 +2124,7 @@ impl OperatorDb {
             ))?;
 
         let pruned_idempotency = tx
-            .execute(
+            .execute_cached(
                 "DELETE FROM operator_idempotency WHERE created_at_ms < ?1",
                 params![idempotency_cutoff_ms],
             )
