@@ -741,6 +741,8 @@ pub(super) struct BotShellState {
     pub sync_in_flight: bool,
     pub sync_pending: bool,
     pub sync_generation: u64,
+    pub sync_retry_attempt: u8,
+    pub sync_retry_task: Option<Task<()>>,
     /// Set by [`Self::reset_for_backend_switch`] and cleared once
     /// `apply_bots_snapshot` lands for the incoming backend so sidebar filters,
     /// mirrored badges, and outgoing mirror snapshots know `statuses` / control
@@ -1513,6 +1515,8 @@ impl BotShellState {
         self.sync_in_flight = false;
         self.sync_pending = false;
         self.sync_generation = self.sync_generation.wrapping_add(1);
+        self.sync_retry_attempt = 0;
+        self.sync_retry_task = None;
         self.events_task = None;
         self.event_refresh_debounce_task = None;
         self.pending_event_refresh_detail = false;
@@ -2447,7 +2451,13 @@ impl VibexWorkbench {
                             cx,
                         );
                     }
-                    _ => {
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            target: "vibex_desktop",
+                            error_code = %error.code,
+                            error_message = %error.message,
+                            "Bot snapshot sync failed"
+                        );
                         if !this.bot_shell.sync_pending
                             && this.bot_shell.creating_bot_created_id.is_some()
                         {
@@ -2455,6 +2465,30 @@ impl VibexWorkbench {
                             this.bot_shell.creating_bot_created_id = None;
                             cx.notify();
                         }
+                        this.schedule_bot_snapshot_retry_after_error(
+                            generation,
+                            format_bot_backend_error(&error),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "vibex_desktop",
+                            error = %error,
+                            "Bot snapshot sync task failed"
+                        );
+                        if !this.bot_shell.sync_pending
+                            && this.bot_shell.creating_bot_created_id.is_some()
+                        {
+                            this.bot_shell.creating_bot = None;
+                            this.bot_shell.creating_bot_created_id = None;
+                            cx.notify();
+                        }
+                        this.schedule_bot_snapshot_retry_after_error(
+                            generation,
+                            error.to_string(),
+                            cx,
+                        );
                     }
                 }
                 if this.bot_shell.complete_snapshot_sync(generation) {
@@ -2462,6 +2496,52 @@ impl VibexWorkbench {
                 }
             });
         }));
+    }
+
+    fn schedule_bot_snapshot_retry_after_error(
+        &mut self,
+        generation: u64,
+        detail: String,
+        cx: &mut Context<Self>,
+    ) {
+        const RETRY_DELAYS_MS: &[u64] = &[500, 1_500, 3_000, 5_000];
+        if self.backend.is_none()
+            || self.bot_shell.sync_pending
+            || (self.bot_shell.has_applied_backend_snapshot
+                && !self.bot_shell.snapshot_stale_after_switch)
+        {
+            return;
+        }
+        let attempt = usize::from(self.bot_shell.sync_retry_attempt);
+        if let Some(&delay_ms) = RETRY_DELAYS_MS.get(attempt) {
+            self.bot_shell.sync_retry_attempt = self.bot_shell.sync_retry_attempt.saturating_add(1);
+            self.bot_shell.sync_retry_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(delay_ms))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.bot_shell.sync_retry_task = None;
+                    if this.bot_shell.sync_generation != generation
+                        || this.backend.is_none()
+                        || (this.bot_shell.has_applied_backend_snapshot
+                            && !this.bot_shell.snapshot_stale_after_switch)
+                    {
+                        return;
+                    }
+                    this.refresh_bots_snapshot(cx);
+                });
+            }));
+        } else {
+            self.bot_shell.set_action_error(format!(
+                "{} ({detail})",
+                crate::locale::text(
+                    "Could not load Bot data from the runtime.",
+                    "无法从运行时加载 Bot 数据。",
+                    "無法從執行階段載入 Bot 資料。",
+                )
+            ));
+            cx.notify();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2576,6 +2656,8 @@ impl VibexWorkbench {
         self.bot_shell.bot_home_workspace_ids = home_workspaces;
         self.bot_shell.snapshot_stale_after_switch = false;
         self.bot_shell.has_applied_backend_snapshot = true;
+        self.bot_shell.sync_retry_attempt = 0;
+        self.bot_shell.sync_retry_task = None;
         let active_rt_id = self.runtime_registry.active_runtime_id().to_string();
         let focal_bot_mirror = self.snapshot_focal_bot_mirror();
         self.bot_shell
@@ -2638,7 +2720,10 @@ impl VibexWorkbench {
             } else if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() {
                 if let Some(active_sid) = self.bot_shell.active_session_id_for_bot(&bot_id)
                     && (self.selected_session_id.as_ref() != Some(&active_sid)
-                        || self.view_session_id.as_ref() != Some(&active_sid))
+                        || self.view_session_id.as_ref() != Some(&active_sid)
+                        || (self.timeline.session_id.as_ref() != Some(&active_sid)
+                            && !self.agent_loading
+                            && self.timeline_load_updates.upgrade().is_none()))
                 {
                     self.select_session(active_sid, cx);
                 }
@@ -2666,7 +2751,7 @@ impl VibexWorkbench {
                 self.bot_shell.space_target = first.clone().map(BotSpaceTarget::Bot);
                 self.bot_shell.selected_bot_id = first;
             }
-        } else {
+        } else if self.sessions_loaded {
             // Never allow a Bot home session to remain selected in Projects mode
             // (for example after restoring persisted session state on startup).
             let current_is_bot = self
@@ -2710,27 +2795,62 @@ impl VibexWorkbench {
         }));
     }
 
-    fn start_bot_event_stream(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_bot_event_stream(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             self.bot_shell.events_task = None;
             return;
         };
-        let Ok(mut subscription) = backend.bot().subscribe_bot_events() else {
+        let is_remote_backend = self.local_authority().is_none();
+        let initial_sub = backend.bot().subscribe_bot_events().ok();
+        if initial_sub.is_none() && !is_remote_backend {
             return;
-        };
+        }
         self.bot_shell.events_task = Some(cx.spawn(async move |this, cx| {
+            let mut subscription = initial_sub;
+            let mut retry_delay_ms: u64 = 500;
             loop {
+                let Some(mut active_sub) = subscription.take() else {
+                    if !is_remote_backend {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(retry_delay_ms))
+                        .await;
+                    retry_delay_ms = (retry_delay_ms.saturating_mul(2)).min(3_000);
+                    let next_sub = this.update(cx, |this, cx| {
+                        let backend = this.backend.clone()?;
+                        let sub = backend.bot().subscribe_bot_events().ok()?;
+                        this.refresh_bots_snapshot(cx);
+                        Some(sub)
+                    });
+                    match next_sub {
+                        Ok(Some(sub)) => {
+                            subscription = Some(sub);
+                            retry_delay_ms = 500;
+                            continue;
+                        }
+                        Ok(None) => continue,
+                        Err(_) => break,
+                    }
+                };
                 let next = gpui_tokio::Tokio::spawn(cx, async move {
-                    let event = subscription.next().await;
-                    (subscription, event)
+                    let event = active_sub.next().await;
+                    (active_sub, event)
                 });
                 let Ok((sub, event)) = next.await else {
-                    break;
+                    if !is_remote_backend {
+                        break;
+                    }
+                    continue;
                 };
-                subscription = sub;
                 let Ok(Some(event)) = event else {
-                    break;
+                    if !is_remote_backend {
+                        break;
+                    }
+                    continue;
                 };
+                subscription = Some(sub);
+                retry_delay_ms = 500;
                 let alive = this.update(cx, |this, cx| match event {
                     BotEvent::RoomReplyStreaming {
                         room_id,
@@ -3107,9 +3227,17 @@ impl VibexWorkbench {
     }
 
     pub(super) fn bot_host_is_offline(&self) -> bool {
-        self.remote_client.as_ref().is_some_and(|client| {
-            matches!(
+        if let Some(client) = self.remote_client.as_ref() {
+            return matches!(
                 client.backend.connection_state().state,
+                RemoteConnectionState::Offline
+                    | RemoteConnectionState::Revoked
+                    | RemoteConnectionState::Incompatible
+            );
+        }
+        self.local_attached.as_ref().is_some_and(|attached| {
+            matches!(
+                attached.backend.connection_state().state,
                 RemoteConnectionState::Offline
                     | RemoteConnectionState::Revoked
                     | RemoteConnectionState::Incompatible
@@ -5743,6 +5871,9 @@ impl VibexWorkbench {
         }
         if self.selected_session_id.as_ref() != Some(&session_id)
             || self.view_session_id.as_ref() != Some(&session_id)
+            || (self.timeline.session_id.as_ref() != Some(&session_id)
+                && !self.agent_loading
+                && self.timeline_load_updates.upgrade().is_none())
         {
             self.select_session(session_id, cx);
         } else {

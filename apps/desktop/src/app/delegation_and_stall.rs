@@ -8981,10 +8981,18 @@ impl VibexWorkbench {
                             }
                         }
                         Ok(Err(error)) => {
-                            this.agent_error = Some(format!("{}: {}", error.code, error.message));
+                            let message = format!("{}: {}", error.code, error.message);
+                            if this.active_bot_direct_session_id().as_ref() == Some(&session_id) {
+                                this.bot_shell.set_action_error(message.clone());
+                            }
+                            this.agent_error = Some(message);
                         }
                         Err(error) => {
-                            this.agent_error = Some(format!("Agent action failed: {error}"));
+                            let message = format!("Agent action failed: {error}");
+                            if this.active_bot_direct_session_id().as_ref() == Some(&session_id) {
+                                this.bot_shell.set_action_error(message.clone());
+                            }
+                            this.agent_error = Some(message);
                         }
                     }
                     cx.notify();

@@ -7144,7 +7144,10 @@ impl Render for VibexWorkbench {
             let workbench = cx.weak_entity();
             window.defer(cx, move |window, cx| {
                 let _ = workbench.update(cx, |this, cx| {
-                    if this.new_session_open && !this.new_session_draft_initialized {
+                    if this.new_session_open
+                        && !this.new_session_draft_initialized
+                        && !this.bot_shell.bot_mode
+                    {
                         this.open_new_session(None, window, cx);
                     }
                 });

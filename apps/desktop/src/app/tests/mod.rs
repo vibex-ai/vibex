@@ -2348,6 +2348,7 @@ fn sidebar_selection_rows(ids: &[&str]) -> BTreeSet<SidebarOrganizationItem> {
 
 mod chip_and_draft;
 mod file_ops_and_preview;
+mod local_attach_bot;
 mod runtime_and_sidebar;
 mod scheduling_and_pacing;
 mod settings_and_helper_ai;
