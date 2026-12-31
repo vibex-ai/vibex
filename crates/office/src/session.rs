@@ -536,17 +536,20 @@ impl OfficeDocumentSession {
     }
 
     pub fn apply_edits(&mut self, request: &OfficeEditRequest) -> VibexResult<OfficeEditOutcome> {
-        self.apply_edits_internal(request, true)
+        self.apply_edits_internal(request, true, None)
     }
 
     fn apply_edits_internal(
         &mut self,
         request: &OfficeEditRequest,
         mark_unreviewed_direct: bool,
+        tracked_author: Option<&str>,
     ) -> VibexResult<OfficeEditOutcome> {
         self.ensure_editable_in_place()?;
         let outcome = match &mut self.backend {
-            SessionEngineBackend::Docx(docx) => docx.apply_edits(request)?,
+            SessionEngineBackend::Docx(docx) => {
+                docx.apply_edits_with_suggestion(request, tracked_author)?
+            }
             SessionEngineBackend::Xlsx(xlsx) => xlsx.apply_edits(request)?,
             SessionEngineBackend::Pptx(pptx) => pptx.apply_edits(request)?,
             _ => {
@@ -700,12 +703,16 @@ impl OfficeDocumentSession {
                     ));
                 }
                 let operations = self.proposals[idx].operations.clone();
+                let tracked_author = (decision == OfficeProposalDecision::AcceptTracked
+                    && self.engine == OfficeEngineFamily::Docx)
+                    .then(|| self.proposals[idx].summary.author.clone());
                 let outcome = self.apply_edits_internal(
                     &OfficeEditRequest {
                         expect_version: current_version,
                         operations,
                     },
                     false,
+                    tracked_author.as_deref(),
                 )?;
                 if !outcome.applied {
                     self.proposals[idx].summary.status = OfficeProposalStatus::Stale;

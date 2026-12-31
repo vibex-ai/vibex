@@ -10,10 +10,10 @@ use nsh_core::{
     geometry::{Points, Size, px},
 };
 use vibex_core::{
-    OfficeDocumentSnapshot, OfficeEditRefusal, OfficeExportFormat, OfficeGitDiffSummary,
-    OfficeHitBox, OfficeMetafilePayload, OfficeOutlinePage, OfficeProposalDecision,
-    OfficeProposalDiffRender, OfficeProposalId, OfficeRenderedImage, OfficeSearchPage,
-    OfficeSheetViewport,
+    OfficeCreateKind, OfficeDocumentSnapshot, OfficeEditOperation, OfficeEditRefusal,
+    OfficeExportFormat, OfficeGitDiffSummary, OfficeHitBox, OfficeMetafilePayload,
+    OfficeOutlinePage, OfficeProposalDecision, OfficeProposalDiffRender, OfficeProposalId,
+    OfficeRenderedImage, OfficeSearchPage, OfficeSheetViewport,
 };
 use vibex_nsh_ui::{NshLocale, NshThemePalette, NshUiAppearance};
 
@@ -370,6 +370,13 @@ pub enum OfficeUiCommand {
     DecideProposal {
         proposal_id: OfficeProposalId,
         decision: OfficeProposalDecision,
+    },
+
+    ApplyEdits(Vec<OfficeEditOperation>),
+    CreateBlankDocument(OfficeCreateKind),
+    JumpToCellOrRange(String),
+    StepFormField {
+        forward: bool,
     },
 
     Undo,

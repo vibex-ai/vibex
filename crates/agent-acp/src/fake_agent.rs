@@ -248,6 +248,7 @@ fn available_commands_payload() -> Value {
             { "name": "approval", "description": "Interactive unified-diff permission request card" },
             { "name": "elicitation", "description": "Interactive multi-field structured question card" },
             { "name": "plan", "description": "Multi-step live plan progression" },
+            { "name": "office-proposal", "description": "Office MCP co-authoring proposal card & lossless verification" },
             { "name": "error", "description": "Simulated command failure and turn error recovery" }
         ]
     })
@@ -270,6 +271,7 @@ pub enum ScenarioKind {
     Approval,
     Elicitation,
     Plan,
+    OfficeProposal,
     Error,
 }
 
@@ -294,6 +296,7 @@ pub fn parse_scenario(raw_prompt: &str) -> ParsedScenario {
         "/approval" => ScenarioKind::Approval,
         "/elicitation" => ScenarioKind::Elicitation,
         "/plan" => ScenarioKind::Plan,
+        "/office-proposal" => ScenarioKind::OfficeProposal,
         "/error" => ScenarioKind::Error,
         _ => ScenarioKind::Basic,
     };
@@ -415,6 +418,7 @@ Use these deterministic slash commands to exercise every desktop UI state with z
 | `/approval` | Interactive unified-diff Permission Card (`Allow` / `Session` / `Deny`) |\n\
 | `/elicitation` | Interactive multi-field Elicitation Form (choice, count, boolean, tags) |\n\
 | `/plan` | Live 4-step plan progression (`pending` -> `in_progress` -> `completed`) |\n\
+| `/office-proposal` | Office MCP `office_propose` + `office_verify` lossless review card |\n\
 | `/error` | Partial progress followed by a failed command and actionable error state |\n\n\
 Tip: append `delay=0` for instant snapshots or `delay=50` to inspect streaming animations.";
             stream_chunks(
@@ -836,6 +840,81 @@ pub fn verify_contrast(fg: Hsla, bg: Hsla) -> bool {\n\
             )
             .await?
         }
+        ScenarioKind::OfficeProposal => {
+            let thought = "Opening `contracts/MSA_v3.docx` and `finance/Q4_Report.xlsx` via the built-in Office MCP server, staging non-destructive proposals, and auditing untouched OPC package parts.";
+            if !stream_chunks(
+                &transport,
+                &session_id,
+                "agent_thought_chunk",
+                &thought_id,
+                thought,
+                d,
+                &mut cancel_rx,
+            )
+            .await?
+            {
+                false
+            } else {
+                for (idx, (title, detail)) in [
+                    (
+                        "office_open · contracts/MSA_v3.docx",
+                        "Opened editable DOCX session (`doc_version: 9f4c21a0-1`, 18 paragraphs, 2 tables).",
+                    ),
+                    (
+                        "office_propose · Liability cap & renewal notice",
+                        "Staged 3 attributed hunks (`#para:401`, `#para:409`, `#Summary!B2:E5`) without modifying disk.",
+                    ),
+                    (
+                        "office_verify · Lossless OPC round-trip census",
+                        "Verified 24/24 untouched ZIP parts remain byte-for-byte identical.",
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let call_id = format!("fake-office-tool-{turn_number}-{idx}");
+                    transport
+                        .send_session_update(
+                            &session_id,
+                            json!({
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": call_id,
+                                "title": title,
+                                "kind": "edit",
+                                "status": "completed",
+                                "content": [{
+                                    "type": "content",
+                                    "content": { "type": "text", "text": detail }
+                                }]
+                            }),
+                        )
+                        .await?;
+                    if !sleep_cancellable(d.saturating_mul(2), &mut cancel_rx).await {
+                        return finish_turn(&transport, rpc_id, &session_id, true).await;
+                    }
+                }
+                let card_md = "I have staged **3 proposed changes** across `@contracts/MSA_v3.docx#para:401` and `@finance/Q4_Report.xlsx#Summary!B2:E5` for your review:\n\n\
+```vibex-card status\n\
+title: 3 proposed changes · Lossless structure verified\n\
+caption: Staged via Office MCP (non-destructive; open Review Drawer to Accept, Keep as tracked changes, or Reject)\n\
+| Item | Status | Detail |\n\
+| --- | --- | --- |\n\
+| `@contracts/MSA_v3.docx#para:401` | Pending | Cap aggregate liability at 12 months of fees paid |\n\
+| `@contracts/MSA_v3.docx#para:409` | Pending | Extend non-renewal notice window from 30 to 60 days |\n\
+| `@finance/Q4_Report.xlsx#Summary!E5` | Verified | Recalculated `=SUM(B5:D5)` (`$1,240,000` -> `$1,385,000`, 24/24 untouched parts identical) |\n\
+```\n";
+                stream_chunks(
+                    &transport,
+                    &session_id,
+                    "agent_message_chunk",
+                    &msg_id,
+                    card_md,
+                    d,
+                    &mut cancel_rx,
+                )
+                .await?
+            }
+        }
         ScenarioKind::Error => {
             transport
                 .send_session_update(
@@ -1216,6 +1295,10 @@ mod tests {
             }
         );
         assert_eq!(parse_scenario("hello world").kind, ScenarioKind::Basic);
+        assert_eq!(
+            parse_scenario("/office-proposal delay=0").kind,
+            ScenarioKind::OfficeProposal
+        );
         assert_eq!(
             parse_scenario("/elicitation delay=5000").delay_ms,
             MAX_CHUNK_DELAY_MS

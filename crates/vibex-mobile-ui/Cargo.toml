@@ -23,6 +23,7 @@ unicode-segmentation.workspace = true
 unicode-width.workspace = true
 vibex-brands = { path = "../vibex-brands" }
 vibex-locale = { path = "../vibex-locale" }
+vibex-office-ui = { path = "../vibex-office-ui" }
 vibex-ui = { path = "../vibex-ui", default-features = false }
 
 [dev-dependencies]

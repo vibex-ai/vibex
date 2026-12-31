@@ -639,6 +639,7 @@ pub enum BotStageModality {
     Browser,
     Computer,
     Phone,
+    Office,
 }
 
 /// Urgency/attention level for an active Bot device control session.

@@ -21,11 +21,13 @@ use gpui::{
 };
 use vibex_backend::{BackendError, BackendFacade, MutationRequest};
 use vibex_core::{
-    DecideOfficeProposalRequest, DiffOfficeGitFileRequest, ExportOfficeArtifactRequest,
-    OfficeContextAnchor, OfficeDocumentSnapshot, OfficeEditRefusal, OfficeEngineFamily,
-    OfficeExportFormat, OfficeExportReceipt, OfficeFormatSummary, OfficeGitDiffSummary,
-    OfficeMetafilePayload, OfficeOutlinePage, OfficeProposalDecision, OfficeProposalDiffRender,
-    OfficeProposalId, OfficeProposalStatus, OfficeRenderTarget, OfficeRenderedImage,
+    ApplyOfficeEditsRequest, CreateOfficeDocumentRequest, DecideOfficeProposalRequest,
+    DiffOfficeGitFileRequest, ExportOfficeArtifactRequest, OfficeContextAnchor, OfficeCreateKind,
+    OfficeDocumentSnapshot, OfficeEditOperation, OfficeEditOutcome, OfficeEditRefusal,
+    OfficeEditRequest, OfficeEngineFamily, OfficeExportFormat, OfficeExportReceipt,
+    OfficeFormatSummary, OfficeGitDiffSummary, OfficeMetafilePayload, OfficeOutlinePage,
+    OfficeProposalDecision, OfficeProposalDiffRender, OfficeProposalId, OfficeProposalStatus,
+    OfficeReadContentRequest, OfficeReadContentResponse, OfficeRenderTarget, OfficeRenderedImage,
     OfficeSaveReceipt, OfficeSearchPage, OfficeSessionId, OfficeSheetViewport, OfficeVerifyReport,
     OpenOfficeSessionRequest, ReadOfficeMetafileRequest, ReadOfficeOutlineRequest,
     ReadXlsxViewportRequest, RenderOfficePageRequest, RenderOfficeProposalDiffRequest,
@@ -101,6 +103,63 @@ impl OfficeDriver {
             Self::Backend(facade) => facade.office().open_office_session(req).await,
             Self::Standalone(svc) => svc
                 .open_session_async(req)
+                .await
+                .map_err(vibex_err_to_backend),
+        }
+    }
+
+    async fn get_session(
+        &self,
+        session_id: OfficeSessionId,
+    ) -> Result<OfficeDocumentSnapshot, BackendError> {
+        match self {
+            Self::Backend(facade) => facade.office().get_office_session(session_id).await,
+            Self::Standalone(svc) => svc
+                .get_session_snapshot_async(session_id)
+                .await
+                .map_err(vibex_err_to_backend),
+        }
+    }
+
+    async fn create_document(
+        &self,
+        req: CreateOfficeDocumentRequest,
+    ) -> Result<OfficeDocumentSnapshot, BackendError> {
+        match self {
+            Self::Backend(facade) => facade.office().create_office_document(req).await,
+            Self::Standalone(svc) => svc
+                .create_document_async(req)
+                .await
+                .map_err(vibex_err_to_backend),
+        }
+    }
+
+    async fn read_content(
+        &self,
+        req: OfficeReadContentRequest,
+    ) -> Result<OfficeReadContentResponse, BackendError> {
+        match self {
+            Self::Backend(facade) => facade.office().read_office_content(req).await,
+            Self::Standalone(svc) => svc
+                .read_content_async(req)
+                .await
+                .map_err(vibex_err_to_backend),
+        }
+    }
+
+    async fn apply_edits(
+        &self,
+        req: ApplyOfficeEditsRequest,
+    ) -> Result<OfficeEditOutcome, BackendError> {
+        match self {
+            Self::Backend(facade) => {
+                facade
+                    .office()
+                    .apply_office_edits(MutationRequest::new(req))
+                    .await
+            }
+            Self::Standalone(svc) => svc
+                .apply_edits_async(req)
                 .await
                 .map_err(vibex_err_to_backend),
         }
@@ -509,9 +568,24 @@ fn default_render_target_for_proposal(
 }
 
 fn parse_slide_index_from_anchor(anchor: &str) -> Option<usize> {
-    let rest = anchor.strip_prefix("slide")?;
+    let rest = anchor
+        .strip_prefix("slide-")
+        .or_else(|| anchor.strip_prefix("slide"))?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     let one_based: usize = digits.parse().ok()?;
+    Some(one_based.saturating_sub(1))
+}
+
+fn parse_a1_first_row_zero_based(a1: &str) -> Option<u32> {
+    let head = a1.split(':').next()?.trim().trim_start_matches('$');
+    let after_letters = head
+        .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+        .trim_start_matches('$');
+    let digits: String = after_letters
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let one_based: u32 = digits.parse().ok()?;
     Some(one_based.saturating_sub(1))
 }
 
@@ -1383,10 +1457,16 @@ impl OfficeSurface {
                 editable,
             } => {
                 let engine = self.document.as_ref().map(|d| d.engine);
+                let seeded_raw = formula_or_raw.or_else(|| {
+                    self.outline
+                        .as_ref()
+                        .and_then(|o| o.items.iter().find(|it| it.anchor == anchor))
+                        .and_then(|it| it.excerpt.clone())
+                });
                 self.selection = Some(OfficeActiveSelection {
                     anchor: anchor.clone(),
                     label,
-                    formula_or_raw,
+                    formula_or_raw: seeded_raw.clone(),
                     editable,
                 });
                 if matches!(
@@ -1410,6 +1490,14 @@ impl OfficeSurface {
                         Some(anchor),
                         cx,
                     );
+                } else if seeded_raw.is_none()
+                    && editable
+                    && matches!(
+                        engine,
+                        Some(OfficeEngineFamily::Docx | OfficeEngineFamily::Pptx)
+                    )
+                {
+                    self.fetch_anchor_raw_text(anchor, cx);
                 }
                 self.mark_dirty(cx);
             }
@@ -1444,6 +1532,18 @@ impl OfficeSurface {
                 decision,
             } => {
                 self.decide_proposal(proposal_id, decision, cx);
+            }
+            OfficeUiCommand::ApplyEdits(operations) => {
+                self.apply_direct_edits(operations, cx);
+            }
+            OfficeUiCommand::CreateBlankDocument(kind) => {
+                self.create_blank_document(kind, cx);
+            }
+            OfficeUiCommand::JumpToCellOrRange(target) => {
+                self.jump_to_cell_or_range(&target, cx);
+            }
+            OfficeUiCommand::StepFormField { forward } => {
+                self.step_form_field(forward, cx);
             }
             OfficeUiCommand::Undo => {
                 self.step_history(false, cx);
@@ -1544,6 +1644,11 @@ impl OfficeSurface {
         let Some(doc) = self.document.as_ref().cloned() else {
             return;
         };
+        let outline_excerpt = self
+            .outline
+            .as_ref()
+            .and_then(|o| o.items.iter().find(|it| it.anchor == anchor))
+            .and_then(|it| it.excerpt.clone());
         let label = excerpt_override
             .or_else(|| {
                 self.outline
@@ -1553,12 +1658,22 @@ impl OfficeSurface {
             })
             .unwrap_or_else(|| anchor.to_owned());
 
+        let editable = doc.access_mode.allows_in_place_save();
         self.selection = Some(OfficeActiveSelection {
             anchor: anchor.to_owned(),
             label,
-            formula_or_raw: None,
-            editable: doc.access_mode.allows_in_place_save(),
+            formula_or_raw: outline_excerpt.clone(),
+            editable,
         });
+        if outline_excerpt.is_none()
+            && editable
+            && matches!(
+                doc.engine,
+                OfficeEngineFamily::Docx | OfficeEngineFamily::Pptx
+            )
+        {
+            self.fetch_anchor_raw_text(anchor.to_owned(), cx);
+        }
 
         match doc.engine {
             OfficeEngineFamily::Pptx => {
@@ -1794,6 +1909,275 @@ impl OfficeSurface {
             });
         })
         .detach();
+    }
+
+    fn fetch_anchor_raw_text(&mut self, anchor: String, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session_id.clone() else {
+            return;
+        };
+        let driver = self.driver.clone();
+        let target_anchor = anchor.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            driver
+                .read_content(OfficeReadContentRequest {
+                    session_id,
+                    anchor: Some(target_anchor),
+                    max_chars: Some(8192),
+                })
+                .await
+        });
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let Ok(Ok(resp)) = runner.await else {
+                return;
+            };
+            let _ = entity.update(cx, |this, cx| {
+                if let Some(sel) = this.selection.as_mut()
+                    && sel.anchor == anchor
+                {
+                    sel.formula_or_raw = Some(resp.content);
+                    this.mark_dirty(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_direct_edits(&mut self, operations: Vec<OfficeEditOperation>, cx: &mut Context<Self>) {
+        if operations.is_empty() {
+            return;
+        }
+        let (Some(session_id), Some(expect_version)) = (
+            self.active_session_id.clone(),
+            self.document.as_ref().map(|d| d.doc_version.clone()),
+        ) else {
+            return;
+        };
+
+        // Track sheet count adjustments so deleting the trailing sheet clamps `active_sheet_index`.
+        let deleting_sheet = operations
+            .iter()
+            .any(|op| matches!(op, OfficeEditOperation::XlsxDeleteSheet { .. }));
+        let adding_sheet = operations
+            .iter()
+            .any(|op| matches!(op, OfficeEditOperation::XlsxAddSheet { .. }));
+
+        self.busy = true;
+        self.edit_refusal = None;
+        self.mark_dirty(cx);
+
+        let driver = self.driver.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let outcome = driver
+                .apply_edits(ApplyOfficeEditsRequest {
+                    session_id: session_id.clone(),
+                    edit: OfficeEditRequest {
+                        expect_version,
+                        operations,
+                    },
+                })
+                .await?;
+            let snapshot = if outcome.applied {
+                driver.get_session(session_id).await.ok()
+            } else {
+                None
+            };
+            Ok::<(OfficeEditOutcome, Option<OfficeDocumentSnapshot>), BackendError>((
+                outcome, snapshot,
+            ))
+        });
+
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let result = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(Ok((outcome, maybe_doc))) => {
+                        if let Some(refusal) = outcome.refusal {
+                            this.edit_refusal = Some(refusal);
+                        } else if let Some(next_doc) = maybe_doc {
+                            if let OfficeFormatSummary::Xlsx(x) = &next_doc.summary {
+                                if adding_sheet && !x.sheets.is_empty() {
+                                    this.active_sheet_index = x.sheets.len() - 1;
+                                } else if deleting_sheet && !x.sheets.is_empty() {
+                                    this.active_sheet_index =
+                                        this.active_sheet_index.min(x.sheets.len() - 1);
+                                }
+                            }
+                            if let OfficeFormatSummary::Pptx(p) = &next_doc.summary
+                                && p.slide_count > 0
+                            {
+                                this.active_page_or_slide =
+                                    this.active_page_or_slide.min(p.slide_count - 1);
+                            }
+                            if let Some(cur_anchor) =
+                                this.selection.as_ref().map(|s| s.anchor.clone())
+                                && matches!(
+                                    next_doc.engine,
+                                    OfficeEngineFamily::Docx | OfficeEngineFamily::Pptx
+                                )
+                            {
+                                this.fetch_anchor_raw_text(cur_anchor, cx);
+                            }
+                            this.rehydrate_current_session(next_doc, cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        this.status_notice = Some(format!("{}: {}", err.code, err.message));
+                    }
+                    Err(_) => {}
+                }
+                this.mark_dirty(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn create_blank_document(&mut self, kind: OfficeCreateKind, cx: &mut Context<Self>) {
+        self.generation = self.generation.saturating_add(1).max(1);
+        let generation = self.generation;
+        self.phase = OfficeContentPhase::Loading;
+        self.external_disk_conflict = false;
+        self.edit_refusal = None;
+        self.selection = None;
+        self.busy = true;
+        self.display_title = match kind {
+            OfficeCreateKind::Docx => "Untitled.docx".to_owned(),
+            OfficeCreateKind::Xlsx => "Untitled.xlsx".to_owned(),
+            OfficeCreateKind::Pptx => "Untitled.pptx".to_owned(),
+        };
+        self.request_path = None;
+        self.local_path = None;
+        self.mark_dirty(cx);
+
+        let previous_session = self.active_session_id.take();
+        let driver = self.driver.clone();
+        let workspace_id = self.workspace_id.clone();
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            if let Some(old_id) = previous_session {
+                let _ = driver.close_session(old_id).await;
+            }
+            let doc = driver
+                .create_document(CreateOfficeDocumentRequest {
+                    workspace_id,
+                    kind,
+                    template_path: None,
+                })
+                .await?;
+            Ok::<HydratedStageBundle, BackendError>(
+                hydrate_stage_for_snapshot(&driver, doc, 0, 0, None).await,
+            )
+        });
+
+        self._active_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.busy = false;
+                match outcome {
+                    Ok(Ok(bundle)) => {
+                        this.active_session_id = Some(bundle.document.session_id.clone());
+                        this.active_page_or_slide = 0;
+                        this.active_sheet_index = 0;
+                        this.apply_hydrated_bundle(bundle);
+                        this.phase = OfficeContentPhase::Ready;
+                    }
+                    Ok(Err(err)) => {
+                        this.phase = OfficeContentPhase::Error {
+                            code: err.code,
+                            message: err.message,
+                        };
+                    }
+                    Err(_) => {}
+                }
+                this.mark_dirty(cx);
+            });
+        }));
+    }
+
+    fn jump_to_cell_or_range(&mut self, raw_target: &str, cx: &mut Context<Self>) {
+        let Some(doc) = self.document.as_ref().cloned() else {
+            return;
+        };
+        let trimmed = raw_target.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut sheet_idx = self.active_sheet_index;
+        let cell_part = if let Some((sheet_name, cell)) = trimmed.split_once('!') {
+            if let OfficeFormatSummary::Xlsx(x) = &doc.summary
+                && let Some(found) = x
+                    .sheets
+                    .iter()
+                    .position(|s| s.name.eq_ignore_ascii_case(sheet_name.trim()))
+            {
+                sheet_idx = found;
+            }
+            cell.trim().to_ascii_uppercase()
+        } else {
+            trimmed.to_ascii_uppercase()
+        };
+        let sheet_name = match &doc.summary {
+            OfficeFormatSummary::Xlsx(x) => x
+                .sheets
+                .get(sheet_idx)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Sheet1".to_owned()),
+            OfficeFormatSummary::Ods(o) => o
+                .sheet_names
+                .get(sheet_idx)
+                .cloned()
+                .unwrap_or_else(|| "Sheet1".to_owned()),
+            _ => return,
+        };
+        let row_zero_based = parse_a1_first_row_zero_based(&cell_part).unwrap_or(0);
+        let row_start = row_zero_based.saturating_sub(5);
+        let full_anchor = format!("{sheet_name}!{cell_part}");
+        self.active_sheet_index = sheet_idx;
+        self.selection = Some(OfficeActiveSelection {
+            anchor: full_anchor.clone(),
+            label: full_anchor.clone(),
+            formula_or_raw: None,
+            editable: doc.access_mode.allows_in_place_save(),
+        });
+        self.fetch_xlsx_viewport(
+            sheet_idx,
+            row_start,
+            INITIAL_XLSX_ROW_WINDOW,
+            Some(full_anchor),
+            cx,
+        );
+        self.mark_dirty(cx);
+    }
+
+    fn step_form_field(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(outline) = self.outline.as_ref() else {
+            return;
+        };
+        let controls: Vec<String> = outline
+            .items
+            .iter()
+            .filter(|n| n.anchor.starts_with("sdt:"))
+            .map(|n| n.anchor.clone())
+            .collect();
+        if controls.is_empty() {
+            return;
+        }
+        let cur_pos = self
+            .selection
+            .as_ref()
+            .and_then(|sel| controls.iter().position(|a| a == &sel.anchor));
+        let next_idx = match cur_pos {
+            Some(i) if forward => (i + 1) % controls.len(),
+            Some(0) => controls.len() - 1,
+            Some(i) => i - 1,
+            None => 0,
+        };
+        let next_anchor = controls[next_idx].clone();
+        self.focus_anchor(&next_anchor, None, cx);
+        self.mark_dirty(cx);
     }
 
     fn step_history(&mut self, redo: bool, cx: &mut Context<Self>) {
@@ -2262,9 +2646,12 @@ mod tests {
 
     #[test]
     fn parse_slide_anchor_extracts_zero_based_slide_index() {
+        assert_eq!(parse_slide_index_from_anchor("slide-1/shape-2"), Some(0));
         assert_eq!(parse_slide_index_from_anchor("slide1:shape2"), Some(0));
         assert_eq!(parse_slide_index_from_anchor("slide12"), Some(11));
         assert_eq!(parse_slide_index_from_anchor("p4"), None);
+        assert_eq!(parse_a1_first_row_zero_based("C15:F30"), Some(14));
+        assert_eq!(parse_a1_first_row_zero_based("$AA$1"), Some(0));
     }
 
     #[cfg(target_os = "linux")]

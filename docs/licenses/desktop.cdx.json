@@ -55109,6 +55109,7 @@
       "ref": "cargo:vibex-office-ui@0.2.3:dce4d8abc42a72c1",
       "dependsOn": [
         "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:futures-util@0.3.34:c19b7c6f923b580a",
         "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
         "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",

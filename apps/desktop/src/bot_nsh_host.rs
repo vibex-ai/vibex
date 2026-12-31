@@ -3947,6 +3947,34 @@ impl VibexWorkbench {
         }
     }
 
+    pub(super) fn append_text_to_active_bot_composer(
+        &mut self,
+        snippet: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scope_key) = self.active_bot_composer_scope_key() else {
+            return;
+        };
+        let existing = self
+            .bot_shell
+            .composer_drafts
+            .get(&scope_key)
+            .cloned()
+            .unwrap_or_default();
+        let next = if existing.trim().is_empty() {
+            snippet.to_owned()
+        } else {
+            format!("{}\n{}", existing.trim_end(), snippet)
+        };
+        self.bot_shell
+            .composer_drafts
+            .insert(scope_key.clone(), next.clone());
+        if let Some(host) = self.bot_shell.nsh_host.as_mut() {
+            sync_bot_nsh_host_composer_draft(host, &scope_key, &next);
+        }
+        cx.notify();
+    }
+
     pub(super) fn active_bot_composer_scope_key(&self) -> Option<String> {
         if matches!(self.bot_shell.nsh_subview, Some(BotNshSubView::CreateBot)) {
             return None;
@@ -5176,7 +5204,7 @@ impl VibexWorkbench {
         }
     }
 
-    fn active_direct_bot_id(&self) -> Option<BotId> {
+    pub(super) fn active_direct_bot_id(&self) -> Option<BotId> {
         resolve_active_direct_bot_id(
             self.bot_shell.space_target.as_ref(),
             self.bot_shell.selected_bot_id.as_ref(),
@@ -8401,6 +8429,20 @@ impl VibexWorkbench {
     }
 
     fn preview_nsh_workspace_file(&mut self, bot_id: BotId, path: String, cx: &mut Context<Self>) {
+        if vibex_desktop_model::content_preview_kind_for_path(&path)
+            == vibex_desktop_model::ContentPreviewKind::Office
+        {
+            let target_path = self
+                .bot_shell
+                .selected_memory
+                .as_ref()
+                .filter(|m| m.bot_id == bot_id)
+                .and_then(|m| confine_path_to_home(&m.home_dir, &path))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(path);
+            self.open_bot_office_in_stage(bot_id, target_path, cx);
+            return;
+        }
         let Some(home_dir) = self
             .bot_shell
             .selected_memory

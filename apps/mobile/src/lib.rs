@@ -26,6 +26,7 @@ mod live_activity;
 mod management;
 mod migration;
 mod notification_setup;
+mod office_viewer;
 mod pairing;
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 mod phone_control;

@@ -1,6 +1,6 @@
 use betteroffice_pptx::{
-    EditCtx, OpenOptions, PngTarget, PptxExportOptions, Presentation, RenderOptions,
-    TextParagraphDraft, TextRunDraft, TextStyle, font_substitutions,
+    EditCtx, OpenOptions, PngTarget, PptxExportOptions, Presentation, RenderOptions, ShapeDraft,
+    ShapeRect, TextParagraphDraft, TextRunDraft, TextStyle, font_substitutions,
 };
 use vibex_core::{
     OFFICE_MAX_EDIT_BATCH_STEPS, OfficeEditOperation, OfficeEditOutcome, OfficeEditRefusal,
@@ -443,6 +443,86 @@ impl PptxEngineSession {
                 })?;
                 self.presentation
                     .delete_slide(ctx, &slide.id)
+                    .map(|_| ())
+                    .map_err(|e| step_err(anchor, map_pptx_error(&e)))
+            }
+            OfficeEditOperation::PptxAddTextBox { slide_index, text } => {
+                let anchor = format!("slide-{}", slide_index + 1);
+                let snap = self
+                    .presentation
+                    .snapshot()
+                    .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
+                let slide = snap.slides.get(*slide_index).ok_or_else(|| {
+                    step_err(
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Slide index is out of bounds",
+                        ),
+                    )
+                })?;
+                let model = self.presentation.model();
+                let w = model.width_emu.max(1_000_000);
+                let h = model.height_emu.max(1_000_000);
+                let draft = ShapeDraft {
+                    name: format!("TextBox {}", slide.shapes.len() + 1),
+                    rect: ShapeRect {
+                        x: w / 8,
+                        y: h / 5,
+                        width: (w * 3) / 4,
+                        height: h / 4,
+                    },
+                    text: text.clone(),
+                    style: TextStyle::default(),
+                    text_anchor: None,
+                    autofit: None,
+                    text_insets: None,
+                };
+                self.presentation
+                    .add_text_box(ctx, &slide.id, &draft)
+                    .map(|_| ())
+                    .map_err(|e| step_err(anchor, map_pptx_error(&e)))
+            }
+            OfficeEditOperation::PptxAddComment {
+                slide_index,
+                author,
+                text,
+            } => {
+                let anchor = format!("slide-{}", slide_index + 1);
+                let snap = self
+                    .presentation
+                    .snapshot()
+                    .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
+                let slide = snap.slides.get(*slide_index).ok_or_else(|| {
+                    step_err(
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Slide index is out of bounds",
+                        ),
+                    )
+                })?;
+                let initials: String = author
+                    .split_whitespace()
+                    .filter_map(|w| w.chars().next())
+                    .take(2)
+                    .collect();
+                let initials = if initials.is_empty() {
+                    "VB".to_owned()
+                } else {
+                    initials.to_ascii_uppercase()
+                };
+                self.presentation
+                    .add_comment(
+                        ctx,
+                        &slide.id,
+                        author,
+                        &initials,
+                        text,
+                        "2027-01-01T00:00:00Z",
+                        914_400,
+                        914_400,
+                    )
                     .map(|_| ())
                     .map_err(|e| step_err(anchor, map_pptx_error(&e)))
             }

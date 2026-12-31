@@ -12416,6 +12416,8 @@ dependencies = [
  "vibex-desktop-model",
  "vibex-mobile-pairing",
  "vibex-mobile-ui",
+ "vibex-nsh-ui",
+ "vibex-office-ui",
  "vibex-remote-client",
  "vibex-ui",
 ]
@@ -12450,6 +12452,7 @@ dependencies = [
  "unicode-width",
  "vibex-brands",
  "vibex-locale",
+ "vibex-office-ui",
  "vibex-ui",
 ]
 
@@ -12532,6 +12535,7 @@ name = "vibex-office-ui"
 version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
+ "futures-util",
  "nsh-base",
  "nsh-core",
  "serde",

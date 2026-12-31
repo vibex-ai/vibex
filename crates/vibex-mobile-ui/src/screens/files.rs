@@ -104,11 +104,33 @@ pub struct FilePreview {
     pub line: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Pointer-identity wrapper around [`vibex_office_ui::OfficeBridge`] so
+/// [`FilePreview`] preserves `Clone + Debug + PartialEq + Eq`.
+#[derive(Clone)]
+pub struct MobileOfficeBridgeSlot(pub std::sync::Arc<vibex_office_ui::OfficeBridge>);
+
+impl std::fmt::Debug for MobileOfficeBridgeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MobileOfficeBridgeSlot")
+            .field(&std::sync::Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
+impl PartialEq for MobileOfficeBridgeSlot {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for MobileOfficeBridgeSlot {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilePreviewKindView {
     Text,
     Markdown,
     Image,
+    Office(MobileOfficeBridgeSlot),
     Binary,
 }
 
@@ -1154,6 +1176,14 @@ fn file_viewer(
                             .h_full()
                             .object_fit(nsh_core::ResizeMode::Contain),
                     )
+                    .into_element(),
+                FilePreviewKindView::Office(slot) => view()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .child(vibex_office_ui::render_office_workbench_with_bridge(
+                        std::sync::Arc::clone(&slot.0),
+                    ))
                     .into_element(),
                 FilePreviewKindView::Binary => surface::empty_state(
                     icon!("file-text"),

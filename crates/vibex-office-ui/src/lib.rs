@@ -25,8 +25,11 @@ pub mod xlsx_grid;
 
 use std::sync::Arc;
 
+use futures_util::StreamExt as _;
 use nsh_core::prelude::*;
-use vibex_core::{OfficeDocumentSnapshot, OfficeEngineFamily, OfficeFormatSummary};
+use vibex_core::{
+    OfficeCreateKind, OfficeDocumentSnapshot, OfficeEngineFamily, OfficeFormatSummary,
+};
 use vibex_nsh_ui::{bottom_sheet_drawer, empty_state, icons, primary_btn, secondary_btn};
 
 pub use crate::bridge::{
@@ -60,13 +63,44 @@ fn use_office_bridge() -> (Arc<OfficeBridge>, Signal<Arc<OfficeUiSnapshot>>) {
 }
 
 /// Root NSH component mounted inside Desktop `CodeWorkbench` Office tabs,
-/// Git Office Semantic Diff tabs, Bot Live Stage, and Native Mobile sheets.
+/// Git Office Semantic Diff tabs, and `Bot Live Stage`.
 #[component]
 pub fn OfficeWorkbenchRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_office_bridge();
+    mount_office_workbench_tree(bridge, snapshot)
+}
 
+/// Mounts the exact same reactive Office workbench directly from an explicit
+/// [`OfficeBridge`] handle (used by Native Mobile screens inside an existing
+/// NSH application tree without requiring a separate `EngineContext`).
+pub fn render_office_workbench_with_bridge(bridge: Arc<OfficeBridge>) -> AnyElement {
+    let snapshot = signal(bridge.latest_snapshot());
+    let mut rx = bridge.subscribe_snapshots();
+    spawn(async move {
+        while let Some(mut next) = rx.next().await {
+            while let Ok(newer) = rx.try_recv() {
+                next = newer;
+            }
+            snapshot.set(next);
+        }
+    });
+    mount_office_workbench_tree(bridge, snapshot).into_element()
+}
+
+fn mount_office_workbench_tree(
+    bridge: Arc<OfficeBridge>,
+    snapshot: Signal<Arc<OfficeUiSnapshot>>,
+) -> impl IntoElement {
     let more_open = signal(false);
     let font_popover_open = signal(false);
+    let inline_edit_open = signal(false);
+    let inline_edit_draft = signal(String::new());
+    let name_box_editing = signal(false);
+    let name_box_draft = signal(String::new());
+    let formula_editing = signal(false);
+    let formula_draft = signal(String::new());
+    let notes_editing = signal(false);
+    let notes_draft = signal(String::new());
     let ask_agent_open = signal(false);
     let ask_agent_draft = signal(String::new());
     let viewport_width = signal(1180.0_f32);
@@ -114,12 +148,93 @@ pub fn OfficeWorkbenchRoot() -> impl IntoElement {
     }
     {
         let b = Arc::clone(&bridge);
+        on_key("mod+=", move |_| {
+            let cur = snapshot.with_untracked(|s| s.zoom_percent);
+            b.send(OfficeUiCommand::SetZoomPercent((cur + 25).min(300)));
+        });
+    }
+    {
+        let b = Arc::clone(&bridge);
+        on_key("mod+-", move |_| {
+            let cur = snapshot.with_untracked(|s| s.zoom_percent);
+            b.send(OfficeUiCommand::SetZoomPercent(
+                cur.saturating_sub(25).max(50),
+            ));
+        });
+    }
+    {
+        let b = Arc::clone(&bridge);
+        on_key("mod+0", move |_| b.send(OfficeUiCommand::FitZoomWidth));
+    }
+    {
+        on_key("f2", move |_| {
+            let seed = snapshot.with_untracked(|s| {
+                let editable_doc = s
+                    .document
+                    .as_ref()
+                    .is_some_and(|d| d.access_mode.allows_in_place_save());
+                let engine = s.document.as_ref().map(|d| d.engine);
+                s.selection.as_ref().and_then(|sel| {
+                    (editable_doc && sel.editable)
+                        .then(|| (engine, sel.formula_or_raw.clone().unwrap_or_default()))
+                })
+            });
+            if let Some((engine, text_val)) = seed {
+                if engine == Some(OfficeEngineFamily::Xlsx) {
+                    formula_draft.set(text_val);
+                    formula_editing.set(true);
+                } else {
+                    ask_agent_open.set(false);
+                    inline_edit_draft.set(text_val);
+                    inline_edit_open.set(true);
+                }
+            }
+        });
+    }
+    {
+        let b = Arc::clone(&bridge);
+        on_key("tab", move |_| {
+            let in_form = snapshot.with_untracked(|s| {
+                s.form_fill_highlight
+                    || s.selection
+                        .as_ref()
+                        .is_some_and(|sel| sel.anchor.starts_with("sdt:"))
+            });
+            if in_form {
+                b.send(OfficeUiCommand::StepFormField { forward: true });
+            }
+        });
+    }
+    {
+        let b = Arc::clone(&bridge);
+        on_key("shift+tab", move |_| {
+            let in_form = snapshot.with_untracked(|s| {
+                s.form_fill_highlight
+                    || s.selection
+                        .as_ref()
+                        .is_some_and(|sel| sel.anchor.starts_with("sdt:"))
+            });
+            if in_form {
+                b.send(OfficeUiCommand::StepFormField { forward: false });
+            }
+        });
+    }
+    {
+        let b = Arc::clone(&bridge);
         on_key("escape", move |_| {
-            // Deterministic LIFO dismissal order across overlays, inline prompts, and drawers.
+            // Deterministic LIFO dismissal order across inline editors, overlays, and drawers.
             if more_open.get_untracked() {
                 more_open.set(false);
             } else if font_popover_open.get_untracked() {
                 font_popover_open.set(false);
+            } else if inline_edit_open.get_untracked() {
+                inline_edit_open.set(false);
+            } else if formula_editing.get_untracked() {
+                formula_editing.set(false);
+            } else if name_box_editing.get_untracked() {
+                name_box_editing.set(false);
+            } else if notes_editing.get_untracked() {
+                notes_editing.set(false);
             } else if ask_agent_open.get_untracked() {
                 ask_agent_open.set(false);
             } else if snapshot.with_untracked(|s| s.find_open) {
@@ -182,6 +297,14 @@ pub fn OfficeWorkbenchRoot() -> impl IntoElement {
 
             let center = render_body_region(
                 &snap,
+                inline_edit_open,
+                inline_edit_draft,
+                name_box_editing,
+                name_box_draft,
+                formula_editing,
+                formula_draft,
+                notes_editing,
+                notes_draft,
                 ask_agent_open,
                 ask_agent_draft,
                 theme,
@@ -243,8 +366,17 @@ pub fn OfficeWorkbenchRoot() -> impl IntoElement {
         }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_body_region(
     snap: &OfficeUiSnapshot,
+    inline_edit_open: Signal<bool>,
+    inline_edit_draft: Signal<String>,
+    name_box_editing: Signal<bool>,
+    name_box_draft: Signal<String>,
+    formula_editing: Signal<bool>,
+    formula_draft: Signal<String>,
+    notes_editing: Signal<bool>,
+    notes_draft: Signal<String>,
     ask_agent_open: Signal<bool>,
     ask_agent_draft: Signal<String>,
     theme: OfficeTheme,
@@ -263,33 +395,81 @@ fn render_body_region(
     }
 
     match &snap.phase {
-        OfficeContentPhase::Empty => view()
-            .flex_1()
-            .w_full()
-            .p(px(24.0))
-            .child(empty_state(
-                icons::file_text(),
-                locale.tr("No Office document open", "未打开办公文档", "未開啟辦公文件"),
-                Some(
-                    locale
-                        .tr(
-                            "Select a .docx, .xlsx, .pptx, template, or .emf/.wmf file from the workspace.",
-                            "从工作区选择 .docx、.xlsx、.pptx、模板或 .emf/.wmf 文件即可查看与协作审阅。",
-                            "從工作區選取 .docx、.xlsx、.pptx、範本或 .emf/.wmf 檔案即可檢視與協作審閱。",
-                        )
-                        .to_owned(),
-                ),
-                None,
-                base,
-            ))
-            .into_element(),
+        OfficeContentPhase::Empty => {
+            let b_docx = Arc::clone(&bridge);
+            let b_xlsx = Arc::clone(&bridge);
+            let b_pptx = bridge;
+            let create_actions = view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(secondary_btn(
+                    locale.tr("New .docx", "新建 .docx", "新增 .docx"),
+                    Some(icons::plus()),
+                    false,
+                    false,
+                    28.0,
+                    base,
+                    move || {
+                        b_docx.send(OfficeUiCommand::CreateBlankDocument(OfficeCreateKind::Docx))
+                    },
+                ))
+                .child(secondary_btn(
+                    locale.tr("New .xlsx", "新建 .xlsx", "新增 .xlsx"),
+                    Some(icons::plus()),
+                    false,
+                    false,
+                    28.0,
+                    base,
+                    move || {
+                        b_xlsx.send(OfficeUiCommand::CreateBlankDocument(OfficeCreateKind::Xlsx))
+                    },
+                ))
+                .child(secondary_btn(
+                    locale.tr("New .pptx", "新建 .pptx", "新增 .pptx"),
+                    Some(icons::plus()),
+                    false,
+                    false,
+                    28.0,
+                    base,
+                    move || {
+                        b_pptx.send(OfficeUiCommand::CreateBlankDocument(OfficeCreateKind::Pptx))
+                    },
+                ))
+                .into_element();
+
+            view()
+                .flex_1()
+                .w_full()
+                .p(px(24.0))
+                .child(empty_state(
+                    icons::file_text(),
+                    locale.tr("No Office document open", "未打开办公文档", "未開啟辦公文件"),
+                    Some(
+                        locale
+                            .tr(
+                                "Select a .docx, .xlsx, .pptx, template, or .emf/.wmf file, or create a blank document.",
+                                "从工作区选择办公文件或直接创建空白文档、工作簿与演示文稿。",
+                                "從工作區選取辦公檔案或直接建立空白文件、活頁簿與簡報。",
+                            )
+                            .to_owned(),
+                    ),
+                    Some(create_actions),
+                    base,
+                ))
+                .into_element()
+        }
         OfficeContentPhase::Loading => view()
             .flex_1()
             .w_full()
             .p(px(24.0))
             .child(empty_state(
                 icons::file_text(),
-                locale.tr("Opening Office document", "正在打开办公文档", "正在開啟辦公文件"),
+                locale.tr(
+                    "Opening Office document",
+                    "正在打开办公文档",
+                    "正在開啟辦公文件",
+                ),
                 None,
                 None,
                 base,
@@ -314,14 +494,18 @@ fn render_body_region(
         OfficeContentPhase::Error { code, message } => {
             let b_retry = Arc::clone(&bridge);
             let b_sys = bridge;
-            let mut actions = view().flex_row().items_center().gap(px(8.0)).child(primary_btn(
-                locale.tr("Retry", "重试", "重試"),
-                Some(icons::refresh()),
-                false,
-                28.0,
-                base,
-                move || b_retry.send(OfficeUiCommand::RetryLoad),
-            ));
+            let mut actions = view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(primary_btn(
+                    locale.tr("Retry", "重试", "重試"),
+                    Some(icons::refresh()),
+                    false,
+                    28.0,
+                    base,
+                    move || b_retry.send(OfficeUiCommand::RetryLoad),
+                ));
             if snap.system_open_available {
                 actions = actions.child(secondary_btn(
                     locale.tr("Open in system app", "系统打开", "系統開啟"),
@@ -339,7 +523,11 @@ fn render_body_region(
                 .p(px(24.0))
                 .child(empty_state(
                     icons::alert_triangle(),
-                    locale.tr("Could not open Office document", "无法打开办公文档", "無法開啟辦公文件"),
+                    locale.tr(
+                        "Could not open Office document",
+                        "无法打开办公文档",
+                        "無法開啟辦公文件",
+                    ),
                     Some(format!("{message} ({code})")),
                     Some(actions.into_element()),
                     base,
@@ -365,6 +553,8 @@ fn render_body_region(
                 OfficeEngineFamily::Docx => render_docx_stage(
                     snap,
                     doc,
+                    inline_edit_open,
+                    inline_edit_draft,
                     ask_agent_open,
                     ask_agent_draft,
                     theme,
@@ -373,6 +563,12 @@ fn render_body_region(
                 OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly => render_xlsx_stage(
                     snap,
                     doc,
+                    inline_edit_open,
+                    inline_edit_draft,
+                    name_box_editing,
+                    name_box_draft,
+                    formula_editing,
+                    formula_draft,
                     ask_agent_open,
                     ask_agent_draft,
                     theme,
@@ -381,6 +577,10 @@ fn render_body_region(
                 OfficeEngineFamily::Pptx => render_pptx_stage(
                     snap,
                     doc,
+                    inline_edit_open,
+                    inline_edit_draft,
+                    notes_editing,
+                    notes_draft,
                     ask_agent_open,
                     ask_agent_draft,
                     theme,

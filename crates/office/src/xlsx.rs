@@ -1,8 +1,9 @@
 use betteroffice_xlsx::{
-    CalculationOptions, CellRange, CellRef, CellValue, DefinedNamesRequest, GridGeometry,
-    NumberFormatMutation, OpenOptions, PngTarget, RenderOptions, SheetId, Workbook,
-    XlsxExportOptions,
+    CalculationOptions, CellRange, CellRef, CellValue, DefinedNamesRequest,
+    EditRequest as XlsxBatchEditRequest, GridGeometry, NumberFormatMutation, OpenOptions,
+    PngTarget, RenderOptions, SheetId, Workbook, XlsxExportOptions,
 };
+use serde_json::json;
 use vibex_core::{
     OFFICE_MAX_EDIT_BATCH_STEPS, OFFICE_MAX_SHEET_VIEWPORT_CELLS, OfficeCellValueKind,
     OfficeEditOperation, OfficeEditOutcome, OfficeEditRefusal, OfficeEditRequest,
@@ -436,14 +437,15 @@ impl XlsxEngineSession {
                         Ok(cell_ref) => self
                             .workbook
                             .edit_cell(sheet_id, cell_ref, input, CalculationOptions::default())
-                            .map_err(|e| (anchor, map_xlsx_error(&e))),
-                        Err(_) => Err((
+                            .map(|m| (m.changed.len(), m.cycle_cells.len()))
+                            .map_err(|e| Box::new((anchor, map_xlsx_error(&e)))),
+                        Err(_) => Err(Box::new((
                             anchor,
                             VibexError::validation(
                                 office_codes::TARGET_OUT_OF_BOUNDS,
                                 "Invalid A1 cell coordinate",
                             ),
-                        )),
+                        ))),
                     }
                 }
                 OfficeEditOperation::XlsxSetRangeNumberFormat {
@@ -463,31 +465,127 @@ impl XlsxEngineSession {
                                 mutation,
                                 CalculationOptions::default(),
                             )
-                            .map_err(|e| (anchor, map_xlsx_error(&e))),
-                        Err(_) => Err((
+                            .map(|m| (m.changed.len(), m.cycle_cells.len()))
+                            .map_err(|e| Box::new((anchor, map_xlsx_error(&e)))),
+                        Err(_) => Err(Box::new((
                             anchor,
                             VibexError::validation(
                                 office_codes::TARGET_OUT_OF_BOUNDS,
                                 "Invalid A1 cell range",
                             ),
-                        )),
+                        ))),
                     }
                 }
-                _ => Err((
+                OfficeEditOperation::XlsxSetFreezePanes {
+                    sheet_index,
+                    frozen_rows,
+                    frozen_cols,
+                } => {
+                    let anchor = format!("sheet-{}:A1", sheet_index + 1);
+                    match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                        Ok(sheet_id_str) => self.run_xlsx_batch_step(
+                            anchor,
+                            json!({
+                                "op": "setFreezePanes",
+                                "target": {
+                                    "sheetId": sheet_id_str,
+                                    "range": { "kind": "a1", "a1": "A1" },
+                                },
+                                "rows": *frozen_rows as f64,
+                                "columns": *frozen_cols as f64,
+                            }),
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
+                OfficeEditOperation::XlsxAddSheet { name } => {
+                    let mut step = json!({ "op": "addSheet" });
+                    if let Some(sheet_name) = name.as_deref().filter(|s| !s.trim().is_empty()) {
+                        step["name"] = json!(sheet_name);
+                    }
+                    self.run_xlsx_batch_step("workbook".to_owned(), step)
+                }
+                OfficeEditOperation::XlsxRenameSheet { sheet_index, name } => {
+                    let anchor = format!("sheet-{}", sheet_index + 1);
+                    match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                        Ok(sheet_id_str) => self.run_xlsx_batch_step(
+                            anchor,
+                            json!({
+                                "op": "renameSheet",
+                                "sheetId": sheet_id_str,
+                                "name": name,
+                            }),
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
+                OfficeEditOperation::XlsxDeleteSheet { sheet_index } => {
+                    let anchor = format!("sheet-{}", sheet_index + 1);
+                    match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                        Ok(sheet_id_str) => self.run_xlsx_batch_step(
+                            anchor,
+                            json!({
+                                "op": "removeSheet",
+                                "sheetId": sheet_id_str,
+                            }),
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
+                OfficeEditOperation::XlsxMergeCells {
+                    sheet_index,
+                    range_a1,
+                } => {
+                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                        Ok(sheet_id_str) => self.run_xlsx_batch_step(
+                            anchor,
+                            json!({
+                                "op": "mergeCells",
+                                "target": {
+                                    "sheetId": sheet_id_str,
+                                    "range": { "kind": "a1", "a1": range_a1 },
+                                },
+                            }),
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
+                OfficeEditOperation::XlsxUnmergeCells {
+                    sheet_index,
+                    range_a1,
+                } => {
+                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                        Ok(sheet_id_str) => self.run_xlsx_batch_step(
+                            anchor,
+                            json!({
+                                "op": "unmergeCells",
+                                "target": {
+                                    "sheetId": sheet_id_str,
+                                    "range": { "kind": "a1", "a1": range_a1 },
+                                },
+                            }),
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => Err(Box::new((
                     String::new(),
                     VibexError::validation(
                         office_codes::EDIT_REFUSED,
                         "Edit operation does not apply to an XLSX workbook",
                     ),
-                )),
+                ))),
             };
 
             match step_result {
-                Ok(mutation) => {
-                    total_recalc = total_recalc.saturating_add(mutation.changed.len());
-                    total_cycles = total_cycles.saturating_add(mutation.cycle_cells.len());
+                Ok((recalc_count, cycle_count)) => {
+                    total_recalc = total_recalc.saturating_add(recalc_count);
+                    total_cycles = total_cycles.saturating_add(cycle_count);
                 }
-                Err((anchor, err)) => {
+                Err(boxed) => {
+                    let (anchor, err) = *boxed;
                     let _ = self.workbook.replace_state(&checkpoint);
                     return Ok(OfficeEditOutcome {
                         applied: false,
@@ -517,6 +615,57 @@ impl XlsxEngineSession {
             unevaluated_cells,
             refusal: None,
         })
+    }
+
+    fn resolve_sheet_batch_id(
+        &self,
+        sheet_index: usize,
+        anchor: &str,
+    ) -> Result<String, Box<(String, VibexError)>> {
+        self.workbook
+            .sheet_ids()
+            .get(sheet_index)
+            .cloned()
+            .ok_or_else(|| {
+                Box::new((
+                    anchor.to_owned(),
+                    VibexError::validation(
+                        office_codes::TARGET_OUT_OF_BOUNDS,
+                        "Worksheet index is out of bounds",
+                    ),
+                ))
+            })
+    }
+
+    fn run_xlsx_batch_step(
+        &mut self,
+        anchor: String,
+        step_value: serde_json::Value,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let req_val = json!({
+            "expectVersion": self.doc_version(),
+            "steps": [step_value],
+        });
+        let req: XlsxBatchEditRequest = serde_json::from_value(req_val).map_err(|e| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(office_codes::EDIT_REFUSED, e.to_string()),
+            ))
+        })?;
+        match self
+            .workbook
+            .apply_edits(&req)
+            .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?
+        {
+            Ok(app) => Ok((
+                app.calculation.changed.len(),
+                app.calculation.cycle_cells.len(),
+            )),
+            Err(refusal) => Err(Box::new((
+                anchor,
+                VibexError::capability(office_codes::EDIT_REFUSED, refusal.failure.message),
+            ))),
+        }
     }
 
     pub fn step_history(&mut self, redo: bool) -> VibexResult<bool> {

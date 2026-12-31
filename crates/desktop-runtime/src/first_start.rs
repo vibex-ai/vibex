@@ -184,7 +184,7 @@ pub(crate) fn ensure_dev_fake_agent_if_requested(
     };
     let label = "Fake Agent (Dev)".to_string();
     let description = Some(
-        "Offline scripted ACP UI scenario runner (/help, /stream, /reasoning, /tools, /approval, /elicitation, /plan, /error)"
+        "Offline scripted ACP UI scenario runner (/help, /stream, /reasoning, /tools, /approval, /elicitation, /plan, /office-proposal, /error)"
             .to_string(),
     );
 

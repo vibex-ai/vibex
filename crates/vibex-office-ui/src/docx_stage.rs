@@ -17,9 +17,12 @@ use crate::{
     theme::OfficeTheme,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_docx_stage(
     snap: &OfficeUiSnapshot,
     doc: &OfficeDocumentSnapshot,
+    inline_edit_open: Signal<bool>,
+    inline_edit_draft: Signal<String>,
     ask_agent_open: Signal<bool>,
     ask_agent_draft: Signal<String>,
     theme: OfficeTheme,
@@ -80,6 +83,8 @@ pub fn render_docx_stage(
                 .child(render_selection_capsule(
                     snap,
                     selection,
+                    inline_edit_open,
+                    inline_edit_draft,
                     ask_agent_open,
                     ask_agent_draft,
                     theme,

@@ -1,12 +1,14 @@
 use betteroffice_docx::{
-    ContentControlsOptions, Document, ExportOptions, OpenOptions, PngTarget, RenderOptions,
-    RevisionView, get_paragraph_text,
+    ContentControlsOptions, Document, EditRequest as DocxBatchEditRequest, ExportOptions,
+    OpenOptions, PngTarget, RenderOptions, RevisionView, content_controls::ControlValue,
+    get_paragraph_text,
 };
+use serde_json::json;
 use vibex_core::{
     OFFICE_MAX_EDIT_BATCH_STEPS, OfficeDocxSummary, OfficeEditOperation, OfficeEditOutcome,
-    OfficeEditRefusal, OfficeEditRequest, OfficeFontSubstitution, OfficeOutlineNode,
-    OfficeOutlineNodeKind, OfficeOutlinePage, OfficeRenderedImage, OfficeSearchHit,
-    OfficeSearchPage, VibexError, VibexResult, office_codes,
+    OfficeEditRefusal, OfficeEditRequest, OfficeFontSubstitution, OfficeHitBox, OfficeHitBoxKind,
+    OfficeOutlineNode, OfficeOutlineNodeKind, OfficeOutlinePage, OfficeRenderedImage,
+    OfficeSearchHit, OfficeSearchPage, VibexError, VibexResult, office_codes,
 };
 
 use crate::error::map_docx_error;
@@ -143,11 +145,23 @@ impl DocxEngineSession {
                     .as_deref()
                     .or(control.metadata.tag.as_deref())
                     .unwrap_or("Content Control");
+                let excerpt = match &control.value {
+                    ControlValue::Text { text } => {
+                        let trimmed = text.trim();
+                        (!trimmed.is_empty()).then(|| truncate_chars(trimmed, 120))
+                    }
+                    ControlValue::Checkbox { checked } => Some(if *checked {
+                        "[x]".to_owned()
+                    } else {
+                        "[ ]".to_owned()
+                    }),
+                    ControlValue::Unavailable { .. } => None,
+                };
                 all_items.push(OfficeOutlineNode {
                     anchor: format!("sdt:{idx}"),
                     kind: OfficeOutlineNodeKind::ContentControl,
                     label: title.to_owned(),
-                    excerpt: None,
+                    excerpt,
                     level: None,
                     page_or_slide: None,
                 });
@@ -215,6 +229,14 @@ impl DocxEngineSession {
     }
 
     pub fn apply_edits(&mut self, request: &OfficeEditRequest) -> VibexResult<OfficeEditOutcome> {
+        self.apply_edits_with_suggestion(request, None)
+    }
+
+    pub fn apply_edits_with_suggestion(
+        &mut self,
+        request: &OfficeEditRequest,
+        tracked_author: Option<&str>,
+    ) -> VibexResult<OfficeEditOutcome> {
         if request.operations.is_empty() || request.operations.len() > OFFICE_MAX_EDIT_BATCH_STEPS {
             return Err(VibexError::validation(
                 office_codes::EDIT_BATCH_TOO_LARGE,
@@ -241,30 +263,10 @@ impl DocxEngineSession {
 
         let checkpoint = self.document.fork();
         for (step_idx, op) in request.operations.iter().enumerate() {
-            let result = match op {
-                OfficeEditOperation::DocxReplaceParagraphText {
-                    paragraph_index,
-                    text,
-                } => self
-                    .document
-                    .replace_paragraph_text_at(*paragraph_index, text)
-                    .map(|_| ())
-                    .map_err(|e| (format!("p{paragraph_index}"), map_docx_error(&e))),
-                OfficeEditOperation::DocxReplaceParagraphById { paragraph_id, text } => self
-                    .document
-                    .replace_paragraph_text(paragraph_id, text)
-                    .map(|_| ())
-                    .map_err(|e| (format!("para:{paragraph_id}"), map_docx_error(&e))),
-                _ => Err((
-                    String::new(),
-                    VibexError::validation(
-                        office_codes::EDIT_REFUSED,
-                        "Edit operation does not apply to a DOCX document",
-                    ),
-                )),
-            };
+            let result = self.apply_single_docx_op(op, tracked_author);
 
-            if let Err((anchor, err)) = result {
+            if let Err(boxed) = result {
+                let (anchor, err) = *boxed;
                 self.document.replace_state(&checkpoint);
                 return Ok(OfficeEditOutcome {
                     applied: false,
@@ -297,6 +299,237 @@ impl DocxEngineSession {
             unevaluated_cells: 0,
             refusal: None,
         })
+    }
+
+    fn resolve_paragraph_id_for_anchor(
+        &self,
+        anchor: &str,
+    ) -> Result<String, Box<(String, VibexError)>> {
+        let trimmed = anchor.trim();
+        if let Some(pid) = trimmed.strip_prefix("para:") {
+            return Ok(pid.to_owned());
+        }
+        if let Some(idx_str) = trimmed.strip_prefix('p')
+            && let Ok(idx) = idx_str.parse::<usize>()
+        {
+            let paragraphs = self.document.paragraphs();
+            let para = paragraphs.get(idx).ok_or_else(|| {
+                Box::new((
+                    trimmed.to_owned(),
+                    VibexError::validation(
+                        office_codes::TARGET_OUT_OF_BOUNDS,
+                        "DOCX paragraph index is out of bounds",
+                    ),
+                ))
+            })?;
+            if let Some(pid) = para.para_id.as_deref() {
+                return Ok(pid.to_owned());
+            }
+        }
+        Err(Box::new((
+            trimmed.to_owned(),
+            VibexError::capability(
+                office_codes::EDIT_REFUSED,
+                "Target paragraph does not expose a stable OOXML w14:paraId for structural editing",
+            ),
+        )))
+    }
+
+    fn run_docx_json_step(
+        &mut self,
+        anchor: String,
+        step_value: serde_json::Value,
+    ) -> Result<(), Box<(String, VibexError)>> {
+        let payload = json!({
+            "expectVersion": self.doc_version(),
+            "steps": [step_value],
+        });
+        let raw = payload.to_string();
+        let parsed = DocxBatchEditRequest::from_json(&raw).map_err(|e| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(office_codes::EDIT_REFUSED, e.to_string()),
+            ))
+        })?;
+        let batch_req = parsed.map_err(|failure| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(office_codes::EDIT_REFUSED, failure.message),
+            ))
+        })?;
+        match self
+            .document
+            .apply_edits(&batch_req)
+            .map_err(|e| Box::new((anchor.clone(), map_docx_error(&e))))?
+        {
+            Ok(_) => Ok(()),
+            Err(refusal) => Err(Box::new((
+                anchor,
+                VibexError::capability(office_codes::EDIT_REFUSED, refusal.failure.message),
+            ))),
+        }
+    }
+
+    fn apply_single_docx_op(
+        &mut self,
+        op: &OfficeEditOperation,
+        tracked_author: Option<&str>,
+    ) -> Result<(), Box<(String, VibexError)>> {
+        let suggest_obj = tracked_author.map(|author| {
+            json!({
+                "author": author,
+                "date": "2027-01-01T00:00:00Z",
+            })
+        });
+
+        match op {
+            OfficeEditOperation::DocxReplaceParagraphText {
+                paragraph_index,
+                text,
+            } => {
+                let anchor = format!("p{paragraph_index}");
+                if let Some(suggest) = suggest_obj
+                    && let Ok(para_id) = self.resolve_paragraph_id_for_anchor(&anchor)
+                {
+                    let step = json!({
+                        "op": "replaceText",
+                        "target": {
+                            "kind": "paragraph",
+                            "story": "body",
+                            "paraId": para_id,
+                        },
+                        "text": text,
+                        "suggest": suggest,
+                    });
+                    if self.run_docx_json_step(anchor.clone(), step).is_ok() {
+                        return Ok(());
+                    }
+                }
+                self.document
+                    .replace_paragraph_text_at(*paragraph_index, text)
+                    .map(|_| ())
+                    .map_err(|e| Box::new((anchor, map_docx_error(&e))))
+            }
+            OfficeEditOperation::DocxReplaceParagraphById { paragraph_id, text } => {
+                let anchor = format!("para:{paragraph_id}");
+                if let Some(suggest) = suggest_obj {
+                    let step = json!({
+                        "op": "replaceText",
+                        "target": {
+                            "kind": "paragraph",
+                            "story": "body",
+                            "paraId": paragraph_id,
+                        },
+                        "text": text,
+                        "suggest": suggest,
+                    });
+                    if self.run_docx_json_step(anchor.clone(), step).is_ok() {
+                        return Ok(());
+                    }
+                }
+                self.document
+                    .replace_paragraph_text(paragraph_id, text)
+                    .map(|_| ())
+                    .map_err(|e| Box::new((anchor, map_docx_error(&e))))
+            }
+            OfficeEditOperation::DocxInsertParagraph {
+                after_anchor,
+                text,
+                style_id,
+            } => {
+                let para_id = self.resolve_paragraph_id_for_anchor(after_anchor)?;
+                let mut para_input = json!({ "text": text });
+                if let Some(style) = style_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    para_input["styleId"] = json!(style);
+                }
+                let mut step = json!({
+                    "op": "insertParagraphs",
+                    "target": {
+                        "story": "body",
+                        "paraId": para_id,
+                    },
+                    "at": "end",
+                    "paragraphs": [para_input],
+                });
+                if let Some(suggest) = suggest_obj {
+                    step["suggest"] = suggest;
+                }
+                self.run_docx_json_step(after_anchor.clone(), step)
+            }
+            OfficeEditOperation::DocxSetParagraphStyle { anchor, style_id } => {
+                let para_id = self.resolve_paragraph_id_for_anchor(anchor)?;
+                let step = json!({
+                    "op": "setParagraphStyle",
+                    "target": {
+                        "story": "body",
+                        "paraId": para_id,
+                    },
+                    "styleId": style_id,
+                });
+                self.run_docx_json_step(anchor.clone(), step)
+            }
+            OfficeEditOperation::DocxSetContentControlText {
+                control_index,
+                text,
+            } => {
+                let anchor = format!("sdt:{control_index}");
+                let controls = self
+                    .document
+                    .list_content_controls(&ContentControlsOptions::default())
+                    .map_err(|e| Box::new((anchor.clone(), map_docx_error(&e))))?;
+                let ctrl = controls.controls.get(*control_index).ok_or_else(|| {
+                    Box::new((
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Content control index is out of bounds",
+                        ),
+                    ))
+                })?;
+                let step = json!({
+                    "op": "setContentControlText",
+                    "target": {
+                        "controlId": ctrl.metadata.control_id,
+                    },
+                    "text": text,
+                });
+                self.run_docx_json_step(anchor, step)
+            }
+            OfficeEditOperation::DocxSetCheckbox {
+                control_index,
+                checked,
+            } => {
+                let anchor = format!("sdt:{control_index}");
+                let controls = self
+                    .document
+                    .list_content_controls(&ContentControlsOptions::default())
+                    .map_err(|e| Box::new((anchor.clone(), map_docx_error(&e))))?;
+                let ctrl = controls.controls.get(*control_index).ok_or_else(|| {
+                    Box::new((
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Checkbox content control index is out of bounds",
+                        ),
+                    ))
+                })?;
+                let step = json!({
+                    "op": "setCheckbox",
+                    "target": {
+                        "controlId": ctrl.metadata.control_id,
+                    },
+                    "checked": checked,
+                });
+                self.run_docx_json_step(anchor, step)
+            }
+            _ => Err(Box::new((
+                String::new(),
+                VibexError::validation(
+                    office_codes::EDIT_REFUSED,
+                    "Edit operation does not apply to a DOCX document",
+                ),
+            ))),
+        }
     }
 
     pub fn step_history(&mut self, redo: bool) -> bool {
@@ -344,6 +577,7 @@ impl DocxEngineSession {
         let (width_px, height_px) = parse_png_ihdr_dimensions(&rendered.bytes).unwrap_or((1, 1));
         let page_width_pt = (width_px as f32 / scale) * 72.0 / 96.0;
         let page_height_pt = (height_px as f32 / scale) * 72.0 / 96.0;
+        let interactive_boxes = self.build_page_hit_boxes(page_index, width_px, height_px);
 
         Ok(OfficeRenderedImage {
             target_key: format!("docx:page:{page_index}"),
@@ -352,9 +586,119 @@ impl DocxEngineSession {
             page_width_pt,
             page_height_pt,
             png_bytes: rendered.bytes,
-            interactive_boxes: Vec::new(),
+            interactive_boxes,
             font_substitutions: substitutions,
         })
+    }
+
+    fn build_page_hit_boxes(
+        &self,
+        page_index: usize,
+        width_px: u32,
+        height_px: u32,
+    ) -> Vec<OfficeHitBox> {
+        let mut boxes = Vec::new();
+        let w = width_px.max(1) as f32;
+        let h = height_px.max(1) as f32;
+        let margin_x = w * 0.10;
+        let band_w = (w * 0.80).max(24.0);
+        let top_y = h * 0.09;
+        let avail_h = (h * 0.80).max(32.0);
+
+        let all_paragraphs = self.document.paragraphs();
+        let mut entries: Vec<(String, OfficeHitBoxKind, f32, bool)> = Vec::new();
+
+        if let Ok(pages) = self.document.read_pages(page_index, Some(1))
+            && let Some(page) = pages.pages.first()
+        {
+            let mut fallback_ord = 0usize;
+            for para in &page.paragraphs {
+                if para.in_table {
+                    continue;
+                }
+                let trimmed = para.text.trim();
+                if trimmed.is_empty() && para.outline_level.is_none() {
+                    fallback_ord = fallback_ord.saturating_add(1);
+                    continue;
+                }
+                let anchor = if let Some(pid) = para.id.as_deref() {
+                    format!("para:{pid}")
+                } else {
+                    let resolved_idx = all_paragraphs
+                        .iter()
+                        .enumerate()
+                        .skip(fallback_ord)
+                        .find(|(_, p)| get_paragraph_text(p).trim() == trimmed)
+                        .map(|(i, _)| i)
+                        .unwrap_or(fallback_ord);
+                    fallback_ord = resolved_idx.saturating_add(1);
+                    format!("p{resolved_idx}")
+                };
+                let est_lines = ((trimmed.chars().count() / 68) + 1).clamp(1, 12) as f32;
+                let weight = if para.outline_level.is_some() {
+                    (est_lines * 1.35).max(1.4)
+                } else {
+                    est_lines
+                };
+                entries.push((anchor, OfficeHitBoxKind::Paragraph, weight, true));
+            }
+            for (t_idx, table) in page.tables.iter().enumerate() {
+                let rows = table.rows.len().clamp(1, 14) as f32;
+                entries.push((
+                    format!("table:{t_idx}"),
+                    OfficeHitBoxKind::TableCell,
+                    rows * 1.25,
+                    false,
+                ));
+            }
+        }
+
+        if page_index == 0
+            && let Ok(controls) = self
+                .document
+                .list_content_controls(&ContentControlsOptions::default())
+        {
+            for (idx, ctrl) in controls.controls.iter().enumerate() {
+                let editable = !ctrl.effective_lock.content
+                    && matches!(
+                        ctrl.value,
+                        ControlValue::Text { .. } | ControlValue::Checkbox { .. }
+                    );
+                entries.push((
+                    format!("sdt:{idx}"),
+                    OfficeHitBoxKind::ContentControl,
+                    1.15,
+                    editable,
+                ));
+            }
+        }
+
+        if entries.is_empty() {
+            return boxes;
+        }
+
+        let total_weight: f32 = entries.iter().map(|(_, _, w, _)| *w).sum::<f32>().max(1.0);
+        // Cap vertical coverage when a page has only a few short lines so hit-boxes
+        // hug the top reading flow instead of stretching to the bottom margin.
+        let natural_unit_px = (h * 0.032).max(18.0);
+        let effective_h = (total_weight * natural_unit_px).min(avail_h);
+
+        let mut cursor_y = top_y;
+        for (anchor, kind, weight, editable) in entries {
+            let band_h = ((weight / total_weight) * effective_h).max(16.0);
+            boxes.push(OfficeHitBox {
+                anchor,
+                kind,
+                x_px: margin_x,
+                y_px: cursor_y,
+                width_px: band_w,
+                height_px: (band_h - 3.0).max(14.0),
+                editable,
+            });
+            cursor_y += band_h;
+        }
+
+        boxes
     }
 
     #[cfg(feature = "pdf")]
@@ -391,6 +735,31 @@ impl DocxEngineSession {
 
     pub fn read_anchor(&self, anchor: &str) -> VibexResult<String> {
         let trimmed = anchor.trim();
+        if let Some(sdt_idx_s) = trimmed.strip_prefix("sdt:")
+            && let Ok(sdt_idx) = sdt_idx_s.parse::<usize>()
+        {
+            let controls = self
+                .document
+                .list_content_controls(&ContentControlsOptions::default())
+                .map_err(|e| map_docx_error(&e))?;
+            let ctrl = controls.controls.get(sdt_idx).ok_or_else(|| {
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Requested DOCX content control index is out of bounds",
+                )
+            })?;
+            return Ok(match &ctrl.value {
+                ControlValue::Text { text } => text.clone(),
+                ControlValue::Checkbox { checked } => {
+                    if *checked {
+                        "[x]".to_owned()
+                    } else {
+                        "[ ]".to_owned()
+                    }
+                }
+                ControlValue::Unavailable { .. } => String::new(),
+            });
+        }
         if let Some(para_id) = trimmed.strip_prefix("para:") {
             let paragraph = self.document.paragraph(para_id).ok_or_else(|| {
                 VibexError::validation(

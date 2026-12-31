@@ -18784,6 +18784,47 @@ impl SessionService {
                     .map(|space| space.workspace.root_path.clone())
             });
             let path = workspace_file_path(&path, root.as_deref());
+            if vibex_desktop_model::content_preview_kind_for_path(&path)
+                == vibex_desktop_model::ContentPreviewKind::Office
+            {
+                let office_backend: Arc<dyn vibex_backend::OfficeBackend> = service.web.clone();
+                let title = path
+                    .rsplit('/')
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&path)
+                    .to_owned();
+                let quote_service = service.clone();
+                let slot = crate::office_viewer::spawn_mobile_office_controller(
+                    office_backend,
+                    read_workspace,
+                    path,
+                    title.clone(),
+                    run,
+                    Rc::clone(&service.file_read_run),
+                    Rc::clone(&service.alive),
+                    Rc::new(move |snippet| {
+                        let current = quote_service.draft.get_untracked();
+                        let next = if current.trim().is_empty() {
+                            snippet
+                        } else {
+                            format!("{}\n{}", current.trim_end(), snippet)
+                        };
+                        quote_service.draft.set(next);
+                        quote_service.files_open.set(false);
+                    }),
+                );
+                service.files_preview.set(Some(FilePreview {
+                    title,
+                    body: String::new(),
+                    truncated: false,
+                    language: "office".to_owned(),
+                    kind: FilePreviewKindView::Office(slot),
+                    image_uri: None,
+                    line,
+                }));
+                return;
+            }
             let cache_key = (workspace.as_str().to_owned(), path.clone());
             if let Some(mut cached) = service
                 .file_preview_cache

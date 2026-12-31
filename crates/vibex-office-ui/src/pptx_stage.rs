@@ -4,9 +4,10 @@
 
 use std::sync::Arc;
 
+use nsh_base::input;
 use nsh_core::prelude::*;
-use vibex_core::{OfficeDocumentSnapshot, OfficeFormatSummary};
-use vibex_nsh_ui::{empty_state, ghost_btn, icon_btn, icons};
+use vibex_core::{OfficeDocumentSnapshot, OfficeEditOperation, OfficeFormatSummary};
+use vibex_nsh_ui::{empty_state, ghost_btn, icon_btn, icons, primary_btn};
 
 use crate::{
     bridge::{OfficeBridge, OfficeUiCommand, OfficeUiSnapshot},
@@ -15,9 +16,14 @@ use crate::{
     theme::OfficeTheme,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_pptx_stage(
     snap: &OfficeUiSnapshot,
     doc: &OfficeDocumentSnapshot,
+    inline_edit_open: Signal<bool>,
+    inline_edit_draft: Signal<String>,
+    notes_editing: Signal<bool>,
+    notes_draft: Signal<String>,
     ask_agent_open: Signal<bool>,
     ask_agent_draft: Signal<String>,
     theme: OfficeTheme,
@@ -26,6 +32,7 @@ pub fn render_pptx_stage(
     let locale = snap.locale;
     let base = theme.base;
     let scale = (snap.zoom_percent.clamp(50, 300) as f32) / 100.0;
+    let is_editable = doc.access_mode.allows_in_place_save();
 
     let slide_total = match &doc.summary {
         OfficeFormatSummary::Pptx(p) => p.slide_count,
@@ -44,6 +51,8 @@ pub fn render_pptx_stage(
                 .child(render_selection_capsule(
                     snap,
                     selection,
+                    inline_edit_open,
+                    inline_edit_draft,
                     ask_agent_open,
                     ask_agent_draft,
                     theme,
@@ -111,14 +120,14 @@ pub fn render_pptx_stage(
         ));
     }
 
-    // Transport bar under slide (`< Slide M / N >` + `Speaker notes` toggle).
+    // Transport & slide authoring bar under slide (`< Slide M / N >` + authoring + `Speaker notes`).
     let b_prev = Arc::clone(&bridge);
     let b_next = Arc::clone(&bridge);
     let b_notes = Arc::clone(&bridge);
-    let transport = view()
+    let mut transport = view()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .px(px(10.0))
         .py(px(5.0))
         .rounded(px(8.0))
@@ -133,9 +142,10 @@ pub fn render_pptx_stage(
             active_idx == 0,
             base,
             move || {
+                notes_editing.set(false);
                 b_prev.send(OfficeUiCommand::SelectPageOrSlide(
                     active_idx.saturating_sub(1),
-                ))
+                ));
             },
         ))
         .child(
@@ -151,17 +161,92 @@ pub fn render_pptx_stage(
             base.fg_secondary,
             active_idx + 1 >= slide_total,
             base,
-            move || b_next.send(OfficeUiCommand::SelectPageOrSlide(active_idx + 1)),
-        ))
-        .child(ghost_btn(
-            locale.tr("Speaker notes", "演讲者备注", "講者備忘稿"),
-            Some(icons::message_circle()),
-            snap.speaker_notes_open,
-            false,
-            24.0,
-            base,
-            move || b_notes.send(OfficeUiCommand::ToggleSpeakerNotes),
+            move || {
+                notes_editing.set(false);
+                b_next.send(OfficeUiCommand::SelectPageOrSlide(active_idx + 1));
+            },
         ));
+
+    if is_editable {
+        let b_ins = Arc::clone(&bridge);
+        let b_dup = Arc::clone(&bridge);
+        let b_tb = Arc::clone(&bridge);
+        transport = transport
+            .child(ghost_btn(
+                locale.tr("Add slide", "新建幻灯片", "新增投影片"),
+                Some(icons::plus()),
+                false,
+                snap.busy,
+                24.0,
+                base,
+                move || {
+                    b_ins.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::PptxInsertSlide {
+                            index: active_idx + 1,
+                        },
+                    ]));
+                },
+            ))
+            .child(ghost_btn(
+                locale.tr("Duplicate", "复制", "複製"),
+                Some(icons::copy()),
+                false,
+                snap.busy,
+                24.0,
+                base,
+                move || {
+                    b_dup.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::PptxDuplicateSlide {
+                            slide_index: active_idx,
+                        },
+                    ]));
+                },
+            ))
+            .child(ghost_btn(
+                locale.tr("Add text box", "添加文本框", "新增文字方塊"),
+                Some(icons::pencil()),
+                false,
+                snap.busy,
+                24.0,
+                base,
+                move || {
+                    b_tb.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::PptxAddTextBox {
+                            slide_index: active_idx,
+                            text: "New text box".to_owned(),
+                        },
+                    ]));
+                },
+            ));
+        if slide_total > 1 {
+            let b_del = Arc::clone(&bridge);
+            transport = transport.child(ghost_btn(
+                locale.tr("Delete slide", "删除幻灯片", "刪除投影片"),
+                None,
+                false,
+                snap.busy,
+                24.0,
+                base,
+                move || {
+                    b_del.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::PptxDeleteSlide {
+                            slide_index: active_idx,
+                        },
+                    ]));
+                },
+            ));
+        }
+    }
+
+    transport = transport.child(ghost_btn(
+        locale.tr("Speaker notes", "演讲者备注", "講者備忘稿"),
+        Some(icons::message_circle()),
+        snap.speaker_notes_open,
+        false,
+        24.0,
+        base,
+        move || b_notes.send(OfficeUiCommand::ToggleSpeakerNotes),
+    ));
 
     stage = stage.child(
         scroll().flex_1().w_full().child(
@@ -178,7 +263,7 @@ pub fn render_pptx_stage(
 
     if snap.speaker_notes_open {
         let notes_anchor = format!("slide-{}/notes", active_idx + 1);
-        let notes_excerpt = snap
+        let authored_notes = snap
             .outline
             .as_ref()
             .and_then(|o| {
@@ -187,7 +272,93 @@ pub fn render_pptx_stage(
                     .find(|n| n.anchor == notes_anchor)
                     .and_then(|n| n.excerpt.clone())
             })
-            .unwrap_or_else(|| {
+            .unwrap_or_default();
+        let b_quote_notes = Arc::clone(&bridge);
+        let anchor_for_quote = notes_anchor.clone();
+
+        let notes_body: AnyElement = if is_editable {
+            let cur_notes = authored_notes.clone();
+            let b_save_enter = Arc::clone(&bridge);
+            let b_save_btn = bridge;
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(base.field_bg(false))
+                        .border_1()
+                        .border_color(base.input_border)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            input()
+                                .value(move || {
+                                    if notes_editing.get() {
+                                        notes_draft.get()
+                                    } else {
+                                        cur_notes.clone()
+                                    }
+                                })
+                                .placeholder(locale.tr(
+                                    "Add speaker notes for this slide",
+                                    "输入当前幻灯片的演讲者备注，按 Enter 保存",
+                                    "輸入目前投影片的講者備忘稿，按 Enter 儲存",
+                                ))
+                                .placeholder_color(base.fg_muted)
+                                .caret_color(base.primary)
+                                .text_size(px(12.0))
+                                .text_color(base.fg)
+                                .w_full()
+                                .on_change(move |v: &str| {
+                                    notes_editing.set(true);
+                                    notes_draft.set(v.to_owned());
+                                })
+                                .on_key_press(move |k: &str| {
+                                    if k == "Escape" {
+                                        notes_editing.set(false);
+                                    }
+                                })
+                                .on_submit(move |v: &str| {
+                                    notes_editing.set(false);
+                                    b_save_enter.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::PptxSetSlideNotes {
+                                            slide_index: active_idx,
+                                            text: v.to_owned(),
+                                        },
+                                    ]));
+                                }),
+                        ),
+                )
+                .child(primary_btn(
+                    locale.tr("Save notes", "保存备注", "儲存備忘稿"),
+                    Some(icons::check()),
+                    snap.busy,
+                    26.0,
+                    base,
+                    move || {
+                        let val = if notes_editing.get_untracked() {
+                            notes_draft.get_untracked()
+                        } else {
+                            authored_notes.clone()
+                        };
+                        notes_editing.set(false);
+                        b_save_btn.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::PptxSetSlideNotes {
+                                slide_index: active_idx,
+                                text: val,
+                            },
+                        ]));
+                    },
+                ))
+                .into_element()
+        } else {
+            let fallback = if authored_notes.is_empty() {
                 locale
                     .tr(
                         "No speaker notes on this slide.",
@@ -195,13 +366,20 @@ pub fn render_pptx_stage(
                         "目前投影片暫無講者備忘稿。",
                     )
                     .to_owned()
-            });
-        let b_quote_notes = bridge;
-        let anchor_for_quote = notes_anchor.clone();
+            } else {
+                authored_notes
+            };
+            scroll()
+                .flex_1()
+                .w_full()
+                .child(text(fallback).text_size(px(12.0)).text_color(base.fg))
+                .into_element()
+        };
+
         stage = stage.child(
             view()
                 .w_full()
-                .h(px(108.0))
+                .h(px(96.0))
                 .px(px(16.0))
                 .py(px(10.0))
                 .flex_shrink_0()
@@ -236,12 +414,7 @@ pub fn render_pptx_stage(
                             },
                         )),
                 )
-                .child(
-                    scroll()
-                        .flex_1()
-                        .w_full()
-                        .child(text(notes_excerpt).text_size(px(12.0)).text_color(base.fg)),
-                ),
+                .child(notes_body),
         );
     }
 

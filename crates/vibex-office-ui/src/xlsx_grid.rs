@@ -16,12 +16,14 @@ use nsh_base::{
         ColumnFixed, DataTableAlign, DataTableColumn, DataTableRange, DataTableRows,
         DataTableSelection, data_table,
     },
+    input,
 };
 use nsh_core::prelude::*;
 use vibex_core::{
-    OfficeCellValueKind, OfficeDocumentSnapshot, OfficeFormatSummary, OfficeSheetViewport,
+    OfficeCellValueKind, OfficeDocumentSnapshot, OfficeEditOperation, OfficeFormatSummary,
+    OfficeSheetViewport,
 };
-use vibex_nsh_ui::{empty_state, icons};
+use vibex_nsh_ui::{empty_state, ghost_btn, icon_btn, icons, primary_btn};
 
 use crate::{
     bridge::{OfficeBridge, OfficeUiCommand, OfficeUiSnapshot},
@@ -29,9 +31,16 @@ use crate::{
     theme::{FORMULA_BAR_HEIGHT_PX, OfficeTheme},
 };
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_xlsx_stage(
     snap: &OfficeUiSnapshot,
     doc: &OfficeDocumentSnapshot,
+    inline_edit_open: Signal<bool>,
+    inline_edit_draft: Signal<String>,
+    name_box_editing: Signal<bool>,
+    name_box_draft: Signal<String>,
+    formula_editing: Signal<bool>,
+    formula_draft: Signal<String>,
     ask_agent_open: Signal<bool>,
     ask_agent_draft: Signal<String>,
     theme: OfficeTheme,
@@ -39,10 +48,11 @@ pub fn render_xlsx_stage(
 ) -> AnyElement {
     let locale = snap.locale;
     let base = theme.base;
+    let is_editable = doc.access_mode.allows_in_place_save();
 
     let mut root = view().w_full().h_full().flex_col().bg(base.canvas_bg);
 
-    // 1. Sub-header (`30 px`): Name Box + `fx` Formula Bar.
+    // 1. Sub-header (`30 px`): Interactive Name Box + `fx` Formula Bar.
     let active_coord = snap
         .selection
         .as_ref()
@@ -53,11 +63,201 @@ pub fn render_xlsx_stage(
                 .unwrap_or_else(|| s.anchor.clone())
         })
         .unwrap_or_else(|| "A1".to_owned());
+    let primary_cell_a1 = active_coord
+        .split(':')
+        .next()
+        .unwrap_or(&active_coord)
+        .to_owned();
     let formula_display = snap
         .selection
         .as_ref()
         .and_then(|s| s.formula_or_raw.clone())
         .unwrap_or_default();
+
+    let name_box_el: AnyElement = {
+        let cur_coord = active_coord.clone();
+        let b_jump = Arc::clone(&bridge);
+        view()
+            .w(px(86.0))
+            .h(px(22.0))
+            .px(px(6.0))
+            .rounded(px(5.0))
+            .bg(base.tile_surface)
+            .border_1()
+            .border_color(base.control_border)
+            .flex_row()
+            .items_center()
+            .child(
+                input()
+                    .value(move || {
+                        if name_box_editing.get() {
+                            name_box_draft.get()
+                        } else {
+                            cur_coord.clone()
+                        }
+                    })
+                    .placeholder("A1")
+                    .placeholder_color(base.fg_muted)
+                    .caret_color(base.primary)
+                    .text_size(px(11.5))
+                    .font_family(SharedString::from("monospace"))
+                    .text_color(base.fg)
+                    .w_full()
+                    .on_change(move |v: &str| {
+                        name_box_editing.set(true);
+                        name_box_draft.set(v.to_owned());
+                    })
+                    .on_key_press(move |k: &str| {
+                        if k == "Escape" {
+                            name_box_editing.set(false);
+                        }
+                    })
+                    .on_submit(move |v: &str| {
+                        let target = v.trim().to_owned();
+                        name_box_editing.set(false);
+                        if !target.is_empty() {
+                            b_jump.send(OfficeUiCommand::JumpToCellOrRange(target));
+                        }
+                    }),
+            )
+            .into_element()
+    };
+
+    let formula_bar_el: AnyElement = if is_editable {
+        let cur_formula = formula_display.clone();
+        let b_commit = Arc::clone(&bridge);
+        let sheet_idx = snap.active_sheet_index;
+        let cell_for_enter = primary_cell_a1.clone();
+        let b_btn = Arc::clone(&bridge);
+        let cell_for_btn = primary_cell_a1;
+
+        let mut f_row = view()
+            .flex_1()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                view()
+                    .flex_1()
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .bg(base.field_bg(false))
+                    .border_1()
+                    .border_color(if formula_editing.get() {
+                        base.primary
+                    } else {
+                        base.input_border
+                    })
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        input()
+                            .value(move || {
+                                if formula_editing.get() {
+                                    formula_draft.get()
+                                } else {
+                                    cur_formula.clone()
+                                }
+                            })
+                            .placeholder(locale.tr(
+                                "Enter value or =FORMULA (Enter to recalculate)",
+                                "输入单元格值或 =公式（按 Enter 实时重算）",
+                                "輸入儲存格值或 =公式（按 Enter 即時重算）",
+                            ))
+                            .placeholder_color(base.fg_muted)
+                            .caret_color(base.primary)
+                            .text_size(px(11.5))
+                            .font_family(SharedString::from("monospace"))
+                            .text_color(base.fg)
+                            .w_full()
+                            .on_change(move |v: &str| {
+                                formula_editing.set(true);
+                                formula_draft.set(v.to_owned());
+                            })
+                            .on_key_press(move |k: &str| {
+                                if k == "Escape" {
+                                    formula_editing.set(false);
+                                }
+                            })
+                            .on_submit(move |v: &str| {
+                                formula_editing.set(false);
+                                b_commit.send(OfficeUiCommand::ApplyEdits(vec![
+                                    OfficeEditOperation::XlsxSetCellInput {
+                                        sheet_index: sheet_idx,
+                                        cell_a1: cell_for_enter.clone(),
+                                        input: v.to_owned(),
+                                    },
+                                ]));
+                            }),
+                    ),
+            );
+
+        if formula_editing.get() {
+            f_row = f_row
+                .child(primary_btn(
+                    locale.tr("Apply", "应用", "套用"),
+                    Some(icons::check()),
+                    snap.busy,
+                    22.0,
+                    base,
+                    move || {
+                        let val = formula_draft.get_untracked();
+                        formula_editing.set(false);
+                        b_btn.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSetCellInput {
+                                sheet_index: sheet_idx,
+                                cell_a1: cell_for_btn.clone(),
+                                input: val,
+                            },
+                        ]));
+                    },
+                ))
+                .child(icon_btn(
+                    icons::x_mark(),
+                    22.0,
+                    12.0,
+                    base.fg_muted,
+                    false,
+                    base,
+                    move || formula_editing.set(false),
+                ));
+        }
+        f_row.into_element()
+    } else {
+        view()
+            .flex_1()
+            .h(px(22.0))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .bg(base.field_bg(false))
+            .border_1()
+            .border_color(base.input_border)
+            .flex_row()
+            .items_center()
+            .child(
+                text(if formula_display.is_empty() {
+                    locale
+                        .tr(
+                            "Select a cell or range to inspect value or formula",
+                            "选择单元格或区域以查看值与公式",
+                            "選取儲存格或範圍以檢視值與公式",
+                        )
+                        .to_owned()
+                } else {
+                    formula_display.clone()
+                })
+                .text_size(px(11.5))
+                .font_family(SharedString::from("monospace"))
+                .text_color(if formula_display.is_empty() {
+                    base.fg_muted
+                } else {
+                    base.fg
+                })
+                .truncate(),
+            )
+            .into_element()
+    };
 
     root = root.child(
         view()
@@ -71,27 +271,7 @@ pub fn render_xlsx_stage(
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .child(
-                view()
-                    .min_w(px(74.0))
-                    .h(px(22.0))
-                    .px(px(8.0))
-                    .rounded(px(5.0))
-                    .bg(base.tile_surface)
-                    .border_1()
-                    .border_color(base.control_border)
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        text(active_coord)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .font_family(SharedString::from("monospace"))
-                            .tabular_nums()
-                            .text_color(base.fg),
-                    ),
-            )
+            .child(name_box_el)
             .child(
                 text("fx")
                     .text_size(px(11.5))
@@ -100,40 +280,137 @@ pub fn render_xlsx_stage(
                     .text_color(base.fg_muted)
                     .flex_shrink_0(),
             )
-            .child(
-                view()
-                    .flex_1()
-                    .h(px(22.0))
-                    .px(px(8.0))
+            .child(formula_bar_el),
+    );
+
+    // Compact contextual format & freeze-pane bar for editable workbooks.
+    if is_editable {
+        let sheet_idx = snap.active_sheet_index;
+        let range_for_fmt = active_coord.clone();
+        let frozen_rows = snap
+            .xlsx_viewport
+            .as_ref()
+            .map(|v| v.frozen_rows)
+            .unwrap_or(0);
+        let frozen_cols = snap
+            .xlsx_viewport
+            .as_ref()
+            .map(|v| v.frozen_cols)
+            .unwrap_or(0);
+
+        let mut fmt_strip = view()
+            .w_full()
+            .h(px(28.0))
+            .px(px(12.0))
+            .flex_shrink_0()
+            .bg(base.card_surface)
+            .border_b_1()
+            .border_color(base.divider_border)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0));
+
+        let mut fmt_left = view().flex_row().items_center().gap(px(4.0));
+        for (pattern, label) in [
+            ("General", locale.tr("General", "常规", "通用")),
+            ("$#,##0.00", "$"),
+            ("0.00%", "%"),
+            ("#,##0", "1,234"),
+            ("yyyy-mm-dd", locale.tr("Date", "日期", "日期")),
+        ] {
+            let b_fmt = Arc::clone(&bridge);
+            let r_a1 = range_for_fmt.clone();
+            let pat = pattern.to_owned();
+            fmt_left = fmt_left.child(
+                button()
+                    .on_press(move || {
+                        b_fmt.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSetRangeNumberFormat {
+                                sheet_index: sheet_idx,
+                                range_a1: r_a1.clone(),
+                                format_pattern: pat.clone(),
+                            },
+                        ]));
+                    })
+                    .h(px(21.0))
+                    .px(px(7.0))
                     .rounded(px(5.0))
-                    .bg(base.field_bg(false))
-                    .border_1()
-                    .border_color(base.input_border)
+                    .bg(base.tile_surface)
+                    .hover(move |s| s.bg(base.surface_hover))
                     .flex_row()
                     .items_center()
                     .child(
-                        text(if formula_display.is_empty() {
-                            locale
-                                .tr(
-                                    "Select a cell or range to inspect value or formula",
-                                    "选择单元格或区域以查看值与公式",
-                                    "選取儲存格或範圍以檢視值與公式",
-                                )
-                                .to_owned()
-                        } else {
-                            formula_display.clone()
-                        })
-                        .text_size(px(11.5))
-                        .font_family(SharedString::from("monospace"))
-                        .text_color(if formula_display.is_empty() {
-                            base.fg_muted
-                        } else {
-                            base.fg
-                        })
-                        .truncate(),
+                        text(label)
+                            .text_size(px(11.0))
+                            .text_color(base.fg_secondary),
                     ),
-            ),
-    );
+            );
+        }
+
+        if active_coord.contains(':') {
+            let b_merge = Arc::clone(&bridge);
+            let b_unmerge = Arc::clone(&bridge);
+            let r_m = active_coord.clone();
+            let r_u = active_coord.clone();
+            fmt_left = fmt_left
+                .child(ghost_btn(
+                    locale.tr("Merge", "合并", "合併"),
+                    None,
+                    false,
+                    snap.busy,
+                    21.0,
+                    base,
+                    move || {
+                        b_merge.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxMergeCells {
+                                sheet_index: sheet_idx,
+                                range_a1: r_m.clone(),
+                            },
+                        ]));
+                    },
+                ))
+                .child(ghost_btn(
+                    locale.tr("Unmerge", "拆分", "取消合併"),
+                    None,
+                    false,
+                    snap.busy,
+                    21.0,
+                    base,
+                    move || {
+                        b_unmerge.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxUnmergeCells {
+                                sheet_index: sheet_idx,
+                                range_a1: r_u.clone(),
+                            },
+                        ]));
+                    },
+                ));
+        }
+
+        let b_freeze = Arc::clone(&bridge);
+        let next_frozen_rows = if frozen_rows > 0 { 0 } else { 1 };
+        let fmt_right = ghost_btn(
+            locale.tr("Freeze top row", "冻结首行", "凍結首列"),
+            None,
+            frozen_rows > 0,
+            snap.busy,
+            21.0,
+            base,
+            move || {
+                b_freeze.send(OfficeUiCommand::ApplyEdits(vec![
+                    OfficeEditOperation::XlsxSetFreezePanes {
+                        sheet_index: sheet_idx,
+                        frozen_rows: next_frozen_rows,
+                        frozen_cols,
+                    },
+                ]));
+            },
+        );
+
+        fmt_strip = fmt_strip.child(fmt_left).child(fmt_right);
+        root = root.child(fmt_strip);
+    }
 
     // Selection Action Capsule (`Quote to chat` / `Ask Agent to edit`).
     if let Some(selection) = snap.selection.as_ref() {
@@ -146,6 +423,8 @@ pub fn render_xlsx_stage(
                 .child(render_selection_capsule(
                     snap,
                     selection,
+                    inline_edit_open,
+                    inline_edit_draft,
                     ask_agent_open,
                     ask_agent_draft,
                     theme,
@@ -244,7 +523,8 @@ pub fn render_xlsx_stage(
         OfficeFormatSummary::Ods(o) => o.sheet_names.iter().cloned().enumerate().collect(),
         _ => Vec::new(),
     };
-    if sheet_names.len() > 1 {
+    let sheet_count = sheet_names.len();
+    if sheet_count > 1 || is_editable {
         let mut tabs_row = view()
             .w_full()
             .h(px(28.0))
@@ -267,7 +547,10 @@ pub fn render_xlsx_stage(
             };
             tabs_row = tabs_row.child(
                 button()
-                    .on_press(move || b_tab.send(OfficeUiCommand::SelectSheet(idx)))
+                    .on_press(move || {
+                        formula_editing.set(false);
+                        b_tab.send(OfficeUiCommand::SelectSheet(idx));
+                    })
                     .h(px(22.0))
                     .px(px(10.0))
                     .rounded(px(5.0))
@@ -286,6 +569,42 @@ pub fn render_xlsx_stage(
                             .text_color(if active { base.fg } else { base.fg_secondary }),
                     ),
             );
+        }
+
+        if is_editable {
+            let b_add_sheet = Arc::clone(&bridge);
+            tabs_row = tabs_row.child(icon_btn(
+                icons::plus(),
+                22.0,
+                13.0,
+                base.fg_secondary,
+                snap.busy,
+                base,
+                move || {
+                    b_add_sheet.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxAddSheet { name: None },
+                    ]));
+                },
+            ));
+            if sheet_count > 1 {
+                let b_del_sheet = bridge;
+                let cur_sheet = snap.active_sheet_index;
+                tabs_row = tabs_row.child(ghost_btn(
+                    locale.tr("Remove sheet", "删除当前表", "刪除目前工作表"),
+                    None,
+                    false,
+                    snap.busy,
+                    22.0,
+                    base,
+                    move || {
+                        b_del_sheet.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxDeleteSheet {
+                                sheet_index: cur_sheet,
+                            },
+                        ]));
+                    },
+                ));
+            }
         }
         root = root.child(tabs_row);
     }

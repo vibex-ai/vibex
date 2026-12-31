@@ -493,6 +493,24 @@ pub enum OfficeEditOperation {
         paragraph_id: String,
         text: String,
     },
+    DocxInsertParagraph {
+        after_anchor: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style_id: Option<String>,
+    },
+    DocxSetParagraphStyle {
+        anchor: String,
+        style_id: String,
+    },
+    DocxSetContentControlText {
+        control_index: usize,
+        text: String,
+    },
+    DocxSetCheckbox {
+        control_index: usize,
+        checked: bool,
+    },
     XlsxSetCellInput {
         sheet_index: usize,
         cell_a1: String,
@@ -502,6 +520,30 @@ pub enum OfficeEditOperation {
         sheet_index: usize,
         range_a1: String,
         format_pattern: String,
+    },
+    XlsxSetFreezePanes {
+        sheet_index: usize,
+        frozen_rows: u32,
+        frozen_cols: u32,
+    },
+    XlsxAddSheet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    XlsxRenameSheet {
+        sheet_index: usize,
+        name: String,
+    },
+    XlsxDeleteSheet {
+        sheet_index: usize,
+    },
+    XlsxMergeCells {
+        sheet_index: usize,
+        range_a1: String,
+    },
+    XlsxUnmergeCells {
+        sheet_index: usize,
+        range_a1: String,
     },
     PptxSetSlideNotes {
         slide_index: usize,
@@ -520,6 +562,15 @@ pub enum OfficeEditOperation {
     },
     PptxDeleteSlide {
         slide_index: usize,
+    },
+    PptxAddTextBox {
+        slide_index: usize,
+        text: String,
+    },
+    PptxAddComment {
+        slide_index: usize,
+        author: String,
+        text: String,
     },
 }
 

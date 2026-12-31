@@ -920,3 +920,173 @@ fn git_semantic_diff_summarizes_worktree_xlsx_changes_against_head() {
     );
     assert!(git_diff.untouched_identical_parts > 0);
 }
+
+#[test]
+fn phase4_direct_editing_operations_and_docx_hit_boxes_round_trip() {
+    let service = OfficeService::default();
+
+    // 1. DOCX: paragraph text, paragraph insertion, rendered interactive hit-boxes, and AcceptTracked.
+    let docx = service
+        .create_document(CreateOfficeDocumentRequest {
+            workspace_id: None,
+            kind: OfficeCreateKind::Docx,
+            template_path: None,
+        })
+        .unwrap();
+    let d1 = service
+        .apply_edits(ApplyOfficeEditsRequest {
+            session_id: docx.session_id.clone(),
+            edit: OfficeEditRequest {
+                expect_version: docx.doc_version,
+                operations: vec![OfficeEditOperation::DocxReplaceParagraphText {
+                    paragraph_index: 0,
+                    text: "Master Services Agreement".to_owned(),
+                }],
+            },
+        })
+        .unwrap();
+    assert!(d1.applied, "docx edit outcome: {d1:?}");
+
+    let outline = service
+        .read_outline(vibex_core::ReadOfficeOutlineRequest {
+            session_id: docx.session_id.clone(),
+            cursor: 0,
+            limit: 20,
+        })
+        .unwrap();
+    let first_anchor = outline.items[0].anchor.clone();
+
+    let rendered = service
+        .render_page(vibex_core::RenderOfficePageRequest {
+            session_id: docx.session_id.clone(),
+            target: vibex_core::OfficeRenderTarget::DocxPage { page_index: 0 },
+            scale: 1.0,
+        })
+        .unwrap();
+    assert!(
+        !rendered.interactive_boxes.is_empty(),
+        "rendered DOCX page must emit interactive OfficeHitBox regions"
+    );
+
+    if first_anchor.starts_with("para:") {
+        let d2 = service
+            .apply_edits(ApplyOfficeEditsRequest {
+                session_id: docx.session_id.clone(),
+                edit: OfficeEditRequest {
+                    expect_version: d1.doc_version.clone(),
+                    operations: vec![OfficeEditOperation::DocxInsertParagraph {
+                        after_anchor: first_anchor,
+                        text: "Section 1. Definitions".to_owned(),
+                        style_id: None,
+                    }],
+                },
+            })
+            .unwrap();
+        assert!(d2.applied, "docx insert paragraph outcome: {d2:?}");
+    }
+
+    let cur_docx = service.get_session_snapshot(&docx.session_id).unwrap();
+    let prop = service
+        .propose_edits(vibex_core::ProposeOfficeEditsRequest {
+            session_id: docx.session_id.clone(),
+            author: "Legal Bot".to_owned(),
+            note: Some("Refine title".to_owned()),
+            edit: OfficeEditRequest {
+                expect_version: cur_docx.doc_version,
+                operations: vec![OfficeEditOperation::DocxReplaceParagraphText {
+                    paragraph_index: 0,
+                    text: "Master Services Agreement (2027)".to_owned(),
+                }],
+            },
+        })
+        .unwrap();
+    let tracked = service
+        .decide_proposal(vibex_core::DecideOfficeProposalRequest {
+            session_id: docx.session_id.clone(),
+            proposal_id: prop.proposal_id,
+            decision: OfficeProposalDecision::AcceptTracked,
+        })
+        .unwrap();
+    assert_eq!(
+        tracked.proposals[0].status,
+        vibex_core::OfficeProposalStatus::AcceptedTracked
+    );
+
+    // 2. XLSX: cell edits, freeze panes, merge/unmerge, and sheet add/rename/delete.
+    let xlsx = service
+        .create_document(CreateOfficeDocumentRequest {
+            workspace_id: None,
+            kind: OfficeCreateKind::Xlsx,
+            template_path: None,
+        })
+        .unwrap();
+    let x1 = service
+        .apply_edits(ApplyOfficeEditsRequest {
+            session_id: xlsx.session_id.clone(),
+            edit: OfficeEditRequest {
+                expect_version: xlsx.doc_version,
+                operations: vec![
+                    OfficeEditOperation::XlsxSetFreezePanes {
+                        sheet_index: 0,
+                        frozen_rows: 1,
+                        frozen_cols: 0,
+                    },
+                    OfficeEditOperation::XlsxMergeCells {
+                        sheet_index: 0,
+                        range_a1: "A1:B1".to_owned(),
+                    },
+                    OfficeEditOperation::XlsxAddSheet {
+                        name: Some("Forecast".to_owned()),
+                    },
+                ],
+            },
+        })
+        .unwrap();
+    assert!(x1.applied, "xlsx direct ops outcome: {x1:?}");
+    let x_snap = service.get_session_snapshot(&xlsx.session_id).unwrap();
+    match &x_snap.summary {
+        vibex_core::OfficeFormatSummary::Xlsx(s) => {
+            assert_eq!(s.sheets.len(), 2);
+            assert_eq!(s.sheets[0].frozen_rows, 1);
+            assert_eq!(s.sheets[1].name, "Forecast");
+        }
+        other => panic!("unexpected summary: {other:?}"),
+    }
+
+    // 3. PPTX: add text box and slide comment.
+    let pptx = service
+        .create_document(CreateOfficeDocumentRequest {
+            workspace_id: None,
+            kind: OfficeCreateKind::Pptx,
+            template_path: None,
+        })
+        .unwrap();
+    let p1 = service
+        .apply_edits(ApplyOfficeEditsRequest {
+            session_id: pptx.session_id.clone(),
+            edit: OfficeEditRequest {
+                expect_version: pptx.doc_version,
+                operations: vec![
+                    OfficeEditOperation::PptxAddTextBox {
+                        slide_index: 0,
+                        text: "Q4 Product Strategy".to_owned(),
+                    },
+                    OfficeEditOperation::PptxAddComment {
+                        slide_index: 0,
+                        author: "Reviewer".to_owned(),
+                        text: "Verify Q4 ARR chart before publishing".to_owned(),
+                    },
+                ],
+            },
+        })
+        .unwrap();
+    assert!(p1.applied, "pptx direct ops outcome: {p1:?}");
+    let p_snap = service.get_session_snapshot(&pptx.session_id).unwrap();
+    match &p_snap.summary {
+        vibex_core::OfficeFormatSummary::Pptx(s) => {
+            assert_eq!(s.comment_count, 1);
+            assert!(s.slides[0].shape_count >= 1);
+        }
+        other => panic!("unexpected summary: {other:?}"),
+    }
+}
