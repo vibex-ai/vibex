@@ -1,0 +1,398 @@
+//! Zero-copy typed bidirectional bridge between any host (GPUI desktop,
+//! native mobile, or headless tests) and `OfficeWorkbenchRoot`.
+
+use std::ops::Deref;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use nsh_core::{
+    element::ImageSrc,
+    geometry::{Points, Size, px},
+};
+use vibex_core::{
+    OfficeDocumentSnapshot, OfficeEditRefusal, OfficeExportFormat, OfficeGitDiffSummary,
+    OfficeHitBox, OfficeMetafilePayload, OfficeOutlinePage, OfficeProposalDecision,
+    OfficeProposalDiffRender, OfficeProposalId, OfficeRenderedImage, OfficeSearchPage,
+    OfficeSheetViewport,
+};
+use vibex_nsh_ui::{NshLocale, NshThemePalette, NshUiAppearance};
+
+/// Reserved optional desktop-only `NativeComponent` slot identifier for a
+/// future direct-GPU 60fps canvas mode (Phase 4+ escape hatch).
+pub const OFFICE_FAST_CANVAS_COMPONENT: &str = "vibex-office-fast-canvas";
+
+/// Pointer-equality `Arc<T>` wrapper so `OfficeBridge::push_snapshot_if_changed`
+/// compares multi-megabyte rendered page PNGs, sheet viewports, and outline
+/// pages in O(1) without deep byte scanning.
+#[derive(Debug)]
+pub struct PtrEqArc<T: ?Sized>(pub Arc<T>);
+
+impl<T: ?Sized> PtrEqArc<T> {
+    pub fn from_arc(inner: Arc<T>) -> Self {
+        Self(inner)
+    }
+}
+
+impl<T> PtrEqArc<T> {
+    pub fn new(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+}
+
+impl<T: ?Sized> Clone for PtrEqArc<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: ?Sized> PartialEq for PtrEqArc<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T: ?Sized> Eq for PtrEqArc<T> {}
+
+impl<T: ?Sized> Deref for PtrEqArc<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Operating mode of the Office NSH surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfficeSurfaceMode {
+    /// Standard interactive viewing, selection grounding, and proposal review.
+    #[default]
+    Workbench,
+    /// Two-tab Git Changes diff surface (`Semantic changes` | `Visual compare`).
+    GitDiff,
+}
+
+/// Active tab inside [`OfficeSurfaceMode::GitDiff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfficeGitDiffTab {
+    #[default]
+    Semantic,
+    Visual,
+}
+
+/// Backdrop mode for standalone `.emf` / `.wmf` vector metafile inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfficeMetafileBackdrop {
+    #[default]
+    Checkerboard,
+    Light,
+    Dark,
+}
+
+/// High-level lifecycle state of the Office surface.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum OfficeContentPhase {
+    #[default]
+    Empty,
+    Loading,
+    Ready,
+    Error {
+        code: String,
+        message: String,
+    },
+    Closed,
+}
+
+/// Pre-packaged rendered page, slide, or chart PNG ready for O(1) NSH mounting.
+#[derive(Debug, Clone)]
+pub struct OfficeRenderedPageEntry {
+    pub index: usize,
+    pub target_key: String,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub page_width_pt: f32,
+    pub page_height_pt: f32,
+    pub image_src: ImageSrc,
+    pub interactive_boxes: Vec<OfficeHitBox>,
+}
+
+impl OfficeRenderedPageEntry {
+    pub fn from_rendered(index: usize, rendered: &OfficeRenderedImage) -> Self {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&rendered.png_bytes);
+        let uri = format!("data:image/png;base64,{encoded}");
+        let layout_w = if rendered.page_width_pt > 1.0 {
+            rendered.page_width_pt
+        } else {
+            rendered.width_px.max(1) as f32
+        };
+        let layout_h = if rendered.page_height_pt > 1.0 {
+            rendered.page_height_pt
+        } else {
+            rendered.height_px.max(1) as f32
+        };
+        let image_src = ImageSrc::from(uri).size(Size {
+            width: Points(layout_w),
+            height: Points(layout_h),
+        });
+        Self {
+            index,
+            target_key: rendered.target_key.clone(),
+            width_px: rendered.width_px,
+            height_px: rendered.height_px,
+            page_width_pt: layout_w,
+            page_height_pt: layout_h,
+            image_src,
+            interactive_boxes: rendered.interactive_boxes.clone(),
+        }
+    }
+}
+
+/// Pre-packaged before/after visual diff pair for a selected staged proposal.
+#[derive(Debug, Clone)]
+pub struct OfficePreparedProposalDiff {
+    pub proposal_id: OfficeProposalId,
+    pub target_key: String,
+    pub before_page: Option<OfficeRenderedPageEntry>,
+    pub after_page: Option<OfficeRenderedPageEntry>,
+}
+
+impl OfficePreparedProposalDiff {
+    pub fn from_render(diff: &OfficeProposalDiffRender) -> Self {
+        Self {
+            proposal_id: diff.proposal_id.clone(),
+            target_key: diff.target_key.clone(),
+            before_page: diff
+                .before_png
+                .as_ref()
+                .map(|img| OfficeRenderedPageEntry::from_rendered(0, img)),
+            after_page: diff
+                .after_png
+                .as_ref()
+                .map(|img| OfficeRenderedPageEntry::from_rendered(0, img)),
+        }
+    }
+}
+
+/// Pre-packaged sanitized SVG markup for `.emf` / `.wmf` metafiles.
+#[derive(Debug, Clone)]
+pub struct OfficePreparedMetafile {
+    pub width_px: u32,
+    pub height_px: u32,
+    pub omitted_records: u64,
+    pub svg_src: ImageSrc,
+}
+
+impl OfficePreparedMetafile {
+    pub fn from_payload(payload: &OfficeMetafilePayload) -> Self {
+        let markup = String::from_utf8_lossy(&payload.svg_bytes);
+        let svg_src = ImageSrc::svg_markup(&markup).size(Size {
+            width: px(payload.width_px.max(1) as f32),
+            height: px(payload.height_px.max(1) as f32),
+        });
+        Self {
+            width_px: payload.width_px,
+            height_px: payload.height_px,
+            omitted_records: payload.omitted_records,
+            svg_src,
+        }
+    }
+}
+
+/// Active selection target inside DOCX, XLSX, PPTX, or Metafile stages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfficeActiveSelection {
+    pub anchor: String,
+    pub label: String,
+    pub formula_or_raw: Option<String>,
+    pub editable: bool,
+}
+
+/// Immutable O(1)-clonable state snapshot projected from the host into NSH.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OfficeUiSnapshot {
+    pub revision: u64,
+    pub locale: NshLocale,
+    pub dark_mode: bool,
+    pub theme_palette: Option<NshThemePalette>,
+    pub appearance: NshUiAppearance,
+    pub compact_mode: bool,
+    pub mode: OfficeSurfaceMode,
+    pub phase: OfficeContentPhase,
+
+    pub display_title: String,
+    pub relative_path: Option<String>,
+    pub system_open_available: bool,
+
+    pub document: Option<PtrEqArc<OfficeDocumentSnapshot>>,
+    pub outline: Option<PtrEqArc<OfficeOutlinePage>>,
+    pub rendered_pages: PtrEqArc<[OfficeRenderedPageEntry]>,
+    pub xlsx_viewport: Option<PtrEqArc<OfficeSheetViewport>>,
+    pub metafile: Option<PtrEqArc<OfficePreparedMetafile>>,
+    pub search_results: Option<PtrEqArc<OfficeSearchPage>>,
+    pub active_proposal_diff: Option<PtrEqArc<OfficePreparedProposalDiff>>,
+    pub git_diff: Option<PtrEqArc<OfficeGitDiffSummary>>,
+    pub git_base_pages: PtrEqArc<[OfficeRenderedPageEntry]>,
+
+    pub active_page_or_slide: usize,
+    pub active_sheet_index: usize,
+    pub zoom_percent: u16,
+    pub navigator_open: bool,
+    pub review_drawer_open: bool,
+    pub speaker_notes_open: bool,
+    pub form_fill_highlight: bool,
+    pub find_open: bool,
+    pub search_query: String,
+    pub active_search_hit: usize,
+    pub metafile_backdrop: OfficeMetafileBackdrop,
+    pub git_diff_tab: OfficeGitDiffTab,
+
+    pub selection: Option<OfficeActiveSelection>,
+    pub selected_proposal_id: Option<OfficeProposalId>,
+    pub external_disk_conflict: bool,
+    pub edit_refusal: Option<OfficeEditRefusal>,
+    pub status_notice: Option<String>,
+    pub busy: bool,
+}
+
+impl Default for OfficeUiSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            locale: NshLocale::En,
+            dark_mode: true,
+            theme_palette: None,
+            appearance: NshUiAppearance::default(),
+            compact_mode: false,
+            mode: OfficeSurfaceMode::Workbench,
+            phase: OfficeContentPhase::Empty,
+            display_title: String::new(),
+            relative_path: None,
+            system_open_available: false,
+            document: None,
+            outline: None,
+            rendered_pages: PtrEqArc::from_arc(Arc::from([])),
+            xlsx_viewport: None,
+            metafile: None,
+            search_results: None,
+            active_proposal_diff: None,
+            git_diff: None,
+            git_base_pages: PtrEqArc::from_arc(Arc::from([])),
+            active_page_or_slide: 0,
+            active_sheet_index: 0,
+            zoom_percent: 100,
+            navigator_open: true,
+            review_drawer_open: false,
+            speaker_notes_open: false,
+            form_fill_highlight: false,
+            find_open: false,
+            search_query: String::new(),
+            active_search_hit: 0,
+            metafile_backdrop: OfficeMetafileBackdrop::Checkerboard,
+            git_diff_tab: OfficeGitDiffTab::Semantic,
+            selection: None,
+            selected_proposal_id: None,
+            external_disk_conflict: false,
+            edit_refusal: None,
+            status_notice: None,
+            busy: false,
+        }
+    }
+}
+
+impl OfficeUiSnapshot {
+    pub fn pending_proposal_count(&self) -> usize {
+        self.document
+            .as_ref()
+            .map(|doc| {
+                doc.proposals
+                    .iter()
+                    .filter(|p| p.status == vibex_core::OfficeProposalStatus::Pending)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn anchor_has_pending_proposal(&self, anchor: &str) -> bool {
+        let Some(doc) = self.document.as_ref() else {
+            return false;
+        };
+        doc.proposals.iter().any(|p| {
+            p.status == vibex_core::OfficeProposalStatus::Pending
+                && p.hunks.iter().any(|h| {
+                    h.anchor == anchor
+                        || h.anchor.starts_with(anchor)
+                        || anchor.starts_with(&h.anchor)
+                })
+        })
+    }
+}
+
+/// Strongly-typed commands emitted from `OfficeWorkbenchRoot` back to the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfficeUiCommand {
+    ToggleNavigator,
+    ToggleReviewDrawer,
+    ToggleSpeakerNotes,
+    ToggleFormFillHighlight,
+    SetFindOpen(bool),
+    SearchQueryChanged(String),
+    StepSearchHit {
+        forward: bool,
+    },
+    SetZoomPercent(u16),
+    FitZoomWidth,
+    FitZoomPage,
+
+    SelectOutlineAnchor(String),
+    SelectPageOrSlide(usize),
+    SelectSheet(usize),
+    SheetViewportChanged {
+        sheet_index: usize,
+        row_start: u32,
+        row_count: u32,
+    },
+    SelectAnchor {
+        anchor: String,
+        label: String,
+        formula_or_raw: Option<String>,
+        editable: bool,
+    },
+    ClearSelection,
+
+    QuoteSelectionToChat {
+        anchor: String,
+    },
+    AskAgentToEdit {
+        anchor: String,
+        instruction: String,
+    },
+
+    SelectProposal(OfficeProposalId),
+    DecideProposal {
+        proposal_id: OfficeProposalId,
+        decision: OfficeProposalDecision,
+    },
+
+    Undo,
+    Redo,
+    Save,
+    SaveAs,
+    SaveMacroFreeCopy,
+    InstantiateFromTemplate,
+    UnlockTemplateInPlace,
+    ExportArtifact(OfficeExportFormat),
+    VerifyIntegrity,
+    OpenInSystemApp,
+    RetryLoad,
+    CloseDocument,
+
+    SetMetafileBackdrop(OfficeMetafileBackdrop),
+    SetGitDiffTab(OfficeGitDiffTab),
+    ReloadFromDisk,
+    KeepCurrentChanges,
+    SaveRefusalAsComment,
+    DismissEditRefusal,
+    DismissNotice,
+}
+
+/// Thread-safe bridge connecting the host and `OfficeWorkbenchRoot`.
+pub type OfficeBridge = vibex_nsh_ui::NshBridge<Arc<OfficeUiSnapshot>, OfficeUiCommand>;

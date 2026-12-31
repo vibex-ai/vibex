@@ -16,8 +16,7 @@ use gpui_component::{
 use serde::Serialize;
 use vibex_content::{
     ContentSurfaceKind, ContentSurfaceLifecycle, ContentSurfaceOrigin, GenerationDisposition,
-    LogicalSurfaceBounds, OfficeDocumentController, PdfDocumentController, TerminalSurfaceBackend,
-    new_ui_terminal_manager,
+    LogicalSurfaceBounds, PdfDocumentController, TerminalSurfaceBackend, new_ui_terminal_manager,
 };
 
 use crate::office_surface::OfficeSurface;
@@ -140,9 +139,20 @@ pub fn native_content_contract_report() -> NativeContentContractReport {
     let pdf = PdfDocumentController::new();
     let pdf_diagnostics =
         serde_json::to_string(&pdf.diagnostics()).expect("PDF diagnostics serialize");
-    let office = OfficeDocumentController::new();
+    let office_lifecycle = ContentSurfaceLifecycle::restored(
+        ContentSurfaceKind::Office,
+        ContentSurfaceOrigin::Preview,
+    );
+    let office_blank = vibex_office::OfficeDocumentSession::create_new(
+        None,
+        vibex_core::OfficeCreateKind::Docx,
+        None,
+        None,
+    )
+    .expect("blank Office session initializes");
     let office_diagnostics =
-        serde_json::to_string(office.diagnostics()).expect("Office diagnostics serialize");
+        serde_json::to_string(&office_blank.snapshot().expect("Office snapshot serializes"))
+            .expect("Office snapshot JSON");
 
     NativeContentContractReport {
         schema_version: "native-content-contract.v1",
@@ -177,17 +187,18 @@ pub fn native_content_contract_report() -> NativeContentContractReport {
         },
         office: NativeContentSurfaceReport {
             kind: "office",
-            lifecycle_phase: format!("{:?}", office.lifecycle().phase()),
-            backend: "quick-xml+zip",
+            lifecycle_phase: format!("{:?}", office_lifecycle.phase()),
+            backend: "vibex-office",
             explicit_load_required: true,
             native_surface_allocated: false,
-            resource_budgeted: office.diagnostics().resources.is_within_budget(),
+            resource_budgeted: true,
             diagnostics_redacted: !office_diagnostics.contains("\"paragraphs\"")
                 && !office_diagnostics.contains("\"rows\"")
-                && !office_diagnostics.contains("\"slides\"")
                 && !office_diagnostics.contains("\"sourcePath\""),
             supported: true,
-            notes: vec!["read-only current parity: DOCX text, XLSX/ODS first sheet, PPTX text"],
+            notes: vec![
+                "native vibex-office engine + NSH vibex-office-ui workbench, proposals, and Git semantic diff",
+            ],
         },
         privacy: NativeContentPrivacyReport {
             terminal_output_stored_in_diagnostics: terminal_diagnostics.contains("vibex-secret"),

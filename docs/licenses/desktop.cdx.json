@@ -38141,6 +38141,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:vibex-office-ui@0.2.3:dce4d8abc42a72c1",
+      "name": "vibex-office-ui",
+      "version": "0.2.3",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-office-ui@0.2.3",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/vibex-office-ui"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:vibex-operator@0.2.3:00a27b49ec568a47",
       "name": "vibex-operator",
       "version": "0.2.3",
@@ -54707,14 +54743,12 @@
       "ref": "cargo:vibex-content@0.2.3:f936269d77d1b44a",
       "dependsOn": [
         "cargo:pdfium-render@0.9.3:c19b7c6f923b580a",
-        "cargo:quick-xml@0.41.0:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:sha2@0.10.9:c19b7c6f923b580a",
         "cargo:url@2.5.8:c19b7c6f923b580a",
         "cargo:vibex-core@0.2.3:a1f32ad3e304847a",
-        "cargo:vibex-terminal@0.2.3:73363de7836b4dd0",
-        "cargo:zip@9.1.3:c19b7c6f923b580a"
+        "cargo:vibex-terminal@0.2.3:73363de7836b4dd0"
       ]
     },
     {
@@ -54892,6 +54926,7 @@
         "cargo:vibex-forge-ui@0.2.3:09f4cde5616a5327",
         "cargo:vibex-management-ui@0.2.3:8724af42ff3ea205",
         "cargo:vibex-nsh-ui@0.2.3:64ec2b2dcd3d53ef",
+        "cargo:vibex-office-ui@0.2.3:dce4d8abc42a72c1",
         "cargo:vibex-office@0.2.3:52ce050d1f2f6d04",
         "cargo:vibex-phone@0.2.3:450e50912b64b981",
         "cargo:vibex-realtime@0.2.3:e680f73b41889ebc",
@@ -55067,6 +55102,19 @@
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:vibex-brands@0.2.3:ce284250f9f249a9",
+        "cargo:vibex-ui@0.2.3:5b03b27578a01810"
+      ]
+    },
+    {
+      "ref": "cargo:vibex-office-ui@0.2.3:dce4d8abc42a72c1",
+      "dependsOn": [
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:vibex-core@0.2.3:a1f32ad3e304847a",
+        "cargo:vibex-nsh-ui@0.2.3:64ec2b2dcd3d53ef",
         "cargo:vibex-ui@0.2.3:5b03b27578a01810"
       ]
     },

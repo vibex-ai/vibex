@@ -52,9 +52,11 @@ pub fn content_preview_kind_for_path(path: &str) -> ContentPreviewKind {
             "aac" | "avi" | "flac" | "m4a" | "mkv" | "mov" | "mp3" | "mp4" | "ogg" | "wav" | "webm",
         ) => ContentPreviewKind::MediaExternalOnly,
         Some("pdf") => ContentPreviewKind::Pdf,
-        Some("doc" | "docx" | "xls" | "xlsx" | "ods" | "ppt" | "pptx") => {
-            ContentPreviewKind::Office
-        }
+        Some(
+            "doc" | "docx" | "dotx" | "docm" | "dotm" | "xls" | "xlsx" | "xltx" | "xlsm" | "xltm"
+            | "xlam" | "ods" | "ppt" | "pptx" | "potx" | "ppsx" | "pptm" | "potm" | "ppsm" | "ppam"
+            | "emf" | "wmf" | "vsdx",
+        ) => ContentPreviewKind::Office,
         _ => ContentPreviewKind::TextEditor,
     }
 }
@@ -268,6 +270,25 @@ mod tests {
             content_preview_kind_for_path("a.docx"),
             ContentPreviewKind::Office
         );
+        for variant in [
+            "template.dotx",
+            "macro.docm",
+            "sheet.xltx",
+            "model.xlsm",
+            "addin.xlam",
+            "deck.potx",
+            "show.ppsx",
+            "macros.pptm",
+            "diagram.emf",
+            "legacy.wmf",
+            "flow.vsdx",
+        ] {
+            assert_eq!(
+                content_preview_kind_for_path(variant),
+                ContentPreviewKind::Office,
+                "{variant} should route to the Office preview surface"
+            );
+        }
         assert_eq!(
             content_preview_kind_for_path("a.mp4"),
             ContentPreviewKind::MediaExternalOnly

@@ -145,7 +145,7 @@ use crate::hint_layer::{self, hint_notification};
 use crate::image_editor::ImageEditSession;
 use crate::locale;
 use crate::motion::{hover_blend, hover_listener};
-use crate::office_surface::OfficeSurface;
+use crate::office_surface::{OfficeSurface, OfficeSurfaceEvent};
 use crate::pdf_surface::PdfSurface;
 use crate::platform::{
     available_external_tools, open_external_url, open_native_terminal_for_path,
@@ -2921,6 +2921,8 @@ pub struct CodeWorkbench {
     stash_scroll: UniformListScrollHandle,
     preview_diff_lists: BTreeMap<String, PatchListState>,
     preview_diff_states: BTreeMap<String, UpstreamDiffStateEntry>,
+    office_diff_surfaces: BTreeMap<String, (String, Entity<OfficeSurface>)>,
+    office_subscriptions: BTreeMap<String, Subscription>,
     preview_commit_lists: BTreeMap<String, PatchListState>,
     preview_commit_diff_states: BTreeMap<String, UpstreamDiffStateEntry>,
     preview_commit_focus_requests: BTreeMap<String, u64>,
@@ -3234,6 +3236,8 @@ impl CodeWorkbench {
             stash_scroll: UniformListScrollHandle::new(),
             preview_diff_lists: BTreeMap::new(),
             preview_diff_states: BTreeMap::new(),
+            office_diff_surfaces: BTreeMap::new(),
+            office_subscriptions: BTreeMap::new(),
             preview_commit_lists: BTreeMap::new(),
             preview_commit_diff_states: BTreeMap::new(),
             preview_commit_focus_requests: BTreeMap::new(),
@@ -4978,6 +4982,7 @@ impl CodeWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.presentations.clear();
+        self.office_subscriptions.clear();
         self.markdown_view_modes.clear();
         self.markdown_toc_open.clear();
         self.image_viewer_states.clear();
@@ -5081,6 +5086,7 @@ impl CodeWorkbench {
         self.pending_file_tree_reveal = None;
         self.preview_diff_lists.clear();
         self.preview_diff_states.clear();
+        self.office_diff_surfaces.clear();
         self.preview_commit_lists.clear();
         self.preview_commit_diff_states.clear();
         self.preview_commit_focus_requests.clear();
@@ -5780,6 +5786,7 @@ impl CodeWorkbench {
         self.outline_overlay = None;
         self.conflict_diff = None;
         self.presentations.clear();
+        self.office_subscriptions.clear();
         self.close_all_lifecycles();
         self.file_tree = FileTreeProjection::default();
         self.git = GitWorkbenchState::default();
@@ -5961,6 +5968,7 @@ impl CodeWorkbench {
         self.backend = Some(backend.clone());
         self.pending_workspace = None;
         self.presentations.clear();
+        self.office_subscriptions.clear();
         self.markdown_view_modes.clear();
         self.markdown_toc_open.clear();
         self.image_viewer_states.clear();
@@ -11502,13 +11510,35 @@ impl CodeWorkbench {
         self.file_tasks.insert(format!("pdf:{path}"), task);
     }
 
+    fn subscribe_office_surface(
+        &mut self,
+        path: &str,
+        surface: &Entity<OfficeSurface>,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe(surface, |_this, _emitter, event, cx| match event {
+            OfficeSurfaceEvent::QuoteToChat { text } => {
+                cx.emit(CodeWorkbenchEvent::InsertComposerReference {
+                    text: text.clone(),
+                    focus: true,
+                });
+            }
+            OfficeSurfaceEvent::AskAgentToEdit {
+                workspace_id,
+                prompt,
+            } => {
+                cx.emit(CodeWorkbenchEvent::SendDiffReviewToAgent {
+                    workspace_id: workspace_id.clone(),
+                    prompt: prompt.clone(),
+                    auto_send: true,
+                });
+            }
+        });
+        self.office_subscriptions.insert(path.to_owned(), sub);
+    }
+
     fn open_office(&mut self, path: String, cx: &mut Context<Self>) {
-        self.presentations
-            .insert(path.clone(), FilePresentation::Loading);
-        let request_path = path.clone();
-        let runner = if is_local_external_path(&path) {
-            gpui_tokio::Tokio::spawn(cx, async move { local_external_file_path(&request_path) })
-        } else {
+        if !is_local_external_path(&path) {
             let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
             else {
                 self.presentations.insert(
@@ -11520,10 +11550,31 @@ impl CodeWorkbench {
                 );
                 return;
             };
-            gpui_tokio::Tokio::spawn(cx, async move {
-                materialize_preview_file(&backend, &workspace.id, &request_path).await
-            })
-        };
+            let local_path = self.local_page_path(&path);
+            let request_path = path.clone();
+            let workspace_id = workspace.id.clone();
+            let surface = cx.new(|cx| {
+                OfficeSurface::new_with_backend(
+                    backend,
+                    Some(workspace_id),
+                    request_path,
+                    local_path,
+                    cx,
+                )
+            });
+            self.subscribe_office_surface(&path, &surface, cx);
+            self.presentations
+                .insert(path, FilePresentation::Office(surface));
+            self.sync_file_watch(cx);
+            cx.notify();
+            return;
+        }
+
+        self.presentations
+            .insert(path.clone(), FilePresentation::Loading);
+        let request_path = path.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { local_external_file_path(&request_path) });
         let task_path = path.clone();
         let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
@@ -11532,6 +11583,7 @@ impl CodeWorkbench {
                 match outcome {
                     Ok(Ok(absolute)) => {
                         let surface = cx.new(|cx| OfficeSurface::new(Some(absolute), cx));
+                        this.subscribe_office_surface(&task_path, &surface, cx);
                         this.presentations
                             .insert(task_path, FilePresentation::Office(surface));
                     }
@@ -12255,10 +12307,14 @@ impl CodeWorkbench {
         let Some(root) = self.local_workspace_root.as_deref() else {
             return crate::file_watch::WatchTargets::default();
         };
+        let editor_paths = self.editors.buffers.keys();
+        let office_paths = self
+            .presentations
+            .iter()
+            .filter_map(|(path, pres)| matches!(pres, FilePresentation::Office(_)).then_some(path));
         crate::file_watch::WatchTargets::new(
-            self.editors
-                .buffers
-                .keys()
+            editor_paths
+                .chain(office_paths)
                 .filter(|path| !is_local_external_path(path))
                 .map(|path| (path.clone(), root.join(path))),
         )
@@ -12328,6 +12384,11 @@ impl CodeWorkbench {
         };
         let routed = crate::file_watch::route(watch.targets(), batch);
         for path in routed.into_keys() {
+            if let Some(FilePresentation::Office(surface)) = self.presentations.get(&path) {
+                let surface = surface.clone();
+                surface.update(cx, |s, cx| s.notify_disk_changed(cx));
+                continue;
+            }
             // A read already in flight for this path settles the state; a
             // second one for the same event would only duplicate the work.
             if !self.file_watch_reads.insert(path.clone()) {
@@ -12641,7 +12702,14 @@ impl CodeWorkbench {
                                 this.open_pdf(task_path.clone(), window, cx);
                             }
                             ContentPreviewKind::Office => {
-                                this.open_office(task_path.clone(), cx);
+                                if let Some(FilePresentation::Office(surface)) =
+                                    this.presentations.get(&task_path)
+                                {
+                                    let surface = surface.clone();
+                                    surface.update(cx, |s, cx| s.notify_disk_changed(cx));
+                                } else {
+                                    this.open_office(task_path.clone(), cx);
+                                }
                             }
                             ContentPreviewKind::MediaExternalOnly => {
                                 this.presentations
@@ -13039,6 +13107,9 @@ impl CodeWorkbench {
         self.cleanup_closed_tab_stash(tab_id);
         self.preview_diff_lists.remove(tab_id);
         self.preview_diff_states.remove(tab_id);
+        if let Some((_, surface)) = self.office_diff_surfaces.remove(tab_id) {
+            surface.update(cx, |s, cx| s.release_resources(cx));
+        }
         self.preview_commit_lists.remove(tab_id);
         self.preview_commit_diff_states.remove(tab_id);
         self.preview_commit_focus_requests.remove(tab_id);
@@ -13118,7 +13189,10 @@ impl CodeWorkbench {
             self.editors.close(path, force);
             if force || !self.editors.buffers.contains_key(path) {
                 self.editor_bindings.remove(path);
-                self.presentations.remove(path);
+                self.office_subscriptions.remove(path);
+                if let Some(FilePresentation::Office(surface)) = self.presentations.remove(path) {
+                    surface.update(cx, |s, cx| s.release_resources(cx));
+                }
                 self.markdown_view_modes.remove(path);
                 self.markdown_toc_open.remove(path);
                 self.image_viewer_states.remove(path);
@@ -15167,6 +15241,7 @@ impl CodeWorkbench {
                             staged: true,
                         });
                         this.preview_diff_states.remove(&tab_id);
+                        this.office_diff_surfaces.remove(&tab_id);
                         this.load_diff(
                             GitSelectionKey {
                                 path: path.clone(),
@@ -16992,6 +17067,7 @@ impl CodeWorkbench {
                         this.git_conflict_files.remove(&task_path);
                         this.conflict_diff_tasks.remove(&task_path);
                         this.preview_diff_states.remove(&tab_id);
+                        this.office_diff_surfaces.remove(&tab_id);
                         this.git.diffs.remove(&GitSelectionKey {
                             path: task_path.clone(),
                             staged: false,
@@ -26009,9 +26085,38 @@ impl CodeWorkbench {
             state
         };
 
+        let is_office_diff = content_preview_kind_for_path(&path) == ContentPreviewKind::Office;
+        let office_diff_surface = if is_office_diff
+            && let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        {
+            if let Some((cached_rev, existing)) = self.office_diff_surfaces.get_mut(tab_id) {
+                if *cached_rev != doc_revision {
+                    *cached_rev = doc_revision.clone();
+                    existing.update(cx, |s, cx| s.notify_disk_changed(cx));
+                }
+                Some(existing.clone())
+            } else {
+                let local_path = self.local_page_path(&path);
+                let workspace_id = workspace.id.clone();
+                let rel_path = path.clone();
+                let surface = cx.new(|cx| {
+                    OfficeSurface::new_git_diff(backend, workspace_id, rel_path, local_path, cx)
+                });
+                self.office_diff_surfaces
+                    .insert(tab_id.to_owned(), (doc_revision.clone(), surface.clone()));
+                Some(surface)
+            }
+        } else {
+            None
+        };
+
         let mut fallback_list_state = None;
         let mut fallback_hunk_indices = Vec::new();
-        let list = if let Some(ref diff_state) = upstream_diff_state {
+        let list = if let Some(office_surface) = office_diff_surface {
+            office_surface
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element()
+        } else if let Some(ref diff_state) = upstream_diff_state {
             self.attach_diff_review_annotations(
                 UpstreamDiff::new(diff_state)
                     .size_full()
