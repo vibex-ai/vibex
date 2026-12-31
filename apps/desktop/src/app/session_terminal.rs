@@ -3869,11 +3869,13 @@ impl VibexWorkbench {
             0.0
         };
         // While a docked side panel animates open or closed, lock the centered
-        // single-session conversation column to the narrower endpoint of the
-        // transition (`min(start_inner, end_inner)`). The outer sheet card and
-        // pinned scrollbar glide continuously along the panel seam, while prose
-        // reflows at most once (at `t = 0` on open, or `t = 200ms` on close)
-        // instead of rewrapping through 12–24 discrete widths mid-slide.
+        // single-session conversation column to the transition's target inner
+        // width (`end_inner`). Prose reflows at most once at `t = 0` instead of
+        // rewrapping through 12–24 discrete widths mid-slide — and on close,
+        // `TimelineDockLockContainer` translates the target-width surface
+        // continuously from its pre-close edge into the final centered spine as
+        // the panel retracts, eliminating the left-parked stall and end-of-slide
+        // snap while the composer widens cleanly along the moving seam.
         let single_session_timeline_active = agent_open
             && !new_session_open
             && !page_in_panel_slot
@@ -3930,8 +3932,7 @@ impl VibexWorkbench {
                 preview_animation.target_value,
                 right_rail_animation.target_value,
             );
-            let locked = start_inner.min(end_inner);
-            (locked >= 120.0).then(|| {
+            (end_inner >= 120.0).then(|| {
                 let content_max = session_content_max_width(self.ui_state.session.content_width);
                 let rail_enabled = self.ui_state.session.turn_preview_rail;
                 let pad_top = self.timeline_list_padding_top_px;
@@ -3945,16 +3946,22 @@ impl VibexWorkbench {
                     timeline_layout_width_changed(Some(start_prose_w), Some(end_prose_w));
                 let right_travelling = preview_travelling || right_rail_animation.is_travelling();
                 let left_travelling = sidebar_animation.is_travelling();
-                let align = if !prose_width_changes || (right_travelling && left_travelling) {
-                    TimelineDockLockAlign::Center
+                let anchor = if (!prose_width_changes && start_insets == end_insets)
+                    || (right_travelling && left_travelling)
+                {
+                    TimelineDockLockAnchor::Center
                 } else if right_travelling {
-                    TimelineDockLockAlign::Start
+                    TimelineDockLockAnchor::Start
                 } else {
-                    TimelineDockLockAlign::End
+                    TimelineDockLockAnchor::End
                 };
                 TimelineDockWidthLock {
-                    width: locked,
-                    align,
+                    width: end_inner,
+                    anchor,
+                    inset: end_insets.horizontal,
+                    prose_width: end_prose_w,
+                    content_max_width: content_max,
+                    lock_composer: end_inner <= start_inner,
                 }
             })
         } else {

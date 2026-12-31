@@ -542,29 +542,220 @@ pub(in crate::app) fn render_docked_panel_width_spacer(
         .into_any_element()
 }
 
-/// Horizontal alignment of the locked single-session conversation column while
-/// a docked side panel animates open or closed.
+/// Horizontal anchor rule for the locked single-session conversation column
+/// while a docked side panel animates open or closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::app) enum TimelineDockLockAlign {
-    /// Both transition endpoints share the same effective prose width (wide
-    /// window above the content cap): center the locked column so both `t = 0`
-    /// and `t = 200ms` have 0px jump while the prose glides monotonically.
+pub(in crate::app) enum TimelineDockLockAnchor {
+    /// Center the locked surface in the live sheet (`(W - locked) * 0.5`).
+    /// Used when both endpoints share identical prose width and insets, or
+    /// when both left and right panels travel simultaneously.
     Center,
-    /// A right docked panel is travelling and prose wraps differently: pin to
-    /// the center sheet's stationary left edge so text never whiplashes right
-    /// then left and `TimelineSurfaceView` / `ComposerView` keep identical
-    /// bounds for 100% retained reuse across every tween frame.
+    /// A right docked panel is travelling (the center sheet's left edge is
+    /// stationary). Tracks the live viewport's natural centered column
+    /// (`max((W - cap) * 0.5, inset)`) so the prose's left edge never jumps on
+    /// open or close, never overlaps the left turn-preview rail, and glides
+    /// smoothly into center without stalling on the left until settle.
     Start,
-    /// The left inline sidebar is travelling and prose wraps differently: pin
-    /// to the center sheet's stationary right edge for zero whiplash and 100%
-    /// retained reuse across every tween frame.
+    /// The left inline sidebar is travelling (the center sheet's right edge is
+    /// stationary). Mirror of [`Self::Start`]: tracks
+    /// `min((W + cap) * 0.5, W - inset)` so the prose's right edge stays
+    /// anchored while narrow and glides smoothly into center once above the
+    /// content cap.
     End,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::app) struct TimelineDockWidthLock {
+    /// Fixed layout width held by `TimelineSurfaceView` across the transition
+    /// (the transition's target inner width `end_inner`).
     pub(in crate::app) width: f32,
-    pub(in crate::app) align: TimelineDockLockAlign,
+    pub(in crate::app) anchor: TimelineDockLockAnchor,
+    /// Effective horizontal inset inside [`Self::width`] (`session_content_insets`).
+    pub(in crate::app) inset: f32,
+    /// Effective prose box width inside [`Self::width`] (`timeline_content_width`).
+    pub(in crate::app) prose_width: f32,
+    /// Optional session content max-width cap (`Narrow` / `Standard`; `None` for `Full`).
+    pub(in crate::app) content_max_width: Option<f32>,
+    /// Whether `ComposerView` shares this fixed-width lock container.
+    ///
+    /// True when the center sheet is narrowing (`end_inner <= start_inner`,
+    /// e.g. opening a panel) so `ComposerView` stays unclipped, shares the
+    /// timeline's exact right edge, and avoids calling `VibexWorkbench::update`
+    /// while stationary. False when expanding (`end_inner > start_inner`, e.g.
+    /// closing a panel) so the composer pill smoothly expands along the
+    /// retracting panel seam without clipping its right-side controls.
+    pub(in crate::app) lock_composer: bool,
+}
+
+impl TimelineDockWidthLock {
+    /// Horizontal offset applied to the locked [`Self::width`] surface inside a
+    /// live center sheet of width `viewport_width`.
+    ///
+    /// Evaluates to `0.0` once `viewport_width == self.width`, guaranteeing a
+    /// zero-pixel handoff when the lock releases on settle.
+    pub(in crate::app) fn offset_x_for_viewport(&self, viewport_width: f32) -> f32 {
+        if !viewport_width.is_finite() || viewport_width <= 0.0 {
+            return 0.0;
+        }
+        let locked_prose_left = ((self.width - self.prose_width) * 0.5).max(0.0);
+        match self.anchor {
+            TimelineDockLockAnchor::Center => (viewport_width - self.width) * 0.5,
+            TimelineDockLockAnchor::Start => {
+                let live_prose_left = match self.content_max_width {
+                    Some(cap) => ((viewport_width - cap) * 0.5).max(self.inset),
+                    None => self.inset,
+                };
+                live_prose_left - locked_prose_left
+            }
+            TimelineDockLockAnchor::End => {
+                let locked_prose_right = self.width - locked_prose_left;
+                let live_prose_right = match self.content_max_width {
+                    Some(cap) => ((viewport_width + cap) * 0.5).min(viewport_width - self.inset),
+                    None => viewport_width - self.inset,
+                };
+                live_prose_right - locked_prose_right
+            }
+        }
+    }
+
+    pub(in crate::app) fn composer_lock(self) -> Option<Self> {
+        self.lock_composer.then_some(self)
+    }
+}
+
+/// Layout wrapper that holds a conversation surface at its target width during
+/// a docked side-panel transition while translating its horizontal origin in
+/// lockstep with the live laid-out sheet width.
+///
+/// Driving the offset from `bounds.size.width` inside `prepaint` keeps motion
+/// frame-synchronized with [`DockedPanelSpacerView`] (zero clock drift) while
+/// keeping `GlobalElementId` stable across resting and travelling frames.
+pub(in crate::app) struct TimelineDockLockContainer {
+    lock: Option<TimelineDockWidthLock>,
+    fill_height: bool,
+    child: AnyElement,
+}
+
+impl TimelineDockLockContainer {
+    pub(in crate::app) fn new(
+        lock: Option<TimelineDockWidthLock>,
+        fill_height: bool,
+        child: AnyElement,
+    ) -> Self {
+        Self {
+            lock,
+            fill_height,
+            child,
+        }
+    }
+}
+
+impl Element for TimelineDockLockContainer {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style {
+            display: gpui::Display::Flex,
+            flex_direction: gpui::FlexDirection::Row,
+            ..Default::default()
+        };
+        style.size.width = relative(1.0).into();
+        style.min_size.width = px(0.0).into();
+        if self.fill_height {
+            style.size.height = relative(1.0).into();
+            style.min_size.height = px(0.0).into();
+            style.overflow = point(gpui::Overflow::Hidden, gpui::Overflow::Hidden);
+        } else {
+            style.flex_shrink = 0.0;
+        }
+        let child_layout = self.child.request_layout(window, cx);
+        (window.request_layout(style, [child_layout], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let offset_x = self
+            .lock
+            .map(|lock| lock.offset_x_for_viewport(f32::from(bounds.size.width)))
+            .unwrap_or(0.0);
+        let mut prepaint_child = |window: &mut Window| {
+            if offset_x.abs() >= 0.01 {
+                window.with_element_offset(point(px(offset_x), px(0.0)), |window| {
+                    self.child.prepaint(window, cx);
+                });
+            } else {
+                self.child.prepaint(window, cx);
+            }
+        };
+        if self.fill_height {
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), prepaint_child);
+        } else {
+            prepaint_child(window);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.fill_height {
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                self.child.paint(window, cx);
+            });
+        } else {
+            self.child.paint(window, cx);
+        }
+    }
+}
+
+pub(in crate::app) fn render_timeline_dock_locked_slot(
+    lock: Option<TimelineDockWidthLock>,
+    fill_height: bool,
+    child: AnyElement,
+) -> AnyElement {
+    let inner = div()
+        .when(fill_height, |el| {
+            el.h_full().min_h_0().flex().flex_col().overflow_hidden()
+        })
+        .when_else(
+            lock.is_some(),
+            |el| {
+                el.w(px(lock.map(|lock| lock.width).unwrap_or_default()))
+                    .flex_none()
+            },
+            |el| el.flex_1().min_w_0(),
+        )
+        .child(child)
+        .into_any_element();
+    TimelineDockLockContainer::new(lock, fill_height, inner).into_any_element()
 }
 
 /// Cached shell handles allowing [`TimelineView`] to pass through streaming
@@ -626,42 +817,15 @@ pub(in crate::app) fn render_timeline_passthrough_shell(
                 });
             });
         })
-        .child(
-            match snapshot.locked_content_width.map(|lock| lock.align) {
-                Some(TimelineDockLockAlign::Start) => h_flex().justify_start(),
-                Some(TimelineDockLockAlign::End) => h_flex().justify_end(),
-                _ => h_flex().justify_center(),
-            }
-            .size_full()
-            .min_h_0()
-            .min_w_0()
-            .overflow_hidden()
-            .child(
-                div()
-                    .h_full()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .when_else(
-                        snapshot.locked_content_width.is_some(),
-                        |el| {
-                            el.w(px(snapshot
-                                .locked_content_width
-                                .map(|lock| lock.width)
-                                .unwrap_or_default()))
-                                .flex_none()
-                        },
-                        |el| el.flex_1().min_w_0(),
-                    )
-                    .child(
-                        snapshot
-                            .surface_view
-                            .clone()
-                            .cached(StyleRefinement::default().size_full()),
-                    ),
-            ),
-        )
+        .child(render_timeline_dock_locked_slot(
+            snapshot.locked_content_width,
+            true,
+            snapshot
+                .surface_view
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+        ))
         .child(crate::gpui_ext::pinned_scrollbar_overlay(
             ElementId::Name(
                 format!(
@@ -711,31 +875,13 @@ pub(in crate::app) fn render_timeline_passthrough_shell(
                     ))
                 }),
         )
-        .child(
-            match snapshot.locked_content_width.map(|lock| lock.align) {
-                Some(TimelineDockLockAlign::Start) => h_flex().justify_start(),
-                Some(TimelineDockLockAlign::End) => h_flex().justify_end(),
-                _ => h_flex().justify_center(),
-            }
-            .w_full()
-            .min_w_0()
-            .flex_none()
-            .child(
-                div()
-                    .when_else(
-                        snapshot.locked_content_width.is_some(),
-                        |el| {
-                            el.w(px(snapshot
-                                .locked_content_width
-                                .map(|lock| lock.width)
-                                .unwrap_or_default()))
-                                .flex_none()
-                        },
-                        |el| el.flex_1().min_w_0(),
-                    )
-                    .child(snapshot.composer_view.clone()),
-            ),
-        )
+        .child(render_timeline_dock_locked_slot(
+            snapshot
+                .locked_content_width
+                .and_then(TimelineDockWidthLock::composer_lock),
+            false,
+            snapshot.composer_view.clone().into_any_element(),
+        ))
         .when_some(snapshot.rail_view.clone(), |this, rail| {
             this.child(
                 div()

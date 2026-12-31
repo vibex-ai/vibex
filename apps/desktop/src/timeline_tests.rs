@@ -9415,6 +9415,76 @@ fn build_full_workbench_smoothness_fixture<'a>(
     (workbench, session_id, cx)
 }
 
+#[test]
+fn timeline_dock_width_lock_offset_tracks_centered_spine_without_settle_jump() {
+    // Closing a right panel in a ~1200px window with Standard (820px) width and
+    // pinned turn-preview rail (inset 43.2px): 826 -> 1123.
+    let close_right = TimelineDockWidthLock {
+        width: 1123.0,
+        anchor: TimelineDockLockAnchor::Start,
+        inset: 43.2,
+        prose_width: 820.0,
+        content_max_width: Some(820.0),
+        lock_composer: false,
+    };
+    let locked_prose_left = (1123.0 - 820.0) * 0.5;
+    // Frame 0 (W = 826): prose left edge stays anchored at 43.2px (0px left jump).
+    let off_start = close_right.offset_x_for_viewport(826.0);
+    assert!((locked_prose_left + off_start - 43.2).abs() < 0.01);
+    // Above the cap + 2*inset threshold (906.4px), prose tracks exact viewport center.
+    let off_mid = close_right.offset_x_for_viewport(1000.0);
+    assert!((locked_prose_left + off_mid - (1000.0 - 820.0) * 0.5).abs() < 0.01);
+    assert!(off_mid > off_start);
+    // At settled target width (1123px), offset is exactly 0.0 (0px jump on unlock).
+    assert!(close_right.offset_x_for_viewport(1123.0).abs() < 0.01);
+    assert!(close_right.composer_lock().is_none());
+
+    // Opening the same right panel: 1123 -> 826.
+    let open_right = TimelineDockWidthLock {
+        width: 826.0,
+        anchor: TimelineDockLockAnchor::Start,
+        inset: 43.2,
+        prose_width: 826.0 - 86.4,
+        content_max_width: Some(820.0),
+        lock_composer: true,
+    };
+    // Frame 0 (W = 1123): prose left edge stays at 151.5px (0px left jump).
+    assert!((43.2 + open_right.offset_x_for_viewport(1123.0) - 151.5).abs() < 0.01);
+    // Glides monotonically left down to 0.0 at 906.4px and stays 0.0 to 826px.
+    assert!(open_right.offset_x_for_viewport(1000.0) > 0.0);
+    assert!(open_right.offset_x_for_viewport(906.4).abs() < 0.01);
+    assert!(open_right.offset_x_for_viewport(826.0).abs() < 0.01);
+    assert!(open_right.composer_lock().is_some());
+
+    // Uncapped narrow window or Full-width mode: stays pinned at 0.0 with zero whiplash.
+    let close_full = TimelineDockWidthLock {
+        width: 1123.0,
+        anchor: TimelineDockLockAnchor::Start,
+        inset: 43.2,
+        prose_width: 1123.0 - 86.4,
+        content_max_width: None,
+        lock_composer: false,
+    };
+    assert!(close_full.offset_x_for_viewport(826.0).abs() < 0.01);
+    assert!(close_full.offset_x_for_viewport(1123.0).abs() < 0.01);
+
+    // Mirror symmetry for closing the left inline sidebar: 826 -> 1123.
+    let close_left = TimelineDockWidthLock {
+        width: 1123.0,
+        anchor: TimelineDockLockAnchor::End,
+        inset: 43.2,
+        prose_width: 820.0,
+        content_max_width: Some(820.0),
+        lock_composer: false,
+    };
+    let locked_prose_right = 1123.0 - locked_prose_left;
+    let left_start = close_left.offset_x_for_viewport(826.0);
+    assert!((locked_prose_right + left_start - (826.0 - 43.2)).abs() < 0.01);
+    let left_mid = close_left.offset_x_for_viewport(1000.0);
+    assert!((locked_prose_right + left_mid - (1000.0 + 820.0) * 0.5).abs() < 0.01);
+    assert!(close_left.offset_x_for_viewport(1123.0).abs() < 0.01);
+}
+
 #[gpui::test]
 fn docked_right_panel_open_locks_conversation_width_without_mid_slide_rewrap_or_live_chase(
     cx: &mut TestAppContext,
@@ -9440,7 +9510,7 @@ fn docked_right_panel_open_locks_conversation_width_without_mid_slide_rewrap_or_
         )
     });
 
-    // --- Part 1: Medium window (1280x820) where prose wraps narrower ---
+    // --- Part 1a: Medium window (1280x820) OPEN where prose wraps narrower ---
     let tv_before = timeline_view.read_with(cx, |v, _| v.render_count.get());
     let sv_before = surface_view.read_with(cx, |v, _| v.render_count.get());
     let cv_before = composer_view.read_with(cx, |v, _| v.render_count.get());
@@ -9489,10 +9559,9 @@ fn docked_right_panel_open_locks_conversation_width_without_mid_slide_rewrap_or_
         "docked right panel must narrow the conversation column (start={start_w}, end={:?})",
         distinct_widths
     );
-    assert_eq!(
-        distinct_origins_x.len(),
-        1,
-        "when prose wraps narrower on a right-panel open, the locked column must anchor to the stationary left edge without right-then-left whiplash: {distinct_origins_x:?}"
+    assert!(
+        distinct_origins_x.windows(2).all(|pair| pair[1] < pair[0]),
+        "when prose wraps narrower on a right-panel open, the locked column must move strictly monotonically left without right-then-left whiplash: {distinct_origins_x:?}"
     );
     assert!(
         !live_chase_armed,
@@ -9500,18 +9569,103 @@ fn docked_right_panel_open_locks_conversation_width_without_mid_slide_rewrap_or_
     );
     assert!(
         sv_panel < tv_panel,
-        "stationary locked TimelineSurfaceView must remain retained across intermediate animation frames instead of rebuilding on every slide frame (sv={sv_panel}, tv={tv_panel}, cv={cv_panel})"
+        "locked TimelineSurfaceView must remain retained once anchored instead of rebuilding on every slide frame (sv={sv_panel}, tv={tv_panel}, cv={cv_panel})"
     );
     assert!(
         workbench.read_with(cx, |w, _| w.timeline_dock_locked_width.is_none()),
         "width lock must release cleanly once the 200ms slide settles"
     );
 
-    // --- Part 2: Wide window (1920x900) where prose stays capped at 820px ---
+    // --- Part 1b: Medium window (1280x820) CLOSE adopts target width immediately and glides smoothly right ---
     workbench.update(cx, |w, cx| {
         w.set_preview_visible_flag(false);
         cx.notify();
     });
+    let mut close_widths = Vec::new();
+    let mut close_origins_x = Vec::new();
+    let mut close_live_chase = false;
+    let mut close_last_locked_bounds: Option<(f32, f32)> = None;
+    let mut close_first_settled_bounds: Option<(f32, f32)> = None;
+    let mut close_mid_slide_lines_shaped = 0u64;
+    for frame in 0..16 {
+        if frame == 2 {
+            // Measure text shaping strictly across intermediate glide frames
+            // (frames 2..15), after frame 0's single target-width reflow and
+            // frame 1's height-corrected viewport reveal of newly visible turns.
+            cx.update(|window, _| window.reset_layout_stats());
+        }
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            let _ = window.draw(cx);
+        });
+        let (list_origin_x, list_w, smooth_active, locked_active) =
+            workbench.read_with(cx, |w, _| {
+                let bounds = w.timeline_scroll.viewport_bounds();
+                (
+                    f32::from(bounds.origin.x).round(),
+                    f32::from(bounds.size.width).round(),
+                    w.timeline_smooth_scroll.is_active(),
+                    w.timeline_dock_locked_width.is_some(),
+                )
+            });
+        if locked_active {
+            close_last_locked_bounds = Some((list_origin_x, list_w));
+        } else if close_first_settled_bounds.is_none() {
+            close_first_settled_bounds = Some((list_origin_x, list_w));
+        }
+        if close_widths.last().copied() != Some(list_w) {
+            close_widths.push(list_w);
+        }
+        if close_origins_x.last().copied() != Some(list_origin_x) {
+            close_origins_x.push(list_origin_x);
+        }
+        close_live_chase |= smooth_active;
+        if frame == 15 {
+            close_mid_slide_lines_shaped =
+                cx.update(|window, _| window.layout_stats().lines_shaped);
+        }
+    }
+    assert_eq!(
+        close_widths.len(),
+        1,
+        "closing a docked right panel must adopt its final target width immediately on frame 0 instead of stalling at the narrow width until settle: {close_widths:?}"
+    );
+    assert!(
+        (close_widths[0] - start_w).abs() <= 2.0,
+        "closing the docked right panel must immediately restore the settled target width (start={start_w}, close={close_widths:?})"
+    );
+    assert!(
+        close_origins_x.len() >= 4,
+        "closing a docked right panel must glide the conversation smoothly rightward across frames instead of parking on the left until settle: {close_origins_x:?}"
+    );
+    assert!(
+        close_origins_x.windows(2).all(|pair| pair[1] > pair[0]),
+        "right-panel close glide must move strictly monotonically right without reversal: {close_origins_x:?}"
+    );
+    let (last_locked_x, last_locked_w) =
+        close_last_locked_bounds.expect("right-panel close must hold width lock while travelling");
+    let (settled_x, settled_w) =
+        close_first_settled_bounds.expect("right-panel close must settle cleanly within 16 frames");
+    assert!(
+        (settled_x - last_locked_x).abs() <= 2.0 && (settled_w - last_locked_w).abs() <= 2.0,
+        "releasing the dock width lock on settle must not jump position or width (last_locked=({last_locked_x}, {last_locked_w}), settled=({settled_x}, {settled_w}))"
+    );
+    assert_eq!(
+        close_mid_slide_lines_shaped, 0,
+        "right-panel close must reshape zero text lines across intermediate glide frames"
+    );
+    assert!(
+        !close_live_chase,
+        "widening a finished conversation on close must never arm LiveChase"
+    );
+    assert!(
+        workbench.read_with(cx, |w, _| w.timeline_dock_locked_width.is_none()),
+        "width lock must release cleanly once the close slide settles"
+    );
+
+    // --- Part 2: Wide window (1920x900) where prose stays capped at 820px ---
     cx.simulate_resize(size(px(1920.0), px(900.0)));
     for _ in 0..16 {
         cx.executor().advance_clock(Duration::from_millis(16));
@@ -9578,6 +9732,64 @@ fn docked_right_panel_open_locks_conversation_width_without_mid_slide_rewrap_or_
         "capped prose sliding horizontally on a wide window must reshape zero text lines"
     );
     assert!(!wide_live_chase);
+
+    // Wide-window CLOSE: zero lines shaped, single target width, strictly monotonic rightward glide.
+    cx.update(|window, _| window.reset_layout_stats());
+    workbench.update(cx, |w, cx| {
+        w.set_preview_visible_flag(false);
+        cx.notify();
+    });
+    let mut wide_close_widths = Vec::new();
+    let mut wide_close_origins_x = Vec::new();
+    let mut wide_close_live_chase = false;
+    for _ in 0..16 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            let _ = window.draw(cx);
+        });
+        let (origin_x, list_w, smooth_active) = workbench.read_with(cx, |w, _| {
+            let bounds = w.timeline_scroll.viewport_bounds();
+            (
+                f32::from(bounds.origin.x).round(),
+                f32::from(bounds.size.width).round(),
+                w.timeline_smooth_scroll.is_active(),
+            )
+        });
+        if wide_close_widths.last().copied() != Some(list_w) {
+            wide_close_widths.push(list_w);
+        }
+        if wide_close_origins_x.last().copied() != Some(origin_x) {
+            wide_close_origins_x.push(origin_x);
+        }
+        wide_close_live_chase |= smooth_active;
+    }
+    let wide_close_stats = cx.update(|window, _| window.layout_stats());
+    assert_eq!(
+        wide_close_widths.len(),
+        1,
+        "wide-window close must hold its single target width across the entire slide: {wide_close_widths:?}"
+    );
+    assert!(
+        (wide_close_widths[0] - wide_start_w).abs() <= 2.0,
+        "wide-window close must restore the full column width immediately (start={wide_start_w}, close={wide_close_widths:?})"
+    );
+    assert!(
+        wide_close_origins_x.len() >= 6,
+        "wide-window close must glide smoothly right across frames: {wide_close_origins_x:?}"
+    );
+    assert!(
+        wide_close_origins_x
+            .windows(2)
+            .all(|pair| pair[1] > pair[0]),
+        "wide-window close glide must move strictly monotonically right: {wide_close_origins_x:?}"
+    );
+    assert_eq!(
+        wide_close_stats.lines_shaped, 0,
+        "wide-window close sliding horizontally must reshape zero text lines"
+    );
+    assert!(!wide_close_live_chase);
 }
 
 #[gpui::test]

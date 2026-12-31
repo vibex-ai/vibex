@@ -5123,37 +5123,13 @@ impl VibexWorkbench {
                     }),
                 )
             })
-            .child(
-                match locked_width.map(|lock| lock.align) {
-                    Some(TimelineDockLockAlign::Start) => h_flex().justify_start(),
-                    Some(TimelineDockLockAlign::End) => h_flex().justify_end(),
-                    _ => h_flex().justify_center(),
-                }
-                .size_full()
-                .min_h_0()
-                .min_w_0()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .when_else(
-                            locked_width.is_some(),
-                            |el| {
-                                el.w(px(locked_width.map(|lock| lock.width).unwrap_or_default()))
-                                    .flex_none()
-                            },
-                            |el| el.flex_1().min_w_0(),
-                        )
-                        .child(
-                            self.ensure_timeline_surface_view(live_session_id.as_ref(), cx)
-                                .cached(StyleRefinement::default().size_full()),
-                        ),
-                ),
-            )
+            .child(render_timeline_dock_locked_slot(
+                locked_width,
+                true,
+                self.ensure_timeline_surface_view(live_session_id.as_ref(), cx)
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element(),
+            ))
             // Keep the scrollbar overlay outside `TimelineSurfaceView` so
             // `Scrollbar`'s scroll-offset reads never land in
             // `TimelineSurfaceView`'s retained dependencies; `gpui-fast`'s
@@ -5196,27 +5172,11 @@ impl VibexWorkbench {
             if composer_fullscreen {
                 composer_view
             } else {
-                match locked_width.map(|lock| lock.align) {
-                    Some(TimelineDockLockAlign::Start) => h_flex().justify_start(),
-                    Some(TimelineDockLockAlign::End) => h_flex().justify_end(),
-                    _ => h_flex().justify_center(),
-                }
-                .w_full()
-                .min_w_0()
-                .flex_none()
-                .child(
-                    div()
-                        .when_else(
-                            locked_width.is_some(),
-                            |el| {
-                                el.w(px(locked_width.map(|lock| lock.width).unwrap_or_default()))
-                                    .flex_none()
-                            },
-                            |el| el.flex_1().min_w_0(),
-                        )
-                        .child(composer_view),
+                render_timeline_dock_locked_slot(
+                    locked_width.and_then(TimelineDockWidthLock::composer_lock),
+                    false,
+                    composer_view,
                 )
-                .into_any_element()
             }
         });
         // The follow-the-agent affordance floats over the timeline instead of
