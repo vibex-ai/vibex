@@ -407,12 +407,13 @@ fn tokenize(paragraph: &str) -> Vec<Token> {
 
     let flush = |current: &mut String,
                  current_offset: usize,
-                 after_space: bool,
+                 pending_space: &mut bool,
                  tokens: &mut Vec<Token>| {
         if current.is_empty() {
             return;
         }
         let text = std::mem::take(current);
+        let after_space = std::mem::take(pending_space);
         tokens.push(Token {
             width: UnicodeWidthStr::width(text.as_str()),
             text,
@@ -423,7 +424,12 @@ fn tokenize(paragraph: &str) -> Vec<Token> {
 
     for grapheme in paragraph.graphemes(true) {
         if is_space(grapheme) {
-            flush(&mut current, current_offset, pending_space, &mut tokens);
+            flush(
+                &mut current,
+                current_offset,
+                &mut pending_space,
+                &mut tokens,
+            );
             pending_space = true;
             offset += grapheme.len();
             continue;
@@ -434,9 +440,13 @@ fn tokenize(paragraph: &str) -> Vec<Token> {
         // A CJK ideograph is its own break opportunity, so it ends the token it
         // was accumulating and stands alone.
         if is_breakable_after(grapheme) {
-            flush(&mut current, current_offset, pending_space, &mut tokens);
-            let after_space = pending_space;
-            pending_space = false;
+            flush(
+                &mut current,
+                current_offset,
+                &mut pending_space,
+                &mut tokens,
+            );
+            let after_space = std::mem::take(&mut pending_space);
             tokens.push(Token {
                 text: grapheme.to_string(),
                 width: UnicodeWidthStr::width(grapheme),
@@ -449,7 +459,12 @@ fn tokenize(paragraph: &str) -> Vec<Token> {
         current.push_str(grapheme);
         offset += grapheme.len();
     }
-    flush(&mut current, current_offset, pending_space, &mut tokens);
+    flush(
+        &mut current,
+        current_offset,
+        &mut pending_space,
+        &mut tokens,
+    );
     tokens
 }
 
@@ -888,6 +903,35 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<String>();
         assert_eq!(joined, "这是一段很长的中文文本需要正确换行");
+    }
+
+    #[test]
+    fn space_before_ascii_prefix_does_not_leak_before_following_cjk() {
+        let samples = [
+            "blur [高风险（PR #9272 待合并）]",
+            "直接命中 Vibex：session/mod.rs，卡顿 ~0.5s 而非 ~20ms（旧方案）",
+            "ab [中文] cd（注释）",
+        ];
+        for sample in samples {
+            let lines = wrap_text(sample, 100);
+            assert_eq!(lines.len(), 1, "expected single line for {sample:?}");
+            assert_eq!(lines[0].text, sample);
+            assert_eq!(lines[0].width, display_width(sample));
+        }
+
+        // Narrow wrapping still breaks cleanly between the ASCII word and CJK
+        // characters without inventing extra spaces when rejoined.
+        let wrapped = wrap_text("直接命中 Vibex：卡顿 ~20ms（旧方案）", 14);
+        assert!(wrapped.len() >= 2);
+        let mut rebuilt = String::new();
+        for (idx, line) in wrapped.iter().enumerate() {
+            assert!(line.width <= 14);
+            rebuilt.push_str(&line.text);
+            if idx + 1 < wrapped.len() && line.joiner.inserts_space() {
+                rebuilt.push(' ');
+            }
+        }
+        assert_eq!(rebuilt, "直接命中 Vibex：卡顿 ~20ms（旧方案）");
     }
 
     #[test]

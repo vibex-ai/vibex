@@ -1734,12 +1734,13 @@ mod tests {
         let plain = rendered.text();
 
         assert!(plain.contains("0.12.0 发布评估"), "got:\n{plain}");
-        assert!(plain.contains("#9262 Android blur"), "got:\n{plain}");
-        assert!(plain.contains("高风险（PR #9272 待合并）"), "got:\n{plain}");
-        assert!(plain.contains("直接命中 Vibex"), "got:\n{plain}");
-        assert!(plain.contains("▤ session/mod.rs"), "got:\n{plain}");
         assert!(
-            plain.contains("~0.5s") && plain.contains("~20ms") && plain.contains("旧方案"),
+            plain.contains("#9262 Android blur  [高风险（PR #9272 待合并）]")
+                || plain.contains("#9262 Android blur [高风险（PR #9272 待合并）]"),
+            "got:\n{plain}"
+        );
+        assert!(
+            plain.contains("直接命中 Vibex：▤ session/mod.rs，卡顿 ~0.5s 而非 ~20ms（旧方案）"),
             "got:\n{plain}"
         );
         assert!(plain.contains("v0.12.0 ★ 推荐"), "got:\n{plain}");
