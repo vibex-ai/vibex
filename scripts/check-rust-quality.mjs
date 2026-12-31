@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import console from "node:console";
@@ -6,6 +7,7 @@ import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   executeCheck,
+  formatDuration,
   makeSkippedCheck,
   reportCheckSummary,
   spawnStreaming
@@ -16,6 +18,24 @@ const RUST_VERSION = "1.100.0";
 const FUTURE_INCOMPAT_ALLOWLIST_PATH =
   "docs/development/rust-future-incompat-allowlist.json";
 const MAX_REPORTED_FAILED_TESTS = 50;
+// Ordered heaviest-first based on measured Windows test-binary durations so
+// long-running suites start immediately at t=0 and do not form a late tail.
+const WINDOWS_HEAVY_TEST_PACKAGES = [
+  "vibex-desktop-runtime",
+  "vibex-agent",
+  "vibex-db",
+  "vibex-config-switch",
+  "vibex-git",
+  "vibex-remote",
+  "vibex-desktop",
+  "vibex-mobile",
+  "vibex-model-gateway",
+  "vibex-server",
+  "vibex-browser",
+  "vibex-agent-acp",
+  "vibex-im-channel",
+  "vibex-operator"
+];
 
 function read(path) {
   return readFileSync(join(ROOT, path), "utf8");
@@ -90,13 +110,47 @@ export function formatCompileFailureDetails(failedPackages) {
     });
 }
 
-export function hasCargoNextest() {
-  if (process.env.VIBEX_NO_NEXTEST === "1") return false;
-  const probe = spawnSync("cargo", ["nextest", "--version"], {
+export function hasCargoNextest({
+  platform = process.platform,
+  env = process.env,
+  probeCommand = spawnSync
+} = {}) {
+  if (env.VIBEX_NO_NEXTEST === "1") return false;
+  // `cargo-nextest` spawns one OS process per test (~11k CreateProcess calls
+  // across the workspace). On Windows, per-process PE/DLL load overhead turns
+  // sub-millisecond unit tests into a multi-minute bottleneck, so Windows uses
+  // package-level parallel in-process `cargo test` by default instead.
+  if (platform === "win32" && env.VIBEX_FORCE_NEXTEST !== "1") return false;
+  const probe = probeCommand("cargo", ["nextest", "--version"], {
     cwd: ROOT,
     stdio: "ignore"
   });
   return !probe.error && probe.status === 0;
+}
+
+export function orderPackagesForParallelTests(packageNames) {
+  const rankByName = new Map(
+    WINDOWS_HEAVY_TEST_PACKAGES.map((name, index) => [name, index])
+  );
+  return [...packageNames].sort((left, right) => {
+    const leftRank = rankByName.get(left);
+    const rightRank = rankByName.get(right);
+    if (leftRank !== undefined && rightRank !== undefined) return leftRank - rightRank;
+    if (leftRank !== undefined) return -1;
+    if (rightRank !== undefined) return 1;
+    return left.localeCompare(right);
+  });
+}
+
+export function computeWindowsParallelTestWorkers({
+  cpuCount = availableParallelism(),
+  env = process.env
+} = {}) {
+  const explicit = Number.parseInt(env.VIBEX_WIN_TEST_WORKERS ?? "", 10);
+  if (Number.isInteger(explicit) && explicit > 0) {
+    return explicit;
+  }
+  return Math.max(1, Math.min(3, cpuCount));
 }
 
 export function buildWorkspaceTestArgs(
@@ -486,14 +540,40 @@ function checkFormatting(workspacePackageNames) {
   };
 }
 
-async function runCargoCheckStep(allowlistState) {
+async function runCargoCheckCompileProbe() {
   const args = [
     "check",
     "--workspace",
     "--all-targets",
     "--locked",
+    "--keep-going"
+  ];
+  const failedPackages = new Map();
+
+  const result = await spawnStreaming("cargo", args, {
+    cwd: ROOT,
+    onLine: (line) => {
+      recordCargoCompileFailureLine(line, failedPackages);
+    }
+  });
+
+  return {
+    failedPackages,
+    compileFailed: Boolean(result.error) || result.status !== 0
+  };
+}
+
+async function runClippyAndFutureIncompatStep(allowlistState) {
+  const args = [
+    "clippy",
+    "--workspace",
+    "--all-targets",
+    "--locked",
     "--keep-going",
-    "--future-incompat-report"
+    "--future-incompat-report",
+    "--",
+    "-D",
+    "warnings"
   ];
   const failedPackages = new Map();
   const futureIncompatLines = [];
@@ -512,20 +592,20 @@ async function runCargoCheckStep(allowlistState) {
   });
 
   const errors = [];
-  let compileFailed = false;
+  let clippyFailed = false;
 
   if (result.error) {
-    compileFailed = true;
-    const message = `cargo check failed to start: ${result.error.message}`;
+    clippyFailed = true;
+    const message = `cargo clippy failed to start: ${result.error.message}`;
     console.error(message);
     errors.push(message);
   } else if (result.status !== 0) {
-    compileFailed = true;
+    clippyFailed = true;
     const failedSummary = formatCompileFailureDetails(failedPackages);
     if (failedSummary.length > 0) {
-      errors.push(...failedSummary.map((item) => `compile failed: ${item}`));
+      errors.push(...failedSummary.map((item) => `clippy/compile failed: ${item}`));
     } else {
-      errors.push(`cargo check exited with status ${result.status ?? 1}`);
+      errors.push(`cargo clippy exited with status ${result.status ?? 1}`);
     }
   }
 
@@ -544,7 +624,7 @@ async function runCargoCheckStep(allowlistState) {
       }
       // Only assert stale exceptions when compilation completed cleanly; a
       // partial build with compile errors may never reach an allowlisted crate.
-      if (!compileFailed) {
+      if (!clippyFailed) {
         const stale = [...allowlistState.allowed].filter((pkg) => !reportedPackages.has(pkg));
         if (stale.length > 0) {
           const message = `stale Rust future-incompatibility exceptions: ${stale.join(", ")}`;
@@ -555,17 +635,35 @@ async function runCargoCheckStep(allowlistState) {
     }
   }
 
+  // When clippy fails, distinguish lint-only failures from genuine compilation
+  // errors so workspace tests still run for every compilable crate.
+  let compileFailed = false;
+  let compileFailedPackages = new Map();
+  if (clippyFailed && !result.error) {
+    console.log(
+      "Note: running `cargo check` probe to isolate hard compile failures from clippy-only lint errors"
+    );
+    const probe = await runCargoCheckCompileProbe();
+    compileFailed = probe.compileFailed;
+    compileFailedPackages = probe.failedPackages;
+  } else if (result.error) {
+    compileFailed = true;
+    compileFailedPackages = failedPackages;
+  }
+
   if (errors.length > 0) {
     const summaryParts = [];
-    if (compileFailed) {
+    if (clippyFailed) {
       summaryParts.push(
         failedPackages.size > 0
-          ? `compile errors in ${failedPackages.size} crate(s)`
-          : "compilation failed"
+          ? `clippy/compile errors in ${failedPackages.size} crate(s)`
+          : "clippy/compilation failed"
       );
     }
-    const compatErrorCount = errors.filter((line) => !line.startsWith("compile failed:")).length;
-    if (compatErrorCount > 0 && (!compileFailed || failedPackages.size > 0)) {
+    const compatErrorCount = errors.filter(
+      (line) => !line.startsWith("clippy/compile failed:") && !line.startsWith("cargo clippy")
+    ).length;
+    if (compatErrorCount > 0 && (!clippyFailed || failedPackages.size > 0)) {
       summaryParts.push(`${compatErrorCount} future-incompat issue(s)`);
     }
     return {
@@ -574,7 +672,7 @@ async function runCargoCheckStep(allowlistState) {
         summary: summaryParts.join("; ") || errors[0],
         details: errors
       },
-      failedPackages,
+      failedPackages: compileFailedPackages,
       compileFailed
     };
   }
@@ -582,54 +680,10 @@ async function runCargoCheckStep(allowlistState) {
   return {
     outcome: {
       status: "pass",
-      summary: "all targets checked, future-incompat allowlist verified"
+      summary: "all targets passed -D warnings, future-incompat allowlist verified"
     },
-    failedPackages,
+    failedPackages: new Map(),
     compileFailed: false
-  };
-}
-
-async function runClippyStep() {
-  const args = [
-    "clippy",
-    "--workspace",
-    "--all-targets",
-    "--locked",
-    "--keep-going",
-    "--",
-    "-D",
-    "warnings"
-  ];
-  const failedPackages = new Map();
-
-  const result = await spawnStreaming("cargo", args, {
-    cwd: ROOT,
-    onLine: (line) => {
-      recordCargoCompileFailureLine(line, failedPackages);
-    }
-  });
-
-  if (result.error) {
-    const message = `cargo clippy failed to start: ${result.error.message}`;
-    console.error(message);
-    return { status: "fail", summary: message, details: [message] };
-  }
-  if (result.status !== 0) {
-    const details = formatCompileFailureDetails(failedPackages).map(
-      (item) => `clippy failed: ${item}`
-    );
-    return {
-      status: "fail",
-      summary:
-        failedPackages.size > 0
-          ? `clippy errors in ${failedPackages.size} crate(s)`
-          : `cargo clippy exited with status ${result.status ?? 1}`,
-      details: details.length > 0 ? details : [`cargo clippy exited with status ${result.status ?? 1}`]
-    };
-  }
-  return {
-    status: "pass",
-    summary: "all targets passed with -D warnings"
   };
 }
 
@@ -672,6 +726,134 @@ function formatTestFailureOutcome(result, tracker, extraNotes = []) {
   };
 }
 
+async function runWindowsParallelWorkspaceTests(
+  workspacePackages,
+  initialExcluded,
+  extraNotes,
+  tuiCompileBlocked
+) {
+  const excludedSet = new Set(initialExcluded);
+  const tracker = {
+    failedTests: [],
+    failedTestSet: new Set(),
+    failedTargets: [],
+    failedTargetSet: new Set(),
+    compileFailures: new Map()
+  };
+
+  // Build every compilable workspace test binary in a single Cargo invocation
+  // first so parallel package runners below only execute prebuilt binaries.
+  const buildArgs = [
+    ...buildWorkspaceTestArgs([...excludedSet].sort(), { useNextest: false }),
+    "--no-run"
+  ];
+  const buildResult = await spawnStreaming("cargo", buildArgs, {
+    cwd: ROOT,
+    onLine: (line) => recordCargoTestLine(line, tracker)
+  });
+
+  if (buildResult.error) {
+    const message = `cargo test --no-run failed to start: ${buildResult.error.message}`;
+    console.error(message);
+    return {
+      outcome: { status: "fail", summary: message, details: [message, ...extraNotes] },
+      excludedSet,
+      tuiCompileBlocked
+    };
+  }
+
+  let buildFailed = buildResult.status !== 0;
+  if (buildFailed && tracker.compileFailures.size > 0) {
+    const buildExclusion = computeExcludedTestPackages(tracker.compileFailures, workspacePackages);
+    for (const pkgName of buildExclusion.excluded) {
+      excludedSet.add(pkgName);
+    }
+  }
+
+  const packagesToRun = orderPackagesForParallelTests(
+    workspacePackages
+      .map((pkg) => pkg.name)
+      .filter((name) => !excludedSet.has(name))
+  );
+
+  if (packagesToRun.length === 0) {
+    return {
+      outcome: formatTestFailureOutcome(buildResult, tracker, extraNotes),
+      excludedSet,
+      tuiCompileBlocked
+    };
+  }
+
+  const workerCount = Math.min(computeWindowsParallelTestWorkers(), packagesToRun.length);
+  console.log(
+    `> running ${packagesToRun.length} workspace test package(s) in parallel via cargo test (${workerCount} workers)`
+  );
+
+  let nextIndex = 0;
+  let failedPackageCount = 0;
+  let lastFailedResult = buildResult;
+
+  const runWorker = async () => {
+    while (true) {
+      const current = nextIndex;
+      nextIndex += 1;
+      if (current >= packagesToRun.length) return;
+
+      const pkgName = packagesToRun[current];
+      const pkgLines = [];
+      const started = Date.now();
+      const pkgResult = await spawnStreaming(
+        "cargo",
+        ["test", "--package", pkgName, "--locked", "--no-fail-fast"],
+        {
+          cwd: ROOT,
+          echoCommand: false,
+          pipeOutput: false,
+          onLine: (line) => {
+            pkgLines.push(line);
+            recordCargoTestLine(line, tracker);
+          }
+        }
+      );
+      const elapsed = formatDuration(Date.now() - started);
+
+      if (pkgResult.error || pkgResult.status !== 0) {
+        failedPackageCount += 1;
+        lastFailedResult = pkgResult;
+        console.error(`[FAIL] cargo test -p ${pkgName} (${elapsed})`);
+        for (const line of pkgLines) {
+          console.error(`  ${line}`);
+        }
+      } else {
+        console.log(`[PASS] cargo test -p ${pkgName} (${elapsed})`);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+  if (buildFailed || failedPackageCount > 0) {
+    return {
+      outcome: formatTestFailureOutcome(lastFailedResult, tracker, extraNotes),
+      excludedSet,
+      tuiCompileBlocked
+    };
+  }
+
+  const testedCount = packagesToRun.length;
+  return {
+    outcome: {
+      status: "pass",
+      summary:
+        excludedSet.size > 0
+          ? `${testedCount}/${workspacePackages.length} compilable workspace crates passed via parallel cargo test (${workerCount} workers, ${excludedSet.size} excluded due to compile errors)`
+          : `all ${workspacePackages.length} workspace crates passed via parallel cargo test (${workerCount} workers)`
+    },
+    excludedSet,
+    tuiCompileBlocked
+  };
+}
+
 async function runWorkspaceTestsStep(workspacePackages, checkState) {
   let exclusion = {
     excluded: [],
@@ -710,16 +892,12 @@ async function runWorkspaceTestsStep(workspacePackages, checkState) {
     return {
       outcome: {
         status: "skip",
-        summary: `all ${workspacePackages.length} workspace crates affected by compile errors in cargo check`
+        summary: `all ${workspacePackages.length} workspace crates affected by compile errors`
       },
       excludedSet,
       tuiCompileBlocked
     };
   }
-
-  const useNextest = hasCargoNextest();
-  const args = buildWorkspaceTestArgs(exclusion.excluded, { useNextest });
-  const runnerLabel = useNextest ? "cargo nextest" : "cargo test";
 
   const extraNotes = [];
   if (exclusion.excluded.length > 0) {
@@ -728,6 +906,19 @@ async function runWorkspaceTestsStep(workspacePackages, checkState) {
     console.log(`Note: ${note}`);
     extraNotes.push(note);
   }
+
+  const useNextest = hasCargoNextest();
+  if (!useNextest && process.platform === "win32") {
+    return runWindowsParallelWorkspaceTests(
+      workspacePackages,
+      exclusion.excluded,
+      extraNotes,
+      tuiCompileBlocked
+    );
+  }
+
+  const args = buildWorkspaceTestArgs(exclusion.excluded, { useNextest });
+  const runnerLabel = useNextest ? "cargo nextest" : "cargo test";
 
   const tracker = {
     failedTests: [],
@@ -853,8 +1044,9 @@ export async function runRustQualityChecks({
   if (!metadataOk) {
     const reason = "Cargo workspace metadata failed to load";
     results.push(makeSkippedCheck("rustfmt", "Rust formatting (rustfmt)", reason));
-    results.push(makeSkippedCheck("cargo-check", "Cargo check & future-incompat", reason));
-    results.push(makeSkippedCheck("cargo-clippy", "Cargo clippy (-D warnings)", reason));
+    results.push(
+      makeSkippedCheck("cargo-clippy", "Cargo clippy (-D warnings) & future-incompat", reason)
+    );
     results.push(makeSkippedCheck("cargo-test", "Cargo workspace tests", reason));
     results.push(makeSkippedCheck("vibex-tui-pty-test", "vibex-tui PTY tests", reason));
     return finish(results, reportSummary, writeStepSummary);
@@ -871,19 +1063,14 @@ export async function runRustQualityChecks({
 
   let checkState = { failedPackages: new Map(), compileFailed: false };
   results.push(
-    await executeCheck("cargo-check", "Cargo check & future-incompat", async () => {
-      const step = await runCargoCheckStep(allowlistState);
+    await executeCheck("cargo-clippy", "Cargo clippy (-D warnings) & future-incompat", async () => {
+      const step = await runClippyAndFutureIncompatStep(allowlistState);
       checkState = {
         failedPackages: step.failedPackages,
         compileFailed: step.compileFailed
       };
       return step.outcome;
     })
-  );
-  if (shouldStop()) return finish(results, reportSummary, writeStepSummary);
-
-  results.push(
-    await executeCheck("cargo-clippy", "Cargo clippy (-D warnings)", runClippyStep)
   );
   if (shouldStop()) return finish(results, reportSummary, writeStepSummary);
 

@@ -88,11 +88,81 @@ fn resolve_desktop_sentinel_home() -> std::path::PathBuf {
         .unwrap_or_else(|_| std::env::temp_dir().join("vibex-home"))
 }
 
+/// Attaches this GUI-subsystem executable to its parent Windows console when
+/// invoked in multicall CLI/TUI mode (e.g. via the `vibex.exe` console proxy),
+/// while preserving any explicitly redirected pipe, file, or NUL standard
+/// handles.
+///
+/// Called strictly inside the `multicall_cli_arguments` branch so normal GUI
+/// launches and headless sidecars never touch or allocate a console window.
+#[cfg(target_os = "windows")]
+fn attach_parent_console_for_cli() {
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_UNKNOWN, GetFileType};
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetConsoleMode, GetConsoleWindow, GetStdHandle,
+        STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+
+    fn is_redirected_non_console(handle: HANDLE) -> bool {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        // SAFETY: `handle` is a non-null, non-invalid handle returned by
+        // `GetStdHandle` for the current process.
+        let file_type = unsafe { GetFileType(handle) };
+        if file_type == FILE_TYPE_UNKNOWN {
+            return false;
+        }
+        if file_type != FILE_TYPE_CHAR {
+            // Disk file (`FILE_TYPE_DISK`) or pipe (`FILE_TYPE_PIPE`).
+            return true;
+        }
+        // Distinguish character devices such as `NUL` from real console handles.
+        let mut mode = 0u32;
+        // SAFETY: `mode` is a valid writable `u32` pointer.
+        unsafe { GetConsoleMode(handle, &mut mode) == 0 }
+    }
+
+    // SAFETY: Standard Win32 console queries/attachment on the current process
+    // before any worker threads or UI state exist.
+    unsafe {
+        if !GetConsoleWindow().is_null() {
+            return;
+        }
+        let saved_in = GetStdHandle(STD_INPUT_HANDLE);
+        let saved_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let saved_err = GetStdHandle(STD_ERROR_HANDLE);
+        let in_redirected = is_redirected_non_console(saved_in);
+        let out_redirected = is_redirected_non_console(saved_out);
+        let err_redirected = is_redirected_non_console(saved_err);
+
+        // Attachment can legitimately fail under pipe-backed terminals (such as
+        // mintty/MSYS2) or headless pipe callers; inherited stdio pipes already
+        // work without a Win32 console.
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            if in_redirected {
+                let _ = SetStdHandle(STD_INPUT_HANDLE, saved_in);
+            }
+            if out_redirected {
+                let _ = SetStdHandle(STD_OUTPUT_HANDLE, saved_out);
+            }
+            if err_redirected {
+                let _ = SetStdHandle(STD_ERROR_HANDLE, saved_err);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_parent_console_for_cli() {}
+
 fn main() -> std::process::ExitCode {
     configure_allocator();
     let argv0 = std::env::args_os().next();
     let raw_arguments = std::env::args().skip(1).collect::<Vec<_>>();
     if let Some(cli_arguments) = multicall_cli_arguments(argv0.as_deref(), &raw_arguments) {
+        attach_parent_console_for_cli();
         return vibex_client::cli::run_main(
             cli_arguments,
             vibex_client::cli::InvocationMode::MulticallDesktop,
@@ -255,11 +325,11 @@ fn run(raw_arguments: Vec<String>) {
             }
         }
     }
-    // The character-grid client runs before any GPUI setup: Linux and macOS
-    // packages reach this multicall path via `vibex` / `vibex-tui` or
-    // `vibex-desktop tui`, while Windows ships a standalone console `vibex.exe`
-    // because the release desktop binary uses `windows_subsystem = "windows"`.
+    // The character-grid client runs before any GPUI setup: Linux, macOS, and
+    // Windows packages all reach this multicall path via their platform
+    // launcher (`vibex` / `vibex-tui` or `vibex-desktop tui`).
     if arguments.first().is_some_and(|argument| argument == "tui") {
+        attach_parent_console_for_cli();
         let code = vibex_client::cli::run_exit_status(
             arguments,
             vibex_client::cli::InvocationMode::MulticallDesktop,

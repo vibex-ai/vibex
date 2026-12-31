@@ -28,10 +28,17 @@
 ; is untouched, so an upstream template change is a diff rather than a rewrite.
 ; Re-sync this file when CARGO_PACKAGER_VERSION moves.
 ; Set the compression algorithm.
+; Raise the LZMA dictionary from NSIS's 8 MiB default to 32 MiB so the large
+; static Rust/GPUI binary compresses tighter while staying comfortably within
+; 32-bit makensis (~370 MiB encoder RAM) and user-side decompression memory.
 !if "{{compression}}" == ""
   SetCompressor /SOLID lzma
+  SetCompressorDictSize 32
 !else
   SetCompressor /SOLID "{{compression}}"
+  !if "{{compression}}" == "lzma"
+    SetCompressorDictSize 32
+  !endif
 !endif
 
 Unicode true

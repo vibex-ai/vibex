@@ -109,11 +109,11 @@ jobs:
             arch: x86_64
             target: x86_64-apple-darwin
           - platform: windows
-            runner: windows-2022
+            runner: windows-2025
             arch: x86_64
             target: x86_64-pc-windows-msvc
           - platform: windows
-            runner: windows-2022
+            runner: windows-2025
             arch: aarch64
             target: aarch64-pc-windows-msvc
     steps:
@@ -237,11 +237,25 @@ jobs:
             echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++"
             echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc-ar"
           } >> "${GITHUB_ENV}"
+      - name: Restore Rust dependency cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: desktop-release-${{ matrix.platform }}-${{ matrix.arch }}
+          env-vars: CARGO_INCREMENTAL CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS
+          cache-on-failure: "true"
+      - name: Cache cargo-packager binary
+        id: cargo-packager-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cargo/bin/cargo-packager*
+          key: cargo-packager-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_PACKAGER_VERSION }}
       - name: Install dependencies and packager
         shell: bash
         run: |
           pnpm install --frozen-lockfile
-          cargo install cargo-packager --version "${CARGO_PACKAGER_VERSION}" --locked
+          if ! command -v cargo-packager >/dev/null 2>&1; then
+            cargo install cargo-packager --version "${CARGO_PACKAGER_VERSION}" --locked
+          fi
       - name: Inject ephemeral Nightly version
         run: node scripts/inject-nightly-version.mjs --version "${{ needs.nightly-plan.outputs.version }}"
       - name: Build and package Nightly desktop artifact

@@ -19,7 +19,10 @@ import {
   buildTuiPtyTestArgs,
   buildWorkspaceTestArgs,
   computeExcludedTestPackages,
+  computeWindowsParallelTestWorkers,
   formatCompileFailureDetails,
+  hasCargoNextest,
+  orderPackagesForParallelTests,
   parseCargoCompileFailures,
   parseCargoTestFailures,
   parseFutureIncompatOutput
@@ -200,6 +203,49 @@ assert.deepEqual(buildTuiPtyTestArgs({ useNextest: true, ciProfile: false }), [
   "--locked",
   "--no-fail-fast"
 ]);
+
+// Windows skips nextest's process-per-test mode by default (unless explicitly forced)
+// and orders heaviest workspace test packages first for package-level parallelism.
+assert.equal(
+  hasCargoNextest({
+    platform: "win32",
+    env: {},
+    probeCommand: () => ({ status: 0 })
+  }),
+  false
+);
+assert.equal(
+  hasCargoNextest({
+    platform: "win32",
+    env: { VIBEX_FORCE_NEXTEST: "1" },
+    probeCommand: () => ({ status: 0 })
+  }),
+  true
+);
+assert.equal(
+  hasCargoNextest({
+    platform: "linux",
+    env: {},
+    probeCommand: () => ({ status: 0 })
+  }),
+  true
+);
+assert.deepEqual(
+  orderPackagesForParallelTests([
+    "vibex-ui",
+    "vibex-db",
+    "vibex-desktop-runtime",
+    "vibex-core",
+    "vibex-agent"
+  ]),
+  ["vibex-desktop-runtime", "vibex-agent", "vibex-db", "vibex-core", "vibex-ui"]
+);
+assert.equal(computeWindowsParallelTestWorkers({ cpuCount: 4, env: {} }), 3);
+assert.equal(computeWindowsParallelTestWorkers({ cpuCount: 2, env: {} }), 2);
+assert.equal(
+  computeWindowsParallelTestWorkers({ cpuCount: 4, env: { VIBEX_WIN_TEST_WORKERS: "2" } }),
+  2
+);
 
 // 5c. Affected-crate detection for `scripts/check-affected.mjs`.
 const affectedWorkspace = [

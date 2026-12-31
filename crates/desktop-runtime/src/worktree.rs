@@ -5352,89 +5352,169 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_create_checkpoint_retries_to_one_durable_result() {
-        for checkpoint in [
-            GitWorktreeOperationCheckpoint::IntentRecorded,
-            GitWorktreeOperationCheckpoint::LocksAcquired,
-            GitWorktreeOperationCheckpoint::GitAddStarted,
-            GitWorktreeOperationCheckpoint::GitAdded,
-            GitWorktreeOperationCheckpoint::WorkspacePersisted,
-            GitWorktreeOperationCheckpoint::ManagedRecordPersisted,
-            GitWorktreeOperationCheckpoint::DatabaseCommitted,
-        ] {
-            let fixture = Fixture::new();
-            fixture.coordinator.fail_once_after(checkpoint);
-            let first = fixture
-                .coordinator
-                .create(&fixture.request, fixture.context.clone());
-            assert!(first.is_err(), "checkpoint {checkpoint:?} did not fail");
-            let recovered = fixture
-                .coordinator
-                .create(&fixture.request, fixture.context.clone())
-                .unwrap_or_else(|error| panic!("checkpoint {checkpoint:?}: {error:?}"));
-            assert_eq!(
-                recovered.operation.status,
-                GitWorktreeOperationStatus::Completed
-            );
-            fixture.assert_single_result();
-            fixture.coordinator.reconcile_on_startup().unwrap();
-            let first_snapshot = fixture
-                .coordinator
-                .lifecycle_snapshot(&fixture.workspace.id)
-                .unwrap();
-            fixture.coordinator.reconcile_on_startup().unwrap();
-            let second_snapshot = fixture
-                .coordinator
-                .lifecycle_snapshot(&fixture.workspace.id)
-                .unwrap();
-            assert_eq!(first_snapshot, second_snapshot);
-            fixture.assert_single_result();
-        }
+    fn assert_create_checkpoint_retries_to_one_durable_result(
+        checkpoint: GitWorktreeOperationCheckpoint,
+    ) {
+        let fixture = Fixture::new();
+        fixture.coordinator.fail_once_after(checkpoint);
+        let first = fixture
+            .coordinator
+            .create(&fixture.request, fixture.context.clone());
+        assert!(first.is_err(), "checkpoint {checkpoint:?} did not fail");
+        let recovered = fixture
+            .coordinator
+            .create(&fixture.request, fixture.context.clone())
+            .unwrap_or_else(|error| panic!("checkpoint {checkpoint:?}: {error:?}"));
+        assert_eq!(
+            recovered.operation.status,
+            GitWorktreeOperationStatus::Completed
+        );
+        fixture.assert_single_result();
+        fixture.coordinator.reconcile_on_startup().unwrap();
+        let first_snapshot = fixture
+            .coordinator
+            .lifecycle_snapshot(&fixture.workspace.id)
+            .unwrap();
+        fixture.coordinator.reconcile_on_startup().unwrap();
+        let second_snapshot = fixture
+            .coordinator
+            .lifecycle_snapshot(&fixture.workspace.id)
+            .unwrap();
+        assert_eq!(first_snapshot, second_snapshot);
+        fixture.assert_single_result();
     }
 
     #[test]
-    fn every_create_checkpoint_recovers_after_simulated_process_loss() {
-        for checkpoint in [
+    fn create_checkpoint_intent_recorded_retries_to_one_durable_result() {
+        assert_create_checkpoint_retries_to_one_durable_result(
             GitWorktreeOperationCheckpoint::IntentRecorded,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_locks_acquired_retries_to_one_durable_result() {
+        assert_create_checkpoint_retries_to_one_durable_result(
             GitWorktreeOperationCheckpoint::LocksAcquired,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_git_add_started_retries_to_one_durable_result() {
+        assert_create_checkpoint_retries_to_one_durable_result(
             GitWorktreeOperationCheckpoint::GitAddStarted,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_git_added_retries_to_one_durable_result() {
+        assert_create_checkpoint_retries_to_one_durable_result(
             GitWorktreeOperationCheckpoint::GitAdded,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_workspace_persisted_retries_to_one_durable_result() {
+        assert_create_checkpoint_retries_to_one_durable_result(
             GitWorktreeOperationCheckpoint::WorkspacePersisted,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_managed_record_persisted_retries_to_one_durable_result() {
+        assert_create_checkpoint_retries_to_one_durable_result(
             GitWorktreeOperationCheckpoint::ManagedRecordPersisted,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_database_committed_retries_to_one_durable_result() {
+        assert_create_checkpoint_retries_to_one_durable_result(
             GitWorktreeOperationCheckpoint::DatabaseCommitted,
-        ] {
-            let fixture = Fixture::new();
-            fixture
-                .coordinator
-                .simulate_process_loss_once_after(checkpoint);
-            let first = fixture
-                .coordinator
-                .create(&fixture.request, fixture.context.clone());
-            assert_eq!(
-                first.unwrap_err().code,
-                "worktree_test_process_loss",
-                "checkpoint {checkpoint:?} did not simulate process loss"
-            );
+        );
+    }
 
-            let restarted = WorktreeCoordinator::new(fixture.coordinator.db_path.clone());
-            let report = restarted
-                .reconcile_on_startup()
-                .unwrap_or_else(|error| panic!("checkpoint {checkpoint:?}: {error:?}"));
-            assert_eq!(report.completed_operations, 1, "checkpoint {checkpoint:?}");
-            fixture.assert_single_result();
+    fn assert_create_checkpoint_recovers_after_simulated_process_loss(
+        checkpoint: GitWorktreeOperationCheckpoint,
+    ) {
+        let fixture = Fixture::new();
+        fixture
+            .coordinator
+            .simulate_process_loss_once_after(checkpoint);
+        let first = fixture
+            .coordinator
+            .create(&fixture.request, fixture.context.clone());
+        assert_eq!(
+            first.unwrap_err().code,
+            "worktree_test_process_loss",
+            "checkpoint {checkpoint:?} did not simulate process loss"
+        );
 
-            let snapshot = restarted.lifecycle_snapshot(&fixture.workspace.id).unwrap();
-            assert_eq!(snapshot.operations.len(), 1);
-            assert_eq!(
-                snapshot.operations[0].status,
-                GitWorktreeOperationStatus::Completed
-            );
-            restarted.reconcile_on_startup().unwrap();
-            let repeated = restarted.lifecycle_snapshot(&fixture.workspace.id).unwrap();
-            assert_eq!(snapshot, repeated);
-            fixture.assert_single_result();
-        }
+        let restarted = WorktreeCoordinator::new(fixture.coordinator.db_path.clone());
+        let report = restarted
+            .reconcile_on_startup()
+            .unwrap_or_else(|error| panic!("checkpoint {checkpoint:?}: {error:?}"));
+        assert_eq!(report.completed_operations, 1, "checkpoint {checkpoint:?}");
+        fixture.assert_single_result();
+
+        let snapshot = restarted.lifecycle_snapshot(&fixture.workspace.id).unwrap();
+        assert_eq!(snapshot.operations.len(), 1);
+        assert_eq!(
+            snapshot.operations[0].status,
+            GitWorktreeOperationStatus::Completed
+        );
+        restarted.reconcile_on_startup().unwrap();
+        let repeated = restarted.lifecycle_snapshot(&fixture.workspace.id).unwrap();
+        assert_eq!(snapshot, repeated);
+        fixture.assert_single_result();
+    }
+
+    #[test]
+    fn create_checkpoint_intent_recorded_recovers_after_simulated_process_loss() {
+        assert_create_checkpoint_recovers_after_simulated_process_loss(
+            GitWorktreeOperationCheckpoint::IntentRecorded,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_locks_acquired_recovers_after_simulated_process_loss() {
+        assert_create_checkpoint_recovers_after_simulated_process_loss(
+            GitWorktreeOperationCheckpoint::LocksAcquired,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_git_add_started_recovers_after_simulated_process_loss() {
+        assert_create_checkpoint_recovers_after_simulated_process_loss(
+            GitWorktreeOperationCheckpoint::GitAddStarted,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_git_added_recovers_after_simulated_process_loss() {
+        assert_create_checkpoint_recovers_after_simulated_process_loss(
+            GitWorktreeOperationCheckpoint::GitAdded,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_workspace_persisted_recovers_after_simulated_process_loss() {
+        assert_create_checkpoint_recovers_after_simulated_process_loss(
+            GitWorktreeOperationCheckpoint::WorkspacePersisted,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_managed_record_persisted_recovers_after_simulated_process_loss() {
+        assert_create_checkpoint_recovers_after_simulated_process_loss(
+            GitWorktreeOperationCheckpoint::ManagedRecordPersisted,
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_database_committed_recovers_after_simulated_process_loss() {
+        assert_create_checkpoint_recovers_after_simulated_process_loss(
+            GitWorktreeOperationCheckpoint::DatabaseCommitted,
+        );
     }
 
     #[test]
@@ -6977,6 +7057,62 @@ mod tests {
         (managed, operation)
     }
 
+    struct SeedTemplate {
+        _temp: TempDir,
+        repo: PathBuf,
+        db_path: PathBuf,
+    }
+
+    fn copy_dir_recursive(source: &Path, destination: &Path) {
+        fs::create_dir_all(destination).unwrap();
+        for entry in fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            let file_type = entry.file_type().unwrap();
+            let target = destination.join(entry.file_name());
+            if file_type.is_dir() {
+                copy_dir_recursive(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+
+    /// Initializes one real git repository and one freshly migrated SQLite
+    /// database per test binary, so each `Fixture::new()` copies isolated files
+    /// instead of spawning six `git` processes and replaying all migrations.
+    fn seed_template() -> &'static SeedTemplate {
+        static TEMPLATE: std::sync::OnceLock<SeedTemplate> = std::sync::OnceLock::new();
+        TEMPLATE.get_or_init(|| {
+            let temp = tempfile::Builder::new()
+                .prefix("vibex-worktree-seed-")
+                .tempdir()
+                .unwrap();
+            let repo = temp.path().join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-b", "main"]);
+            git(&repo, &["config", "core.autocrlf", "false"]);
+            git(&repo, &["config", "user.email", "test@example.invalid"]);
+            git(&repo, &["config", "user.name", "Vibex Test"]);
+            fs::write(repo.join("README.md"), "foundation\n").unwrap();
+            git(&repo, &["add", "README.md"]);
+            git(&repo, &["commit", "-m", "initial"]);
+
+            let db_path = temp.path().join("vibex.db");
+            let mut connection = open_database(&db_path).unwrap();
+            apply_migrations(&mut connection).unwrap();
+            // Flush WAL back into the single `.db` file so copying `db_path`
+            // alone yields a complete migrated database with no sidecars.
+            let _ = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            drop(connection);
+
+            SeedTemplate {
+                _temp: temp,
+                repo,
+                db_path,
+            }
+        })
+    }
+
     struct Fixture {
         _temp: TempDir,
         repo: PathBuf,
@@ -6988,21 +7124,15 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            let template = seed_template();
             let temp = tempfile::tempdir().unwrap();
             let repo = temp.path().join("repo");
-            fs::create_dir_all(&repo).unwrap();
-            git(&repo, &["init", "-b", "main"]);
-            git(&repo, &["config", "core.autocrlf", "false"]);
-            git(&repo, &["config", "user.email", "test@example.invalid"]);
-            git(&repo, &["config", "user.name", "Vibex Test"]);
-            fs::write(repo.join("README.md"), "foundation\n").unwrap();
-            git(&repo, &["add", "README.md"]);
-            git(&repo, &["commit", "-m", "initial"]);
+            copy_dir_recursive(&template.repo, &repo);
 
             let db_path = temp.path().join("runtime/vibex.db");
             fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-            let mut connection = open_database(&db_path).unwrap();
-            apply_migrations(&mut connection).unwrap();
+            fs::copy(&template.db_path, &db_path).unwrap();
+            let connection = open_database(&db_path).unwrap();
             let (_, workspace) =
                 WorkspaceRepository::ensure(&connection, &repo, WorkspaceMode::CurrentCheckout)
                     .unwrap();

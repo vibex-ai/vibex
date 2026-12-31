@@ -6,6 +6,7 @@ import {
   constants as fsConstants,
   copyFileSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -247,7 +248,15 @@ function withMacosBundleSigning(source, appBundle) {
   return `beforeEachPackageCommand = ${JSON.stringify(hook)}\n${source}`;
 }
 
-function writePlatformConfig(platform, arch, channel, triple, cross, packageDirectory) {
+function writePlatformConfig(
+  platform,
+  arch,
+  channel,
+  triple,
+  cross,
+  packageDirectory,
+  binariesDirOverride = null
+) {
   let config;
   if (platform === "linux") {
     // The Linux ARM64 deb omits the PDFium resource payload: its distribution
@@ -290,7 +299,9 @@ function writePlatformConfig(platform, arch, channel, triple, cross, packageDire
       ].join("\n");
     }
   }
-  if (cross) {
+  if (binariesDirOverride) {
+    config = withField(config, "binariesDir", binariesDirOverride);
+  } else if (cross) {
     config = withField(config, "binariesDir", `../../target/${triple}/release`);
   }
   const output = join(
@@ -301,6 +312,46 @@ function writePlatformConfig(platform, arch, channel, triple, cross, packageDire
   );
   writeFileAtomically(output, config);
   return output;
+}
+
+// Stages Windows release binaries into a dedicated per-run directory where the
+// thin console proxy `vibex-cli-proxy.exe` is exposed as `vibex.exe`. This
+// keeps `vibex` as a first-class `[[binaries]]` entry for cargo-packager while
+// avoiding a filename collision with standalone `vibex-client` (`apps/tui`).
+export function stageWindowsBinaries({
+  sourceDir,
+  stageDir,
+  linkFile = linkSync,
+  copyFile = copyFileSync
+}) {
+  const entries = [
+    ["vibex-desktop.exe", "vibex-desktop.exe"],
+    ["vibex-cli-proxy.exe", "vibex.exe"],
+    ["vibex-installer-env.exe", "vibex-installer-env.exe"]
+  ];
+  rmSync(stageDir, { recursive: true, force: true });
+  mkdirSync(stageDir, { recursive: true });
+  for (const [sourceName, stagedName] of entries) {
+    const sourcePath = join(sourceDir, sourceName);
+    if (!existsSync(sourcePath)) {
+      fail(`missing built Windows binary ${sourcePath}`);
+    }
+    const destinationPath = join(stageDir, stagedName);
+    try {
+      linkFile(sourcePath, destinationPath);
+    } catch (error) {
+      if (
+        error &&
+        typeof error === "object" &&
+        (error.code === "EXDEV" || error.code === "EPERM" || error.code === "ENOSYS")
+      ) {
+        copyFile(sourcePath, destinationPath);
+      } else {
+        throw error;
+      }
+    }
+  }
+  return stageDir;
 }
 
 function filesUnder(directory) {
@@ -534,11 +585,36 @@ function main() {
     { env: buildEnvironment }
   );
 
-  const generatedConfig =
-    platform === "linux" && arch === "x86_64"
-      ? null
-      : writePlatformConfig(platform, arch, channel, triple, cross, packageDirectory);
+  let windowsStageDir = null;
+  let generatedConfig = null;
   try {
+    if (platform === "windows") {
+      const cargoTargetRoot = process.env.CARGO_TARGET_DIR?.trim()
+        ? resolve(ROOT, process.env.CARGO_TARGET_DIR.trim())
+        : join(ROOT, "target");
+      windowsStageDir = stageWindowsBinaries({
+        sourceDir: cross
+          ? join(cargoTargetRoot, triple, "release")
+          : join(cargoTargetRoot, "release"),
+        stageDir: join(ROOT, "target", "release-packages", `${channel}-${platform}-${arch}-bin`)
+      });
+    }
+    const windowsBinariesDir = windowsStageDir
+      ? relative(join(ROOT, "apps", "desktop"), windowsStageDir).split("\\").join("/")
+      : null;
+
+    generatedConfig =
+      platform === "linux" && arch === "x86_64"
+        ? null
+        : writePlatformConfig(
+            platform,
+            arch,
+            channel,
+            triple,
+            cross,
+            packageDirectory,
+            windowsBinariesDir
+          );
     const config = generatedConfig ?? join(ROOT, "apps", "desktop", `Packager.${channel}.toml`);
     // macOS names the app format too: a dmg-only run builds the bundle after
     // the dmg hook has already run, which leaves the bundle unsigned.
@@ -587,6 +663,7 @@ function main() {
     }
   } finally {
     if (generatedConfig) rmSync(generatedConfig, { force: true });
+    if (windowsStageDir) rmSync(windowsStageDir, { recursive: true, force: true });
   }
 
   // Repack cargo-packager's UDZO (zlib) dmg into ULMO (LZMA), then verify the
