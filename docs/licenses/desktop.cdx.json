@@ -34325,15 +34325,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:unicode-properties@0.1.3:c19b7c6f923b580a",
+      "bom-ref": "cargo:unicode-properties@0.1.5:c19b7c6f923b580a",
       "name": "unicode-properties",
-      "version": "0.1.3",
+      "version": "0.1.5",
       "licenses": [
         {
-          "expression": "MIT OR Apache-2.0"
+          "expression": "(MIT OR Apache-2.0) AND Unicode-3.0"
         }
       ],
-      "purl": "pkg:cargo/unicode-properties@0.1.3",
+      "purl": "pkg:cargo/unicode-properties@0.1.5",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -34341,7 +34341,7 @@
         },
         {
           "name": "vibex:selected-license",
-          "value": "MIT"
+          "value": "(MIT AND Unicode-3.0)"
         },
         {
           "name": "vibex:license-policy-status",
@@ -46002,7 +46002,9 @@
     },
     {
       "ref": "cargo:fastrand@2.4.1:c19b7c6f923b580a",
-      "dependsOn": []
+      "dependsOn": [
+        "cargo:getrandom@0.3.4:c19b7c6f923b580a"
+      ]
     },
     {
       "ref": "cargo:fax@0.2.7:c19b7c6f923b580a",
@@ -46876,7 +46878,7 @@
         "cargo:parking_lot@0.12.5:c19b7c6f923b580a",
         "cargo:raw-window-handle@0.6.2:c19b7c6f923b580a",
         "cargo:smallvec@1.15.2:c19b7c6f923b580a",
-        "cargo:unicode-properties@0.1.3:c19b7c6f923b580a",
+        "cargo:unicode-properties@0.1.5:c19b7c6f923b580a",
         "cargo:unicode-script@0.5.8:c19b7c6f923b580a",
         "cargo:unicode-segmentation@1.13.3:c19b7c6f923b580a",
         "cargo:uuid@1.23.3:c19b7c6f923b580a",
@@ -48520,7 +48522,7 @@
         "cargo:tokio-tungstenite@0.28.0:c19b7c6f923b580a",
         "cargo:tokio@1.54.2:c19b7c6f923b580a",
         "cargo:unicode-linebreak@0.1.5:c19b7c6f923b580a",
-        "cargo:unicode-properties@0.1.3:c19b7c6f923b580a",
+        "cargo:unicode-properties@0.1.5:c19b7c6f923b580a",
         "cargo:unicode-segmentation@1.13.3:c19b7c6f923b580a",
         "cargo:ureq@3.5.2:c19b7c6f923b580a",
         "cargo:url@2.5.8:c19b7c6f923b580a",
@@ -49702,6 +49704,7 @@
     {
       "ref": "cargo:quick-xml@0.41.0:c19b7c6f923b580a",
       "dependsOn": [
+        "cargo:encoding_rs@0.8.35:c19b7c6f923b580a",
         "cargo:memchr@2.8.2:c19b7c6f923b580a"
       ]
     },
@@ -51949,7 +51952,7 @@
       "dependsOn": []
     },
     {
-      "ref": "cargo:unicode-properties@0.1.3:c19b7c6f923b580a",
+      "ref": "cargo:unicode-properties@0.1.5:c19b7c6f923b580a",
       "dependsOn": []
     },
     {

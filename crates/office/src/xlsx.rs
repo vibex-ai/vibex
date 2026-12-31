@@ -1,0 +1,701 @@
+use betteroffice_xlsx::{
+    CalculationOptions, CellRange, CellRef, CellValue, DefinedNamesRequest, GridGeometry,
+    NumberFormatMutation, OpenOptions, PngTarget, RenderOptions, SheetId, Workbook,
+    XlsxExportOptions,
+};
+use vibex_core::{
+    OFFICE_MAX_EDIT_BATCH_STEPS, OFFICE_MAX_SHEET_VIEWPORT_CELLS, OfficeCellValueKind,
+    OfficeEditOperation, OfficeEditOutcome, OfficeEditRefusal, OfficeEditRequest,
+    OfficeFontSubstitution, OfficeOutlineNode, OfficeOutlineNodeKind, OfficeOutlinePage,
+    OfficeRenderTarget, OfficeRenderedImage, OfficeSearchHit, OfficeSearchPage,
+    OfficeSelectionStats, OfficeSheetChartMeta, OfficeSheetViewport, OfficeViewportCell,
+    OfficeXlsxSheetSummary, OfficeXlsxSummary, VibexError, VibexResult, office_codes,
+};
+
+use crate::error::map_xlsx_error;
+use crate::fonts::map_font_substitutions;
+use crate::limits::validate_render_scale;
+use crate::ods_fallback::format_a1;
+
+pub struct XlsxEngineSession {
+    workbook: Workbook,
+    dirty: bool,
+    last_substitutions: Vec<OfficeFontSubstitution>,
+}
+
+impl XlsxEngineSession {
+    pub fn open(bytes: &[u8], options: &OpenOptions) -> VibexResult<Self> {
+        let mut workbook =
+            Workbook::open_with_options(bytes, options).map_err(|e| map_xlsx_error(&e))?;
+        let _ = workbook.recalculate_all(CalculationOptions::default());
+        Ok(Self {
+            workbook,
+            dirty: false,
+            last_substitutions: Vec::new(),
+        })
+    }
+
+    pub fn doc_version(&self) -> String {
+        self.workbook.version().as_str().to_owned()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn mark_clean(&mut self) {
+        self.dirty = false;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.workbook.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.workbook.can_redo()
+    }
+
+    pub const fn can_export_pdf(&self) -> bool {
+        false
+    }
+
+    pub fn font_substitutions(&self) -> &[OfficeFontSubstitution] {
+        &self.last_substitutions
+    }
+
+    pub fn summary(&self) -> VibexResult<OfficeXlsxSummary> {
+        let active_sheet_index = self.workbook.active_sheet().0 as usize;
+        let sheet_count = self.workbook.sheet_count();
+        let mut sheets = Vec::with_capacity(sheet_count);
+
+        for idx in 0..sheet_count {
+            let sheet_id = SheetId(idx as u32);
+            let sheet = self
+                .workbook
+                .sheet(sheet_id)
+                .map_err(|e| map_xlsx_error(&e))?;
+            let info = self
+                .workbook
+                .sheet_info_for(sheet_id)
+                .map_err(|e| map_xlsx_error(&e))?;
+            let (total_rows, total_cols) = compute_used_bounds(sheet);
+            let chart_count = self.workbook.charts(sheet_id).map(|c| c.len()).unwrap_or(0);
+            let stable_id = info
+                .sheet_ids
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("sheet_{idx}"));
+
+            sheets.push(OfficeXlsxSheetSummary {
+                index: idx,
+                sheet_id: stable_id,
+                name: sheet.name.clone(),
+                total_rows,
+                total_cols,
+                frozen_rows: info.frozen_rows,
+                frozen_cols: info.frozen_cols,
+                chart_count,
+            });
+        }
+
+        let defined_name_count = self
+            .workbook
+            .list_defined_names(&DefinedNamesRequest::default())
+            .map(|res| res.total)
+            .unwrap_or(0);
+        let unevaluated_formula_count = self.workbook.last_calculation().unevaluated_cells.len();
+
+        Ok(OfficeXlsxSummary {
+            active_sheet_index,
+            sheets,
+            defined_name_count,
+            unevaluated_formula_count,
+        })
+    }
+
+    pub fn read_outline(&self, cursor: usize, limit: usize) -> VibexResult<OfficeOutlinePage> {
+        let capped_limit = limit.clamp(1, 200);
+        let mut all_items = Vec::new();
+
+        for idx in 0..self.workbook.sheet_count() {
+            let sheet_id = SheetId(idx as u32);
+            let sheet = self
+                .workbook
+                .sheet(sheet_id)
+                .map_err(|e| map_xlsx_error(&e))?;
+            let (rows, cols) = compute_used_bounds(sheet);
+            all_items.push(OfficeOutlineNode {
+                anchor: format!("{}!A1", sheet.name),
+                kind: OfficeOutlineNodeKind::Sheet,
+                label: sheet.name.clone(),
+                excerpt: Some(format!("{rows} rows × {cols} cols")),
+                level: Some(1),
+                page_or_slide: None,
+            });
+
+            if let Ok(charts) = self.workbook.charts(sheet_id) {
+                for chart in charts {
+                    let anchor_suffix = chart.anchor_range.as_deref().unwrap_or("A1");
+                    all_items.push(OfficeOutlineNode {
+                        anchor: format!("{}!{anchor_suffix}", sheet.name),
+                        kind: OfficeOutlineNodeKind::Chart,
+                        label: chart
+                            .title
+                            .clone()
+                            .unwrap_or_else(|| format!("Chart {}", chart.index + 1)),
+                        excerpt: chart.anchor_range.clone(),
+                        level: Some(2),
+                        page_or_slide: None,
+                    });
+                }
+            }
+        }
+
+        if let Ok(names) = self
+            .workbook
+            .list_defined_names(&DefinedNamesRequest::default())
+        {
+            for name in names.items {
+                all_items.push(OfficeOutlineNode {
+                    anchor: format!("name:{}", name.name),
+                    kind: OfficeOutlineNodeKind::DefinedName,
+                    label: name.name,
+                    excerpt: Some(name.refers_to),
+                    level: Some(1),
+                    page_or_slide: None,
+                });
+            }
+        }
+
+        let total = all_items.len();
+        let items: Vec<OfficeOutlineNode> = all_items
+            .into_iter()
+            .skip(cursor)
+            .take(capped_limit)
+            .collect();
+        let next_cursor = (cursor + items.len() < total).then_some(cursor + items.len());
+
+        Ok(OfficeOutlinePage {
+            doc_version: self.doc_version(),
+            items,
+            next_cursor,
+            total_items: total,
+        })
+    }
+
+    pub fn read_viewport(
+        &self,
+        sheet_index: usize,
+        row_start: u32,
+        col_start: u32,
+        row_count: u32,
+        col_count: u32,
+        selection_range_a1: Option<&str>,
+    ) -> VibexResult<OfficeSheetViewport> {
+        let requested_cells = (row_count as usize).saturating_mul(col_count as usize);
+        if requested_cells > OFFICE_MAX_SHEET_VIEWPORT_CELLS {
+            return Err(VibexError::capability(
+                office_codes::VIEWPORT_EXCEEDS_BUDGET,
+                "Requested XLSX viewport exceeds the 4,000-cell wire budget",
+            ));
+        }
+
+        let sheet_id = SheetId(u32::try_from(sheet_index).map_err(|_| {
+            VibexError::validation(
+                office_codes::TARGET_OUT_OF_BOUNDS,
+                "Sheet index is out of bounds",
+            )
+        })?);
+        let sheet = self
+            .workbook
+            .sheet(sheet_id)
+            .map_err(|e| map_xlsx_error(&e))?;
+        let info = self
+            .workbook
+            .sheet_info_for(sheet_id)
+            .map_err(|e| map_xlsx_error(&e))?;
+        let (total_rows, total_cols) = compute_used_bounds(sheet);
+
+        let geometry = GridGeometry::new(sheet, &self.workbook.model().styles);
+        let mut column_widths_pt = Vec::with_capacity(col_count as usize);
+        for c_off in 0..col_count {
+            let c = col_start.saturating_add(c_off);
+            let width_px = (geometry.col_x(c.saturating_add(1)) - geometry.col_x(c)).max(1.0);
+            column_widths_pt.push(width_px * 72.0 / 96.0);
+        }
+
+        let mut row_heights_pt = Vec::with_capacity(row_count as usize);
+        for r_off in 0..row_count {
+            let r = row_start.saturating_add(r_off);
+            let height_px = (geometry.row_y(r.saturating_add(1)) - geometry.row_y(r)).max(1.0);
+            row_heights_pt.push(height_px * 72.0 / 96.0);
+        }
+
+        let mut cells = Vec::new();
+        if row_count > 0 && col_count > 0 {
+            let end_row = row_start.saturating_add(row_count - 1);
+            let end_col = col_start.saturating_add(col_count - 1);
+            let window_range = CellRange::new(
+                CellRef::new(row_start, col_start),
+                CellRef::new(end_row, end_col),
+            );
+            let merges = self
+                .workbook
+                .merged_ranges(sheet_id, window_range)
+                .unwrap_or_default();
+
+            for r in row_start..=end_row {
+                for c in col_start..=end_col {
+                    let cell_ref = CellRef::new(r, c);
+                    let model_cell = sheet.cell(cell_ref);
+                    let shown = self.workbook.cell(sheet_id, cell_ref).ok();
+
+                    let (value_kind, display_value) = match model_cell.map(|mc| &mc.value) {
+                        None | Some(CellValue::Empty) => {
+                            if shown.as_ref().is_none_or(|s| s.input.is_empty()) {
+                                continue;
+                            }
+                            (OfficeCellValueKind::Empty, String::new())
+                        }
+                        Some(CellValue::Text { value }) => {
+                            (OfficeCellValueKind::Text, value.clone())
+                        }
+                        Some(CellValue::Number { value }) => {
+                            (OfficeCellValueKind::Number, format_number(*value))
+                        }
+                        Some(CellValue::Bool { value }) => (
+                            OfficeCellValueKind::Boolean,
+                            if *value { "TRUE" } else { "FALSE" }.to_owned(),
+                        ),
+                        Some(CellValue::Error { value }) => {
+                            (OfficeCellValueKind::Error, format!("{value:?}"))
+                        }
+                    };
+
+                    let (raw_input, formula) = match shown {
+                        Some(edit) if edit.is_formula => (edit.input.clone(), Some(edit.input)),
+                        Some(edit) => (edit.input, None),
+                        None => (display_value.clone(), None),
+                    };
+
+                    let single_range = CellRange::new(cell_ref, cell_ref);
+                    let fmt = self
+                        .workbook
+                        .selection_formatting(sheet_id, single_range)
+                        .ok();
+                    let bold = fmt.as_ref().and_then(|f| f.bold).unwrap_or(false);
+                    let italic = fmt.as_ref().and_then(|f| f.italic).unwrap_or(false);
+                    let text_color = fmt.as_ref().and_then(|f| f.text_color.clone());
+                    let fill_color = fmt.as_ref().and_then(|f| f.fill_color.clone());
+                    let horizontal_align = fmt
+                        .as_ref()
+                        .and_then(|f| f.horizontal_alignment)
+                        .map(|align| format!("{align:?}").to_ascii_lowercase());
+
+                    let merge_span = merges.iter().find_map(|m| {
+                        (m.start == cell_ref).then(|| {
+                            (
+                                m.end.row.saturating_sub(m.start.row) + 1,
+                                m.end.col.saturating_sub(m.start.col) + 1,
+                            )
+                        })
+                    });
+
+                    cells.push(OfficeViewportCell {
+                        row: r,
+                        col: c,
+                        a1: format_a1(r, c),
+                        display_value,
+                        raw_input,
+                        formula,
+                        value_kind,
+                        bold,
+                        italic,
+                        text_color,
+                        fill_color,
+                        horizontal_align,
+                        merge_span,
+                    });
+                }
+            }
+        }
+
+        let selection_stats = selection_range_a1
+            .and_then(|raw| CellRange::parse_a1(raw).ok())
+            .map(|range| compute_selection_stats(sheet, range));
+
+        let charts = self
+            .workbook
+            .charts(sheet_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|chart| {
+                let (from_a1, to_a1) = chart
+                    .anchor_range
+                    .as_deref()
+                    .and_then(|r| r.split_once(':'))
+                    .map_or_else(
+                        || ("A1".to_owned(), "A1".to_owned()),
+                        |(a, b)| (a.to_owned(), b.to_owned()),
+                    );
+                OfficeSheetChartMeta {
+                    chart_index: chart.index,
+                    title: chart.title.clone(),
+                    chart_kind: format!("{:?}", chart.chart_type),
+                    anchor_from_a1: from_a1,
+                    anchor_to_a1: to_a1,
+                }
+            })
+            .collect();
+
+        Ok(OfficeSheetViewport {
+            doc_version: self.doc_version(),
+            sheet_index,
+            sheet_name: sheet.name.clone(),
+            total_rows,
+            total_cols,
+            frozen_rows: info.frozen_rows,
+            frozen_cols: info.frozen_cols,
+            row_start,
+            col_start,
+            row_count,
+            col_count,
+            column_widths_pt,
+            row_heights_pt,
+            cells,
+            selection_stats,
+            charts,
+        })
+    }
+
+    pub fn search(&self, query: &str, case_sensitive: bool, limit: usize) -> OfficeSearchPage {
+        let capped_limit = limit.clamp(1, 200);
+        let matches =
+            self.workbook
+                .search_text(query, case_sensitive, Some(capped_limit.saturating_add(1)));
+        let truncated = matches.len() > capped_limit;
+        let hits = matches
+            .into_iter()
+            .take(capped_limit)
+            .map(|m| {
+                let addr = self.workbook.format_address(m.address);
+                OfficeSearchHit {
+                    anchor: addr.clone(),
+                    location_label: addr,
+                    excerpt: m.text,
+                }
+            })
+            .collect();
+
+        OfficeSearchPage {
+            doc_version: self.doc_version(),
+            hits,
+            truncated,
+        }
+    }
+
+    pub fn apply_edits(&mut self, request: &OfficeEditRequest) -> VibexResult<OfficeEditOutcome> {
+        if request.operations.is_empty() || request.operations.len() > OFFICE_MAX_EDIT_BATCH_STEPS {
+            return Err(VibexError::validation(
+                office_codes::EDIT_BATCH_TOO_LARGE,
+                "Office edit batch must contain between 1 and 128 operations",
+            ));
+        }
+
+        let current_version = self.doc_version();
+        if request.expect_version != current_version {
+            return Ok(OfficeEditOutcome {
+                applied: false,
+                doc_version: current_version,
+                recalculated_cells: 0,
+                cycle_cells: 0,
+                unevaluated_cells: 0,
+                refusal: Some(OfficeEditRefusal {
+                    code: office_codes::STALE_VERSION.to_owned(),
+                    message: "Workbook version changed since the edit target was read".to_owned(),
+                    step_index: None,
+                    anchor: None,
+                }),
+            });
+        }
+
+        let checkpoint = self.workbook.state().map_err(|e| map_xlsx_error(&e))?;
+        let mut total_recalc = 0usize;
+        let mut total_cycles = 0usize;
+
+        for (step_idx, op) in request.operations.iter().enumerate() {
+            let step_result = match op {
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index,
+                    cell_a1,
+                    input,
+                } => {
+                    let anchor = format!("sheet-{}:{cell_a1}", sheet_index + 1);
+                    let sheet_id = SheetId(*sheet_index as u32);
+                    match CellRef::parse_a1(cell_a1) {
+                        Ok(cell_ref) => self
+                            .workbook
+                            .edit_cell(sheet_id, cell_ref, input, CalculationOptions::default())
+                            .map_err(|e| (anchor, map_xlsx_error(&e))),
+                        Err(_) => Err((
+                            anchor,
+                            VibexError::validation(
+                                office_codes::TARGET_OUT_OF_BOUNDS,
+                                "Invalid A1 cell coordinate",
+                            ),
+                        )),
+                    }
+                }
+                OfficeEditOperation::XlsxSetRangeNumberFormat {
+                    sheet_index,
+                    range_a1,
+                    format_pattern,
+                } => {
+                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    let sheet_id = SheetId(*sheet_index as u32);
+                    let mutation = parse_number_format_mutation(format_pattern);
+                    match CellRange::parse_a1(range_a1) {
+                        Ok(range) => self
+                            .workbook
+                            .set_range_number_format(
+                                sheet_id,
+                                range,
+                                mutation,
+                                CalculationOptions::default(),
+                            )
+                            .map_err(|e| (anchor, map_xlsx_error(&e))),
+                        Err(_) => Err((
+                            anchor,
+                            VibexError::validation(
+                                office_codes::TARGET_OUT_OF_BOUNDS,
+                                "Invalid A1 cell range",
+                            ),
+                        )),
+                    }
+                }
+                _ => Err((
+                    String::new(),
+                    VibexError::validation(
+                        office_codes::EDIT_REFUSED,
+                        "Edit operation does not apply to an XLSX workbook",
+                    ),
+                )),
+            };
+
+            match step_result {
+                Ok(mutation) => {
+                    total_recalc = total_recalc.saturating_add(mutation.changed.len());
+                    total_cycles = total_cycles.saturating_add(mutation.cycle_cells.len());
+                }
+                Err((anchor, err)) => {
+                    let _ = self.workbook.replace_state(&checkpoint);
+                    return Ok(OfficeEditOutcome {
+                        applied: false,
+                        doc_version: self.doc_version(),
+                        recalculated_cells: 0,
+                        cycle_cells: 0,
+                        unevaluated_cells: 0,
+                        refusal: Some(OfficeEditRefusal {
+                            code: err.code,
+                            message: err.message,
+                            step_index: Some(step_idx),
+                            anchor: (!anchor.is_empty()).then_some(anchor),
+                        }),
+                    });
+                }
+            }
+        }
+
+        self.dirty = true;
+        let unevaluated_cells = self.workbook.last_calculation().unevaluated_cells.len();
+
+        Ok(OfficeEditOutcome {
+            applied: true,
+            doc_version: self.doc_version(),
+            recalculated_cells: total_recalc,
+            cycle_cells: total_cycles,
+            unevaluated_cells,
+            refusal: None,
+        })
+    }
+
+    pub fn step_history(&mut self, redo: bool) -> VibexResult<bool> {
+        let res = if redo {
+            self.workbook.redo(CalculationOptions::default())
+        } else {
+            self.workbook.undo(CalculationOptions::default())
+        }
+        .map_err(|e| map_xlsx_error(&e))?;
+        if res.applied {
+            self.dirty = self.workbook.can_undo();
+        }
+        Ok(res.applied)
+    }
+
+    pub fn render_target(
+        &mut self,
+        target: &OfficeRenderTarget,
+        scale: f32,
+    ) -> VibexResult<OfficeRenderedImage> {
+        let scale = validate_render_scale(scale)?;
+        let png_target = match target {
+            OfficeRenderTarget::XlsxSheetUsedRange { sheet_index } => PngTarget::UsedRange {
+                sheet: SheetId(*sheet_index as u32),
+            },
+            OfficeRenderTarget::XlsxRange {
+                sheet_index,
+                range_a1,
+            } => {
+                let range = CellRange::parse_a1(range_a1).map_err(|_| {
+                    VibexError::validation(
+                        office_codes::TARGET_OUT_OF_BOUNDS,
+                        "Invalid XLSX A1 range for rasterization",
+                    )
+                })?;
+                PngTarget::Range {
+                    sheet: SheetId(*sheet_index as u32),
+                    range,
+                }
+            }
+            _ => {
+                return Err(VibexError::validation(
+                    office_codes::FORMAT_UNRECOGNIZED,
+                    "Render target is not an XLSX range or sheet",
+                ));
+            }
+        };
+
+        let rendered = self
+            .workbook
+            .render_png(
+                png_target,
+                &RenderOptions {
+                    scale,
+                    ..RenderOptions::default()
+                },
+            )
+            .map_err(|e| map_xlsx_error(&e))?;
+
+        let substitutions = map_font_substitutions(&rendered.substitutions);
+        self.last_substitutions.clone_from(&substitutions);
+
+        let page_width_pt = (rendered.width as f32 / scale) * 72.0 / 96.0;
+        let page_height_pt = (rendered.height as f32 / scale) * 72.0 / 96.0;
+
+        Ok(OfficeRenderedImage {
+            target_key: target.target_key(),
+            width_px: rendered.width,
+            height_px: rendered.height,
+            page_width_pt,
+            page_height_pt,
+            png_bytes: rendered.bytes,
+            interactive_boxes: Vec::new(),
+            font_substitutions: substitutions,
+        })
+    }
+
+    pub fn export_markdown(&self) -> VibexResult<String> {
+        let exported = self
+            .workbook
+            .export_markdown(
+                &XlsxExportOptions::default(),
+                &betteroffice_xlsx::XlsxMarkdownOptions::default(),
+            )
+            .map_err(|e| map_xlsx_error(&e))?;
+        match exported {
+            Ok(md) => Ok(md.content.markdown),
+            Err(_) => Err(VibexError::capability(
+                office_codes::EXPORT_UNSUPPORTED,
+                "Workbook could not be exported to Markdown within safety budgets",
+            )),
+        }
+    }
+
+    pub fn save_bytes(&self) -> VibexResult<(Vec<u8>, Vec<String>)> {
+        let (bytes, warnings) = self
+            .workbook
+            .save_with_warnings()
+            .map_err(|e| map_xlsx_error(&e))?;
+        let warning_codes = warnings
+            .into_iter()
+            .map(|w| format!("{:?}", w.code))
+            .collect();
+        Ok((bytes, warning_codes))
+    }
+}
+
+fn compute_used_bounds(sheet: &betteroffice_xlsx::Sheet) -> (u32, u32) {
+    let mut max_row = 0u32;
+    let mut max_col = 0u32;
+    let mut any = false;
+    for (cell_ref, _) in sheet.iter_cells() {
+        any = true;
+        max_row = max_row.max(cell_ref.row);
+        max_col = max_col.max(cell_ref.col);
+    }
+    if any {
+        (max_row.saturating_add(1), max_col.saturating_add(1))
+    } else {
+        (0, 0)
+    }
+}
+
+fn compute_selection_stats(
+    sheet: &betteroffice_xlsx::Sheet,
+    range: CellRange,
+) -> OfficeSelectionStats {
+    let mut non_empty_count = 0usize;
+    let mut numeric_count = 0usize;
+    let mut sum = 0.0f64;
+    let mut min_val: Option<f64> = None;
+    let mut max_val: Option<f64> = None;
+
+    for r in range.start.row..=range.end.row {
+        for c in range.start.col..=range.end.col {
+            let Some(cell) = sheet.cell(CellRef::new(r, c)) else {
+                continue;
+            };
+            match &cell.value {
+                CellValue::Empty => {}
+                CellValue::Number { value } if value.is_finite() => {
+                    non_empty_count += 1;
+                    numeric_count += 1;
+                    sum += *value;
+                    min_val = Some(min_val.map_or(*value, |m| m.min(*value)));
+                    max_val = Some(max_val.map_or(*value, |m| m.max(*value)));
+                }
+                _ => {
+                    non_empty_count += 1;
+                }
+            }
+        }
+    }
+
+    OfficeSelectionStats {
+        non_empty_count,
+        numeric_count,
+        sum: (numeric_count > 0).then_some(sum),
+        average: (numeric_count > 0).then(|| sum / numeric_count as f64),
+        min: min_val,
+        max: max_val,
+    }
+}
+
+fn parse_number_format_mutation(pattern: &str) -> NumberFormatMutation {
+    match pattern.trim() {
+        "" | "auto" | "General" => NumberFormatMutation::Automatic,
+        "percent" | "0%" | "0.00%" => NumberFormatMutation::Percent,
+        "date" | "yyyy-mm-dd" => NumberFormatMutation::Date,
+        custom => NumberFormatMutation::Custom {
+            pattern: custom.to_owned(),
+        },
+    }
+}
+
+fn format_number(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
+}

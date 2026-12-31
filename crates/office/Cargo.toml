@@ -1,0 +1,40 @@
+[package]
+name = "vibex-office"
+version = "0.2.3"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["pdf"]
+pdf = ["betteroffice-docx/pdf"]
+bundled-latin-fonts = [
+  "betteroffice-docx/fonts-latin",
+  "betteroffice-xlsx/fonts-latin",
+  "betteroffice-pptx/fonts-latin",
+]
+
+[dependencies]
+vibex-core = { path = "../core" }
+betteroffice-docx = { version = "0.8.1", default-features = false, features = ["raster", "fonts"] }
+betteroffice-xlsx = { version = "0.8.1", default-features = false, features = ["raster", "fonts"] }
+betteroffice-pptx = { version = "0.8.1", default-features = false, features = ["raster", "fonts"] }
+betteroffice_opc = { package = "betteroffice-opc", version = "0.8.1", default-features = false }
+betteroffice_metafile = { package = "betteroffice-metafile", version = "0.8.1", default-features = false, features = ["svg"] }
+betteroffice-fonts = { version = "0.8.1", default-features = false, features = ["manager"] }
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[[bin]]
+name = "vibex-office-worker"
+path = "src/bin/vibex-office-worker.rs"
+
+[lib]
+doctest = false

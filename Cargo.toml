@@ -28,6 +28,7 @@ members = [
   "crates/installer-env",
   "crates/model-catalog",
   "crates/model-gateway",
+  "crates/office",
   "crates/operator",
   "crates/phone",
   "crates/realtime",

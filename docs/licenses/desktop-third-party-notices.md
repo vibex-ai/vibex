@@ -966,7 +966,7 @@ This inventory records source and license provenance. The corresponding license 
 | unicode-id | 0.3.6 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | unicode-ident | 1.0.24 | registry+https://github.com/rust-lang/crates.io-index | (MIT OR Apache-2.0) AND Unicode-3.0 | (MIT AND Unicode-3.0) | cargo-manifest |
 | unicode-linebreak | 0.1.5 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| unicode-properties | 0.1.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
+| unicode-properties | 0.1.5 | registry+https://github.com/rust-lang/crates.io-index | (MIT OR Apache-2.0) AND Unicode-3.0 | (MIT AND Unicode-3.0) | cargo-manifest |
 | unicode-script | 0.5.8 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | unicode-segmentation | 1.13.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | unicode-truncate | 2.0.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |

@@ -46,6 +46,7 @@ Authoritative backend, protocol, storage, and host-integration contracts:
 - [Local Workbench Services](runtime/local-workbench-services.md) — workspace files, Git, diagnostics, backup, local services
 - [Forge & Repository Hub](runtime/forge.md) — proposal: `gh` CLI-first multi-forge backend, Repo Hub & Git Rail PR/CI surfaces, write ledger, Session/Bot/IM linkages
 - [Native Content](runtime/native-content.md) — native PDF, Office, and rich content adapters
+- [Office Document Engine & Built-In MCP](runtime/office.md) — proposal (4-phase): `crates/office` over published `betteroffice-*` engines (`docx`/`xlsx`/`pptx`/templates/macro-sanitized read-only/`.emf`/`.wmf` SVG), externalized CJK font packs, supervised worker isolation, `OfficeBackend` Remote v2 seam, and 12-tool loopback `Office` MCP server for Project Agents and Bots
 - [Vibex Use](runtime/vibex-use.md) — phone virtual-screen control and cross-device action contracts
 - [Embedded Browser](runtime/embedded-browser.md) — CDP browser tool panel, tabs, refs, screencast frames, policy
 - [Computer Use](runtime/computer-use.md) — desktop automation engine, accessibility observations, approvals, emergency stop
@@ -81,6 +82,7 @@ Client presentation, state reconciliation, and surface-specific contracts:
 - [Composer Drafts](surfaces/composer-drafts.md) — desktop saved prompt drafts, atomic swap, hover preview, scoped/all popover, managed image blobs, and 6-second undo
 - [Desktop Styling & Themes](surfaces/desktop-styling-themes.md) — semantic token source, light/dark themes, density and spacing
 - [Desktop Surfaces](surfaces/desktop-surfaces.md) — workspace panels, sheets, modals, overlays
+- [Office Workbench Surface](surfaces/office.md) — proposal (4-phase): `crates/vibex-office-ui` Native Shell (`nsh`) viewer, 2D virtualized XLSX `DataTable` & formula bar, coordinate-anchored inline CJK IME editing, `@file#anchor` selection-to-chat grounding, Agent/Bot Proposal review drawer (`Accept` / `Keep as tracked changes` / `Reject`), Project semantic Git diff, `Bot Live Stage` Office slot, and Mobile/TUI/IM parity
 - [Desktop Lifecycle](surfaces/desktop-lifecycle.md) — window boot, home-lock states, remote seat switching, shutdown
 - [Desktop State](surfaces/desktop-state.md) — workbench state ownership, entity updates, persistence boundaries
 - [Timeline State & Composer](surfaces/timeline-state-composer.md) — timeline reducers, optimistic sends, draft state

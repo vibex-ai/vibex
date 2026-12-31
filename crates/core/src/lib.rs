@@ -39,6 +39,7 @@ pub mod mode_ceiling;
 pub mod model_gateway;
 pub mod model_route;
 pub mod network_proxy;
+pub mod office;
 pub mod operator;
 pub mod pairing_code_link;
 pub mod path_rewrite;
@@ -333,12 +334,12 @@ pub use ids::{
     CloudAssistantAccountId, ComputerSessionId, CorrelationId, DeviceId, EventId, HookId,
     ImActionId, ImBindingId, ImChannelId, ImMessageId, ImPairingId, ImPrincipalId, McpServerId,
     MessageSubmissionId, ModelProviderProfileId, ModelRouteId, ModelRouteMemberId,
-    NativeStateHomeId, OperatorAuditId, OperatorPrincipalId, OperatorTokenId, ProjectId, PromptId,
-    ProviderProfileId, RelayConnectionId, RelayFrameId, RelayPeerId, RelayRoomId, RelaySessionId,
-    RequestId, RuntimeBindingId, RuntimeClientId, RuntimeLeaseId, RuntimeProcessId,
-    RuntimeStreamId, RuntimeSwitchId, RuntimeSwitchOperationId, ScheduledTaskId,
-    ScheduledTaskRunId, SessionGroupId, SkillId, TerminalId, TimelineItemId, UiSurfaceId,
-    UsageExecutionId, VibexExecutionId, VibexOperationId, VibexSessionId, WorkspaceId,
+    NativeStateHomeId, OfficeProposalId, OfficeSessionId, OperatorAuditId, OperatorPrincipalId,
+    OperatorTokenId, ProjectId, PromptId, ProviderProfileId, RelayConnectionId, RelayFrameId,
+    RelayPeerId, RelayRoomId, RelaySessionId, RequestId, RuntimeBindingId, RuntimeClientId,
+    RuntimeLeaseId, RuntimeProcessId, RuntimeStreamId, RuntimeSwitchId, RuntimeSwitchOperationId,
+    ScheduledTaskId, ScheduledTaskRunId, SessionGroupId, SkillId, TerminalId, TimelineItemId,
+    UiSurfaceId, UsageExecutionId, VibexExecutionId, VibexOperationId, VibexSessionId, WorkspaceId,
 };
 pub use im::*;
 pub use local_history::{
@@ -353,6 +354,7 @@ pub use mode_ceiling::*;
 pub use model_gateway::*;
 pub use model_route::*;
 pub use network_proxy::*;
+pub use office::*;
 pub use operator::*;
 pub use pairing_code_link::{
     MAX_PAIRING_CODE_CERTIFICATE_BYTES, MAX_PAIRING_CODE_CHARS, MAX_PAIRING_CODE_LINK_BYTES,
