@@ -862,6 +862,10 @@ pub struct VibexWorkbench {
     /// Cooperative loopback control channel published while this desktop holds
     /// `<home>/.vibex-runtime.lock`.
     home_owner_control: Option<HomeOwnerControlHandle>,
+    /// In-flight background setup of [`Self::home_owner_control`] so binding the
+    /// loopback listener and publishing `<home>/.vibex-runtime-owner.json` never
+    /// block the UI thread during startup.
+    home_owner_install_task: Option<Task<()>>,
     /// Optional opt-in inbound webhook HTTP listener (`--webhook-bind` or
     /// `VIBEX_WEBHOOK_BIND`) serving `/webhooks/plugins/{slug}/{hook_id}` and
     /// Forge webhooks while this desktop holds the local authority.

@@ -2933,50 +2933,69 @@ pub struct AssetLoadReport {
     pub notice_sha256: String,
 }
 
-pub fn load_fonts(cx: &mut App) -> Result<AssetLoadReport, String> {
-    let mut fonts = vec![Cow::Borrowed(INTER_LATIN), Cow::Borrowed(INTER_LATIN_EXT)];
-    #[cfg(not(target_os = "linux"))]
-    fonts.extend(
-        [
-            IBM_PLEX_SANS_REGULAR,
-            IBM_PLEX_SANS_ITALIC,
-            IBM_PLEX_SANS_SEMIBOLD,
-            IBM_PLEX_SANS_SEMIBOLD_ITALIC,
-            LILEX_REGULAR,
-            LILEX_ITALIC,
-            LILEX_BOLD,
-            LILEX_BOLD_ITALIC,
-        ]
-        .into_iter()
-        .map(Cow::Borrowed),
-    );
-    fonts.push(Cow::Borrowed(WQY_MICROHEI));
+fn bundled_font_payloads_for_target(is_windows: bool, is_linux: bool) -> Vec<Cow<'static, [u8]>> {
+    let mut fonts = Vec::new();
+    // DirectWrite rejects WOFF2 and TTC blobs; skip them on Windows so startup
+    // does not pay for guaranteed font-set rejections.
+    if !is_windows {
+        fonts.push(Cow::Borrowed(INTER_LATIN));
+        fonts.push(Cow::Borrowed(INTER_LATIN_EXT));
+    }
+    if !is_linux {
+        fonts.extend(
+            [
+                IBM_PLEX_SANS_REGULAR,
+                IBM_PLEX_SANS_ITALIC,
+                IBM_PLEX_SANS_SEMIBOLD,
+                IBM_PLEX_SANS_SEMIBOLD_ITALIC,
+                LILEX_REGULAR,
+                LILEX_ITALIC,
+                LILEX_BOLD,
+                LILEX_BOLD_ITALIC,
+            ]
+            .into_iter()
+            .map(Cow::Borrowed),
+        );
+    }
+    if !is_windows {
+        fonts.push(Cow::Borrowed(WQY_MICROHEI));
+    }
     // Not a user-installed family: the private-use area an Agent draws from is
     // empty in every text font, so this face is what turns its icons into
     // glyphs instead of missing-glyph boxes.
     fonts.push(Cow::Borrowed(SYMBOLS_NERD_FONT));
-    // DirectWrite rejects some formats that CoreText/fontconfig accept
-    // (notably WOFF2 and TTC). Load each face independently so one
-    // unsupported face does not prevent the app from opening; the UI falls
-    // back to a system family.
-    let mut loaded = 0;
-    let mut last_error = None;
-    for font in fonts {
-        match cx.text_system().add_fonts(vec![font]) {
-            Ok(()) => loaded += 1,
-            Err(error) => last_error = Some(error),
+    fonts
+}
+
+pub fn load_fonts(cx: &mut App) -> Result<AssetLoadReport, String> {
+    let fonts =
+        bundled_font_payloads_for_target(cfg!(target_os = "windows"), cfg!(target_os = "linux"));
+    // Load all candidate faces in a single batch so the platform text system
+    // builds its font collection once rather than once per face. Fall back to
+    // per-face loading only if a platform rejects an individual face.
+    let loaded = if cx.text_system().add_fonts(fonts.clone()).is_ok() {
+        fonts.len()
+    } else {
+        let mut loaded = 0;
+        let mut last_error = None;
+        for font in fonts {
+            match cx.text_system().add_fonts(vec![font]) {
+                Ok(()) => loaded += 1,
+                Err(error) => last_error = Some(error),
+            }
         }
-    }
+        if loaded == 0 {
+            return Err(format!(
+                "failed to load bundled desktop fonts: {}",
+                last_error
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "no fonts were accepted".to_string())
+            ));
+        }
+        loaded
+    };
     if loaded > 0 {
         crate::platform::bump_font_table_generation();
-    }
-    if loaded == 0 {
-        return Err(format!(
-            "failed to load bundled desktop fonts: {}",
-            last_error
-                .map(|error| error.to_string())
-                .unwrap_or_else(|| "no fonts were accepted".to_string())
-        ));
     }
     Ok(asset_report())
 }
@@ -3946,5 +3965,31 @@ mod tests {
                 "{path} should borrow the same static slice as its backing symbol"
             );
         }
+    }
+
+    #[test]
+    fn bundled_font_payloads_skip_directwrite_unsupported_formats_on_windows() {
+        let windows_fonts = bundled_font_payloads_for_target(true, false);
+        assert_eq!(windows_fonts.len(), 9);
+        assert!(
+            !windows_fonts.iter().any(|blob| {
+                std::ptr::eq(blob.as_ptr(), INTER_LATIN.as_ptr())
+                    || std::ptr::eq(blob.as_ptr(), INTER_LATIN_EXT.as_ptr())
+                    || std::ptr::eq(blob.as_ptr(), WQY_MICROHEI.as_ptr())
+            }),
+            "Windows font batch must skip WOFF2 and TTC payloads rejected by DirectWrite"
+        );
+        assert!(
+            windows_fonts
+                .iter()
+                .any(|blob| std::ptr::eq(blob.as_ptr(), SYMBOLS_NERD_FONT.as_ptr())),
+            "Windows font batch must keep Symbols Nerd Font Mono"
+        );
+
+        let macos_fonts = bundled_font_payloads_for_target(false, false);
+        assert_eq!(macos_fonts.len(), 12);
+
+        let linux_fonts = bundled_font_payloads_for_target(false, true);
+        assert_eq!(linux_fonts.len(), 4);
     }
 }

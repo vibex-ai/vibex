@@ -576,6 +576,18 @@ pub(crate) fn render_onboarding_overlay(
 }
 
 pub(crate) fn render_window_chrome_strip(window: &Window, cx: &App) -> AnyElement {
+    render_cover_window_chrome_strip("onboarding-title-bar", "onboarding-drag-region", window, cx)
+}
+
+/// Renders a minimal full-width window drag strip with platform-appropriate
+/// caption buttons for opaque full-screen covers (such as startup loading and
+/// onboarding) where the main workbench title bar is not mounted.
+pub(crate) fn render_cover_window_chrome_strip(
+    bar_id: &'static str,
+    drag_id: &'static str,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
     let window_controls = window_control_layout_for_onboarding(window);
     let is_linux = cfg!(target_os = "linux");
     let is_client_decorated = matches!(window.window_decorations(), Decorations::Client { .. });
@@ -583,7 +595,7 @@ pub(crate) fn render_window_chrome_strip(window: &Window, cx: &App) -> AnyElemen
     let wide_controls = !window.is_fullscreen();
 
     h_flex()
-        .id("onboarding-title-bar")
+        .id(bar_id)
         .relative()
         .w_full()
         .h(px(TITLE_BAR_HEIGHT))
@@ -600,7 +612,7 @@ pub(crate) fn render_window_chrome_strip(window: &Window, cx: &App) -> AnyElemen
         })
         .child(
             h_flex()
-                .id("onboarding-drag-region")
+                .id(drag_id)
                 .flex_1()
                 .min_w_0()
                 .h_full()

@@ -398,6 +398,7 @@ fn effective_interface_font_selection_with<'a>(
     Some(family)
 }
 
+#[cfg(test)]
 fn resolve_interface_font_family_with(
     configured: Option<&str>,
     require_installed_bundled_inter: bool,
@@ -413,6 +414,34 @@ fn resolve_interface_font_family_with(
     .into()
 }
 
+static BUNDLED_INTERFACE_FONT_AVAILABLE_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<Option<(u64, bool)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+fn bundled_interface_font_available(cx: &App) -> bool {
+    let generation = crate::platform::font_table_generation();
+    #[cfg(not(test))]
+    {
+        let cached = *BUNDLED_INTERFACE_FONT_AVAILABLE_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_generation, available)) = cached
+            && cached_generation == generation
+        {
+            return available;
+        }
+    }
+    let available = cx
+        .text_system()
+        .all_font_names()
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(INTERFACE_TYPOGRAPHY.family));
+    *BUNDLED_INTERFACE_FONT_AVAILABLE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((generation, available));
+    available
+}
+
 fn resolve_interface_font_family(configured: Option<&str>, cx: &App) -> gpui::SharedString {
     let Some(family) = configured
         .map(str::trim)
@@ -423,8 +452,11 @@ fn resolve_interface_font_family(configured: Option<&str>, cx: &App) -> gpui::Sh
     if cfg!(any(target_os = "windows", target_os = "linux"))
         && family.eq_ignore_ascii_case(INTERFACE_TYPOGRAPHY.family)
     {
-        let available = cx.text_system().all_font_names();
-        return resolve_interface_font_family_with(Some(family), true, &available);
+        return if bundled_interface_font_available(cx) {
+            family.to_string().into()
+        } else {
+            SYSTEM_UI_FONT_FAMILY.into()
+        };
     }
     family.to_string().into()
 }
@@ -436,12 +468,20 @@ fn shared_code_font_family() -> gpui::SharedString {
     }
 }
 
-/// Load user theme files from `home` into the shared catalog.
+/// Load user theme files from `<home>/themes` into the shared catalog without
+/// touching `vibex.db`.
 ///
-/// Called once at startup, before the persisted selection is applied, so a
-/// saved custom theme resolves on the first frame. A file that does not
-/// compile is reported and skipped — it never keeps the app from starting, and
-/// never hides the themes in its valid siblings.
+/// Called on the startup UI thread so local theme files resolve on the first
+/// frame without blocking on SQLite before the runtime acquires the home lock.
+pub fn install_user_theme_files(home: &std::path::Path) {
+    let _ = reload_user_and_plugin_themes(home, Vec::new());
+}
+
+/// Load user theme files from `home` and enabled plugin themes from `vibex.db`
+/// into the shared catalog.
+///
+/// A file that does not compile is reported and skipped — it never keeps the
+/// app from starting, and never hides the themes in its valid siblings.
 pub fn install_user_themes(home: &std::path::Path) {
     let _ = reload_installed_themes(home);
 }
@@ -3375,5 +3415,51 @@ mod tests {
 
             revert_live_plugin_theme_preview(&home, None, cx);
         });
+    }
+
+    #[test]
+    fn install_user_theme_files_skips_database_access() {
+        let _guard = slot_guard();
+        let _slots = SlotRestore::capture();
+        let base = std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || std::fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let root = tempfile::Builder::new()
+            .prefix("vibex-user-theme-files-")
+            .tempdir_in(base)
+            .unwrap();
+        let home = root.path();
+        std::fs::create_dir_all(home.join("themes")).unwrap();
+        std::fs::write(
+            home.join("themes/local-startup-test.json"),
+            r##"{
+                "schemaVersion": "vibex-theme-file.v1",
+                "themes": [
+                    {
+                        "id": "local-startup-file-theme",
+                        "name": "Local Startup File Theme",
+                        "mode": "dark",
+                        "semanticColors": {
+                            "background": "#10141c",
+                            "foreground": "#f3f6fc",
+                            "primary": "#60a5fa"
+                        }
+                    }
+                ]
+            }"##,
+        )
+        .unwrap();
+        // Place invalid bytes at `vibex.db`: `install_user_theme_files` must
+        // never attempt to open SQLite on the startup UI thread.
+        std::fs::write(home.join("vibex.db"), b"not-a-sqlite-database").unwrap();
+
+        install_user_theme_files(home);
+        assert!(
+            vibex_ui::themes_for(GpuiThemeMode::Dark)
+                .any(|def| def.id.as_ref() == "local-startup-file-theme"),
+            "file-based user themes should load on frame 1 without opening vibex.db"
+        );
+        let _ = vibex_ui::reload_dynamic_themes(Vec::new(), Vec::new());
     }
 }

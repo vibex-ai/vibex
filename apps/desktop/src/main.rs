@@ -169,25 +169,9 @@ fn main() -> std::process::ExitCode {
         );
     }
 
-    // GPUI's Windows startup path needs more than the default 1 MiB main
-    // stack. Run the real entry point on a named thread with a bounded but
-    // generous stack so a debug build does not overflow before the first
-    // window opens.
-    #[cfg(target_os = "windows")]
-    {
-        let handle = std::thread::Builder::new()
-            .name("vibex-main".to_string())
-            .stack_size(32 * 1024 * 1024)
-            .spawn(move || run(raw_arguments))
-            .expect("the Vibex main thread could not start");
-        if handle.join().is_err() {
-            return std::process::ExitCode::FAILURE;
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        run(raw_arguments);
-    }
+    // Windows builds reserve a 32 MiB primary-thread stack in `build.rs`, so
+    // the desktop event loop runs directly on the OS primary thread everywhere.
+    run(raw_arguments);
     std::process::ExitCode::SUCCESS
 }
 

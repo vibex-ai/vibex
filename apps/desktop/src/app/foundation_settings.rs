@@ -9,6 +9,7 @@ pub(in crate::app) struct FoundationSettings {
     pub(in crate::app) home_dir: Option<PathBuf>,
     pub(in crate::app) font_families: Arc<[String]>,
     pub(in crate::app) available_shells: Arc<[(String, String)]>,
+    pub(in crate::app) host_catalogs_loaded: bool,
     pub(in crate::app) theme_palette_cards: Arc<[ThemePaletteCardSnapshot]>,
     pub(in crate::app) nsh_host: Option<SettingsNshHostState>,
     pub(in crate::app) closing_dialog: bool,
@@ -210,15 +211,14 @@ impl FoundationSettings {
         _window: &mut Window,
         cx: &mut Context<VibexWorkbench>,
     ) -> Entity<Self> {
-        let families: Arc<[String]> = Arc::from(crate::platform::system_font_families(cx));
-        let shells: Arc<[(String, String)]> = Arc::from(available_shells());
         let theme_palette_cards = build_theme_palette_cards();
         cx.new(|cx| Self {
             workbench,
             focus_handle: cx.focus_handle(),
             home_dir,
-            font_families: families,
-            available_shells: shells,
+            font_families: Arc::from([]),
+            available_shells: Arc::from([]),
+            host_catalogs_loaded: false,
             theme_palette_cards,
             nsh_host: None,
             closing_dialog: false,
@@ -291,8 +291,18 @@ impl FoundationSettings {
         })
     }
 
+    pub(in crate::app) fn ensure_host_catalogs_loaded(&mut self, cx: &App) {
+        if self.host_catalogs_loaded {
+            return;
+        }
+        self.host_catalogs_loaded = true;
+        self.font_families = Arc::from(crate::platform::system_font_families(cx));
+        self.available_shells = Arc::from(available_shells());
+    }
+
     pub(in crate::app) fn prepare_for_open(&mut self, cx: &mut Context<Self>) {
         self.closing_dialog = false;
+        self.ensure_host_catalogs_loaded(cx);
         self.open_seq = self.open_seq.wrapping_add(1);
         self.shortcut_note = None;
         self.scroll_to_target = None;
@@ -5018,6 +5028,7 @@ impl FoundationSettings {
         if self.closing_dialog && self.nsh_host.is_some() {
             return;
         }
+        self.ensure_host_catalogs_loaded(cx);
 
         // Guard the `all_font_names()` allocation behind the monotonic font
         // table generation and active theme font family names so steady-state
@@ -7085,6 +7096,7 @@ pub(in crate::app) fn startup_loading_wordmark(show_shimmer: bool, cx: &App) -> 
 
 pub(in crate::app) fn startup_loading_overlay(
     show_loading_indicator: bool,
+    window: &Window,
     cx: &App,
 ) -> AnyElement {
     // The loading page is the window's first full cover, not a container that
@@ -7094,6 +7106,12 @@ pub(in crate::app) fn startup_loading_overlay(
     // plate the window itself is painted from, so startup reads as a solid
     // page until the workbench is ready to draw.
     let plate = theme::page_plate(cx.theme().is_dark());
+    let chrome = crate::onboarding::render_cover_window_chrome_strip(
+        "startup-loading-title-bar",
+        "startup-loading-drag-region",
+        window,
+        cx,
+    );
     div()
         .id("startup-loading-overlay")
         .absolute()
@@ -7104,6 +7122,15 @@ pub(in crate::app) fn startup_loading_overlay(
         .justify_center()
         .bg(plate)
         .text_color(cx.theme().foreground)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(TITLE_BAR_HEIGHT))
+                .child(chrome),
+        )
         .child(startup_loading_wordmark(show_loading_indicator, cx))
         .into_any_element()
 }
@@ -7338,7 +7365,7 @@ impl Render for VibexWorkbench {
         let strings = self.strings();
         let startup_loading = self
             .startup_loading
-            .then(|| startup_loading_overlay(self.startup_loading_indicator_visible, cx));
+            .then(|| startup_loading_overlay(self.startup_loading_indicator_visible, window, cx));
         if !self.onboarding.open {
             self.onboarding.stop_nsh_host(cx);
         }

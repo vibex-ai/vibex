@@ -4060,8 +4060,7 @@ impl VibexWorkbench {
             workbench.set_ui_surface_browser_transport(None, cx);
         });
         self.management_view.update(cx, |management, cx| {
-            management.set_backend(facade.clone(), cx);
-            management.set_runtime(runtime.clone(), cx);
+            management.set_local_authority(facade.clone(), runtime.clone(), cx);
         });
         self.backend = Some(facade);
         let restored_local =
@@ -4664,57 +4663,88 @@ impl VibexWorkbench {
     ) {
         self.home_owner_parked
             .store(false, std::sync::atomic::Ordering::Release);
-        if self.home_owner_control.is_some() {
+        if self.home_owner_control.is_some() || self.home_owner_install_task.is_some() {
             return;
         }
         let Some(config) = self.config.clone() else {
             return;
         };
         let (yield_tx, yield_rx) = std::sync::mpsc::channel::<DesktopHomeYieldMessage>();
+        let tokio_handle = gpui_tokio::Tokio::handle(cx);
         let hooks = Arc::new(DesktopHomeControlHooks {
             runtime: runtime.clone(),
             application_id: config.application_id.clone(),
-            tokio_handle: gpui_tokio::Tokio::handle(cx),
+            tokio_handle: tokio_handle.clone(),
             parked: self.home_owner_parked.clone(),
             yield_tx,
         });
-        match HomeOwnerControlHandle::install(
-            HomeOwnerControlConfig {
-                home_dir: config.home_dir.clone(),
-                owner_kind: HomeOwnerKind::Desktop,
-                application_id: config.application_id.clone(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                local_gateway: runtime.local_gateway_record(),
-                supervisor: None,
-            },
-            hooks,
-        ) {
-            Ok(handle) => {
-                runtime.set_home_owner_gateway_publisher(Some(handle.gateway_publisher()));
-                self.home_owner_control = Some(handle);
-                self.home_yield_task = Some(cx.spawn(
-                    async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                        let received = cx
-                            .background_executor()
-                            .spawn(async move { yield_rx.recv().ok() })
-                            .await;
-                        if let Some((requester, ack_tx)) = received {
-                            let _ = entity.update(cx, |this, cx| {
-                                this.handle_home_yield_request(requester, ack_tx, cx);
-                            });
+        let control_config = HomeOwnerControlConfig {
+            home_dir: config.home_dir.clone(),
+            owner_kind: HomeOwnerKind::Desktop,
+            application_id: config.application_id.clone(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            local_gateway: runtime.local_gateway_record(),
+            supervisor: None,
+        };
+        // Binding the loopback control listener and flushing the owner metadata
+        // file with `sync_all` are blocking OS operations; run them off the UI
+        // thread so the startup loading surface stays responsive to input.
+        let installer = tokio_handle
+            .spawn_blocking(move || HomeOwnerControlHandle::install(control_config, hooks));
+        let install_runtime = runtime.clone();
+        self.home_owner_install_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = installer.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.home_owner_install_task = None;
+                    let still_active_runtime = this
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &install_runtime));
+                    match outcome {
+                        Ok(Ok(handle)) => {
+                            if !still_active_runtime || this.home_owner_control.is_some() {
+                                let _ = std::thread::Builder::new()
+                                    .name("vibex-home-owner-drop".to_string())
+                                    .spawn(move || drop(handle));
+                                return;
+                            }
+                            install_runtime
+                                .set_home_owner_gateway_publisher(Some(handle.gateway_publisher()));
+                            this.home_owner_control = Some(handle);
+                            this.home_yield_task = Some(cx.spawn(
+                                async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                                    let received = cx
+                                        .background_executor()
+                                        .spawn(async move { yield_rx.recv().ok() })
+                                        .await;
+                                    if let Some((requester, ack_tx)) = received {
+                                        let _ = entity.update(cx, |this, cx| {
+                                            this.handle_home_yield_request(requester, ack_tx, cx);
+                                        });
+                                    }
+                                },
+                            ));
                         }
-                    },
-                ));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    target: "vibex_desktop",
-                    error_code = %error.code,
-                    error_message = %error.message,
-                    "Could not start cooperative home-owner control channel"
-                );
-            }
-        }
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                target: "vibex_desktop",
+                                error_code = %error.code,
+                                error_message = %error.message,
+                                "Could not start cooperative home-owner control channel"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "vibex_desktop",
+                                error = %error,
+                                "Cooperative home-owner control setup task failed"
+                            );
+                        }
+                    }
+                });
+            },
+        ));
     }
 
     pub(in crate::app) fn handle_home_yield_request(
@@ -4728,6 +4758,7 @@ impl VibexWorkbench {
             .as_ref()
             .map(|handle| handle.instance_id().to_string());
         let control_handle = self.home_owner_control.take();
+        self.home_owner_install_task = None;
         self.home_yield_task = None;
         let was_parked = !self.runtime_registry.is_local_active();
         if !was_parked {
@@ -6130,6 +6161,7 @@ impl VibexWorkbench {
         self.runtime_heartbeat_task = None;
         self.agent_load_task = None;
         self.agent_projection_task = None;
+        self.home_owner_install_task = None;
         self.home_yield_task = None;
         if let Some(control_handle) = self.home_owner_control.take() {
             let _ = std::thread::Builder::new()

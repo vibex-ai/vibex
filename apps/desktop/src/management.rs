@@ -1857,6 +1857,19 @@ impl ManagementCenter {
     }
 
     pub fn set_runtime(&mut self, runtime: Arc<DesktopRuntime>, cx: &mut Context<Self>) {
+        let local_facade = Arc::new(vibex_backend::NativeBackend::new(runtime.clone())).facade();
+        self.set_local_authority(local_facade, runtime, cx);
+    }
+
+    /// Binds a local runtime together with its already-constructed facade in a
+    /// single authority switch, avoiding a redundant reset and database refresh
+    /// that calling `set_backend` followed by `set_runtime` would trigger.
+    pub fn set_local_authority(
+        &mut self,
+        backend: BackendFacade,
+        runtime: Arc<DesktopRuntime>,
+        cx: &mut Context<Self>,
+    ) {
         // A local authority serves the sign-in terminal from the in-process
         // manager; installing the runtime therefore replaces the transport a
         // preceding `set_backend` installed for a paired authority.
@@ -1867,8 +1880,7 @@ impl ManagementCenter {
             .runtime
             .as_ref()
             .is_none_or(|current| !Arc::ptr_eq(current, &runtime));
-        let local_facade = Arc::new(vibex_backend::NativeBackend::new(runtime.clone())).facade();
-        self.backend = Some(local_facade);
+        self.backend = Some(backend);
         if runtime_changed {
             self.reset_for_instance_switch(cx);
         }

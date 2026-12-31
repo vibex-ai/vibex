@@ -635,7 +635,11 @@ fn startup_loading_overlay_waits_for_initial_session_history() {
         .and_then(|(_, tail)| tail.split_once("\npub fn bind_foundation_keys("))
         .map(|(body, _)| body)
         .expect("workbench renderer should remain inspectable");
-    assert!(render.contains("startup_loading_overlay(self.startup_loading_indicator_visible, cx)"));
+    assert!(
+        render.contains(
+            "startup_loading_overlay(self.startup_loading_indicator_visible, window, cx)"
+        )
+    );
 }
 
 #[test]
@@ -654,8 +658,8 @@ fn desktop_boot_logs_runtime_and_ui_state_stage_boundaries() {
 }
 
 #[test]
-fn startup_loading_indicator_is_delayed_for_five_seconds() {
-    assert_eq!(STARTUP_LOADING_INDICATOR_DELAY, Duration::from_secs(5));
+fn startup_loading_indicator_is_delayed_briefly_and_keeps_window_chrome() {
+    assert_eq!(STARTUP_LOADING_INDICATOR_DELAY, Duration::from_millis(600));
     assert_eq!(STARTUP_LOADING_MIN_DURATION, Duration::from_secs(1));
     let source = crate::app::app_source();
     let scheduler = source
@@ -673,6 +677,9 @@ fn startup_loading_indicator_is_delayed_for_five_seconds() {
         .map(|(body, _)| body)
         .expect("startup overlay should remain inspectable");
     assert!(overlay.contains("startup_loading_wordmark(show_loading_indicator, cx)"));
+    assert!(overlay.contains("render_cover_window_chrome_strip("));
+    assert!(overlay.contains("\"startup-loading-title-bar\""));
+    assert!(overlay.contains("\"startup-loading-drag-region\""));
     // A wallpaper fades the theme's own page color so the image shows
     // through, which would make the first screen see-through as well: the
     // overlay paints the authored plate instead, and it is the window's

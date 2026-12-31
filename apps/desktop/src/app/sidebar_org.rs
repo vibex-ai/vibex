@@ -3406,8 +3406,15 @@ impl VibexWorkbench {
 
         let agent_monitor = runtime.agent_updates();
         agent_monitor.set_settings(self.ui_state.desktop_behavior.agent_updates.clone());
-        agent_monitor.reconcile_all_from_db();
-        let _ = agent_monitor.start_background_loop(&gpui_tokio::Tokio::handle(cx));
+        let tokio_handle = gpui_tokio::Tokio::handle(cx);
+        let reconcile_monitor = agent_monitor.clone();
+        // `reconcile_all_from_db` opens SQLite with a 15-second busy timeout;
+        // run it on the blocking pool so startup write contention never stalls
+        // the UI message loop. The watch subscriber below picks up the result.
+        tokio_handle.spawn_blocking(move || {
+            reconcile_monitor.reconcile_all_from_db();
+        });
+        let _ = agent_monitor.start_background_loop(&tokio_handle);
         let mut agent_updates = agent_monitor.subscribe();
         self.apply_agent_update_snapshot(agent_updates.borrow_and_update().clone(), cx);
         let (agent_signal_tx, mut agent_signal_rx) = mpsc::channel(8);

@@ -10044,7 +10044,10 @@ impl VibexWorkbench {
         self.rebuild_timeline_sizes();
         self.sync_agent_update_settings(cx);
         if let Some(runtime) = self.local_authority() {
-            runtime.agent_updates().reconcile_all_from_db();
+            let agent_monitor = runtime.agent_updates();
+            gpui_tokio::Tokio::handle(cx).spawn_blocking(move || {
+                agent_monitor.reconcile_all_from_db();
+            });
         }
         self.sync_update_panel(cx);
         self.queue_ui_state();
