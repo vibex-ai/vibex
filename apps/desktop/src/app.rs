@@ -156,8 +156,10 @@ mod timeline_tests;
 use crate::agent_updates::{self, AgentUpdatePanelAction};
 use crate::settings_nsh_host::{
     ImChannelsController, OperatorAccessController, SettingsHostAccess, archived_session_id,
-    build_archived_snapshot, build_settings_nsh_theme_overrides_json, build_settings_theme_palette,
-    build_theme_palette_cards, settings_locale_to_nsh_locale, swatch_for_definition,
+    build_archived_snapshot, build_settings_nsh_theme_overrides_json_from_parts,
+    build_settings_theme_palette, build_theme_palette_cards,
+    resolve_settings_nsh_theme_override_parts, settings_locale_to_nsh_locale,
+    swatch_for_definition,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use vibex_agent_acp::build_runtime_option_catalog_for_agents;

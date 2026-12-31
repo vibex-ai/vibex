@@ -3263,7 +3263,11 @@ impl VibexWorkbench {
                     .when(interactive, |panel| {
                         panel.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     })
-                    .child(div().size_full().child(nsh_view)),
+                    .child(
+                        div()
+                            .size_full()
+                            .child(nsh_view.cached(gpui::StyleRefinement::default().size_full())),
+                    ),
             );
         Some(palette.into_any_element())
     }

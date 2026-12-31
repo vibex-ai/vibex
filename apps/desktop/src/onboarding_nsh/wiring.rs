@@ -149,7 +149,13 @@ pub fn render_onboarding_nsh_overlay(
         .inset_0()
         .size_full()
         .occlude()
-        .child(div().absolute().inset_0().size_full().child(nsh_view))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .size_full()
+                .child(nsh_view.cached(gpui::StyleRefinement::default().size_full())),
+        )
         .child(
             div()
                 .absolute()

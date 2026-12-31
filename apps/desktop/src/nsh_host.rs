@@ -14,13 +14,165 @@
 //! - Dirty-gated [`NshHostEnv::sync`], [`mount_nsh_view`], and generic
 //!   [`NshSurfaceHost<S, C>`].
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use gpui::{AppContext as _, Context, Entity, Hsla, Task, Window};
+use gpui::{AppContext as _, Context, Entity, Hsla, SharedString, Task, Window};
 use gpui_component::ActiveTheme as _;
 use vibex_nsh_ui::{NshBridge, NshLocale, NshThemePalette, NshUiAppearance, ThemeRgba};
 
 use crate::locale;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FontProbeState {
+    last_font_table_generation: u64,
+    last_theme_font_family: SharedString,
+    last_theme_mono_font_family: SharedString,
+}
+
+/// Thread-safe (`Send + Sync`) guard that avoids calling
+/// `cx.text_system().all_font_names()` on steady-state render frames.
+///
+/// Only probes the text system when [`crate::platform::font_table_generation`]
+/// advances or the configured theme font families change; when the font count
+/// still matches the baseline, updates the cached probe state so subsequent
+/// frames remain O(1).
+#[derive(Debug)]
+struct FontProbeGuard {
+    state: Mutex<FontProbeState>,
+}
+
+impl FontProbeGuard {
+    fn new(
+        font_table_generation: u64,
+        theme_font_family: SharedString,
+        theme_mono_font_family: SharedString,
+    ) -> Self {
+        Self {
+            state: Mutex::new(FontProbeState {
+                last_font_table_generation: font_table_generation,
+                last_theme_font_family: theme_font_family,
+                last_theme_mono_font_family: theme_mono_font_family,
+            }),
+        }
+    }
+
+    fn needs_reset(
+        &self,
+        baseline_font_count: usize,
+        font_table_generation: u64,
+        theme_font_family: &SharedString,
+        theme_mono_font_family: &SharedString,
+        probe_font_count: impl FnOnce() -> usize,
+    ) -> bool {
+        {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.last_font_table_generation == font_table_generation
+                && state.last_theme_font_family == *theme_font_family
+                && state.last_theme_mono_font_family == *theme_mono_font_family
+            {
+                return false;
+            }
+        }
+        let current_count = probe_font_count();
+        if current_count != baseline_font_count {
+            return true;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.last_font_table_generation = font_table_generation;
+        state.last_theme_font_family = theme_font_family.clone();
+        state.last_theme_mono_font_family = theme_mono_font_family.clone();
+        false
+    }
+}
+
+/// Compact dirty key for NSH `cssVars.theme` JSON override payloads.
+///
+/// Comparing against [`NshThemeOverridesKey::matches`] lets steady-state render
+/// frames skip all CSS hex formatting, `serde_json::Map` allocation, and JSON
+/// serialization with zero heap allocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NshThemeOverridesKey {
+    pub is_dark: bool,
+    pub borderless: bool,
+    pub colors: [ThemeRgba; 20],
+    pub font_sans: Option<String>,
+    pub font_mono: Option<String>,
+}
+
+impl NshThemeOverridesKey {
+    pub(crate) fn matches(
+        &self,
+        is_dark: bool,
+        borderless: bool,
+        colors: &[ThemeRgba; 20],
+        font_sans: Option<&str>,
+        font_mono: Option<&str>,
+    ) -> bool {
+        self.is_dark == is_dark
+            && self.borderless == borderless
+            && self.colors == *colors
+            && self.font_sans.as_deref() == font_sans
+            && self.font_mono.as_deref() == font_mono
+    }
+
+    pub(crate) fn from_parts(
+        is_dark: bool,
+        borderless: bool,
+        colors: [ThemeRgba; 20],
+        font_sans: Option<&str>,
+        font_mono: Option<&str>,
+    ) -> Self {
+        Self {
+            is_dark,
+            borderless,
+            colors,
+            font_sans: font_sans.map(ToOwned::to_owned),
+            font_mono: font_mono.map(ToOwned::to_owned),
+        }
+    }
+}
+
+/// Dirty-gates `cssVars.theme` override JSON construction behind
+/// [`NshThemeOverridesKey`].
+///
+/// Returns `Some(&str)` with the newly serialized JSON only when the payload
+/// changed and should be pushed to the embedded `AppView`; returns `None` on
+/// steady-state frames without calling `build_json`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_cached_theme_overrides<'a>(
+    last_key: &mut Option<NshThemeOverridesKey>,
+    last_json: &'a mut Option<String>,
+    is_dark: bool,
+    borderless: bool,
+    colors: [ThemeRgba; 20],
+    font_sans: Option<&str>,
+    font_mono: Option<&str>,
+    build_json: impl FnOnce() -> String,
+) -> Option<&'a str> {
+    if last_json.is_some()
+        && last_key
+            .as_ref()
+            .is_some_and(|key| key.matches(is_dark, borderless, &colors, font_sans, font_mono))
+    {
+        return None;
+    }
+    let next_json = build_json();
+    *last_key = Some(NshThemeOverridesKey::from_parts(
+        is_dark, borderless, colors, font_sans, font_mono,
+    ));
+    if last_json.as_deref() != Some(next_json.as_str()) {
+        *last_json = Some(next_json);
+        last_json.as_deref()
+    } else {
+        None
+    }
+}
 
 /// Tracked host environment state used to dirty-gate `AppView` updates and
 /// trigger NSH snapshot refreshes only when theme, font, scale, or locale
@@ -28,22 +180,86 @@ use crate::locale;
 pub struct NshHostEnv {
     pub last_dark: bool,
     pub last_theme_overrides: Option<String>,
+    last_theme_overrides_key: Option<NshThemeOverridesKey>,
     pub last_ui_scale: f32,
     pub last_font_scale: f32,
     pub last_nsh_locale: Option<nsh_core::platform::Locale>,
     pub last_locale: NshLocale,
     pub last_appearance: NshUiAppearance,
     pub text_system_font_count: usize,
+    font_probe: FontProbeGuard,
     pub revision: u64,
     pub borderless: bool,
 }
 
 impl NshHostEnv {
+    /// Captures the initial theme, typography, zoom, locale, and font-table
+    /// state for a freshly mounted embedded `AppView`.
+    pub fn capture<T>(reduced_motion: bool, borderless: bool, cx: &Context<T>) -> Self {
+        let font_table_generation = crate::platform::font_table_generation();
+        let theme = cx.theme();
+        let theme_font_family = theme.font_family.clone();
+        let theme_mono_font_family = theme.mono_font_family.clone();
+        let text_system_font_count = cx.text_system().all_font_names().len();
+        let is_dark = theme.is_dark();
+        let active_locale = current_nsh_locale();
+        let appearance = current_nsh_appearance(reduced_motion, cx);
+        let ui_scale = appearance.ui_scale();
+        let font_scale = appearance.font_scale();
+        let nsh_locale = active_locale.to_nsh_locale();
+        let override_colors = resolve_nsh_theme_override_colors(borderless, cx);
+        let (font_sans, font_mono) = resolve_nsh_override_fonts(&appearance, &theme_font_family);
+        let theme_overrides_json = build_nsh_theme_overrides_json_from_parts(
+            borderless,
+            &override_colors,
+            font_sans,
+            font_mono,
+        );
+        let last_theme_overrides_key = NshThemeOverridesKey::from_parts(
+            is_dark,
+            borderless,
+            override_colors,
+            font_sans,
+            font_mono,
+        );
+
+        Self {
+            last_dark: is_dark,
+            last_theme_overrides: Some(theme_overrides_json),
+            last_theme_overrides_key: Some(last_theme_overrides_key),
+            last_ui_scale: ui_scale,
+            last_font_scale: font_scale,
+            last_nsh_locale: nsh_locale,
+            last_locale: active_locale,
+            last_appearance: appearance,
+            text_system_font_count,
+            font_probe: FontProbeGuard::new(
+                font_table_generation,
+                theme_font_family,
+                theme_mono_font_family,
+            ),
+            revision: 1,
+            borderless,
+        }
+    }
+
     /// Returns `true` if GPUI's `TextSystem` loaded new fonts (e.g. Linux system
     /// font switch) and the embedded NSH host should be recreated to refresh its
     /// font table.
+    ///
+    /// Guards the `all_font_names()` allocation behind the monotonic font table
+    /// generation and active theme font family names so steady-state render
+    /// frames return `false` in O(1) without querying the OS font list.
     pub fn needs_font_table_reset<T>(&self, cx: &Context<T>) -> bool {
-        cx.text_system().all_font_names().len() != self.text_system_font_count
+        let font_table_generation = crate::platform::font_table_generation();
+        let theme = cx.theme();
+        self.font_probe.needs_reset(
+            self.text_system_font_count,
+            font_table_generation,
+            &theme.font_family,
+            &theme.mono_font_family,
+            || cx.text_system().all_font_names().len(),
+        )
     }
 
     /// Synchronize dark/light appearance, theme CSS overrides, interface zoom,
@@ -58,12 +274,15 @@ impl NshHostEnv {
         cx: &mut Context<T>,
     ) -> bool {
         let is_dark = cx.theme().is_dark();
+        let theme_font_family = cx.theme().font_family.clone();
         let active_locale = current_nsh_locale();
         let appearance = current_nsh_appearance(reduced_motion, cx);
         let ui_scale = appearance.ui_scale();
         let font_scale = appearance.font_scale();
         let nsh_locale = active_locale.to_nsh_locale();
-        let theme_overrides_json = build_nsh_theme_overrides_json(&appearance, self.borderless, cx);
+        let override_colors = resolve_nsh_theme_override_colors(self.borderless, cx);
+        let (font_sans, font_mono) = resolve_nsh_override_fonts(&appearance, &theme_font_family);
+        let borderless = self.borderless;
 
         let mut changed = false;
 
@@ -80,11 +299,26 @@ impl NshHostEnv {
             });
         }
 
-        if self.last_theme_overrides.as_deref() != Some(theme_overrides_json.as_str()) {
-            self.last_theme_overrides = Some(theme_overrides_json.clone());
+        if let Some(theme_overrides_json) = sync_cached_theme_overrides(
+            &mut self.last_theme_overrides_key,
+            &mut self.last_theme_overrides,
+            is_dark,
+            borderless,
+            override_colors,
+            font_sans,
+            font_mono,
+            || {
+                build_nsh_theme_overrides_json_from_parts(
+                    borderless,
+                    &override_colors,
+                    font_sans,
+                    font_mono,
+                )
+            },
+        ) {
             changed = true;
             nsh_view.update(cx, |v, cx| {
-                let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
+                let _ = v.set_theme_overrides(Some(theme_overrides_json), cx);
             });
         }
 
@@ -181,16 +415,8 @@ where
     C: nsh_core::prelude::Component<Props = ()> + 'static,
     B: Send + Sync + 'static,
 {
-    let text_system_font_count = cx.text_system().all_font_names().len();
-    let is_dark = cx.theme().is_dark();
-    let active_locale = current_nsh_locale();
-    let appearance = current_nsh_appearance(reduced_motion, cx);
-    let ui_scale = appearance.ui_scale();
-    let font_scale = appearance.font_scale();
-    let nsh_locale = active_locale.to_nsh_locale();
-    let theme_overrides_json = build_nsh_theme_overrides_json(&appearance, borderless, cx);
-
-    let nsh_appearance = if is_dark {
+    let env = NshHostEnv::capture(reduced_motion, borderless, cx);
+    let nsh_appearance = if env.last_dark {
         nsh_platform_gpui::Appearance::Dark
     } else {
         nsh_platform_gpui::Appearance::Light
@@ -205,7 +431,10 @@ where
         ..Default::default()
     };
 
-    let overrides_init = theme_overrides_json.clone();
+    let overrides_init = env.last_theme_overrides.clone().unwrap_or_default();
+    let ui_scale = env.last_ui_scale;
+    let font_scale = env.last_font_scale;
+    let nsh_locale = env.last_nsh_locale;
     let nsh_view = cx.new(|cx| {
         let view = nsh_platform_gpui::AppView::new(options, window, cx);
         view.set_appearance(nsh_appearance, cx);
@@ -220,19 +449,6 @@ where
         view.load(nsh_platform_gpui::App::Rust(root));
         view
     });
-
-    let env = NshHostEnv {
-        last_dark: is_dark,
-        last_theme_overrides: Some(theme_overrides_json),
-        last_ui_scale: ui_scale,
-        last_font_scale: font_scale,
-        last_nsh_locale: nsh_locale,
-        last_locale: active_locale,
-        last_appearance: appearance,
-        text_system_font_count,
-        revision: 1,
-        borderless,
-    };
 
     (nsh_view, env)
 }
@@ -350,18 +566,194 @@ pub fn hsla_to_theme_rgba(color: Hsla) -> ThemeRgba {
     ThemeRgba((r << 24) | (g << 16) | (b << 8) | a)
 }
 
-/// Convert a GPUI `Hsla` color into `#rrggbb` (or `#rrggbbaa` when translucent).
-pub fn hsla_to_css_hex(color: Hsla) -> String {
-    let rgba: gpui::Rgba = color.into();
-    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+/// Convert a packed `0xRRGGBBAA` [`ThemeRgba`] into `#rrggbb` (or `#rrggbbaa`
+/// when translucent).
+pub(crate) fn theme_rgba_to_css_hex(color: ThemeRgba) -> String {
+    let [r, g, b, a] = color.0.to_be_bytes();
     if a >= 254 {
         format!("#{r:02x}{g:02x}{b:02x}")
     } else {
         format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
     }
+}
+
+/// Convert a GPUI `Hsla` color into `#rrggbb` (or `#rrggbbaa` when translucent).
+pub fn hsla_to_css_hex(color: Hsla) -> String {
+    theme_rgba_to_css_hex(hsla_to_theme_rgba(color))
+}
+
+fn resolve_nsh_theme_override_colors<T>(borderless: bool, cx: &Context<T>) -> [ThemeRgba; 20] {
+    let t = cx.theme();
+    let is_dark = t.is_dark();
+    [
+        hsla_to_theme_rgba(t.background),
+        hsla_to_theme_rgba(t.foreground),
+        hsla_to_theme_rgba(crate::theme::module_surface(is_dark)),
+        hsla_to_theme_rgba(t.popover),
+        hsla_to_theme_rgba(t.popover_foreground),
+        hsla_to_theme_rgba(t.primary),
+        hsla_to_theme_rgba(t.primary_foreground),
+        hsla_to_theme_rgba(t.secondary),
+        hsla_to_theme_rgba(t.secondary_foreground),
+        hsla_to_theme_rgba(t.muted),
+        hsla_to_theme_rgba(t.muted_foreground),
+        hsla_to_theme_rgba(t.accent),
+        hsla_to_theme_rgba(t.accent_foreground),
+        hsla_to_theme_rgba(t.danger),
+        hsla_to_theme_rgba(t.danger_foreground),
+        if borderless {
+            ThemeRgba(0)
+        } else {
+            hsla_to_theme_rgba(t.border)
+        },
+        hsla_to_theme_rgba(if borderless {
+            crate::theme::semantic_color("composer-surface", is_dark)
+        } else {
+            t.input
+        }),
+        hsla_to_theme_rgba(t.ring),
+        hsla_to_theme_rgba(t.sidebar),
+        hsla_to_theme_rgba(t.sidebar_foreground),
+    ]
+}
+
+fn resolve_nsh_override_fonts<'a>(
+    appearance: &'a NshUiAppearance,
+    theme_font_family: &'a SharedString,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let font_sans = appearance
+        .ui_font_family
+        .as_deref()
+        .map(str::trim)
+        .filter(|sans| !sans.is_empty())
+        .or_else(|| {
+            let sans = theme_font_family.as_ref().trim();
+            (!sans.is_empty() && !sans.eq_ignore_ascii_case(".SystemUIFont")).then_some(sans)
+        });
+    let font_mono = appearance
+        .code_font_family
+        .as_deref()
+        .map(str::trim)
+        .filter(|mono| !mono.is_empty());
+    (font_sans, font_mono)
+}
+
+fn build_nsh_theme_overrides_json_from_parts(
+    borderless: bool,
+    colors: &[ThemeRgba; 20],
+    font_sans: Option<&str>,
+    font_mono: Option<&str>,
+) -> String {
+    let mut theme = serde_json::Map::new();
+    theme.insert(
+        "background".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[0])),
+    );
+    theme.insert(
+        "foreground".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[1])),
+    );
+    theme.insert(
+        "card".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[2])),
+    );
+    theme.insert(
+        "card-foreground".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[1])),
+    );
+    theme.insert(
+        "popover".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[3])),
+    );
+    theme.insert(
+        "popover-foreground".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[4])),
+    );
+    theme.insert(
+        "primary".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[5])),
+    );
+    theme.insert(
+        "primary-foreground".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[6])),
+    );
+    theme.insert(
+        "secondary".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[7])),
+    );
+    theme.insert(
+        "secondary-foreground".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[8])),
+    );
+    theme.insert(
+        "muted".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[9])),
+    );
+    theme.insert(
+        "muted-foreground".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[10])),
+    );
+    theme.insert(
+        "accent".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[11])),
+    );
+    theme.insert(
+        "accent-foreground".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[12])),
+    );
+    theme.insert(
+        "destructive".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[13])),
+    );
+    theme.insert(
+        "destructive-foreground".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[14])),
+    );
+    theme.insert(
+        "border".to_string(),
+        serde_json::Value::String(if borderless {
+            "transparent".to_string()
+        } else {
+            theme_rgba_to_css_hex(colors[15])
+        }),
+    );
+    theme.insert(
+        "input".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[16])),
+    );
+    theme.insert(
+        "ring".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[17])),
+    );
+    theme.insert(
+        "sidebar".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[18])),
+    );
+    theme.insert(
+        "sidebar-foreground".to_string(),
+        serde_json::Value::String(theme_rgba_to_css_hex(colors[19])),
+    );
+
+    if let Some(sans) = font_sans {
+        theme.insert(
+            "font-sans".to_string(),
+            serde_json::Value::String(sans.to_string()),
+        );
+    }
+
+    if let Some(mono) = font_mono {
+        theme.insert(
+            "font-mono".to_string(),
+            serde_json::Value::String(mono.to_string()),
+        );
+    }
+
+    serde_json::json!({
+        "cssVars": {
+            "theme": theme,
+        }
+    })
+    .to_string()
 }
 
 /// Build the `cssVars.theme` JSON override payload for `nsh_platform_gpui::AppView`.
@@ -373,134 +765,10 @@ pub fn build_nsh_theme_overrides_json<T>(
     borderless: bool,
     cx: &Context<T>,
 ) -> String {
-    let t = cx.theme();
-    let is_dark = t.is_dark();
-    let mut theme = serde_json::Map::new();
-    theme.insert(
-        "background".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.background)),
-    );
-    theme.insert(
-        "foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.foreground)),
-    );
-    theme.insert(
-        "card".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(crate::theme::module_surface(is_dark))),
-    );
-    theme.insert(
-        "card-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.foreground)),
-    );
-    theme.insert(
-        "popover".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.popover)),
-    );
-    theme.insert(
-        "popover-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.popover_foreground)),
-    );
-    theme.insert(
-        "primary".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.primary)),
-    );
-    theme.insert(
-        "primary-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.primary_foreground)),
-    );
-    theme.insert(
-        "secondary".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.secondary)),
-    );
-    theme.insert(
-        "secondary-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.secondary_foreground)),
-    );
-    theme.insert(
-        "muted".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.muted)),
-    );
-    theme.insert(
-        "muted-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.muted_foreground)),
-    );
-    theme.insert(
-        "accent".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.accent)),
-    );
-    theme.insert(
-        "accent-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.accent_foreground)),
-    );
-    theme.insert(
-        "destructive".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.danger)),
-    );
-    theme.insert(
-        "destructive-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.danger_foreground)),
-    );
-    theme.insert(
-        "border".to_string(),
-        serde_json::Value::String(if borderless {
-            "transparent".to_string()
-        } else {
-            hsla_to_css_hex(t.border)
-        }),
-    );
-    theme.insert(
-        "input".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(if borderless {
-            crate::theme::semantic_color("composer-surface", is_dark)
-        } else {
-            t.input
-        })),
-    );
-    theme.insert(
-        "ring".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.ring)),
-    );
-    theme.insert(
-        "sidebar".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.sidebar)),
-    );
-    theme.insert(
-        "sidebar-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.sidebar_foreground)),
-    );
-
-    if let Some(sans) = appearance.ui_font_family.as_deref()
-        && !sans.trim().is_empty()
-    {
-        theme.insert(
-            "font-sans".to_string(),
-            serde_json::Value::String(sans.trim().to_string()),
-        );
-    } else {
-        let sans = t.font_family.as_ref().trim();
-        if !sans.is_empty() && !sans.eq_ignore_ascii_case(".SystemUIFont") {
-            theme.insert(
-                "font-sans".to_string(),
-                serde_json::Value::String(sans.to_string()),
-            );
-        }
-    }
-
-    if let Some(mono) = appearance.code_font_family.as_deref()
-        && !mono.trim().is_empty()
-    {
-        theme.insert(
-            "font-mono".to_string(),
-            serde_json::Value::String(mono.trim().to_string()),
-        );
-    }
-
-    serde_json::json!({
-        "cssVars": {
-            "theme": theme,
-        }
-    })
-    .to_string()
+    let theme_font_family = cx.theme().font_family.clone();
+    let colors = resolve_nsh_theme_override_colors(borderless, cx);
+    let (font_sans, font_mono) = resolve_nsh_override_fonts(appearance, &theme_font_family);
+    build_nsh_theme_overrides_json_from_parts(borderless, &colors, font_sans, font_mono)
 }
 
 #[cfg(test)]
@@ -523,6 +791,153 @@ mod tests {
         let loc = current_nsh_locale();
         assert!(!loc.bcp47().is_empty());
         assert!(loc.to_nsh_locale().is_some());
+    }
+
+    #[test]
+    fn nsh_host_env_remains_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<NshHostEnv>();
+    }
+
+    #[test]
+    fn font_probe_guard_skips_probe_on_steady_state_and_detects_count_change() {
+        let sans = SharedString::from("Inter");
+        let mono = SharedString::from("JetBrains Mono");
+        let guard = FontProbeGuard::new(1, sans.clone(), mono.clone());
+
+        let mut probes = 0usize;
+        // Steady-state frames never probe the text system font table.
+        for _ in 0..8 {
+            assert!(!guard.needs_reset(120, 1, &sans, &mono, || {
+                probes += 1;
+                120
+            }));
+        }
+        assert_eq!(probes, 0);
+
+        // Generation bump with unchanged font count probes once and updates cache.
+        assert!(!guard.needs_reset(120, 2, &sans, &mono, || {
+            probes += 1;
+            120
+        }));
+        assert_eq!(probes, 1);
+        assert!(!guard.needs_reset(120, 2, &sans, &mono, || {
+            probes += 1;
+            120
+        }));
+        assert_eq!(probes, 1);
+
+        // Theme font family change with unchanged count probes once and updates cache.
+        let next_sans = SharedString::from("IBM Plex Sans");
+        assert!(!guard.needs_reset(120, 2, &next_sans, &mono, || {
+            probes += 1;
+            120
+        }));
+        assert_eq!(probes, 2);
+        assert!(!guard.needs_reset(120, 2, &next_sans, &mono, || {
+            probes += 1;
+            120
+        }));
+        assert_eq!(probes, 2);
+
+        // Generation bump with a newly registered font triggers a host reset.
+        assert!(guard.needs_reset(120, 3, &next_sans, &mono, || {
+            probes += 1;
+            121
+        }));
+        assert_eq!(probes, 3);
+    }
+
+    #[test]
+    fn cached_theme_overrides_skips_serialization_until_key_changes() {
+        let mut colors = [ThemeRgba(0x1122_33FF); 20];
+        let mut last_key = None;
+        let mut last_json = None;
+        let mut builds = 0usize;
+
+        let first = sync_cached_theme_overrides(
+            &mut last_key,
+            &mut last_json,
+            true,
+            false,
+            colors,
+            Some("Inter"),
+            Some("JetBrains Mono"),
+            || {
+                builds += 1;
+                build_nsh_theme_overrides_json_from_parts(
+                    false,
+                    &colors,
+                    Some("Inter"),
+                    Some("JetBrains Mono"),
+                )
+            },
+        );
+        assert!(first.is_some());
+        assert_eq!(builds, 1);
+
+        // Steady-state frames with identical key perform zero builds.
+        for _ in 0..8 {
+            let hit = sync_cached_theme_overrides(
+                &mut last_key,
+                &mut last_json,
+                true,
+                false,
+                colors,
+                Some("Inter"),
+                Some("JetBrains Mono"),
+                || {
+                    builds += 1;
+                    unreachable!("cache hit must not serialize theme overrides JSON");
+                },
+            );
+            assert!(hit.is_none());
+        }
+        assert_eq!(builds, 1);
+
+        // Mutating any color or font invalidates the key and rebuilds once.
+        colors[5] = ThemeRgba(0x2563_EBFF);
+        let updated = sync_cached_theme_overrides(
+            &mut last_key,
+            &mut last_json,
+            true,
+            false,
+            colors,
+            Some("Inter"),
+            Some("JetBrains Mono"),
+            || {
+                builds += 1;
+                build_nsh_theme_overrides_json_from_parts(
+                    false,
+                    &colors,
+                    Some("Inter"),
+                    Some("JetBrains Mono"),
+                )
+            },
+        );
+        assert!(updated.is_some_and(|json| json.contains("#2563eb")));
+        assert_eq!(builds, 2);
+
+        let font_updated = sync_cached_theme_overrides(
+            &mut last_key,
+            &mut last_json,
+            true,
+            false,
+            colors,
+            Some("IBM Plex Sans"),
+            Some("JetBrains Mono"),
+            || {
+                builds += 1;
+                build_nsh_theme_overrides_json_from_parts(
+                    false,
+                    &colors,
+                    Some("IBM Plex Sans"),
+                    Some("JetBrains Mono"),
+                )
+            },
+        );
+        assert!(font_updated.is_some_and(|json| json.contains("IBM Plex Sans")));
+        assert_eq!(builds, 3);
     }
 
     fn is_ident_char(byte: u8) -> bool {

@@ -5019,14 +5019,33 @@ impl FoundationSettings {
             return;
         }
 
-        let text_system_font_count = cx.text_system().all_font_names().len();
-        if self
-            .nsh_host
-            .as_ref()
-            .is_some_and(|host| host.text_system_font_count != text_system_font_count)
-            && let Some(old_host) = self.nsh_host.take()
-        {
-            old_host.nsh_view.read(cx).stop();
+        // Guard the `all_font_names()` allocation behind the monotonic font
+        // table generation and active theme font family names so steady-state
+        // render frames avoid cloning hundreds of OS font family strings.
+        let font_table_generation = crate::platform::font_table_generation();
+        let theme_font_family = cx.theme().font_family.clone();
+        let theme_mono_font_family = cx.theme().mono_font_family.clone();
+        let should_probe_font_count = self.nsh_host.as_ref().is_some_and(|host| {
+            host.last_font_table_generation != font_table_generation
+                || host.last_theme_font_family != theme_font_family
+                || host.last_theme_mono_font_family != theme_mono_font_family
+        });
+        let mut probed_font_count = None;
+        if should_probe_font_count {
+            let text_system_font_count = cx.text_system().all_font_names().len();
+            probed_font_count = Some(text_system_font_count);
+            if self
+                .nsh_host
+                .as_ref()
+                .is_some_and(|host| host.text_system_font_count != text_system_font_count)
+                && let Some(old_host) = self.nsh_host.take()
+            {
+                old_host.nsh_view.read(cx).stop();
+            } else if let Some(host) = self.nsh_host.as_mut() {
+                host.last_font_table_generation = font_table_generation;
+                host.last_theme_font_family = theme_font_family.clone();
+                host.last_theme_mono_font_family = theme_mono_font_family.clone();
+            }
         }
 
         let normalized = self.build_settings_snapshot(cx);
@@ -5035,10 +5054,24 @@ impl FoundationSettings {
         let ui_scale = normalized.ui_appearance.ui_scale();
         let font_scale = normalized.ui_appearance.font_scale();
         let nsh_locale = settings_locale_to_nsh_locale(normalized.locale);
-        let theme_overrides_json =
-            build_settings_nsh_theme_overrides_json(&normalized.ui_appearance, cx);
+        let (override_colors, font_sans, font_mono) =
+            resolve_settings_nsh_theme_override_parts(&normalized.ui_appearance, cx);
 
         if self.nsh_host.is_none() {
+            let text_system_font_count =
+                probed_font_count.unwrap_or_else(|| cx.text_system().all_font_names().len());
+            let theme_overrides_json = build_settings_nsh_theme_overrides_json_from_parts(
+                &override_colors,
+                font_sans,
+                font_mono,
+            );
+            let theme_overrides_key = crate::nsh_host::NshThemeOverridesKey::from_parts(
+                is_dark,
+                true,
+                override_colors,
+                font_sans,
+                font_mono,
+            );
             let mut initial = normalized.clone();
             initial.revision = 1;
             initial.now_ms = unix_timestamp_ms();
@@ -5100,9 +5133,13 @@ impl FoundationSettings {
                 _command_task: command_task,
                 last_dark: is_dark,
                 last_theme_overrides: Some(theme_overrides_json),
+                last_theme_overrides_key: Some(theme_overrides_key),
                 last_ui_scale: ui_scale,
                 last_font_scale: font_scale,
                 last_nsh_locale: nsh_locale,
+                last_font_table_generation: font_table_generation,
+                last_theme_font_family: theme_font_family,
+                last_theme_mono_font_family: theme_mono_font_family,
                 text_system_font_count,
                 last_pushed_normalized: Some(normalized),
                 snapshot_revision: 1,
@@ -5125,10 +5162,24 @@ impl FoundationSettings {
                 });
             }
 
-            if host.last_theme_overrides.as_deref() != Some(theme_overrides_json.as_str()) {
-                host.last_theme_overrides = Some(theme_overrides_json.clone());
+            if let Some(theme_overrides_json) = crate::nsh_host::sync_cached_theme_overrides(
+                &mut host.last_theme_overrides_key,
+                &mut host.last_theme_overrides,
+                is_dark,
+                true,
+                override_colors,
+                font_sans,
+                font_mono,
+                || {
+                    build_settings_nsh_theme_overrides_json_from_parts(
+                        &override_colors,
+                        font_sans,
+                        font_mono,
+                    )
+                },
+            ) {
                 host.nsh_view.update(cx, |v, cx| {
-                    let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
+                    let _ = v.set_theme_overrides(Some(theme_overrides_json), cx);
                 });
             }
 
@@ -6784,7 +6835,11 @@ impl Render for FoundationSettings {
             .on_action(cx.listener(|this, _: &OpenConversationFind, window, cx| {
                 this.focus_settings_search(window, cx);
             }))
-            .child(host.nsh_view.clone())
+            .child(
+                host.nsh_view
+                    .clone()
+                    .cached(gpui::StyleRefinement::default().size_full()),
+            )
             .into_any_element()
     }
 }

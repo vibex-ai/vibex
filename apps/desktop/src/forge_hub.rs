@@ -277,9 +277,13 @@ struct ForgeNshHostState {
     _command_task: Task<()>,
     last_dark: bool,
     last_theme_overrides: Option<String>,
+    last_theme_overrides_key: Option<crate::nsh_host::NshThemeOverridesKey>,
     last_ui_scale: f32,
     last_font_scale: f32,
     last_nsh_locale: Option<nsh_core::platform::Locale>,
+    last_font_table_generation: u64,
+    last_theme_font_family: SharedString,
+    last_theme_mono_font_family: SharedString,
     text_system_font_count: usize,
     last_snapshot: Option<ForgeHubSnapshot>,
     revision: u64,
@@ -1892,14 +1896,33 @@ impl ForgeHubView {
         self.page_visible = true;
         // On Linux, loading a new system font updates GPUI's TextSystem.
         // Recreating the embedded NSH host refreshes its cached font table.
-        let text_system_font_count = cx.text_system().all_font_names().len();
-        if self
-            .nsh_host
-            .as_ref()
-            .is_some_and(|host| host.text_system_font_count != text_system_font_count)
-            && let Some(old_host) = self.nsh_host.take()
-        {
-            old_host.nsh_view.read(cx).stop();
+        // Guard the `all_font_names()` allocation behind the monotonic font
+        // table generation and active theme font families so steady-state
+        // frames skip OS font enumeration completely.
+        let font_table_generation = crate::platform::font_table_generation();
+        let theme_font_family = cx.theme().font_family.clone();
+        let theme_mono_font_family = cx.theme().mono_font_family.clone();
+        let should_probe_font_count = self.nsh_host.as_ref().is_some_and(|host| {
+            host.last_font_table_generation != font_table_generation
+                || host.last_theme_font_family != theme_font_family
+                || host.last_theme_mono_font_family != theme_mono_font_family
+        });
+        let mut probed_font_count = None;
+        if should_probe_font_count {
+            let text_system_font_count = cx.text_system().all_font_names().len();
+            probed_font_count = Some(text_system_font_count);
+            if self
+                .nsh_host
+                .as_ref()
+                .is_some_and(|host| host.text_system_font_count != text_system_font_count)
+                && let Some(old_host) = self.nsh_host.take()
+            {
+                old_host.nsh_view.read(cx).stop();
+            } else if let Some(host) = self.nsh_host.as_mut() {
+                host.last_font_table_generation = font_table_generation;
+                host.last_theme_font_family = theme_font_family.clone();
+                host.last_theme_mono_font_family = theme_mono_font_family.clone();
+            }
         }
 
         let is_dark = cx.theme().is_dark();
@@ -1908,9 +1931,24 @@ impl ForgeHubView {
         let ui_scale = snapshot.appearance.ui_scale();
         let font_scale = snapshot.appearance.font_scale();
         let nsh_locale = forge_locale_to_nsh_locale(snapshot.locale);
-        let theme_overrides_json = build_forge_nsh_theme_overrides_json(&snapshot.appearance, cx);
+        let (override_colors, font_sans, font_mono) =
+            resolve_forge_nsh_theme_override_parts(&snapshot.appearance, &theme_font_family, cx);
 
         if self.nsh_host.is_none() {
+            let text_system_font_count =
+                probed_font_count.unwrap_or_else(|| cx.text_system().all_font_names().len());
+            let theme_overrides_json = build_forge_nsh_theme_overrides_json_from_parts(
+                &override_colors,
+                font_sans,
+                font_mono,
+            );
+            let theme_overrides_key = crate::nsh_host::NshThemeOverridesKey::from_parts(
+                is_dark,
+                false,
+                override_colors,
+                font_sans,
+                font_mono,
+            );
             install_nsh_image_transport();
             let mut initial = snapshot.clone();
             initial.revision = 1;
@@ -1965,9 +2003,13 @@ impl ForgeHubView {
                 _command_task: command_task,
                 last_dark: is_dark,
                 last_theme_overrides: Some(theme_overrides_json),
+                last_theme_overrides_key: Some(theme_overrides_key),
                 last_ui_scale: ui_scale,
                 last_font_scale: font_scale,
                 last_nsh_locale: nsh_locale,
+                last_font_table_generation: font_table_generation,
+                last_theme_font_family: theme_font_family,
+                last_theme_mono_font_family: theme_mono_font_family,
                 text_system_font_count,
                 last_snapshot: Some(snapshot),
                 revision: 1,
@@ -1986,10 +2028,24 @@ impl ForgeHubView {
                 });
             }
 
-            if host.last_theme_overrides.as_deref() != Some(theme_overrides_json.as_str()) {
-                host.last_theme_overrides = Some(theme_overrides_json.clone());
+            if let Some(theme_overrides_json) = crate::nsh_host::sync_cached_theme_overrides(
+                &mut host.last_theme_overrides_key,
+                &mut host.last_theme_overrides,
+                is_dark,
+                false,
+                override_colors,
+                font_sans,
+                font_mono,
+                || {
+                    build_forge_nsh_theme_overrides_json_from_parts(
+                        &override_colors,
+                        font_sans,
+                        font_mono,
+                    )
+                },
+            ) {
                 host.nsh_view.update(cx, |v, cx| {
-                    let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
+                    let _ = v.set_theme_overrides(Some(theme_overrides_json), cx);
                 });
             }
 
@@ -6862,10 +6918,6 @@ fn hsla_to_theme_rgba(color: gpui::Hsla) -> ThemeRgba {
     ThemeRgba(crate::nsh_host::hsla_to_theme_rgba(color).0)
 }
 
-fn hsla_to_css_hex(color: gpui::Hsla) -> String {
-    crate::nsh_host::hsla_to_css_hex(color)
-}
-
 fn build_forge_theme_palette<T>(cx: &Context<T>) -> ForgeHubThemePalette {
     let t = cx.theme();
     let is_dark = t.is_dark();
@@ -6911,105 +6963,143 @@ fn build_forge_theme_palette<T>(cx: &Context<T>) -> ForgeHubThemePalette {
     }
 }
 
-fn build_forge_nsh_theme_overrides_json<T>(
-    appearance: &ForgeHubAppearance,
+fn resolve_forge_nsh_theme_override_parts<'a, T>(
+    appearance: &'a ForgeHubAppearance,
+    theme_font_family: &'a SharedString,
     cx: &Context<T>,
-) -> String {
+) -> (
+    [vibex_nsh_ui::ThemeRgba; 20],
+    Option<&'a str>,
+    Option<&'a str>,
+) {
     let t = cx.theme();
     let is_dark = t.is_dark();
+    let colors = [
+        crate::nsh_host::hsla_to_theme_rgba(t.background),
+        crate::nsh_host::hsla_to_theme_rgba(t.foreground),
+        crate::nsh_host::hsla_to_theme_rgba(crate::theme::semantic_color("card", is_dark)),
+        crate::nsh_host::hsla_to_theme_rgba(t.popover),
+        crate::nsh_host::hsla_to_theme_rgba(t.popover_foreground),
+        crate::nsh_host::hsla_to_theme_rgba(t.primary),
+        crate::nsh_host::hsla_to_theme_rgba(t.primary_foreground),
+        crate::nsh_host::hsla_to_theme_rgba(t.secondary),
+        crate::nsh_host::hsla_to_theme_rgba(t.secondary_foreground),
+        crate::nsh_host::hsla_to_theme_rgba(t.muted),
+        crate::nsh_host::hsla_to_theme_rgba(t.muted_foreground),
+        crate::nsh_host::hsla_to_theme_rgba(t.accent),
+        crate::nsh_host::hsla_to_theme_rgba(t.accent_foreground),
+        crate::nsh_host::hsla_to_theme_rgba(t.danger),
+        crate::nsh_host::hsla_to_theme_rgba(t.danger_foreground),
+        crate::nsh_host::hsla_to_theme_rgba(t.border),
+        crate::nsh_host::hsla_to_theme_rgba(t.input),
+        crate::nsh_host::hsla_to_theme_rgba(t.ring),
+        vibex_nsh_ui::ThemeRgba(0),
+        vibex_nsh_ui::ThemeRgba(0),
+    ];
+    let sans = theme_font_family.as_ref().trim();
+    let font_sans =
+        (!sans.is_empty() && !sans.eq_ignore_ascii_case(".SystemUIFont")).then_some(sans);
+    let font_mono = appearance
+        .code_font_family
+        .as_deref()
+        .map(str::trim)
+        .filter(|mono| !mono.is_empty());
+    (colors, font_sans, font_mono)
+}
+
+fn build_forge_nsh_theme_overrides_json_from_parts(
+    colors: &[vibex_nsh_ui::ThemeRgba; 20],
+    font_sans: Option<&str>,
+    font_mono: Option<&str>,
+) -> String {
     let mut theme = serde_json::Map::new();
     theme.insert(
         "background".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.background)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[0])),
     );
     theme.insert(
         "foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.foreground)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[1])),
     );
     theme.insert(
         "card".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(crate::theme::semantic_color(
-            "card", is_dark,
-        ))),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[2])),
     );
     theme.insert(
         "card-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.foreground)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[1])),
     );
     theme.insert(
         "popover".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.popover)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[3])),
     );
     theme.insert(
         "popover-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.popover_foreground)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[4])),
     );
     theme.insert(
         "primary".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.primary)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[5])),
     );
     theme.insert(
         "primary-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.primary_foreground)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[6])),
     );
     theme.insert(
         "secondary".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.secondary)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[7])),
     );
     theme.insert(
         "secondary-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.secondary_foreground)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[8])),
     );
     theme.insert(
         "muted".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.muted)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[9])),
     );
     theme.insert(
         "muted-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.muted_foreground)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[10])),
     );
     theme.insert(
         "accent".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.accent)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[11])),
     );
     theme.insert(
         "accent-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.accent_foreground)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[12])),
     );
     theme.insert(
         "destructive".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.danger)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[13])),
     );
     theme.insert(
         "destructive-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.danger_foreground)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[14])),
     );
     theme.insert(
         "border".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.border)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[15])),
     );
     theme.insert(
         "input".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.input)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[16])),
     );
     theme.insert(
         "ring".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.ring)),
+        serde_json::Value::String(crate::nsh_host::theme_rgba_to_css_hex(colors[17])),
     );
 
-    let sans = t.font_family.as_ref().trim();
-    if !sans.is_empty() && !sans.eq_ignore_ascii_case(".SystemUIFont") {
+    if let Some(sans) = font_sans {
         theme.insert(
             "font-sans".to_string(),
             serde_json::Value::String(sans.to_string()),
         );
     }
-    if let Some(mono) = appearance.code_font_family.as_deref()
-        && !mono.trim().is_empty()
-    {
+    if let Some(mono) = font_mono {
         theme.insert(
             "font-mono".to_string(),
-            serde_json::Value::String(mono.trim().to_string()),
+            serde_json::Value::String(mono.to_string()),
         );
     }
 

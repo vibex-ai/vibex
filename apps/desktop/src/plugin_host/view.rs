@@ -33,9 +33,7 @@ use vibex_core::{
 };
 
 use crate::locale;
-use crate::nsh_host::{
-    NshHostEnv, build_nsh_theme_overrides_json, current_nsh_appearance, current_nsh_locale,
-};
+use crate::nsh_host::NshHostEnv;
 
 use super::diagnostics::{
     PluginDiagnosticLevel, PluginDiagnosticsRegistry, redact_diagnostic_text,
@@ -151,19 +149,12 @@ impl PluginViewMount {
         let host_channel = HostChannel::new();
         attach_vibex_host_channel(&host_channel, host_ctx.clone());
 
-        let text_system_font_count = cx.text_system().all_font_names().len();
-        let is_dark = cx.theme().is_dark();
-        let active_locale = current_nsh_locale();
-        let appearance = current_nsh_appearance(reduced_motion, cx);
-        let ui_scale = appearance.ui_scale();
-        let font_scale = appearance.font_scale();
-        let nsh_locale = active_locale.to_nsh_locale();
         let borderless = matches!(
             slot,
             PluginSlotKind::RightRail | PluginSlotKind::BotInspector | PluginSlotKind::SettingsPage
         );
-        let theme_overrides_json = build_nsh_theme_overrides_json(&appearance, borderless, cx);
-        let nsh_appearance = if is_dark {
+        let env = NshHostEnv::capture(reduced_motion, borderless, cx);
+        let nsh_appearance = if env.last_dark {
             nsh_platform_gpui::Appearance::Dark
         } else {
             nsh_platform_gpui::Appearance::Light
@@ -183,7 +174,10 @@ impl PluginViewMount {
             ..Default::default()
         };
 
-        let overrides_init = theme_overrides_json.clone();
+        let overrides_init = env.last_theme_overrides.clone().unwrap_or_default();
+        let ui_scale = env.last_ui_scale;
+        let font_scale = env.last_font_scale;
+        let nsh_locale = env.last_nsh_locale;
         let nsh_view = cx.new(|cx| {
             let view = AppView::new(options, window, cx);
             view.set_appearance(nsh_appearance, cx);
@@ -197,19 +191,6 @@ impl PluginViewMount {
             });
             view
         });
-
-        let env = NshHostEnv {
-            last_dark: is_dark,
-            last_theme_overrides: Some(theme_overrides_json),
-            last_ui_scale: ui_scale,
-            last_font_scale: font_scale,
-            last_nsh_locale: nsh_locale,
-            last_locale: active_locale,
-            last_appearance: appearance,
-            text_system_font_count,
-            revision: 1,
-            borderless,
-        };
 
         let diagnostics = host_ctx.diagnostics.clone();
         let home_dir = host_ctx.home_dir.clone();
@@ -675,7 +656,11 @@ impl Render for PluginViewMount {
                 .into_any_element(),
             PluginViewMountState::Running => div()
                 .size_full()
-                .child(self.nsh_view.clone())
+                .child(
+                    self.nsh_view
+                        .clone()
+                        .cached(gpui::StyleRefinement::default().size_full()),
+                )
                 .into_any_element(),
             PluginViewMountState::Stopped { message, .. } => {
                 self.render_error_boundary(message, cx).into_any_element()
