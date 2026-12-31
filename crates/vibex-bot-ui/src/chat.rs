@@ -14646,7 +14646,7 @@ pub fn render_direct_chat_stage(
                                 });
                             },
                         ));
-                        if !hdr.active_topic_is_home {
+                        if !hdr.active_topic_is_home && !hdr.is_cloud_assistant {
                             if armed {
                                 actions = actions.child(pill_button(
                                     hdr.locale.tr("Cancel", "取消", "取消"),
@@ -15454,7 +15454,6 @@ pub fn render_direct_chat_stage(
                                     return view().into_element();
                                 };
                                 let theme = SpaceTheme::from_snapshot(&snap);
-                                let active_sid = snap.active_session_id_for(&bid_cloud);
                                 view()
                                     .w_full()
                                     .max_w(px(760.0))
@@ -15463,7 +15462,6 @@ pub fn render_direct_chat_stage(
                                     .child(crate::cloud_assistant::render_cloud_chat_status_bar(
                                         &snap,
                                         acc,
-                                        active_sid.as_ref(),
                                         theme,
                                         b_cloud.clone(),
                                     ))

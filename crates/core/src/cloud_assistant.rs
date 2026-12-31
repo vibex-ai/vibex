@@ -844,8 +844,15 @@ pub struct CloudAssistantOpenConversationRequest {
     pub account_id: CloudAssistantAccountId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_conversation_id: Option<String>,
+    /// Optional local mirror session ID to open/sync directly (used by sidebar topic clicks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<VibexSessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// When `true`, opening an archived conversation lazily imports/refreshes its
+    /// history for read-only viewing without unarchiving it.
+    #[serde(default)]
+    pub preserve_archived: bool,
 }
 
 /// Result of opening a remote conversation in Vibex.

@@ -7324,7 +7324,10 @@ impl BotService {
                 ),
             ));
         }
-        if link.kind != BotSessionKind::Home {
+        if !matches!(
+            link.kind,
+            BotSessionKind::Home | BotSessionKind::CloudMirror
+        ) {
             return Err(VibexError::validation(
                 "bot_session_not_home",
                 format!("session `{}` is not a direct topic", session_id.as_str()),
@@ -7350,7 +7353,15 @@ impl BotService {
     ) -> VibexResult<AgentSession> {
         let bot = self.get_bot(bot_id)?;
         let conn = self.open()?;
-        let _link = Self::validate_owned_direct_topic(&conn, &bot, session_id)?;
+        let link = Self::validate_owned_direct_topic(&conn, &bot, session_id)?;
+        if link.kind == BotSessionKind::CloudMirror
+            || bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+        {
+            return Err(VibexError::validation(
+                "cloud_assistant_topic_rename_unsupported",
+                "Cloud Assistant conversation titles are synced from the remote service",
+            ));
+        }
         let updated_session = SessionRepository::update_title(&conn, session_id, &title)?;
         self.manager.announce_created_session(&updated_session);
         if let Ok(Some(current)) = BotRepository::get(&conn, &bot.id) {
@@ -7366,7 +7377,11 @@ impl BotService {
         let Ok(Some(link)) = BotSessionRepository::get_by_session(&conn, session_id) else {
             return;
         };
-        if link.kind != BotSessionKind::Home || link.is_home {
+        if !matches!(
+            link.kind,
+            BotSessionKind::Home | BotSessionKind::CloudMirror
+        ) || link.is_home
+        {
             return;
         }
         if let Ok(Some(current)) = BotRepository::get(&conn, &link.bot_id) {
@@ -7383,7 +7398,14 @@ impl BotService {
         let bot = self.get_bot(bot_id)?;
         let mut conn = self.open()?;
         let link = Self::validate_owned_direct_topic(&conn, &bot, session_id)?;
-        if archived && (link.is_home || bot.home_session_id.as_ref() == Some(session_id)) {
+        let is_cloud_primary = link.kind == BotSessionKind::CloudMirror
+            && vibex_db::CloudAssistantRepository::get_conversation_by_session(&conn, session_id)?
+                .is_some_and(|conv| conv.is_primary);
+        if archived
+            && (link.is_home
+                || is_cloud_primary
+                || bot.home_session_id.as_ref() == Some(session_id))
+        {
             return Err(VibexError::validation(
                 "bot_main_topic_protected",
                 "the default main topic cannot be archived",
@@ -7393,6 +7415,11 @@ impl BotService {
             SessionRepository::archive(&conn, session_id)?;
             let _ =
                 self.pause_routines_bound_to_session(&mut conn, &bot, session_id, "archived")?;
+            if link.kind == BotSessionKind::CloudMirror {
+                let _ = vibex_db::CloudAssistantRepository::set_conversation_archived_by_session(
+                    &mut conn, session_id, true,
+                )?;
+            }
             SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
                 VibexError::storage(
                     "bot_session_not_found",
@@ -7400,8 +7427,15 @@ impl BotService {
                 )
             })?
         } else {
-            SessionRepository::unarchive(&conn, session_id)?
+            let unarchived = SessionRepository::unarchive(&conn, session_id)?;
+            if link.kind == BotSessionKind::CloudMirror {
+                let _ = vibex_db::CloudAssistantRepository::set_conversation_archived_by_session(
+                    &mut conn, session_id, false,
+                )?;
+            }
+            unarchived
         };
+        self.manager.announce_created_session(&updated_session);
         if let Ok(Some(current)) = BotRepository::get(&conn, &bot.id) {
             self.emit(BotEvent::BotUpdated { bot: current });
         }
@@ -7417,6 +7451,14 @@ impl BotService {
         {
             let conn = self.open()?;
             let link = Self::validate_owned_direct_topic(&conn, &bot, session_id)?;
+            if link.kind == BotSessionKind::CloudMirror
+                || bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+            {
+                return Err(VibexError::validation(
+                    "cloud_assistant_topic_delete_unsupported",
+                    "Cloud Assistant conversations can be archived locally instead of deleted",
+                ));
+            }
             if link.is_home || bot.home_session_id.as_ref() == Some(session_id) {
                 return Err(VibexError::validation(
                     "bot_main_topic_protected",

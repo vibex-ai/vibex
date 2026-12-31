@@ -1217,19 +1217,28 @@ impl BotSessionRepository {
                     SELECT
                         bs.bot_id,
                         bs.session_id,
-                        bs.is_home,
+                        CASE
+                            WHEN bs.kind = 'cloud_mirror' THEN COALESCE(cac.is_primary, bs.is_home)
+                            ELSE bs.is_home
+                        END AS is_home,
                         bs.pending_context_reset_at_ms,
                         bs.created_at_ms,
                         s.title,
                         s.state,
                         s.updated_at_ms,
-                        s.archived_at_ms
+                        COALESCE(cac.last_used_at_ms, 0) AS cloud_last_used_at_ms,
+                        CASE
+                            WHEN s.archived_at_ms IS NOT NULL THEN s.archived_at_ms
+                            WHEN COALESCE(cac.archived, 0) != 0 THEN MAX(s.updated_at_ms, bs.created_at_ms)
+                            ELSE NULL
+                        END AS archived_at_ms
                     FROM bot_sessions bs
                     JOIN agent_sessions s ON s.session_id = bs.session_id
+                    LEFT JOIN cloud_assistant_conversations cac ON cac.session_id = bs.session_id
                     WHERE bs.bot_id = ?1
-                      AND bs.kind = 'home'
+                      AND bs.kind IN ('home', 'cloud_mirror')
                       AND s.deleted_at_ms IS NULL
-                      AND (?2 != 0 OR s.archived_at_ms IS NULL)
+                      AND (?2 != 0 OR (s.archived_at_ms IS NULL AND COALESCE(cac.archived, 0) = 0))
                 ),
                 visible_messages AS (
                     SELECT
@@ -1279,6 +1288,7 @@ impl BotSessionRepository {
                     hl.title,
                     hl.state,
                     hl.updated_at_ms,
+                    hl.cloud_last_used_at_ms,
                     hl.archived_at_ms,
                     COALESCE(st.message_count, 0) AS message_count,
                     st.last_message_at_ms,
@@ -1305,11 +1315,13 @@ impl BotSessionRepository {
                 let title: String = row.get("title")?;
                 let state: AgentSessionState = enum_from_db_sql(row.get::<_, String>("state")?)?;
                 let session_updated_at_ms: i64 = row.get("updated_at_ms")?;
+                let cloud_last_used_at_ms: i64 = row.get("cloud_last_used_at_ms")?;
                 let archived_at_ms: Option<i64> = row.get("archived_at_ms")?;
                 let message_count_raw: i64 = row.get("message_count")?;
                 let last_message_at_ms: Option<i64> = row.get("last_message_at_ms")?;
                 let last_message_text: Option<String> = row.get("last_message_text")?;
                 let updated_at_ms = session_updated_at_ms
+                    .max(cloud_last_used_at_ms)
                     .max(last_message_at_ms.unwrap_or(0))
                     .max(created_at_ms);
                 Ok(BotHomeSessionSummary {

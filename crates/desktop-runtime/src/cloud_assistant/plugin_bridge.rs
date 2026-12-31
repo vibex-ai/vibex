@@ -1015,7 +1015,18 @@ impl CloudAssistantConnector for PluginCloudAssistantBridge {
                 }
             }
         }
+        let title = first_non_empty_str(
+            &val,
+            &[
+                "title",
+                "conversationTitle",
+                "conversation_title",
+                "threadTitle",
+                "thread_title",
+            ],
+        );
         Ok(CloudConversationRead {
+            title,
             messages,
             working,
             approvals,

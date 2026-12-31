@@ -3432,6 +3432,68 @@ impl SessionRepository {
         Self::get(conn, session_id)
     }
 
+    /// Synchronizes an authoritative remote Cloud Assistant conversation title
+    /// into `agent_sessions.title` without mutating `state` or `archived_at_ms`,
+    /// keeping `updated_at_ms` monotonic so live UI projections always accept it.
+    pub fn sync_cloud_mirror_title(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+        title: &str,
+        min_updated_at_ms: i64,
+    ) -> VibexResult<Option<AgentSession>> {
+        let Some(normalized_title) = vibex_core::normalize_agent_session_title(title) else {
+            return Ok(None);
+        };
+        let next_updated = min_updated_at_ms.max(unix_timestamp_ms());
+        let changed_rows = conn
+            .execute(
+                "
+                UPDATE agent_sessions
+                SET title = ?2, updated_at_ms = MAX(updated_at_ms, ?3)
+                WHERE session_id = ?1
+                    AND deleted_at_ms IS NULL
+                    AND title <> ?2
+                ",
+                params![session_id.as_str(), normalized_title, next_updated],
+            )
+            .map_err(storage_err(
+                "session_title_update_failed",
+                "failed to sync cloud mirror session title",
+            ))?;
+        if changed_rows == 0 {
+            return Ok(None);
+        }
+        Self::get(conn, session_id)
+    }
+
+    /// Monotonically advances `agent_sessions.updated_at_ms` when remote
+    /// activity is newer than the currently persisted timestamp.
+    pub fn touch_updated_at_ms(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+        updated_at_ms: i64,
+    ) -> VibexResult<Option<AgentSession>> {
+        let changed_rows = conn
+            .execute(
+                "
+                UPDATE agent_sessions
+                SET updated_at_ms = ?2
+                WHERE session_id = ?1
+                    AND deleted_at_ms IS NULL
+                    AND updated_at_ms < ?2
+                ",
+                params![session_id.as_str(), updated_at_ms],
+            )
+            .map_err(storage_err(
+                "session_updated_at_touch_failed",
+                "failed to advance session updated_at_ms",
+            ))?;
+        if changed_rows == 0 {
+            return Ok(None);
+        }
+        Self::get(conn, session_id)
+    }
+
     pub fn archive(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<()> {
         let now = unix_timestamp_ms();
         conn.execute(

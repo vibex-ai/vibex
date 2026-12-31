@@ -70,6 +70,7 @@ const INITIAL_SYNC_LIMIT: usize = 200;
 const INCREMENTAL_SYNC_LIMIT: usize = 50;
 const IDLE_WATCH_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 const IDLE_WATCH_MAX_CONVERSATIONS: usize = 6;
+const MIN_CONV_LIST_POLL_INTERVAL_MS: i64 = 60_000;
 const MIN_BACKOFF_MS: u64 = 10_000;
 const MAX_BACKOFF_MS: u64 = 300_000;
 const LONG_TURN_POLL_MS: u64 = 10_000;
@@ -154,6 +155,7 @@ pub struct CloudPendingApproval {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CloudConversationRead {
+    pub title: Option<String>,
     pub messages: Vec<CloudNormalizedMessage>,
     pub working: Option<bool>,
     pub approvals: Vec<CloudPendingApproval>,
@@ -334,6 +336,7 @@ struct CloudAssistantService {
     connectors: RwLock<HashMap<CloudAssistantConnectorId, Arc<dyn CloudAssistantConnector>>>,
     callbacks: RwLock<Option<CloudAssistantCallbacks>>,
     backoff: Mutex<HashMap<CloudAssistantAccountId, AccountSyncBackoff>>,
+    last_conv_list_at_ms: Mutex<HashMap<CloudAssistantAccountId, i64>>,
     active_turn_pollers: Mutex<HashSet<(CloudAssistantAccountId, String)>>,
     #[cfg(test)]
     test_secrets: Mutex<HashMap<String, String>>,
@@ -357,6 +360,7 @@ impl CloudAssistantHandle {
                 connectors: RwLock::new(connectors),
                 callbacks: RwLock::new(None),
                 backoff: Mutex::new(HashMap::new()),
+                last_conv_list_at_ms: Mutex::new(HashMap::new()),
                 active_turn_pollers: Mutex::new(HashSet::new()),
                 #[cfg(test)]
                 test_secrets: Mutex::new(HashMap::new()),
@@ -967,6 +971,10 @@ impl CloudAssistantService {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .retain(|acc, _| !stop_set.contains(acc));
+            self.last_conv_list_at_ms
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|acc, _| !stop_set.contains(acc));
         }
 
         let transitioned_accounts = changed_views.len();
@@ -1151,6 +1159,7 @@ impl CloudAssistantService {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_cloud_mirror_session(
         &self,
         conn: &mut rusqlite::Connection,
@@ -1159,8 +1168,10 @@ impl CloudAssistantService {
         remote_conversation_id: &str,
         title: &str,
         is_primary: bool,
+        remote_updated_at_ms: Option<i64>,
     ) -> VibexResult<(AgentSession, CloudAssistantConversationRecord)> {
         let now = unix_timestamp_ms();
+        let activity_ts = remote_updated_at_ms.filter(|&ts| ts > 0).unwrap_or(now);
         let (project, workspace) = WorkspaceRepository::get(conn, &bot.home_workspace_id)?
             .ok_or_else(|| {
                 VibexError::storage(
@@ -1169,11 +1180,13 @@ impl CloudAssistantService {
                 )
             })?;
         let session_id = VibexSessionId::new();
-        let clean_title = if title.trim().is_empty() {
-            format!("{} ({remote_conversation_id})", bot.name)
-        } else {
-            title.trim().to_string()
-        };
+        let clean_title = vibex_core::normalize_agent_session_title(title).unwrap_or_else(|| {
+            if is_primary {
+                bot.name.clone()
+            } else {
+                remote_conversation_id.to_string()
+            }
+        });
         let session = AgentSession {
             id: session_id.clone(),
             title: clean_title.clone(),
@@ -1184,9 +1197,9 @@ impl CloudAssistantService {
             agent_id: AgentId::parse(CLOUD_ASSISTANT_AGENT_ID)?,
             state: AgentSessionState::Idle,
             safety: AgentSessionSafety::workspace_write_ask_on_risk(),
-            created_at_ms: now,
-            updated_at_ms: now,
-            last_message_at_ms: now,
+            created_at_ms: activity_ts,
+            updated_at_ms: activity_ts,
+            last_message_at_ms: activity_ts,
             archived_at_ms: None,
             deleted_at_ms: None,
             tools: SessionToolSettings::default(),
@@ -1199,7 +1212,7 @@ impl CloudAssistantService {
             kind: BotSessionKind::CloudMirror,
             external_ref: Some(remote_conversation_id.to_string()),
             is_home: is_primary,
-            created_at_ms: now,
+            created_at_ms: activity_ts,
         };
         TimelineRepository::insert_session_with_bot_link_and_append_many(
             conn,
@@ -1217,7 +1230,7 @@ impl CloudAssistantService {
             asking_in_flight: false,
             active_handoff_id: None,
             remote_cursor: None,
-            last_used_at_ms: now,
+            last_used_at_ms: activity_ts,
             last_polled_at_ms: None,
             archived: false,
             created_at_ms: now,
@@ -1225,6 +1238,107 @@ impl CloudAssistantService {
         };
         CloudAssistantRepository::upsert_conversation(conn, &conv)?;
         Ok((session, conv))
+    }
+
+    fn persist_conversation_title_if_changed(
+        &self,
+        conn: &mut rusqlite::Connection,
+        bot: &BotRecord,
+        conv: &mut CloudAssistantConversationRecord,
+        session: &mut AgentSession,
+        candidate_title: &str,
+    ) -> VibexResult<bool> {
+        let effective_current = if !session.title.trim().is_empty() {
+            session.title.as_str()
+        } else {
+            conv.title.as_str()
+        };
+        let desired = resolve_updated_cloud_conversation_title(
+            effective_current,
+            candidate_title,
+            &conv.remote_conversation_id,
+            &bot.name,
+            conv.is_primary,
+        );
+        let next_title = match desired {
+            Some(title) => title,
+            None => {
+                // Keep conv.title aligned if session already holds a valid title that differs.
+                if let Some(norm_sess) = vibex_core::normalize_agent_session_title(&session.title)
+                    && conv.title.trim() != norm_sess
+                {
+                    let _ = CloudAssistantRepository::update_conversation_metadata(
+                        conn,
+                        &conv.account_id,
+                        &conv.remote_conversation_id,
+                        Some(&norm_sess),
+                        None,
+                        None,
+                    )?;
+                    conv.title = norm_sess;
+                }
+                return Ok(false);
+            }
+        };
+
+        let now = unix_timestamp_ms();
+        let mut changed = CloudAssistantRepository::update_conversation_metadata(
+            conn,
+            &conv.account_id,
+            &conv.remote_conversation_id,
+            Some(&next_title),
+            None,
+            None,
+        )?;
+        let min_updated = conv.last_used_at_ms.max(session.updated_at_ms).max(now);
+        if let Some(updated_session) = SessionRepository::sync_cloud_mirror_title(
+            conn,
+            &conv.session_id,
+            &next_title,
+            min_updated,
+        )? {
+            *session = updated_session;
+            changed = true;
+        }
+        conv.title = next_title;
+        Ok(changed)
+    }
+
+    fn conversation_has_placeholder_title(
+        &self,
+        account_id: &CloudAssistantAccountId,
+        remote_conversation_id: &str,
+    ) -> bool {
+        let Ok(conn) = self.open() else {
+            return false;
+        };
+        let Ok(Some(account)) = CloudAssistantRepository::get_account(&conn, account_id) else {
+            return false;
+        };
+        let Ok(Some(bot)) = BotRepository::get(&conn, &account.bot_id) else {
+            return false;
+        };
+        let Ok(Some(conv)) =
+            CloudAssistantRepository::get_conversation(&conn, account_id, remote_conversation_id)
+        else {
+            return false;
+        };
+        let session_title = SessionRepository::get(&conn, &conv.session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.title)
+            .unwrap_or_default();
+        let current = if !session_title.trim().is_empty() {
+            session_title.as_str()
+        } else {
+            conv.title.as_str()
+        };
+        is_placeholder_cloud_conversation_title(
+            current,
+            &conv.remote_conversation_id,
+            &bot.name,
+            conv.is_primary,
+        )
     }
 
     async fn connect_account(
@@ -1500,6 +1614,7 @@ impl CloudAssistantService {
                 CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
                 &display_name,
                 true,
+                None,
             )?;
             BotRepository::set_home_session(&conn, &bot.id, Some(&primary_session.id))?;
             bot.home_session_id = Some(primary_session.id);
@@ -1524,6 +1639,7 @@ impl CloudAssistantService {
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let svc = Arc::clone(self);
             rt.spawn(async move {
+                let _ = svc.list_conversations(&account_id).await;
                 let _ = svc
                     .sync_conversation(&account_id, CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID, false)
                     .await;
@@ -1645,6 +1761,10 @@ impl CloudAssistantService {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(account_id);
+        self.last_conv_list_at_ms
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(account_id);
         self.active_turn_pollers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1691,6 +1811,10 @@ impl CloudAssistantService {
         if let Some(ref account_id) = bot.cloud_assistant_account_id {
             self.delete_secret(account_id.as_str());
             self.backoff
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(account_id);
+            self.last_conv_list_at_ms
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(account_id);
@@ -1782,79 +1906,215 @@ impl CloudAssistantService {
         &self,
         account_id: &CloudAssistantAccountId,
     ) -> VibexResult<Vec<CloudAssistantConversationView>> {
-        let (account, local_convs) = {
+        let account = {
             let conn = self.open()?;
-            let account =
-                CloudAssistantRepository::get_account(&conn, account_id)?.ok_or_else(|| {
-                    VibexError::storage(
-                        "cloud_assistant_account_not_found",
-                        "Cloud Assistant account not found",
-                    )
-                })?;
-            let local =
-                CloudAssistantRepository::list_conversations_for_account(&conn, account_id, false)?;
-            (account, local)
+            CloudAssistantRepository::get_account(&conn, account_id)?.ok_or_else(|| {
+                VibexError::storage(
+                    "cloud_assistant_account_not_found",
+                    "Cloud Assistant account not found",
+                )
+            })?
         };
 
-        let mut by_id: HashMap<String, CloudAssistantConversationView> = local_convs
-            .into_iter()
-            .map(|c| {
-                let view = CloudAssistantConversationView {
-                    account_id: c.account_id,
-                    remote_conversation_id: c.remote_conversation_id.clone(),
-                    title: c.title,
-                    is_primary: c.is_primary,
-                    session_id: Some(c.session_id),
-                    updated_at_ms: Some(c.last_used_at_ms),
-                };
-                (c.remote_conversation_id, view)
-            })
-            .collect();
-
-        if account.connection_state != CloudAssistantConnectionState::Paused
+        let remote_list_opt = if account.connection_state != CloudAssistantConnectionState::Paused
             && account.connection_state != CloudAssistantConnectionState::DisabledByAdvisory
             && let Ok(connector) = self.get_connector(&account.connector_id)
             && connector.capabilities().list_conversations
             && let Ok(ctx) = self.load_connector_context(&account)
         {
             match connector.list_conversations(&ctx).await {
-                Ok(remote_list) => {
-                    for remote in remote_list {
-                        by_id
-                            .entry(remote.remote_conversation_id.clone())
-                            .and_modify(|existing| {
-                                if !remote.title.trim().is_empty() {
-                                    existing.title = remote.title.clone();
-                                }
-                                if let Some(ts) = remote.updated_at_ms {
-                                    existing.updated_at_ms =
-                                        Some(existing.updated_at_ms.unwrap_or(0).max(ts));
-                                }
-                            })
-                            .or_insert(CloudAssistantConversationView {
-                                account_id: account_id.clone(),
-                                remote_conversation_id: remote.remote_conversation_id,
-                                title: remote.title,
-                                is_primary: false,
-                                session_id: None,
-                                updated_at_ms: remote.updated_at_ms,
-                            });
-                    }
+                Ok(list) => {
+                    let now = unix_timestamp_ms();
+                    self.last_conv_list_at_ms
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(account_id.clone(), now);
+                    Some(list)
                 }
                 Err(err) => {
                     self.record_connector_failure(&account, &err);
+                    None
                 }
             }
+        } else {
+            None
+        };
+
+        let (out, updated_bot, announced_sessions) = {
+            let mut conn = self.open()?;
+            let mut bot = BotRepository::get(&conn, &account.bot_id)?.ok_or_else(|| {
+                VibexError::storage("bot_not_found", "Cloud Assistant Bot not found")
+            })?;
+            let local_all =
+                CloudAssistantRepository::list_conversations_for_account(&conn, account_id, true)?;
+            let mut local_by_id: HashMap<
+                String,
+                (CloudAssistantConversationRecord, Option<AgentSession>),
+            > = HashMap::with_capacity(local_all.len());
+            for conv in local_all {
+                let sess = SessionRepository::get(&conn, &conv.session_id)?;
+                local_by_id.insert(conv.remote_conversation_id.clone(), (conv, sess));
+            }
+
+            let mut bot_changed = false;
+            let mut announced_sessions: Vec<AgentSession> = Vec::new();
+
+            // Self-heal legacy DB state where opening a side-chat previously overwrote `bot.home_session_id`.
+            if let Some((primary_conv, primary_sess)) = local_by_id
+                .values()
+                .find(|(c, s)| c.is_primary && s.as_ref().is_none_or(|s| s.deleted_at_ms.is_none()))
+                && primary_sess.is_some()
+                && bot.home_session_id.as_ref() != Some(&primary_conv.session_id)
+            {
+                BotRepository::set_home_session(&conn, &bot.id, Some(&primary_conv.session_id))?;
+                bot.home_session_id = Some(primary_conv.session_id.clone());
+                bot_changed = true;
+            }
+
+            if let Some(remote_list) = remote_list_opt {
+                let mut seen_remote_ids: HashSet<String> =
+                    HashSet::with_capacity(remote_list.len());
+                for remote in remote_list {
+                    let remote_id = remote.remote_conversation_id.trim();
+                    if remote_id.is_empty() || !seen_remote_ids.insert(remote_id.to_string()) {
+                        continue;
+                    }
+
+                    if let Some((conv, sess_opt)) = local_by_id.get_mut(remote_id) {
+                        let Some(sess) = sess_opt.as_mut() else {
+                            continue;
+                        };
+                        if sess.deleted_at_ms.is_some() {
+                            continue;
+                        }
+                        let is_archived = conv.archived || sess.archived_at_ms.is_some();
+                        if is_archived && !conv.archived {
+                            let _ = CloudAssistantRepository::update_conversation_metadata(
+                                &mut conn,
+                                account_id,
+                                remote_id,
+                                None,
+                                None,
+                                Some(true),
+                            )?;
+                            conv.archived = true;
+                        }
+
+                        if self.persist_conversation_title_if_changed(
+                            &mut conn,
+                            &bot,
+                            conv,
+                            sess,
+                            &remote.title,
+                        )? {
+                            announced_sessions.push(sess.clone());
+                            bot_changed = true;
+                        }
+
+                        if !is_archived
+                            && let Some(remote_ts) = remote.updated_at_ms.filter(|&ts| ts > 0)
+                            && remote_ts > conv.last_used_at_ms
+                        {
+                            let _ = CloudAssistantRepository::update_conversation_metadata(
+                                &mut conn,
+                                account_id,
+                                remote_id,
+                                None,
+                                Some(remote_ts),
+                                None,
+                            )?;
+                            conv.last_used_at_ms = remote_ts;
+                            if let Some(touched) =
+                                SessionRepository::touch_updated_at_ms(&conn, &sess.id, remote_ts)?
+                            {
+                                *sess = touched;
+                                announced_sessions.push(sess.clone());
+                            }
+                            bot_changed = true;
+                        }
+                    } else {
+                        // Materialize a lightweight local mirror session (`initial_imported = false`)
+                        // so remote conversations surface in the left Bot sidebar without eagerly
+                        // downloading message histories.
+                        let is_primary = remote_id == CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID;
+                        let initial_title = if remote.title.trim().is_empty() {
+                            if is_primary {
+                                bot.name.as_str()
+                            } else {
+                                remote_id
+                            }
+                        } else {
+                            remote.title.trim()
+                        };
+                        let (sess, conv) = self.create_cloud_mirror_session(
+                            &mut conn,
+                            &bot,
+                            account_id,
+                            remote_id,
+                            initial_title,
+                            is_primary,
+                            remote.updated_at_ms,
+                        )?;
+                        if is_primary && bot.home_session_id.is_none() {
+                            BotRepository::set_home_session(&conn, &bot.id, Some(&sess.id))?;
+                            bot.home_session_id = Some(sess.id.clone());
+                        }
+                        announced_sessions.push(sess.clone());
+                        local_by_id.insert(remote_id.to_string(), (conv, Some(sess)));
+                        bot_changed = true;
+                    }
+                }
+            }
+
+            let mut out: Vec<CloudAssistantConversationView> = local_by_id
+                .into_values()
+                .filter_map(|(conv, sess_opt)| {
+                    let sess = sess_opt?;
+                    if sess.deleted_at_ms.is_some()
+                        || conv.archived
+                        || sess.archived_at_ms.is_some()
+                    {
+                        return None;
+                    }
+                    let effective_title = if !sess.title.trim().is_empty() {
+                        sess.title
+                    } else {
+                        conv.title
+                    };
+                    let effective_ts = conv
+                        .last_used_at_ms
+                        .max(sess.updated_at_ms)
+                        .max(sess.last_message_at_ms);
+                    Some(CloudAssistantConversationView {
+                        account_id: conv.account_id,
+                        remote_conversation_id: conv.remote_conversation_id,
+                        title: effective_title,
+                        is_primary: conv.is_primary,
+                        session_id: Some(conv.session_id),
+                        updated_at_ms: Some(effective_ts),
+                    })
+                })
+                .collect();
+            out.sort_by(|a, b| {
+                b.is_primary
+                    .cmp(&a.is_primary)
+                    .then_with(|| {
+                        b.updated_at_ms
+                            .unwrap_or(0)
+                            .cmp(&a.updated_at_ms.unwrap_or(0))
+                    })
+                    .then_with(|| a.remote_conversation_id.cmp(&b.remote_conversation_id))
+            });
+            (out, bot_changed.then_some(bot), announced_sessions)
+        };
+
+        for session in announced_sessions {
+            self.manager.announce_created_session(&session);
+        }
+        if let Some(bot) = updated_bot {
+            self.emit(BotEvent::BotUpdated { bot });
         }
 
-        let mut out: Vec<CloudAssistantConversationView> = by_id.into_values().collect();
-        out.sort_by(|a, b| {
-            b.is_primary.cmp(&a.is_primary).then_with(|| {
-                b.updated_at_ms
-                    .unwrap_or(0)
-                    .cmp(&a.updated_at_ms.unwrap_or(0))
-            })
-        });
         Ok(out)
     }
 
@@ -1862,15 +2122,7 @@ impl CloudAssistantService {
         self: &Arc<Self>,
         request: CloudAssistantOpenConversationRequest,
     ) -> VibexResult<CloudAssistantOpenConversationResult> {
-        let remote_id = request
-            .remote_conversation_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID)
-            .to_string();
-
-        let (account, bot, session, conv) = {
+        let (account, updated_bot, announced_session, remote_id) = {
             let mut conn = self.open()?;
             let account = CloudAssistantRepository::get_account(&conn, &request.account_id)?
                 .ok_or_else(|| {
@@ -1883,19 +2135,79 @@ impl CloudAssistantService {
                 VibexError::storage("bot_not_found", "Cloud Assistant Bot not found")
             })?;
 
-            let (session, conv) = match CloudAssistantRepository::get_conversation(
+            let remote_id = if let Some(ref sid) = request.session_id {
+                let found = CloudAssistantRepository::get_conversation_by_session(&conn, sid)?
+                    .ok_or_else(|| {
+                        VibexError::storage(
+                            "cloud_assistant_conversation_not_found",
+                            "Cloud Assistant conversation not found for session",
+                        )
+                    })?;
+                if found.account_id != account.account_id {
+                    return Err(VibexError::validation(
+                        "cloud_assistant_account_mismatch",
+                        "Requested session does not belong to this Cloud Assistant account",
+                    ));
+                }
+                found.remote_conversation_id
+            } else {
+                request
+                    .remote_conversation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID)
+                    .to_string()
+            };
+
+            let mut bot_changed = false;
+            let mut session_changed = false;
+
+            let (mut session, conv) = match CloudAssistantRepository::get_conversation(
                 &conn,
                 &account.account_id,
                 &remote_id,
             )? {
-                Some(existing) => {
-                    let sess =
-                        SessionRepository::get(&conn, &existing.session_id)?.ok_or_else(|| {
+                Some(mut existing) => {
+                    let mut sess = SessionRepository::get(&conn, &existing.session_id)?
+                        .ok_or_else(|| {
                             VibexError::storage(
                                 "session_not_found",
                                 "mirrored Cloud Assistant session not found",
                             )
                         })?;
+                    let was_archived = existing.archived || sess.archived_at_ms.is_some();
+                    if was_archived && !request.preserve_archived {
+                        if sess.archived_at_ms.is_some() {
+                            sess = SessionRepository::unarchive(&conn, &sess.id)?;
+                        }
+                        if existing.archived {
+                            let _ = CloudAssistantRepository::set_conversation_archived_by_session(
+                                &mut conn, &sess.id, false,
+                            )?;
+                            existing.archived = false;
+                        }
+                        session_changed = true;
+                        bot_changed = true;
+                    } else if was_archived && !existing.archived {
+                        let _ = CloudAssistantRepository::set_conversation_archived_by_session(
+                            &mut conn, &sess.id, true,
+                        )?;
+                        existing.archived = true;
+                    }
+
+                    if let Some(req_title) = request.title.as_deref()
+                        && self.persist_conversation_title_if_changed(
+                            &mut conn,
+                            &bot,
+                            &mut existing,
+                            &mut sess,
+                            req_title,
+                        )?
+                    {
+                        session_changed = true;
+                        bot_changed = true;
+                    }
                     (sess, existing)
                 }
                 None => {
@@ -1910,6 +2222,8 @@ impl CloudAssistantService {
                         } else {
                             remote_id.as_str()
                         });
+                    session_changed = true;
+                    bot_changed = true;
                     self.create_cloud_mirror_session(
                         &mut conn,
                         &bot,
@@ -1917,40 +2231,109 @@ impl CloudAssistantService {
                         &remote_id,
                         title,
                         is_primary,
+                        None,
                     )?
                 }
             };
 
-            if bot.home_session_id.as_ref() != Some(&session.id) {
+            // Keep `bot.home_session_id` anchored to the primary conversation so opening
+            // a side-chat never steals the primary Home slot or blocks archiving it.
+            if (conv.is_primary || bot.home_session_id.is_none())
+                && bot.home_session_id.as_ref() != Some(&session.id)
+            {
                 BotRepository::set_home_session(&conn, &bot.id, Some(&session.id))?;
                 bot.home_session_id = Some(session.id.clone());
+                bot_changed = true;
+            } else if !conv.is_primary
+                && bot.home_session_id.as_ref() == Some(&session.id)
+                && let Some(primary) = CloudAssistantRepository::get_conversation(
+                    &conn,
+                    &account.account_id,
+                    CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+                )?
+            {
+                BotRepository::set_home_session(&conn, &bot.id, Some(&primary.session_id))?;
+                bot.home_session_id = Some(primary.session_id);
+                bot_changed = true;
             }
-            CloudAssistantRepository::update_conversation_sync_flags(
-                &mut conn,
-                &account.account_id,
-                &remote_id,
-                None,
-                None,
-                None,
-                Some(unix_timestamp_ms()),
-                None,
-            )?;
-            (account, bot, session, conv)
+
+            if !conv.archived && session.archived_at_ms.is_none() && !request.preserve_archived {
+                let now = unix_timestamp_ms();
+                CloudAssistantRepository::update_conversation_sync_flags(
+                    &mut conn,
+                    &account.account_id,
+                    &remote_id,
+                    None,
+                    None,
+                    None,
+                    Some(conv.last_used_at_ms.max(now)),
+                    None,
+                )?;
+            }
+
+            // Re-sync `conv.title` if `session.title` is empty while `conv.title` has content.
+            if session.title.trim().is_empty()
+                && !conv.title.trim().is_empty()
+                && let Some(updated) = SessionRepository::sync_cloud_mirror_title(
+                    &conn,
+                    &session.id,
+                    &conv.title,
+                    conv.last_used_at_ms,
+                )?
+            {
+                session = updated;
+                session_changed = true;
+            }
+
+            (
+                account,
+                bot_changed.then_some(bot),
+                session_changed.then_some(session),
+                remote_id,
+            )
         };
 
-        self.emit(BotEvent::BotUpdated { bot });
+        if let Some(session) = announced_session {
+            self.manager.announce_created_session(&session);
+        }
+        if let Some(bot) = updated_bot {
+            self.emit(BotEvent::BotUpdated { bot });
+        }
         let _ = self
             .sync_conversation(&account.account_id, &remote_id, false)
             .await;
+
+        let (conv, session) = {
+            let conn = self.open()?;
+            let conv =
+                CloudAssistantRepository::get_conversation(&conn, &account.account_id, &remote_id)?
+                    .ok_or_else(|| {
+                        VibexError::storage(
+                            "cloud_assistant_conversation_not_found",
+                            "Cloud Assistant conversation not found after sync",
+                        )
+                    })?;
+            let session = SessionRepository::get(&conn, &conv.session_id)?.ok_or_else(|| {
+                VibexError::storage(
+                    "session_not_found",
+                    "mirrored Cloud Assistant session not found after sync",
+                )
+            })?;
+            (conv, session)
+        };
 
         Ok(CloudAssistantOpenConversationResult {
             conversation: CloudAssistantConversationView {
                 account_id: conv.account_id,
                 remote_conversation_id: conv.remote_conversation_id,
-                title: conv.title,
+                title: if !session.title.trim().is_empty() {
+                    session.title.clone()
+                } else {
+                    conv.title
+                },
                 is_primary: conv.is_primary,
                 session_id: Some(session.id.clone()),
-                updated_at_ms: Some(conv.last_used_at_ms),
+                updated_at_ms: Some(conv.last_used_at_ms.max(session.updated_at_ms)),
             },
             session,
         })
@@ -1961,6 +2344,7 @@ impl CloudAssistantService {
         account_id: &CloudAssistantAccountId,
     ) -> VibexResult<CloudAssistantAccountView> {
         self.reset_backoff(account_id);
+        let _ = self.list_conversations(account_id).await;
         let convs = {
             let conn = self.open()?;
             let _ = CloudAssistantRepository::get_account(&conn, account_id)?.ok_or_else(|| {
@@ -1970,6 +2354,14 @@ impl CloudAssistantService {
                 )
             })?;
             CloudAssistantRepository::list_conversations_for_account(&conn, account_id, false)?
+                .into_iter()
+                .filter(|c| {
+                    c.is_primary
+                        || c.initial_imported
+                        || c.asking_in_flight
+                        || c.active_handoff_id.is_some()
+                })
+                .collect::<Vec<_>>()
         };
         if convs.is_empty() {
             let _ = self
@@ -2105,7 +2497,17 @@ impl CloudAssistantService {
                 None
             };
             let conv = match conv {
-                Some(found) => found,
+                Some(found) => {
+                    let session_archived = SessionRepository::get(&conn, &found.session_id)?
+                        .is_some_and(|s| s.archived_at_ms.is_some());
+                    if found.archived || session_archived {
+                        return Err(VibexError::conflict(
+                            "session_archived",
+                            "Cannot send messages to an archived Cloud Assistant conversation",
+                        ));
+                    }
+                    found
+                }
                 None => {
                     let (_sess, created) = self.create_cloud_mirror_session(
                         &mut conn,
@@ -2114,6 +2516,7 @@ impl CloudAssistantService {
                         CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
                         &bot.name,
                         true,
+                        None,
                     )?;
                     created
                 }
@@ -2350,8 +2753,47 @@ impl CloudAssistantService {
                 }
             }
         }
-        if !settled
-            && let Ok(conn) = self.open()
+        if settled {
+            // Remote services (e.g. Muse) often generate a meaningful thread title
+            // asynchronously shortly after a turn completes. When the conversation
+            // still carries a placeholder/default/ID title, schedule up to two
+            // short cancellable metadata refreshes so the top-left header & sidebar
+            // topic title update promptly without manual refresh.
+            let supports_list = {
+                let conn = self.open().ok();
+                conn.and_then(|c| {
+                    CloudAssistantRepository::get_account(&c, &account_id)
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|acc| self.get_connector(&acc.connector_id).ok())
+                .is_some_and(|c| c.capabilities().list_conversations)
+            };
+            if supports_list {
+                let follow_delays_ms = [
+                    profile.turn_poll_ms.clamp(25, 3_000),
+                    profile.turn_poll_ms.saturating_mul(2).clamp(50, 5_000),
+                ];
+                for delay_ms in follow_delays_ms {
+                    if self.shutting_down.load(Ordering::Acquire)
+                        || !self.conversation_has_placeholder_title(
+                            &account_id,
+                            &remote_conversation_id,
+                        )
+                    {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                        _ = self.shutdown_notify.notified() => break,
+                    }
+                    if self.shutting_down.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = self.list_conversations(&account_id).await;
+                }
+            }
+        } else if let Ok(conn) = self.open()
             && let Ok(Some(acc)) = CloudAssistantRepository::get_account(&conn, &account_id)
             && let Ok(Some(conv)) = CloudAssistantRepository::get_conversation(
                 &conn,
@@ -2449,6 +2891,26 @@ impl CloudAssistantService {
                 && matches!(connector.check_asleep(&ctx).await, Ok(true))
             {
                 continue;
+            }
+
+            // Periodically refresh remote conversation metadata (startup + idle interval)
+            // so newly created remote threads and renamed titles surface automatically in
+            // the left Bot sidebar without eagerly downloading their histories.
+            if connector.capabilities().list_conversations {
+                let list_interval_ms =
+                    (profile.idle_poll_ms as i64).max(MIN_CONV_LIST_POLL_INTERVAL_MS);
+                let list_due = {
+                    let guard = self
+                        .last_conv_list_at_ms
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    guard
+                        .get(&account.account_id)
+                        .is_none_or(|ts| now - *ts >= list_interval_ms)
+                };
+                if list_due {
+                    let _ = self.list_conversations(&account.account_id).await;
+                }
             }
 
             for conv in candidates {
@@ -2569,10 +3031,32 @@ impl CloudAssistantService {
 
         let now = unix_timestamp_ms();
         let was_imported = conv.initial_imported;
+        let was_in_flight = conv.asking_in_flight;
         let mut published_items: Vec<TimelineItem> = Vec::new();
         let mut proactive_notifications: Vec<String> = Vec::new();
         let mut latest_assistant_reply: Option<String> = None;
         let mut latest_error_text: Option<String> = None;
+        let mut title_updated_event: Option<(BotRecord, AgentSession)> = None;
+
+        if let Some(ref read_title) = read.title
+            && let Ok(mut conn) = self.open()
+            && let Ok(Some(bot)) = BotRepository::get(&conn, &account.bot_id)
+            && let Ok(Some(mut sess)) = SessionRepository::get(&conn, &conv.session_id)
+        {
+            let mut conv_for_title = conv.clone();
+            if self
+                .persist_conversation_title_if_changed(
+                    &mut conn,
+                    &bot,
+                    &mut conv_for_title,
+                    &mut sess,
+                    read_title,
+                )
+                .unwrap_or(false)
+            {
+                title_updated_event = Some((bot, sess));
+            }
+        }
 
         {
             let mut conn = self.open()?;
@@ -2943,6 +3427,10 @@ impl CloudAssistantService {
         for item in published_items {
             let _ = self.manager.publish_external_timeline_item(item);
         }
+        if let Some((bot, updated_sess)) = title_updated_event {
+            self.manager.announce_created_session(&updated_sess);
+            self.emit(BotEvent::BotUpdated { bot });
+        }
 
         // Reconcile pending cloud approvals with remote state.
         let (approval_events, has_pending_approvals) = self.reconcile_approvals(
@@ -3068,6 +3556,16 @@ impl CloudAssistantService {
             },
         );
         self.mark_account_ready_at(account_id, now);
+
+        // When a Cloud Assistant turn just settled, run a lightweight remote
+        // conversation metadata refresh so auto-generated or updated remote titles
+        // propagate promptly to both the chat header and left sidebar topic row.
+        if (was_in_flight || during_turn)
+            && !still_working
+            && connector.capabilities().list_conversations
+        {
+            let _ = self.list_conversations(account_id).await;
+        }
 
         // Stream live progress to the originating BotRoom while the cloud turn is in flight.
         if still_working
@@ -3811,6 +4309,7 @@ impl CloudAssistantService {
                                     &resolved_remote_id,
                                     &handoff.title,
                                     is_primary,
+                                    None,
                                 )?;
                                 created
                             }
@@ -3968,6 +4467,7 @@ impl CloudAssistantService {
                             &handoff.title
                         },
                         is_primary,
+                        None,
                     )?;
                     created
                 }
@@ -4801,6 +5301,9 @@ impl CloudAssistantService {
         let Ok(Some(current)) = SessionRepository::get(&conn, session_id) else {
             return;
         };
+        if current.archived_at_ms.is_some() || current.state == AgentSessionState::Archived {
+            return;
+        }
         if current.state == next_state {
             return;
         }
@@ -4847,6 +5350,10 @@ impl CloudAssistantService {
 
     fn reset_backoff(&self, account_id: &CloudAssistantAccountId) {
         self.backoff
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(account_id);
+        self.last_conv_list_at_ms
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(account_id);
@@ -5495,6 +6002,106 @@ fn hash_normalized_message(
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+/// Returns `true` when `title` is empty, matches the raw remote conversation ID,
+/// matches the legacy `"{bot_name} ({remote_id})"` mirror placeholder, matches a
+/// default Bot Home/Topic title, or matches a generic untitled/new-chat label.
+pub(crate) fn is_placeholder_cloud_conversation_title(
+    title: &str,
+    remote_conversation_id: &str,
+    bot_name: &str,
+    is_primary: bool,
+) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let remote_trimmed = remote_conversation_id.trim();
+    if !remote_trimmed.is_empty() && trimmed.eq_ignore_ascii_case(remote_trimmed) {
+        return true;
+    }
+    let bot_trimmed = bot_name.trim();
+    if !bot_trimmed.is_empty() && !remote_trimmed.is_empty() {
+        let legacy_placeholder = format!("{bot_trimmed} ({remote_trimmed})");
+        if trimmed.eq_ignore_ascii_case(&legacy_placeholder) {
+            return true;
+        }
+    }
+    if vibex_core::is_default_bot_home_title(trimmed, bot_trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "new chat"
+            | "new conversation"
+            | "new thread"
+            | "new session"
+            | "untitled"
+            | "untitled chat"
+            | "untitled conversation"
+            | "default"
+            | "main"
+    ) || matches!(
+        trimmed,
+        "新对话"
+            | "新会话"
+            | "新话题"
+            | "未命名"
+            | "未命名对话"
+            | "默认对话"
+            | "主话题"
+            | "新對話"
+            | "新會話"
+            | "新話題"
+            | "未命名對話"
+            | "主話題"
+    ) {
+        return true;
+    }
+    let _ = is_primary;
+    false
+}
+
+/// Decides whether `candidate_title` should replace `current_title` for a
+/// mirrored Cloud Assistant conversation.
+///
+/// - Never overwrites with an empty/whitespace string.
+/// - Never overwrites an established meaningful title with a raw remote ID or
+///   placeholder label.
+/// - Always upgrades a placeholder/default/ID title to a meaningful remote title,
+///   and always propagates meaningful remote title renames.
+pub(crate) fn resolve_updated_cloud_conversation_title(
+    current_title: &str,
+    candidate_title: &str,
+    remote_conversation_id: &str,
+    bot_name: &str,
+    is_primary: bool,
+) -> Option<String> {
+    let normalized_candidate = vibex_core::normalize_agent_session_title(candidate_title)?;
+    if normalized_candidate == current_title.trim() {
+        return None;
+    }
+    let candidate_is_placeholder = is_placeholder_cloud_conversation_title(
+        &normalized_candidate,
+        remote_conversation_id,
+        bot_name,
+        is_primary,
+    );
+    let current_is_placeholder = is_placeholder_cloud_conversation_title(
+        current_title,
+        remote_conversation_id,
+        bot_name,
+        is_primary,
+    );
+    if !candidate_is_placeholder {
+        return Some(normalized_candidate);
+    }
+    if current_is_placeholder && current_title.trim().is_empty() {
+        return Some(normalized_candidate);
+    }
+    None
 }
 
 fn parse_avatar_color(raw: Option<&str>) -> BotAvatarColor {
