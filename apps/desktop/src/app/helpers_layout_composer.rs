@@ -9890,14 +9890,54 @@ pub(in crate::app) fn window_control_icon(control: WindowControl, maximized: boo
     }
 }
 
-/// One caption cluster. Its border faces the window content, so the cluster
-/// reads as attached to the edge it sits on.
+/// Surface styling for a title-bar caption button cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) struct WindowControlsSurface {
+    /// Omit the cluster's own `theme.background` plate so the continuous
+    /// backdrop underneath (`Desk`, frosted glass, or open sidebar/rail) shows
+    /// through without an opaque seam.
+    pub(in crate::app) transparent_bg: bool,
+    /// Use translucent frosted-glass hover and active washes matching sibling
+    /// controls over frosted glass.
+    pub(in crate::app) frosted: bool,
+    /// Use a subtle centered vertical hairline instead of a full-height edge
+    /// border so the continuous `FloatingSheets` or frosted glass top edge is
+    /// not sliced into a separate box.
+    pub(in crate::app) soft_divider: bool,
+}
+
+pub(in crate::app) fn resolve_window_controls_surface(
+    side: WindowControlSide,
+    floating_sheets: bool,
+    sidebar_inline_open: bool,
+    activity_rail_docked: bool,
+    sidebar_frosted_glass: bool,
+) -> WindowControlsSurface {
+    let transparent_bg = match side {
+        WindowControlSide::Left => sidebar_inline_open || activity_rail_docked || floating_sheets,
+        WindowControlSide::Right => floating_sheets,
+    };
+    let frosted = transparent_bg && sidebar_frosted_glass;
+    let soft_divider = floating_sheets || frosted;
+    WindowControlsSurface {
+        transparent_bg,
+        frosted,
+        soft_divider,
+    }
+}
+
+/// One caption cluster. In Tiled mode its border faces the window content, so
+/// the cluster reads as attached to the edge it sits on; over a floating-sheet
+/// or frosted-glass plane it sits transparently on the shared backdrop with a
+/// soft centered hairline separator.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn workbench_window_controls(
     side: WindowControlSide,
     controls: &[WindowControl],
     wide: bool,
     maximized: bool,
-    transparent_bg: bool,
+    surface: WindowControlsSurface,
+    divider_color: Hsla,
     window_radii: gpui::Corners<Pixels>,
     cx: &App,
 ) -> AnyElement {
@@ -9910,6 +9950,15 @@ pub(in crate::app) fn workbench_window_controls(
         WindowControlSide::Left => "window-controls-left",
         WindowControlSide::Right => "window-controls-right",
     };
+    let count = controls.len();
+    let soft_divider = || {
+        div()
+            .w(px(1.0))
+            .h(px(14.0))
+            .flex_none()
+            .self_center()
+            .bg(divider_color)
+    };
 
     h_flex()
         .id(element_id)
@@ -9917,16 +9966,52 @@ pub(in crate::app) fn workbench_window_controls(
         .flex_none()
         .items_stretch()
         .when(side == WindowControlSide::Left, |this| {
-            this.border_r_1().rounded_tl(window_radii.top_left)
+            this.rounded_tl(window_radii.top_left)
+                .when(!surface.soft_divider, |el| {
+                    el.border_r_1().border_color(cx.theme().border)
+                })
         })
         .when(side == WindowControlSide::Right, |this| {
-            this.border_l_1().rounded_tr(window_radii.top_right)
+            this.rounded_tr(window_radii.top_right)
+                .when(!surface.soft_divider, |el| {
+                    el.border_l_1().border_color(cx.theme().border)
+                })
         })
-        .border_color(cx.theme().border)
-        .when(!transparent_bg, |this| this.bg(cx.theme().background))
-        .children(controls.iter().map(|control| {
-            window_control_button(*control, control_width, maximized, transparent_bg, cx)
+        .when(!surface.transparent_bg, |this| {
+            this.bg(cx.theme().background)
+        })
+        .when(
+            side == WindowControlSide::Right && surface.soft_divider,
+            |this| this.child(soft_divider()),
+        )
+        .children(controls.iter().enumerate().map(|(index, control)| {
+            let button_radii = gpui::Corners {
+                top_left: if side == WindowControlSide::Left && index == 0 {
+                    window_radii.top_left
+                } else {
+                    px(0.0)
+                },
+                top_right: if side == WindowControlSide::Right && index + 1 == count {
+                    window_radii.top_right
+                } else {
+                    px(0.0)
+                },
+                bottom_left: px(0.0),
+                bottom_right: px(0.0),
+            };
+            window_control_button(
+                *control,
+                control_width,
+                maximized,
+                surface.frosted,
+                button_radii,
+                cx,
+            )
         }))
+        .when(
+            side == WindowControlSide::Left && surface.soft_divider,
+            |this| this.child(soft_divider()),
+        )
         .into_any_element()
 }
 
@@ -9956,11 +10041,16 @@ pub(crate) fn render_onboarding_window_controls(
         .h_full()
         .flex_none()
         .items_stretch()
-        .children(
-            controls.iter().map(|control| {
-                window_control_button(*control, control_width, maximized, false, cx)
-            }),
-        )
+        .children(controls.iter().map(|control| {
+            window_control_button(
+                *control,
+                control_width,
+                maximized,
+                false,
+                gpui::Corners::default(),
+                cx,
+            )
+        }))
         .into_any_element()
 }
 
@@ -9969,6 +10059,7 @@ pub(in crate::app) fn window_control_button(
     width: f32,
     maximized: bool,
     frosted_surface: bool,
+    outer_radii: gpui::Corners<Pixels>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -9990,11 +10081,13 @@ pub(in crate::app) fn window_control_button(
     };
     let hover_foreground = if closes_window {
         theme.danger_foreground
+    } else if frosted_surface {
+        theme.foreground
     } else {
         theme.sidebar_accent_foreground
     };
     let active_background = if closes_window {
-        theme.danger
+        theme.danger_active
     } else if frosted_surface {
         theme::sidebar_frosted_control_surface(is_dark)
     } else {
@@ -10009,6 +10102,8 @@ pub(in crate::app) fn window_control_button(
         .flex_none()
         .items_center()
         .justify_center()
+        .rounded_tl(outer_radii.top_left)
+        .rounded_tr(outer_radii.top_right)
         .text_color(foreground)
         .role(Role::Button)
         .aria_label(label)

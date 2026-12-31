@@ -10279,9 +10279,15 @@ impl VibexWorkbench {
         } else {
             cx.theme().success
         };
+        let button_variant =
+            if self.is_floating_sheets_style() && self.ui_state.appearance.sidebar_frosted_glass {
+                sidebar_ghost_variant(cx)
+            } else {
+                gpui_component::button::ButtonVariant::Ghost
+            };
         let mut trigger = Button::new("open-update")
             .small()
-            .ghost()
+            .with_variant(button_variant)
             .compact()
             .h(px(32.0))
             .selected(open)
@@ -11479,12 +11485,25 @@ impl VibexWorkbench {
                 }
             })
             .when(!window_controls.left.is_empty(), |this| {
+                let surface = resolve_window_controls_surface(
+                    WindowControlSide::Left,
+                    floating_sheets,
+                    sidebar_inline_open,
+                    activity_rail_docked,
+                    self.ui_state.appearance.sidebar_frosted_glass,
+                );
+                let divider_color = theme::window_controls_divider_color(
+                    &self.ui_state.appearance,
+                    surface.frosted,
+                    cx.theme().is_dark(),
+                );
                 this.child(workbench_window_controls(
                     WindowControlSide::Left,
                     &window_controls.left,
                     wide_window_controls,
                     window_controls_maximized,
-                    left_controls_over_frosted_sidebar,
+                    surface,
+                    divider_color,
                     window_radii,
                     cx,
                 ))
@@ -12137,12 +12156,25 @@ impl VibexWorkbench {
                     ),
             )
             .when(!window_controls.right.is_empty(), |this| {
+                let surface = resolve_window_controls_surface(
+                    WindowControlSide::Right,
+                    floating_sheets,
+                    sidebar_inline_open,
+                    activity_rail_docked,
+                    self.ui_state.appearance.sidebar_frosted_glass,
+                );
+                let divider_color = theme::window_controls_divider_color(
+                    &self.ui_state.appearance,
+                    surface.frosted,
+                    cx.theme().is_dark(),
+                );
                 this.child(workbench_window_controls(
                     WindowControlSide::Right,
                     &window_controls.right,
                     wide_window_controls,
                     window_controls_maximized,
-                    false,
+                    surface,
+                    divider_color,
                     window_radii,
                     cx,
                 ))

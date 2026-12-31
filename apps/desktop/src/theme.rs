@@ -1745,6 +1745,27 @@ pub fn left_activity_rail_border_color(
     semantic_color("border", is_dark)
 }
 
+/// Subtle hairline separating title-bar window controls from adjacent toolbar
+/// actions over a continuous frosted-glass or floating-sheet backdrop.
+pub fn window_controls_divider_color(
+    appearance: &AppearanceUiState,
+    frosted: bool,
+    is_dark: bool,
+) -> Hsla {
+    if frosted || appearance.surface_style.is_floating_sheets() {
+        let fg = semantic_color_for(&active_theme(model_mode(is_dark)), "foreground");
+        let alpha = if appearance.high_contrast {
+            0.26
+        } else if is_dark {
+            0.10
+        } else {
+            0.11
+        };
+        return fg.alpha(alpha);
+    }
+    semantic_color("border", is_dark)
+}
+
 /// Elevated `Sheet` paper fill placed over the `Desk` baseplate in
 /// `WorkspaceSurfaceStyle::FloatingSheets` mode.
 pub fn sheet_surface(is_dark: bool) -> Hsla {
@@ -2624,6 +2645,18 @@ mod tests {
 
             let soft_border = left_activity_rail_border_color(&frosted, true, is_dark);
             assert!(soft_border.a > 0.03 && soft_border.a < 0.12);
+
+            let controls_divider = window_controls_divider_color(&frosted, true, is_dark);
+            assert!(controls_divider.a > 0.06 && controls_divider.a < 0.16);
+        }
+
+        let high_contrast = AppearanceUiState {
+            high_contrast: true,
+            ..Default::default()
+        };
+        for is_dark in [true, false] {
+            let hc_divider = window_controls_divider_color(&high_contrast, true, is_dark);
+            assert!(hc_divider.a > 0.20 && hc_divider.a < 0.35);
         }
     }
 

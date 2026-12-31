@@ -3202,6 +3202,62 @@ fn windows_keeps_its_system_backed_trio_on_the_right() {
     assert_eq!(layout, WindowControlLayout::right_trio());
 }
 
+#[test]
+fn window_controls_surface_matches_floating_sheets_and_frosted_glass() {
+    // Windows right caption buttons in FloatingSheets + frosted glass must sit
+    // directly on the continuous frosted backdrop without an opaque slab.
+    assert_eq!(
+        resolve_window_controls_surface(WindowControlSide::Right, true, true, false, true),
+        WindowControlsSurface {
+            transparent_bg: true,
+            frosted: true,
+            soft_divider: true,
+        }
+    );
+
+    // FloatingSheets without frosted glass still exposes the recessed Desk
+    // baseplate, so caption buttons stay transparent with standard hover fills.
+    assert_eq!(
+        resolve_window_controls_surface(WindowControlSide::Right, true, true, false, false),
+        WindowControlsSurface {
+            transparent_bg: true,
+            frosted: false,
+            soft_divider: true,
+        }
+    );
+
+    // Tiled mode keeps the right-hand title bar on the opaque page surface,
+    // even when the left sidebar uses frosted glass.
+    assert_eq!(
+        resolve_window_controls_surface(WindowControlSide::Right, false, true, false, true),
+        WindowControlsSurface {
+            transparent_bg: false,
+            frosted: false,
+            soft_divider: false,
+        }
+    );
+
+    // Left caption buttons over an open frosted sidebar in Tiled mode share
+    // the frosted glass surface, while a collapsed sidebar falls back to the
+    // opaque title-bar plate.
+    assert_eq!(
+        resolve_window_controls_surface(WindowControlSide::Left, false, true, false, true),
+        WindowControlsSurface {
+            transparent_bg: true,
+            frosted: true,
+            soft_divider: true,
+        }
+    );
+    assert_eq!(
+        resolve_window_controls_surface(WindowControlSide::Left, false, false, false, true),
+        WindowControlsSurface {
+            transparent_bg: false,
+            frosted: false,
+            soft_divider: false,
+        }
+    );
+}
+
 /// An icon path that is not in the asset bundle resolves to nothing, with no
 /// error and no placeholder, so a missing registration would silently drop a
 /// caption glyph at runtime.
